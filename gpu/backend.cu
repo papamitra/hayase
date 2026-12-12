@@ -537,17 +537,21 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     const unsigned total = rows + compressed;
     const unsigned tiles = (total - 1) / KeysPerTile + 1;
 #if defined(__HIP__)
+    constexpr unsigned waves = AttentionThreads / Q8Width;
+    const unsigned blocks = (heads + waves - 1) / waves;
     if (selected) {
         if (compressed > 512) return hipErrorInvalidValue;
         AttentionSelection selection{};
         std::memcpy(selection.rows, selected, compressed * sizeof(unsigned));
-        attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
+        attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
             static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
             heads, rows, total, fwd, 1.0f / root_width, selection);
     } else
+#else
+    const unsigned blocks = heads / HeadsPerTile;
 #endif
     {
-        attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
+        attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
             static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
             heads, rows, total, fwd, 1.0f / root_width, LinearSelection{});
     }
@@ -780,7 +784,7 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
 #if defined(__HIP__)
         // Amortize codebook loads across long runs of the same expert.
         if (tokens == 7 || tokens == 8 || tokens >= 13) {
-            const dim3 grid(blocks, (tokens - 1) / 8 + 1);
+            const dim3 grid((blocks + 1) / 2, (tokens - 1) / 8 + 1);
             if (up == nullptr)
                 packed_iq_rows<Kind, Bytes, false, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
             else
