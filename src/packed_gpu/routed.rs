@@ -15,13 +15,34 @@ pub(crate) struct ExpertLayerPlacement {
     pub(crate) pinned_experts: Vec<usize>,
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WarmPolicy {
+    #[default]
+    Standard,
+    Independent,
+    Session,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) counts: Option<&'a [Vec<u32>]>,
     pub(crate) placement: Option<&'a [ExpertLayerPlacement]>,
     pub(crate) warm: bool,
     #[cfg(feature = "cuda")]
-    pub(crate) use_profile_for_eviction: bool,
+    pub(crate) warm_policy: WarmPolicy,
+}
+
+impl RoutedCacheProfile<'_> {
+    fn default_fixed_slots(&self, slots: usize) -> usize {
+        // In a live conversation preload the same working set, but let recent
+        // requests replace even the most popular startup entries.
+        #[cfg(feature = "cuda")]
+        if self.warm && self.warm_policy == WarmPolicy::Session && self.placement.is_none() {
+            return 0;
+        }
+        slots / 2
+    }
 }
 
 pub(super) fn ranked_experts(counts: &[u32]) -> Vec<usize> {
@@ -410,8 +431,11 @@ impl RoutedWeights {
             let mut experts = if let Some(placement) = placement {
                 placement[i].pinned_experts.clone()
             } else {
-                let mut experts = counts.map_or_else(Vec::new, |counts| ranked_experts(&counts[i]));
-                experts.truncate(self.layers[i].slots / 2);
+                let fixed = profile.default_fixed_slots(self.layers[i].slots);
+                let mut experts = counts
+                    .filter(|_| fixed > 0)
+                    .map_or_else(Vec::new, |counts| ranked_experts(&counts[i]));
+                experts.truncate(fixed);
                 experts
             };
             let fixed = experts.len();
@@ -420,7 +444,7 @@ impl RoutedWeights {
             {
                 let mut extra = ranked_experts(&counts[i]);
                 #[cfg(feature = "cuda")]
-                if profile.use_profile_for_eviction
+                if profile.warm_policy == WarmPolicy::Independent
                     && profile.placement.is_none()
                     && fixed > 0
                     && self.layers[i].slots < extra.len()
@@ -627,6 +651,24 @@ impl RoutedWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn only_unplanned_warm_sessions_release_the_fixed_slots() {
+        let mut profile = RoutedCacheProfile {
+            warm_policy: WarmPolicy::Session,
+            ..Default::default()
+        };
+        assert_eq!(profile.default_fixed_slots(9), 4);
+        profile.warm = true;
+        assert_eq!(profile.default_fixed_slots(9), 0);
+        // If a placement cannot fit, retain the normal fallback layout.
+        profile.placement = Some(&[]);
+        assert_eq!(profile.default_fixed_slots(9), 4);
+        profile.placement = None;
+        profile.warm_policy = WarmPolicy::Independent;
+        assert_eq!(profile.default_fixed_slots(9), 4);
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

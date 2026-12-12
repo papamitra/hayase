@@ -335,7 +335,8 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        let run = |threads, preload, warm| -> io::Result<Vec<f32>> {
+        use crate::packed_gpu::WarmPolicy;
+        let run = |threads, preload, warm, warm_policy| -> io::Result<Vec<f32>> {
             let counts = [vec![6, 5, 4, 3, 2, 1]];
             let mut gpu = PackedMatvec::new(4096, 32, 32)?
                 .with_expert_scratch(32, 4096, 7)?
@@ -348,6 +349,7 @@ mod tests {
                     crate::packed_gpu::RoutedCacheProfile {
                         counts: if preload { Some(&counts) } else { None },
                         warm,
+                        warm_policy,
                         ..Default::default()
                     },
                     crate::packed_gpu::WeightCacheBudget {
@@ -368,7 +370,12 @@ mod tests {
                 }
             );
             if warm {
-                assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), 3);
+                let available = if warm_policy == WarmPolicy::Session {
+                    6
+                } else {
+                    3
+                };
+                assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), available);
             }
             gpu.enable_weight_copy_stream()?;
             gpu.set_fused_expert_gate_up(true);
@@ -422,12 +429,18 @@ mod tests {
             assert_eq!(first, pass(&mut gpu)?);
             Ok(first)
         };
-        let reference = run(3, false, false)?;
-        assert_eq!(reference, run(12, false, false)?);
-        assert_eq!(reference, run(12, true, false)?);
+        let reference = run(3, false, false, WarmPolicy::Standard)?;
+        assert_eq!(reference, run(12, false, false, WarmPolicy::Standard)?);
+        assert_eq!(reference, run(12, true, false, WarmPolicy::Standard)?);
         // Warm six slots in batches of one, four (partial tail), and six.
         for threads in [1, 3, 12, 18] {
-            assert_eq!(reference, run(threads, true, true)?);
+            for policy in [
+                WarmPolicy::Standard,
+                WarmPolicy::Independent,
+                WarmPolicy::Session,
+            ] {
+                assert_eq!(reference, run(threads, true, true, policy)?);
+            }
         }
         Ok(())
     }

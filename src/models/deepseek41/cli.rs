@@ -654,11 +654,13 @@ pub(in crate::models) fn run(
         .map_or_else(Default::default, routing_profile::Profile::cache_profile);
     cache_profile.warm = warm_expert_cache;
     #[cfg(feature = "cuda")]
-    {
-        // With a live prefix, recent use predicts the next turn better than
-        // the startup profile. Keep the existing session eviction policy.
-        cache_profile.use_profile_for_eviction =
-            warm_expert_cache && draft_weights.is_some() && !reuse_prefix;
+    if warm_expert_cache && draft_weights.is_some() {
+        use crate::packed_gpu::WarmPolicy;
+        cache_profile.warm_policy = if reuse_prefix {
+            WarmPolicy::Session
+        } else {
+            WarmPolicy::Independent
+        };
     }
     let mut engine = DeepSeek41::with_cache_budget(
         &model,

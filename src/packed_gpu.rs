@@ -30,6 +30,8 @@ use prefetch::{PrefetchedUpload, Prefetcher, ReadyExpert};
 use prefill::PrefillScratch;
 pub(crate) use prefill::{ExpertInputs, PrefillExpert, PrefillUse};
 use resident::{ResidentWeights, cache_budget};
+#[cfg(feature = "cuda")]
+pub(crate) use routed::WarmPolicy;
 use routed::{Claim, RoutedWeights};
 pub(crate) use routed::{ExpertLayerPlacement, RoutedCacheProfile};
 
