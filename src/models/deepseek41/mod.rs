@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -430,6 +434,7 @@ pub struct StepProfile {
     grouped_attention_head_layers: usize,
     router_ns: u64,
     moe_ns: u64,
+    skipped_cold_experts: u64,
     output_head_ns: u64,
     output_head_q8_1: u64,
     engram_q8_1: u64,
@@ -474,9 +479,11 @@ pub struct DeepSeek41<'a> {
     q8_output_head: bool,
     q8_engram: bool,
     expert_mode: ExpertMode,
+    max_cold_share: f32,
     context: usize,
     gpu_residual_prefill: bool,
     history: Vec<u32>,
+    cancelled: Arc<AtomicBool>,
     profile: Option<StepProfile>,
     routing_counts: Option<Vec<Vec<u32>>>,
     dspark_capture: Option<dspark::TargetCapture>,
@@ -643,9 +650,11 @@ impl<'a> DeepSeek41<'a> {
             q8_output_head: false,
             q8_engram: false,
             expert_mode,
+            max_cold_share: 0.0,
             context,
             gpu_residual_prefill: false,
             history: Vec::with_capacity(context),
+            cancelled: Arc::default(),
             profile: None,
             routing_counts: None,
             dspark_capture: None,
@@ -701,6 +710,22 @@ impl<'a> DeepSeek41<'a> {
             self.gpu.reserve_residual_directions(basis, rank)?;
         }
         self.ablation = Some(edit);
+        Ok(self)
+    }
+
+    /// Allow omitting at most one uncached, single-use expert per token and layer.
+    /// A zero share preserves the full router result.
+    pub fn with_max_cold_share(mut self, share: f32) -> io::Result<Self> {
+        if !(0.0..=0.15).contains(&share)
+            || self.expert_mode != ExpertMode::Q8
+            || !self.history.is_empty()
+            || self.gpu.routed_cache_bytes() == 0
+        {
+            return Err(invalid(
+                "select a cold expert share from 0 to 0.15 with Q8 and a routed cache before generation",
+            ));
+        }
+        self.max_cold_share = share;
         Ok(self)
     }
 
@@ -1442,6 +1467,7 @@ impl<'a> DeepSeek41<'a> {
         self.history.push(token);
         let mut state = self.start_token(token, position)?;
         for layer in 0..LAYERS {
+            self.check_cancelled()?;
             let (mix, input) = self.prepare_layer(layer, position, &mut state)?;
             let update = self.measure(
                 |p| &mut p.moe_ns,
@@ -1457,6 +1483,14 @@ impl<'a> DeepSeek41<'a> {
             self.capture_dspark(layer, position, &state.streams);
         }
         Ok(state)
+    }
+
+    // Check only between complete layers, never during a cache upload or kernel.
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> io::Result<()> {

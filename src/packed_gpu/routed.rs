@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::Gguf;
 
-use super::{Buffer, check, ds_gpu_upload, resident::ALIGNMENT};
+use super::{Buffer, resident::ALIGNMENT};
 
 const RECENT_WINDOWS: u64 = u8::BITS as u64;
 
@@ -19,6 +19,9 @@ pub(crate) struct ExpertLayerPlacement {
 pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) counts: Option<&'a [Vec<u32>]>,
     pub(crate) placement: Option<&'a [ExpertLayerPlacement]>,
+    pub(crate) warm: bool,
+    #[cfg(feature = "cuda")]
+    pub(crate) use_profile_for_eviction: bool,
 }
 
 pub(super) fn ranked_experts(counts: &[u32]) -> Vec<usize> {
@@ -166,7 +169,25 @@ fn fits_placement_budget(planned: usize, default: usize, expert_stride: usize) -
         .is_some_and(|tail| tail <= expert_stride)
 }
 
+// Normalize against the most frequent replaceable expert. One recent
+// appearance weighs more than the full range of profile scores (1..=7).
+#[cfg(feature = "cuda")]
+fn warm_prior(counts: &[u32], cutoff: u32) -> Vec<u8> {
+    if cutoff == 0 {
+        return Vec::new();
+    }
+    counts
+        .iter()
+        .map(|&n| {
+            let scaled = u64::from(n.min(cutoff)) * 6 / u64::from(cutoff);
+            1 + scaled as u8
+        })
+        .collect()
+}
+
 struct Layer {
+    #[cfg(feature = "cuda")]
+    prior: Vec<u8>,
     start: usize,
     layout: Layout,
     slots: usize,
@@ -209,6 +230,31 @@ impl LayerWindows {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    fn warm_victim(
+        &self,
+        oldest: &BTreeSet<(u64, usize, usize)>,
+        prior: &[u8],
+    ) -> Option<(u64, usize, usize)> {
+        // Recent use protects bursts. An unused expert loses priority over
+        // time even if it was frequent in the warmup profile. Retain LRU ties.
+        let mut victim = None;
+        // Halve the profile contribution after 32 unused routing windows.
+        const HALF_WEIGHT_AGE: f64 = 32.0;
+        let mut lowest = f64::INFINITY;
+        for &entry @ (_, _, id) in oldest {
+            let usage = self.uses[id];
+            let hits = usage.recent(self.current).count_ones();
+            let age = self.current - usage.window;
+            let score = f64::from(u32::from(prior[id]) + 8 * hits) / (HALF_WEIGHT_AGE + age as f64);
+            if score < lowest {
+                victim = Some(entry);
+                lowest = score;
+            }
+        }
+        victim
+    }
+
     fn victim(&self, oldest: &BTreeSet<(u64, usize, usize)>) -> Option<(u64, usize, usize)> {
         // Scan from the oldest slot so LRU breaks ties. Stop at the first
         // expert absent from the recent windows.
@@ -239,7 +285,6 @@ pub(super) struct Claim {
     slot: usize,
 }
 
-#[cfg(feature = "hip")]
 impl Claim {
     pub(super) fn route(self) -> (usize, usize) {
         (self.layer, self.expert)
@@ -272,7 +317,9 @@ impl RoutedWeights {
             .iter()
             .map(|&names| Layout::new(model, names))
             .collect::<io::Result<Vec<_>>>()?;
-        let RoutedCacheProfile { counts, placement } = profile;
+        let RoutedCacheProfile {
+            counts, placement, ..
+        } = profile;
         if let Some(counts) = counts
             && (counts.len() != layouts.len()
                 || counts
@@ -324,6 +371,8 @@ impl RoutedWeights {
                 let offset = start;
                 start += slots * layout.stride;
                 Layer {
+                    #[cfg(feature = "cuda")]
+                    prior: Vec::new(),
                     start: offset,
                     by_expert: vec![None; layout.experts],
                     layout,
@@ -333,7 +382,7 @@ impl RoutedWeights {
                 }
             })
             .collect();
-        let mut cache = Self {
+        let cache = Self {
             memory,
             layers,
             clock: 0,
@@ -342,42 +391,69 @@ impl RoutedWeights {
             windows: None,
             profile_placement: applied.is_some(),
         };
-        if counts.is_some() || applied.is_some() {
-            cache.preload(model, names, counts, applied)?;
-        }
         Ok(Some(cache))
     }
 
-    fn preload(
+    pub(super) fn preload<'a>(
         &mut self,
         model: &Gguf,
-        names: &[[&str; 3]],
-        counts: Option<&[Vec<u32>]>,
-        placement: Option<&[ExpertLayerPlacement]>,
+        names: &[[&'a str; 3]],
+        profile: RoutedCacheProfile<'_>,
+        mut upload: impl FnMut(super::Expert<'a>, Claim) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut staging = Vec::new();
+        let counts = profile.counts;
+        let placement = profile.placement.filter(|_| self.profile_placement);
+        if counts.is_none() && placement.is_none() {
+            return Ok(());
+        }
         for (i, names) in names.iter().enumerate() {
-            let experts = if let Some(placement) = placement {
+            let mut experts = if let Some(placement) = placement {
                 placement[i].pinned_experts.clone()
             } else {
                 let mut experts = counts.map_or_else(Vec::new, |counts| ranked_experts(&counts[i]));
                 experts.truncate(self.layers[i].slots / 2);
                 experts
             };
-            for expert in experts {
+            let fixed = experts.len();
+            if profile.warm
+                && let Some(counts) = counts
+            {
+                let mut extra = ranked_experts(&counts[i]);
+                #[cfg(feature = "cuda")]
+                if profile.use_profile_for_eviction
+                    && profile.placement.is_none()
+                    && fixed > 0
+                    && self.layers[i].slots < extra.len()
+                {
+                    self.layers[i].prior = warm_prior(&counts[i], counts[i][extra[fixed]]);
+                }
+                extra.retain(|id| !experts.contains(id));
+                extra.truncate(self.layers[i].slots - fixed);
+                // Oldest entries go first. The most popular remain at the
+                // recent end of the LRU without becoming permanent.
+                experts.extend(extra.into_iter().rev());
+            }
+            for (position, expert) in experts.into_iter().enumerate() {
                 let claim = self
                     .claim(i, expert)
                     .expect("preload has a free reserved slot");
-                for (matrix, &name) in names.iter().enumerate() {
-                    let bytes = self.layers[i].layout.sizes[matrix];
-                    let rows = model.tensor(name)?.dimensions[1];
-                    staging.resize(bytes, 0);
-                    model.read_rows(name, expert as u64 * rows, &mut staging)?;
-                    check("preload expert weights", unsafe {
-                        ds_gpu_upload(claim.addresses[matrix], staging.as_ptr().cast(), bytes)
-                    })?;
+                let mut sources = [("", 0); 3];
+                for (source, &name) in sources.iter_mut().zip(names) {
+                    *source = (name, expert as u64 * model.tensor(name)?.dimensions[1]);
                 }
-                self.layers[i].by_expert[expert] = Some((claim.slot, None));
+                upload(
+                    super::Expert {
+                        sources,
+                        routed: Some((i, expert)),
+                        scale: 1.0,
+                    },
+                    claim,
+                )?;
+                if position < fixed {
+                    self.layers[i].by_expert[expert] = Some((claim.slot, None));
+                } else {
+                    self.complete(claim, true);
+                }
                 self.preloaded += 1;
             }
         }
@@ -429,6 +505,18 @@ impl RoutedWeights {
             );
         }
         true
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn matrix_capacities(&self) -> [usize; 3] {
+        std::array::from_fn(|i| {
+            self.layers
+                .iter()
+                .filter(|l| l.slots > 0)
+                .map(|l| l.layout.sizes[i])
+                .max()
+                .unwrap_or(0)
+        })
     }
 
     pub(super) fn max_expert_bytes(&self) -> usize {
@@ -483,6 +571,10 @@ impl RoutedWeights {
             (slot, false, age)
         } else {
             let victim @ (age, slot, evicted) = match &self.windows {
+                #[cfg(feature = "cuda")]
+                Some(windows) if !bank.prior.is_empty() => {
+                    windows[layer].warm_victim(&bank.oldest, &bank.prior)
+                }
                 Some(windows) => windows[layer].victim(&bank.oldest),
                 None => bank.oldest.first().copied(),
             }?;
@@ -536,6 +628,44 @@ impl RoutedWeights {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn warm_priority_is_relative_to_the_replaceable_experts() {
+        assert!(warm_prior(&[0, 0], 0).is_empty());
+        assert_eq!(warm_prior(&[0, 1, 2, 3, 8], 3), [1, 3, 5, 7, 7]);
+        let unit = u32::MAX / 3;
+        assert_eq!(
+            warm_prior(&[0, unit, unit * 2, u32::MAX], u32::MAX),
+            [1, 3, 5, 7]
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn warm_priority_yields_to_recent_use_and_decays_when_idle() {
+        let mut windows = LayerWindows {
+            current: 0,
+            uses: vec![ExpertUse::default(); 3],
+        };
+        let slots = BTreeSet::from([(1, 0, 0), (2, 1, 1)]);
+        let victim = |w: &LayerWindows| w.warm_victim(&slots, &[7, 4, 1]).unwrap().2;
+        assert_eq!(victim(&windows), 1);
+        assert_eq!(windows.warm_victim(&slots, &[1, 1, 1]), Some((1, 0, 0)));
+        windows.record(1, std::iter::empty());
+        assert_eq!(victim(&windows), 0);
+        for _ in 0..RECENT_WINDOWS {
+            windows.record(2, std::iter::empty());
+        }
+        assert_eq!(victim(&windows), 1);
+        for _ in 0..64 {
+            windows.record(1, std::iter::empty());
+        }
+        for _ in 0..RECENT_WINDOWS {
+            windows.record(2, std::iter::empty());
+        }
+        assert_eq!(victim(&windows), 0);
+    }
+
     #[test]
     fn calibrated_placement_requires_valid_geometry_and_matching_budget() {
         let layouts = [Layout {
@@ -570,6 +700,8 @@ mod tests {
         let mut cache = RoutedWeights {
             memory: Buffer::new(2 * 3 * ALIGNMENT)?,
             layers: vec![Layer {
+                #[cfg(feature = "cuda")]
+                prior: Vec::new(),
                 start: 0,
                 layout: Layout {
                     offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
@@ -606,6 +738,36 @@ mod tests {
             .claim(0, 2)
             .expect("failed upload leaves a retry slot");
         assert_eq!(retry.addresses, first.addresses);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn cold_claims_survive_step_boundaries_and_distinguish_layers() -> io::Result<()> {
+        let mut gpu = super::super::PackedMatvec::new(4, 1, 1)?;
+        gpu.enable_profile()?;
+        let claim = Claim {
+            addresses: [std::ptr::null_mut(); 3],
+            sizes: [16, 8, 32],
+            hit: false,
+            copy_safe: true,
+            layer: 0,
+            expert: 1,
+            slot: 0,
+        };
+        gpu.record_expert_claim(Claim { hit: true, ..claim });
+        gpu.record_expert_claim(claim);
+        let first = gpu.take_profile();
+        assert_eq!(
+            (first.first_cold_experts, first.repeat_cold_experts),
+            (1, 0)
+        );
+        assert_eq!(first.first_cold_expert_bytes, 56);
+        gpu.record_expert_claim(claim);
+        gpu.record_expert_claim(Claim { layer: 1, ..claim });
+        let next = gpu.take_profile();
+        assert_eq!((next.first_cold_experts, next.repeat_cold_experts), (1, 1));
+        assert_eq!(next.repeat_cold_expert_bytes, 56);
         Ok(())
     }
 

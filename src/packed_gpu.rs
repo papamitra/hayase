@@ -2,12 +2,15 @@
 use crate::gguf::{Gguf, Tensor, TensorType};
 pub use crate::profile::GpuProfile;
 use crate::profile::elapsed_ns;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 mod attention;
+#[cfg(feature = "cuda")]
+mod direct;
 #[cfg(feature = "hip")]
 mod file_pages;
 mod host_experts;
@@ -34,6 +37,8 @@ pub(crate) use routed::{ExpertLayerPlacement, RoutedCacheProfile};
 pub(crate) struct WeightCacheBudget {
     pub(crate) limit: Option<usize>,
     pub(crate) headroom: Option<usize>,
+    #[cfg(feature = "cuda")]
+    pub(crate) direct_threads: Option<usize>,
 }
 
 unsafe extern "C" {
@@ -356,6 +361,8 @@ impl Drop for Event {
 struct Profiling {
     kernels: Vec<(Event, Event)>,
     stats: GpuProfile,
+    // Keep this across steps and requests, just like the weight cache.
+    cold_routes: HashSet<(usize, usize)>,
     pending: usize,
 }
 
@@ -465,6 +472,8 @@ pub struct PackedMatvec {
     parallel_weight_reads: bool,
     pipeline: Option<Pipeline>,
     // Drop the pipeline's copy stream before releasing its pinned sources.
+    #[cfg(feature = "cuda")]
+    direct: Option<direct::DirectReader>,
     host_experts: Option<HostExperts>,
     staging: Vec<u8>,
     weights: Buffer,
@@ -508,6 +517,8 @@ impl PackedMatvec {
             cpu_worker_pool: None,
             parallel_weight_reads: false,
             pipeline: None,
+            #[cfg(feature = "cuda")]
+            direct: None,
             host_experts: None,
             staging: Vec::new(),
             weights: Buffer::new(weight_bytes)?,
@@ -673,10 +684,45 @@ impl PackedMatvec {
         if budget.limit == Some(0) {
             return Ok(self);
         }
-        let budget = cache_budget(budget.headroom)?.min(budget.limit.unwrap_or(usize::MAX));
-        self.resident = ResidentWeights::load(model, resident, budget, round_bf16)?;
-        let remaining = budget.saturating_sub(self.resident_weight_bytes());
-        self.routed = RoutedWeights::new(model, routed, profile, remaining)?;
+        let bytes = cache_budget(budget.headroom)?.min(budget.limit.unwrap_or(usize::MAX));
+        self.resident = ResidentWeights::load(model, resident, bytes, round_bf16)?;
+        let remaining = bytes.saturating_sub(self.resident_weight_bytes());
+        let mut cache = RoutedWeights::new(model, routed, profile, remaining)?;
+        #[cfg(feature = "cuda")]
+        if let Some(threads) = budget.direct_threads {
+            self.set_weight_read_threads(threads)?;
+            self.enable_direct_expert_reads(model, cache.as_ref())?;
+        }
+        if let Some(cache) = cache.as_mut() {
+            let mut staging = Vec::new();
+            #[cfg(feature = "cuda")]
+            let mut pending = Vec::new();
+            cache.preload(model, routed, profile, |expert, claim| {
+                #[cfg(feature = "cuda")]
+                if let Some(reader) = &self.direct {
+                    // Preload claims use distinct free slots, including across
+                    // layer boundaries. Preserve placement and LRU order.
+                    pending.push((expert, claim));
+                    if pending.len() == reader.capacity() {
+                        self.flush_direct_preload(model, &mut pending)?;
+                    }
+                    return Ok(());
+                }
+                for (i, (name, first)) in expert.sources.iter().copied().enumerate() {
+                    staging.resize(claim.sizes[i], 0);
+                    model.read_rows(name, first, &mut staging)?;
+                    check("preload expert weights", unsafe {
+                        ds_gpu_upload(claim.addresses[i], staging.as_ptr().cast(), staging.len())
+                    })?;
+                }
+                Ok(())
+            })?;
+            #[cfg(feature = "cuda")]
+            if !pending.is_empty() {
+                self.flush_direct_preload(model, &mut pending)?;
+            }
+        }
+        self.routed = cache;
         Ok(self)
     }
 
@@ -773,7 +819,10 @@ impl PackedMatvec {
     }
 
     pub fn pinned_weight_staging_bytes(&self) -> usize {
-        self.pipeline.as_ref().map_or(0, Pipeline::bytes)
+        let bytes = self.pipeline.as_ref().map_or(0, Pipeline::bytes);
+        #[cfg(feature = "cuda")]
+        let bytes = bytes + self.direct.as_ref().map_or(0, direct::DirectReader::bytes);
+        bytes
     }
 
     pub(crate) fn load_host_experts(
@@ -977,6 +1026,7 @@ impl PackedMatvec {
                 .map(|_| Ok((Event::new()?, Event::new()?)))
                 .collect::<io::Result<_>>()?,
             stats: GpuProfile::default(),
+            cold_routes: HashSet::new(),
             pending: 0,
         });
         Ok(())
@@ -2159,16 +2209,18 @@ impl PackedMatvec {
         let weights = self.weight_address(model, projection, 0, bytes, matrix.row_bytes, false)?;
         self.staging.resize(self.staging.len().max(packed_bytes), 0);
         let read_started = self.profile.is_some().then(Instant::now);
-        for (&row, bytes) in indices
-            .iter()
-            .zip(self.staging[..packed_bytes].chunks_exact_mut(packed_bytes / rows))
-        {
-            model.read_rows(table, row, bytes)?;
-        }
+        let pool = self
+            .cpu_worker_pool
+            .as_deref()
+            .filter(|_| cfg!(feature = "cuda") && self.parallel_weight_reads && rows > 1);
+        model.gather_rows(table, indices, &mut self.staging[..packed_bytes], pool)?;
         if let (Some(profile), Some(started)) = (&mut self.profile, read_started) {
             profile.stats.weight_read_ns += elapsed_ns(started);
             profile.stats.weight_read_bytes += packed_bytes;
             profile.stats.weight_read_calls += rows as u64;
+            if pool.is_some() {
+                profile.stats.parallel_weight_read_calls += rows as u64;
+            }
         }
         // The projection output is free until the unpack has consumed these bytes.
         let upload_started = self.profile.is_some().then(Instant::now);
@@ -2520,6 +2572,21 @@ impl PackedMatvec {
             } else {
                 profile.stats.routed_cache_misses += 3;
                 profile.stats.routed_expert_cache_misses += 1;
+                let route = claim.route();
+                if !self
+                    .host_experts
+                    .as_ref()
+                    .is_some_and(|h| h.contains(route))
+                {
+                    let bytes = claim.sizes.iter().sum::<usize>();
+                    if profile.cold_routes.insert(route) {
+                        profile.stats.first_cold_experts += 1;
+                        profile.stats.first_cold_expert_bytes += bytes;
+                    } else {
+                        profile.stats.repeat_cold_experts += 1;
+                        profile.stats.repeat_cold_expert_bytes += bytes;
+                    }
+                }
             }
         }
     }
@@ -3108,13 +3175,13 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_shared_q8_projection_matches_individual_inputs_bitwise() -> io::Result<()> {
-        const COLUMNS: usize = 256;
-        const ROWS: usize = 24;
+        const COLUMNS: usize = 768;
+        const ROWS: usize = 2051;
         const BATCH: usize = 6;
         let inputs: Vec<f32> = (0..COLUMNS * BATCH)
             .map(|i| ((i * 19 % 131) as f32 - 65.0) * 0.007)
             .collect();
-        let mut gpu = PackedMatvec::new(4, inputs.len(), ROWS * BATCH)?;
+        let mut gpu = PackedMatvec::new(4, inputs.len(), ROWS * (BATCH + 1))?;
         gpu.reserve_dense_q8_input(inputs.len())?;
         gpu.pack_dense_q8_rows(&inputs)?;
         let packed = gpu.dense_q8_input.as_ref().unwrap().address;
@@ -3152,20 +3219,31 @@ mod tests {
             }
             let mut expected = [0.0f32; ROWS * BATCH];
             gpu.download(&mut expected)?;
-            check("project shared Q8_1 batch", unsafe {
-                ds_gpu_shared_dense_q8(
-                    kind as u32,
-                    weights.address,
-                    packed,
-                    gpu.output.address,
-                    ROWS as u32,
-                    COLUMNS as u32,
-                    BATCH as u32,
-                )
-            })?;
-            let mut actual = [0.0f32; ROWS * BATCH];
-            gpu.download(&mut actual)?;
-            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            for count in 1..=BATCH {
+                let mut actual = vec![f32::NAN; ROWS * (BATCH + 1)];
+                gpu.upload_activation(gpu.output.address, &actual)?;
+                check("project shared Q8_1 batch", unsafe {
+                    ds_gpu_shared_dense_q8(
+                        kind as u32,
+                        weights.address,
+                        packed,
+                        gpu.output.address,
+                        ROWS as u32,
+                        COLUMNS as u32,
+                        count as u32,
+                    )
+                })?;
+                gpu.download(&mut actual)?;
+                let (written, tail) = actual.split_at(ROWS * count);
+                assert!(tail.iter().all(|x| x.is_nan()));
+                for (value, reference) in written.iter().zip(&expected) {
+                    assert_eq!(
+                        value.to_bits(),
+                        reference.to_bits(),
+                        "{kind:?} batch {count}"
+                    );
+                }
+            }
         }
         Ok(())
     }

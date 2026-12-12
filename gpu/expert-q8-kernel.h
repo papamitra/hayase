@@ -148,6 +148,9 @@ __device__ __forceinline__ float2 expert_q8_row(const uint8_t* row, const Expert
     const ExpertQ8Block* rhs, unsigned columns, unsigned lane) {
     float left = 0;
     float right = 0;
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
     for (unsigned group = lane; group < columns / 8; group += Q8Width) {
         const unsigned at = group * 8;
         const auto* block = row + (at / Elements) * Bytes;
@@ -244,6 +247,67 @@ __global__ void packed_expert_q8(const uint8_t* weights, const uint8_t* up,
         weights, up, inputs, output, rows, columns, row_id, lane, paired, a, b);
 }
 
+// Keep the pair kernel's lane assignment, FMA order and XOR reduction for
+// each token. Only the unpack of each group of eight weights is shared.
+template <unsigned Kind, unsigned Bytes>
+__device__ __forceinline__ void iq_four_rows(const uint8_t* row, const ExpertQ8Block* input,
+    const PrefillExpertUse (&use)[4], unsigned columns, unsigned lane, float (&sum)[4]) {
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
+    for (unsigned group = lane; group < columns / 8; group += Q8Width) {
+        const auto weight = expert_weight_group<Kind>(row + (group / 32) * Bytes, group % 32);
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto* x = input + uint64_t(use[i].token) * (columns / Q8Width);
+            sum[i] = q8_partial(weight, x, group, sum[i]);
+        }
+    }
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) sum[i] += q8_xor(sum[i], distance);
+    }
+}
+
+template <unsigned Kind, unsigned Bytes, bool FusedGate>
+__device__ __forceinline__ void apply_iq_four(const uint8_t* weights, const uint8_t* up,
+    const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[4],
+    unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count) {
+    const auto offset = uint64_t(row) * (columns / 256) * Bytes;
+    float result[4] = {}, u[4] = {};
+    iq_four_rows<Kind, Bytes>(weights + offset, inputs, use, columns, lane, result);
+    if constexpr (FusedGate) iq_four_rows<Kind, Bytes>(up + offset, inputs, use, columns, lane, u);
+    if (lane == 0) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            if (i >= count) continue;
+            float value = result[i];
+            if constexpr (FusedGate) value = expert_activation(value, u[i], use[i].scale);
+            output[uint64_t(use[i].slot) * rows + row] = value;
+        }
+    }
+}
+
+template <unsigned Kind, unsigned Bytes, bool FusedGate>
+__global__ void packed_iq_four(const uint8_t* weights, const uint8_t* up,
+    const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
+    unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    const unsigned row = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const unsigned first = blockIdx.y * 4;
+    PrefillExpertUse use[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned index = first + i < tokens ? first + i : first;
+        use[i] = uses[index];
+        if (down) use[i].token = index;
+        else use[i].slot = index;
+    }
+    apply_iq_four<Kind, Bytes, FusedGate>(weights, up, inputs, output, use,
+        rows, columns, row, lane, tokens - first);
+}
+
 constexpr unsigned MaxQ8Pairs = 6;
 struct Q8ExpertPair {
     const uint8_t* gate;
@@ -256,16 +320,41 @@ struct Q8ExpertPair {
 static_assert(sizeof(Q8ExpertPair) == 56);
 
 struct Q8ExpertBatch {
+    static constexpr bool merged = false;
     Q8ExpertPair pairs[MaxQ8Pairs];
 };
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate>
-__global__ void batched_expert_q8(Q8ExpertBatch batch, const ExpertQ8Block* inputs, float* output,
+// Only batches with merged pairs need a map from workgroups to pairs.
+struct Q8MergedBatch {
+    static constexpr bool merged = true;
+    Q8ExpertPair pairs[MaxQ8Pairs];
+    unsigned first[MaxQ8Pairs];
+};
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch>
+__global__ void batched_expert_q8(Batch batch, const ExpertQ8Block* inputs, float* output,
     unsigned rows, unsigned columns) {
     const unsigned row_id = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
     if (row_id >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
-    const auto& pair = batch.pairs[blockIdx.y];
+    unsigned index = blockIdx.y;
+    if constexpr (Batch::merged) index = batch.first[index];
+    const auto& pair = batch.pairs[index];
+    if constexpr (Batch::merged) {
+        if (pair.count > 2) {
+            const auto& tail = batch.pairs[index + 1];
+            PrefillExpertUse use[4] = {pair.uses[0], pair.uses[1], tail.uses[0], tail.uses[1]};
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned slot = pair.hidden_slot + (i < pair.count ? i : 0);
+                if constexpr (FusedGate) use[i].slot = slot;
+                else use[i].token = slot;
+            }
+            apply_iq_four<Kind, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
+                pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count);
+            return;
+        }
+    }
     auto a = pair.uses[0], b = pair.uses[1];
     const bool paired = pair.count == 2;
     const unsigned first = pair.hidden_slot, second = first + unsigned(paired);

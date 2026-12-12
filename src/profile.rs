@@ -22,6 +22,11 @@ pub struct GpuProfile {
     pub routed_cache_misses: u64,
     pub routed_expert_cache_hits: u64,
     pub routed_expert_cache_misses: u64,
+    /// Misses in both caches since profiling began. The OS may still cache the file.
+    pub first_cold_experts: u64,
+    pub first_cold_expert_bytes: usize,
+    pub repeat_cold_experts: u64,
+    pub repeat_cold_expert_bytes: usize,
     pub host_expert_cache_hits: u64,
     pub host_expert_cache_hit_bytes: usize,
     pub async_weight_upload_bytes: usize,
@@ -42,6 +47,7 @@ pub struct GpuProfile {
     pub uploaded_experts_batched: u64,
     pub grouped_projection_calls: u64,
     pub dense_q8_projections: u64,
+    pub tensor_q8_calls: u64,
     pub bf16_weight_projections: u64,
     pub attention_rounding: AttentionRounding,
     pub paired_projection_calls: u64,
@@ -52,6 +58,8 @@ pub struct GpuProfile {
     pub device_attention_pairs: u64,
     pub prefill_expert_groups: u64,
     pub prefill_expert_uses: u64,
+    /// Routed groups using 1, 2, 3, 4, 5, or 6+ rows. Excludes the shared expert.
+    pub routed_groups_by_rows: [u64; 6],
     pub prefill_wave32_pairs: u64,
     pub q8_expert_products: u64,
     pub expert_q8_1_blocks: u64,

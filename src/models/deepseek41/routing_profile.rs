@@ -31,6 +31,7 @@ impl Profile {
         RoutedCacheProfile {
             counts: Some(&self.counts),
             placement: self.placement.as_deref(),
+            ..Default::default()
         }
     }
 

@@ -2,7 +2,14 @@
 
 namespace {
 constexpr unsigned HeadsPerTile = 4;
+#if defined(__HIP__)
 constexpr unsigned KeysPerTile = 16;
+#else
+// GB10 can stage 32 rows and four queries in one block. This halves the
+// number of partial value vectors written and reread for long sequences.
+constexpr unsigned KeysPerTile = 32;
+#endif
+static_assert(KeysPerTile <= Q8Width && HeadsPerTile * Q8Width <= AttentionThreads);
 constexpr unsigned AttentionPairs = AttentionWidth / 2;
 // Each partial stores the local maximum, denominator, and unnormalized value sum.
 constexpr unsigned PartialStride = AttentionWidth + 2;

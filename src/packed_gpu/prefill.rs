@@ -109,6 +109,7 @@ unsafe extern "C" {
         columns: u32,
         tokens: u32,
     ) -> i32;
+    fn ds_gpu_zero(dst: *mut c_void, bytes: usize) -> i32;
     fn ds_gpu_sum_prefill_experts(
         output: *mut c_void,
         parts: *const c_void,
@@ -271,6 +272,16 @@ impl PackedMatvec {
         })
     }
 
+    pub(crate) fn has_cached_expert(&self, route: (usize, usize)) -> bool {
+        self.routed
+            .as_ref()
+            .is_some_and(|r| r.is_resident(route.0, route.1))
+            || self
+                .host_experts
+                .as_ref()
+                .is_some_and(|h| h.contains(route))
+    }
+
     pub(crate) fn enable_recent_expert_windows(&mut self) {
         if let Some(cache) = &mut self.routed {
             cache.enable_recent_windows();
@@ -383,6 +394,17 @@ impl PackedMatvec {
                 .map(|q8| [q8.input.address, q8.hidden.address]),
         };
         let dim = batch.dim;
+        // Pruning preserves slot numbers and the original router summation order.
+        // Clear gaps so a skipped slot never contributes a previous token's result.
+        if experts.iter().map(|work| work.uses.len()).sum::<usize>() < uses.len() {
+            let bytes = uses.len() * dim * size_of::<f32>();
+            batch
+                .contributions
+                .require("sparse expert contributions", bytes)?;
+            check("clear sparse expert contributions", unsafe {
+                ds_gpu_zero(buffers.contributions, bytes)
+            })?;
+        }
         let out = batch.output.address;
         let scales = batch.scales.address;
         let scales = if let Some(values) = output_scales {
@@ -498,6 +520,10 @@ impl PackedMatvec {
         if let Some(profile) = &mut self.profile {
             profile.stats.prefill_expert_groups += experts.len() as u64;
             profile.stats.prefill_expert_uses += uses.len() as u64;
+            let groups = &mut profile.stats.routed_groups_by_rows;
+            for work in experts[1..].iter().filter(|work| !work.uses.is_empty()) {
+                groups[work.uses.len().min(groups.len()) - 1] += 1;
+            }
         }
         Ok((out, n * dim))
     }
@@ -534,25 +560,29 @@ impl PackedMatvec {
             return Ok(0);
         };
         let loading = !cache.is_resident(layer, id);
-        let capacity = if loading {
-            if !cfg!(feature = "hip")
-                || !self
-                    .host_experts
-                    .as_ref()
-                    .is_some_and(|host| host.backing() == "file")
+        let group_limit = if loading {
+            #[cfg(feature = "hip")]
+            let slots = if self
+                .host_experts
+                .as_ref()
+                .is_some_and(|host| host.backing() == "file")
             {
-                return Ok(0);
-            }
-            capacity.min(cache.claimable_slots(layer))
+                capacity
+            } else {
+                0
+            };
+            #[cfg(feature = "cuda")]
+            let slots = self.direct.as_ref().map_or(0, |reader| reader.capacity());
+            capacity.min(cache.claimable_slots(layer)).min(slots)
         } else {
             capacity
         };
-        if capacity < 2 {
+        if group_limit < 2 {
             return Ok(0);
         }
         let mut groups = [first; MAX_EXPERT_BATCH];
         let (mut count, mut tokens) = (0, 0);
-        for work in std::iter::once(first).chain(remaining.take(capacity.saturating_sub(1))) {
+        for work in std::iter::once(first).chain(remaining.take(group_limit - 1)) {
             if work.uses.is_empty()
                 || work.uses.len() > input_tokens
                 || work.uses.end > uses.len()
@@ -567,11 +597,13 @@ impl PackedMatvec {
                         }
                         let resident = cache.is_resident(layer, id);
                         if loading {
-                            !resident
-                                && self
-                                    .host_experts
-                                    .as_ref()
-                                    .is_some_and(|host| host.contains(route))
+                            let host_hit = self
+                                .host_experts
+                                .as_ref()
+                                .is_some_and(|host| host.contains(route));
+                            // HIP batches transfers from registered host pages.
+                            // CUDA batches SSD reads only for host misses.
+                            !resident && host_hit == cfg!(feature = "hip")
                         } else {
                             resident
                         }
@@ -657,6 +689,18 @@ impl PackedMatvec {
                 #[cfg(feature = "hip")]
                 if loading {
                     self.upload_file_prefill_batch(&outstanding[..submitted])?;
+                }
+                #[cfg(feature = "cuda")]
+                if loading {
+                    self.upload_direct_experts(
+                        model,
+                        (0..submitted).map(|i| {
+                            (
+                                &groups[i].expert,
+                                outstanding[i].expect("claimed direct upload"),
+                            )
+                        }),
+                    )?;
                 }
                 self.launch("apply batched resident Q8 gate and up", |_| unsafe {
                     ds_gpu_batched_expert_q8(
@@ -783,6 +827,14 @@ impl PackedMatvec {
             {
                 // The matrices are ready on the compute stream. Complete the
                 // original cache claim after their kernels have been enqueued.
+                slot.hit = true;
+            }
+            #[cfg(feature = "cuda")]
+            if let Some(slot) = available.as_mut()
+                && !slot.hit
+                && self.direct.is_some()
+            {
+                self.upload_direct_experts(model, std::iter::once((expert, *slot)))?;
                 slot.hit = true;
             }
             self.run_prefill_matrices(model, expert.sources, available, buffers, count)
@@ -989,5 +1041,248 @@ impl PackedMatvec {
         if let Some(profile) = &mut self.profile {
             profile.stats.q8_expert_products += products;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packed_gpu::{ds_gpu_download, ds_gpu_upload};
+
+    fn upload(data: &[u8]) -> io::Result<Buffer> {
+        let buf = Buffer::new(data.len())?;
+        check("upload IQ test data", unsafe {
+            ds_gpu_upload(buf.address, data.as_ptr().cast(), data.len())
+        })?;
+        Ok(buf)
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn mixed_iq_batches_match_separate_pairs() -> io::Result<()> {
+        const ROWS: usize = 17;
+        const COLS: usize = 512;
+        let mut input = vec![0; 6 * (COLS / 32) * 36];
+        for (i, block) in input.chunks_exact_mut(36).enumerate() {
+            block[..4].copy_from_slice(&0.005f32.to_le_bytes());
+            for (j, byte) in block[4..].iter_mut().enumerate() {
+                *byte = (i * 19 + j * 7) as u8;
+            }
+        }
+        let input = upload(&input)?;
+        let output = Buffer::new(6 * ROWS * 4)?;
+        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (22, 82)] {
+            let stride = ROWS * (COLS / 256) * bytes;
+            let mut data = vec![0; 4 * stride];
+            for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
+                block[..2].copy_from_slice(&0x1800u16.to_le_bytes());
+                for (j, byte) in block[2..].iter_mut().enumerate() {
+                    *byte = (i * 71 + j * 13) as u8;
+                }
+            }
+            let matrices = upload(&data)?;
+            for groups in [&[3, 3][..], &[1, 4, 1], &[1, 1, 1, 3], &[4, 2], &[2, 2, 2]] {
+                let mut pairs = Vec::new();
+                let mut first = 0;
+                for (expert, &count) in groups.iter().enumerate() {
+                    let weights = [expert, (expert + 1) % 4, (expert + 2) % 4]
+                        .map(|i| matrices.at(i * stride).cast_const());
+                    for offset in (0..count).step_by(2) {
+                        let len = (count - offset).min(2);
+                        let start = first + offset;
+                        let route = |i: u32| PrefillUse {
+                            token: (i + 2) % 6,
+                            slot: 5 - i,
+                            scale: 0.2 + i as f32 / 10.0,
+                        };
+                        pairs.push(Q8ExpertPair {
+                            weights,
+                            uses: [route(start), route(start + len - 1)],
+                            hidden_slot: start,
+                            count: len,
+                        });
+                    }
+                    first += count;
+                }
+                for down in [false, true] {
+                    let run = |chunk| -> io::Result<Vec<u32>> {
+                        let mut bits = vec![0u32; 6 * ROWS];
+                        unsafe {
+                            check("clear IQ batch", ds_gpu_zero(output.address, output.bytes))?;
+                            for part in pairs.chunks(chunk) {
+                                check(
+                                    "apply IQ batch",
+                                    ds_gpu_batched_expert_q8(
+                                        kind,
+                                        part.as_ptr(),
+                                        part.len() as u32,
+                                        input.address,
+                                        output.address,
+                                        ROWS as u32,
+                                        COLS as u32,
+                                        down,
+                                    ),
+                                )?;
+                            }
+                            check(
+                                "read IQ batch",
+                                ds_gpu_download(
+                                    bits.as_mut_ptr().cast(),
+                                    output.address,
+                                    size_of_val(&bits[..]),
+                                ),
+                            )?;
+                        }
+                        Ok(bits)
+                    };
+                    let expected = run(1)?;
+                    assert!(expected.iter().any(|&x| x != 0));
+                    assert_eq!(
+                        run(pairs.len())?,
+                        expected,
+                        "kind={kind} {groups:?} down={down}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn iq_four_rows_match_pairs_bitwise() -> io::Result<()> {
+        const ROWS: usize = 13;
+        const COLS: usize = 512;
+        const STRIDE: usize = COLS / 32 * 36;
+        let mut codes = vec![0u8; STRIDE * 8];
+        for (i, block) in codes.chunks_exact_mut(36).enumerate() {
+            block[..4].copy_from_slice(&0.002f32.to_le_bytes());
+            for (j, b) in block[4..].iter_mut().enumerate() {
+                *b = (i * 53 + j * 19) as u8;
+            }
+        }
+        let input = upload(&codes)?;
+        let output = Buffer::new(ROWS * 8 * 4)?;
+        let routes = Buffer::new(8 * size_of::<PrefillUse>())?;
+        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (22, 82)] {
+            let mut weights = vec![0u8; ROWS * (COLS / 256) * bytes * 2];
+            for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
+                block[..2].copy_from_slice(&0x1800u16.to_le_bytes());
+                for (j, b) in block[2..].iter_mut().enumerate() {
+                    *b = (i * 73 + j * 31) as u8;
+                }
+            }
+            let matrices = upload(&weights)?;
+            for n in [3usize, 4, 7, 8] {
+                let uses = (0..n)
+                    .map(|i| PrefillUse {
+                        token: ((i + 1) % n) as u32,
+                        slot: (n - i - 1) as u32,
+                        scale: 0.25 + i as f32 / 10.0,
+                    })
+                    .collect::<Vec<_>>();
+                check("upload test routes", unsafe {
+                    ds_gpu_upload(routes.address, uses.as_ptr().cast(), size_of_val(&uses[..]))
+                })?;
+                for (down, fused) in [(false, true), (false, false), (true, false)] {
+                    let run = |width| -> io::Result<Vec<u32>> {
+                        let mut bits = vec![0u32; n * ROWS];
+                        unsafe {
+                            check(
+                                "clear test output",
+                                ds_gpu_zero(output.address, output.bytes),
+                            )?;
+                            for i in (0..n).step_by(width) {
+                                check(
+                                    "run IQ rows",
+                                    ds_gpu_prefill_expert_q8(
+                                        kind,
+                                        matrices.address,
+                                        if fused {
+                                            matrices.at(weights.len() / 2)
+                                        } else {
+                                            std::ptr::null()
+                                        },
+                                        input.at(if down { i * STRIDE } else { 0 }),
+                                        output.at(if down { 0 } else { i * ROWS * 4 }),
+                                        routes.at(i * size_of::<PrefillUse>()),
+                                        ROWS as u32,
+                                        COLS as u32,
+                                        width.min(n - i) as u32,
+                                        down,
+                                    ),
+                                )?;
+                            }
+                            check(
+                                "read IQ rows",
+                                ds_gpu_download(
+                                    bits.as_mut_ptr().cast(),
+                                    output.address,
+                                    size_of_val(&bits[..]),
+                                ),
+                            )?;
+                        }
+                        Ok(bits)
+                    };
+                    let expected = run(2)?;
+                    assert!(expected.iter().any(|&b| b != 0));
+                    assert_eq!(
+                        run(n)?,
+                        expected,
+                        "kind={kind} n={n} down={down} fused={fused}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn skipped_slots_never_reuse_old_contributions() -> io::Result<()> {
+        let old = [f32::NAN; 12];
+        let bytes = size_of_val(&old);
+        let parts = Buffer::new(bytes)?;
+        let output = Buffer::new(4 * size_of::<f32>())?;
+        let mut result = [0.0f32; 4];
+        unsafe {
+            check(
+                "upload previous batch",
+                ds_gpu_upload(parts.address, old.as_ptr().cast(), bytes),
+            )?;
+            check("clear contributions", ds_gpu_zero(parts.address, bytes))?;
+            let pair = [2.0f32, 3.0];
+            for slot in [0, 2, 3, 4] {
+                check(
+                    "upload active slot",
+                    ds_gpu_upload(
+                        parts.at(slot * size_of_val(&pair)),
+                        pair.as_ptr().cast(),
+                        size_of_val(&pair),
+                    ),
+                )?;
+            }
+            check(
+                "sum pruned slots",
+                ds_gpu_sum_prefill_experts(
+                    output.address,
+                    parts.address,
+                    std::ptr::null(),
+                    2,
+                    2,
+                    3,
+                ),
+            )?;
+            check(
+                "read pruned slots",
+                ds_gpu_download(
+                    result.as_mut_ptr().cast(),
+                    output.address,
+                    size_of_val(&result),
+                ),
+            )?;
+        }
+        assert_eq!(result, [4.0, 6.0, 4.0, 6.0]);
+        Ok(())
     }
 }

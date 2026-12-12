@@ -128,12 +128,18 @@ __global__ void grouped_dense_q8(const uint8_t* weights, const DenseQ8Block* inp
     float sum = 0.0f;
     if constexpr (Kind == 12) {
         constexpr unsigned ChunksPerBlock = 16;
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
         for (unsigned chunk = lane; chunk < (columns / 256) * ChunksPerBlock; chunk += Q8Width) {
             const unsigned block = chunk / ChunksPerBlock;
             const auto weights = dense_q8_q4_chunk(weights_row + block * Bytes, chunk % ChunksPerBlock);
             sum += weights.dot(input + block * 8);
         }
     } else {
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
         for (unsigned column = lane * 8; column < columns; column += Q8Width * 8) {
             const auto* block = weights_row + (column / Elements) * Bytes;
             const auto& activation = input[column / Q8Width];
@@ -148,20 +154,25 @@ __global__ void grouped_dense_q8(const uint8_t* weights, const DenseQ8Block* inp
 }
 
 // Share each weight fetch and unpack, keeping the single-input sum order on each row.
-template <unsigned Kind, unsigned Elements, unsigned Bytes>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Shared = false>
 __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* packed,
-    float* first_output, float* second_output, unsigned rows, unsigned columns) {
+    float* first_output, float* second_output, unsigned rows, unsigned columns, unsigned tokens = 0) {
     const unsigned group = blockIdx.y;
     const unsigned row = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
     const auto index = uint64_t(group) * rows + row;
-    const auto* weights_row = weights + index * (columns / Elements) * Bytes;
+    const auto* weights_row = weights + (Shared ? row : index) * (columns / Elements) * Bytes;
     const auto* first = packed + uint64_t(group) * (columns / Q8Width);
-    const auto* second = first + uint64_t(gridDim.y) * (columns / Q8Width);
+    // For an odd shared batch, the last pair has only a left input.
+    const bool paired = !Shared || group + gridDim.y < tokens;
+    const auto* second = paired ? first + uint64_t(gridDim.y) * (columns / Q8Width) : first;
     float left = 0.0f, right = 0.0f;
     if constexpr (Kind == 12) {
         constexpr unsigned ChunksPerBlock = 16;
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
         for (unsigned chunk = lane; chunk < (columns / 256) * ChunksPerBlock; chunk += Q8Width) {
             const unsigned block = chunk / ChunksPerBlock;
             const auto weights = dense_q8_q4_chunk(weights_row + block * Bytes, chunk % ChunksPerBlock);
@@ -169,6 +180,9 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
             right += weights.dot(second + block * 8);
         }
     } else {
+#if defined(__HIP__)
+#pragma unroll 2
+#endif
         for (unsigned column = lane * 8; column < columns; column += Q8Width * 8) {
             const auto* block = weights_row + (column / Elements) * Bytes;
             const auto chunk = dense_q8_weight_chunk<Kind, Elements>(block, column);
@@ -183,7 +197,7 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
     }
     if (lane == 0) {
         first_output[index] = left;
-        second_output[index] = right;
+        if (paired) second_output[index] = right;
     }
 }
 } // namespace

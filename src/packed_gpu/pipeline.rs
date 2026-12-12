@@ -80,8 +80,20 @@ enum Transfer {
     Unfenced,
 }
 
+// A reader can borrow the bytes, but only the submitting thread can
+// consume the token and start DMA. The event stays on that thread.
+#[cfg(feature = "cuda")]
+pub(super) struct DirectTarget<'a>(&'a mut PinnedMemory);
+
+#[cfg(feature = "cuda")]
+impl DirectTarget<'_> {
+    pub(super) fn buffer(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
 impl PinnedBuffer {
-    fn new(bytes: usize) -> io::Result<Self> {
+    pub(super) fn new(bytes: usize) -> io::Result<Self> {
         Ok(Self {
             memory: PinnedMemory::new(bytes)?,
             done: Event::new()?,
@@ -95,21 +107,72 @@ impl PinnedBuffer {
         Ok(&mut self.memory.as_mut_slice()[..bytes])
     }
 
+    #[cfg(feature = "cuda")]
+    pub(super) fn direct_read(
+        &mut self,
+        dst: *mut c_void,
+        bytes: usize,
+        stream: Option<*mut c_void>,
+    ) -> io::Result<(
+        DirectTarget<'_>,
+        impl FnOnce(DirectTarget<'_>, usize) -> io::Result<()> + '_,
+    )> {
+        self.wait()?;
+        let source = self.memory.address;
+        let state = &mut self.state;
+        let event = self.done.0;
+        Ok((
+            DirectTarget(&mut self.memory),
+            move |target: DirectTarget<'_>, offset| {
+                let capacity = target.0.bytes;
+                if source != target.0.address || offset > capacity || bytes > capacity - offset {
+                    return Err(io::Error::other("invalid direct read range"));
+                }
+                // On failure the backend drains the stream before returning.
+                check("enqueue direct expert matrix", unsafe {
+                    ds_gpu_copy_to_cache(
+                        dst,
+                        source.wrapping_add(offset),
+                        bytes,
+                        stream.unwrap_or(std::ptr::null_mut()),
+                        event,
+                    )
+                })?;
+                *state = Transfer::Recorded;
+                Ok(())
+            },
+        ))
+    }
+
     pub(super) fn upload(
         &mut self,
         dst: *mut c_void,
         bytes: usize,
         copy_stream: Option<*mut c_void>,
     ) -> io::Result<()> {
+        self.upload_range(dst, 0, bytes, copy_stream)
+    }
+
+    pub(super) fn upload_range(
+        &mut self,
+        dst: *mut c_void,
+        offset: usize,
+        bytes: usize,
+        copy_stream: Option<*mut c_void>,
+    ) -> io::Result<()> {
+        if offset > self.memory.bytes || bytes > self.memory.bytes - offset {
+            return Err(io::Error::other("invalid pinned weight range"));
+        }
+        let source = self.memory.address.wrapping_add(offset);
         if let Some(stream) = copy_stream {
             check("enqueue cache upload and compute dependency", unsafe {
-                ds_gpu_copy_to_cache(dst, self.memory.address, bytes, stream, self.done.0)
+                ds_gpu_copy_to_cache(dst, source, bytes, stream, self.done.0)
             })?;
             self.state = Transfer::Recorded;
             return Ok(());
         }
         check("enqueue packed GPU upload", unsafe {
-            ds_gpu_upload_async(dst, self.memory.address, bytes)
+            ds_gpu_upload_async(dst, source, bytes)
         })?;
         self.state = Transfer::Unfenced;
         self.done.record()?;

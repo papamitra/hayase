@@ -16,6 +16,9 @@
 #include "attention-kernel.h"
 #include "expert-q8-kernel.h"
 #include "dense-q8-kernel.h"
+#if !defined(__HIP__)
+#include "../cuda/q8-tensor.cuh"
+#endif
 #include "tiled-attention-kernel.h"
 #include "residual-kernel.h"
 
@@ -211,6 +214,10 @@ extern "C" void ds_gpu_free(void* ptr) {
     (void)RUNTIME(Free)(ptr);
 }
 
+extern "C" int ds_gpu_zero(void* dst, size_t bytes) {
+    return RUNTIME(MemsetAsync)(dst, 0, bytes, 0);
+}
+
 extern "C" int ds_gpu_upload(void* dst, const void* src, size_t bytes) {
     return RUNTIME(Memcpy)(dst, src, bytes, RUNTIME(MemcpyHostToDevice));
 }
@@ -354,9 +361,13 @@ extern "C" int ds_gpu_projection_pair(unsigned kind, const uint8_t* weights,
 
 constexpr unsigned RmsMaxWidth = 2048;
 
-template <bool PackQ8>
+template <bool PackQ8, bool Batched = false>
 __global__ void rms_norm(float* values, const float* weights, unsigned width, float epsilon,
                          DenseQ8Block* packed) {
+    if constexpr (Batched) {
+        values += uint64_t(blockIdx.x) * width;
+        packed += uint64_t(blockIdx.x) * (width / Q8Width);
+    }
     __shared__ float squares[RmsMaxWidth];
     __shared__ float scale;
     for (unsigned i = threadIdx.x; i < width; i += Threads) {
@@ -384,6 +395,16 @@ extern "C" int ds_gpu_rms_pack_dense_q8(float* values, const float* weights, uns
     rms_norm<true><<<1, Threads>>>(values, weights, width, epsilon, static_cast<DenseQ8Block*>(packed));
     return RUNTIME(GetLastError)();
 }
+
+#if !defined(__HIP__)
+extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsigned width,
+    float epsilon, void* packed, unsigned tokens) {
+    if (!tokens || !width || width > RmsMaxWidth || width % Q8Width) return cudaErrorInvalidValue;
+    rms_norm<true, true><<<tokens, Threads>>>(values, weights, width, epsilon,
+                                             static_cast<DenseQ8Block*>(packed));
+    return cudaGetLastError();
+}
+#endif
 
 template <typename Cache>
 static int store_local_attention_row(Cache* keys, Cache* values, const float* row,
@@ -660,6 +681,19 @@ extern "C" int ds_gpu_grouped_dense_q8(unsigned kind, const uint8_t* weights, co
 
 extern "C" int ds_gpu_shared_dense_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups) {
+    // Small KV projections need all the independent workgroups for occupancy.
+    if (groups >= 2 && rows >= 2048 && columns &&
+        ((kind == 12 && columns % 256 == 0) || (kind == 8 && columns % 32 == 0))) {
+        const unsigned pairs = (groups - 1) / 2 + 1;
+        const dim3 grid((rows - 1) / Q8Waves + 1, pairs);
+        const auto* input = static_cast<const DenseQ8Block*>(packed);
+        auto* second = output + uint64_t(pairs) * rows;
+        if (kind == 12)
+            two_input_dense_q8<12, 256, 144, true><<<grid, Threads>>>(weights, input, output, second, rows, columns, groups);
+        else
+            two_input_dense_q8<8, 32, 34, true><<<grid, Threads>>>(weights, input, output, second, rows, columns, groups);
+        return RUNTIME(GetLastError)();
+    }
     return launch_grouped_dense_q8<true>(kind, weights, packed, output, rows, columns, groups);
 }
 
@@ -701,20 +735,38 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 #define Q8_EXPERT_TYPES(M) \
     M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
 
+template <unsigned Kind, unsigned Elements, unsigned Bytes>
+static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    const unsigned blocks = (rows - 1) / Q8Waves + 1;
+    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+        // A final tile of one or two wastes more work than it saves at decode sizes.
+        if (tokens % 4 == 3 || tokens % 4 == 0) {
+            const dim3 grid(blocks, (tokens - 1) / 4 + 1);
+            if (up == nullptr)
+                packed_iq_four<Kind, Bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+            else
+                packed_iq_four<Kind, Bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+            return;
+        }
+    }
+    const dim3 grid(blocks, (tokens - 1) / 2 + 1);
+    if (up == nullptr)
+        packed_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+    else
+        packed_expert_q8<Kind, Elements, Bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+}
+
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
-    const dim3 grid((rows - 1) / Q8Waves + 1, (tokens + 1) / 2);
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        if (up == nullptr) \
-            packed_expert_q8<id, elements, bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down); \
-        else \
-            packed_expert_q8<id, elements, bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false); \
+        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);
@@ -724,22 +776,55 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
     return RUNTIME(GetLastError)();
 }
 
+template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Batch>
+static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block* input,
+                                float* output, unsigned rows, unsigned columns, bool down) {
+    const dim3 grid((rows - 1) / Q8Waves + 1, count);
+    if (down)
+        batched_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns);
+    else
+        batched_expert_q8<Kind, Elements, Bytes, true><<<grid, Threads>>>(batch, input, output, rows, columns);
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes>
+static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const ExpertQ8Block* input,
+                                float* output, unsigned rows, unsigned columns, bool down) {
+    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+        // Only adjacent pairs of the same expert can share the unpack. Preserve
+        // the hidden row numbers and the per-token output slots chosen by Rust.
+        Q8MergedBatch batch{};
+        unsigned groups = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            batch.first[groups++] = i;
+            const auto& a = items[i];
+            batch.pairs[i] = a;
+            if (a.count != 2 || i + 1 == count) continue;
+            const auto& b = items[i + 1];
+            if (a.gate == b.gate && a.up == b.up && a.down == b.down && a.hidden_slot + 2 == b.hidden_slot) {
+                batch.pairs[i].count += b.count;
+                batch.pairs[++i] = b;
+            }
+        }
+        if (groups < count) {
+            launch_expert_batch<Kind, Elements, Bytes>(batch, groups, input, output, rows, columns, down);
+            return;
+        }
+    }
+    Q8ExpertBatch batch{};
+    for (unsigned i = 0; i < count; ++i) batch.pairs[i] = items[i];
+    launch_expert_batch<Kind, Elements, Bytes>(batch, count, input, output, rows, columns, down);
+}
+
 extern "C" int ds_gpu_batched_expert_q8(unsigned kind, const void* pairs, unsigned count,
     const void* packed, float* output, unsigned rows, unsigned columns, bool down) {
     if (rows == 0 || columns == 0 || count == 0 || count > MaxQ8Pairs)
         return RUNTIME(ErrorInvalidValue);
-    Q8ExpertBatch batch{};
     const auto* items = static_cast<const Q8ExpertPair*>(pairs);
-    for (unsigned i = 0; i < count; ++i) batch.pairs[i] = items[i];
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
-    const dim3 grid((rows - 1) / Q8Waves + 1, count);
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        if (down) \
-            batched_expert_q8<id, elements, bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns); \
-        else \
-            batched_expert_q8<id, elements, bytes, true><<<grid, Threads>>>(batch, input, output, rows, columns); \
+        launch_expert_pairs<id, elements, bytes>(items, count, input, output, rows, columns, down); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);
@@ -1071,6 +1156,7 @@ extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* v
 }
 
 // Each group of four lanes scores one 128-wide query head against a shared key.
+#if defined(__HIP__)
 __global__ void rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores) {
     __shared__ float partial[128];
@@ -1095,8 +1181,50 @@ __global__ void rectified_dot_scores(const float* keys, const float* query,
     }
 }
 
+#else
+// GB10 amortizes each query load across four keys. The XOR reductions
+// preserve (lane0 + lane1) + (lane2 + lane3), followed by the same head order.
+constexpr unsigned IndexBatch = 4;
+__global__ void batched_dot_scores(const float* keys, const float* query,
+                                    const float* weights, float* scores, unsigned rows) {
+    __shared__ float partial[IndexBatch][32];
+    const unsigned t = threadIdx.x, h = t / 4;
+    const unsigned first = blockIdx.x * IndexBatch;
+    float sums[IndexBatch]{};
+    for (unsigned j = t % 4; j < 32; j += 4) {
+        float4 q = reinterpret_cast<const float4*>(query)[h * 32 + j];
+#pragma unroll
+        for (unsigned i = 0; i < IndexBatch; ++i) {
+            // Keep all lanes participating in shuffles on the final partial block.
+            const unsigned row = min(first + i, rows - 1);
+            float4 k = reinterpret_cast<const float4*>(keys)[row * 32 + j];
+            sums[i] += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < IndexBatch; ++i) {
+        float dot = sums[i];
+        dot += q8_xor(dot, 1);
+        dot += q8_xor(dot, 2);
+        if (t % 4 == 0) partial[i][h] = fmaxf(0.f, dot) * weights[h];
+    }
+    __syncthreads();
+    if (t < IndexBatch && first + t < rows) {
+        float score = 0;
+        for (unsigned i = 0; i < 32; i++) score += partial[t][i];
+        scores[first + t] = score;
+    }
+}
+#endif
+
 extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores, unsigned rows) {
+    if (!rows) return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
     rectified_dot_scores<<<rows, 128>>>(keys, query, weights, scores);
+#else
+    const unsigned blocks = (rows - 1) / IndexBatch + 1;
+    batched_dot_scores<<<blocks, 128>>>(keys, query, weights, scores, rows);
+#endif
     return RUNTIME(GetLastError)();
 }

@@ -2,6 +2,11 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,6 +21,16 @@ use serde_json::{Value as Json, json};
 use tokenizers::Tokenizer;
 
 const DEFAULT_DSPARK_BACKOFF: usize = 4;
+
+/// Indexed by the number of candidates actually sent to the target.
+/// Width zero includes empty proposals, but not backoff or n-gram rounds.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+struct DraftTiming {
+    rounds: usize,
+    accepted: usize,
+    draft_ns: u64,
+    target_ns: u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::models) enum InputMode {
@@ -150,6 +165,8 @@ pub(in crate::models) fn run(
     let mut gpu_router = false;
     let mut wave32_matvec = None;
     let mut expert_read_ahead = false;
+    let mut direct_expert_reads = false;
+    let mut warm_expert_cache = false;
     let mut weight_read_threads = None;
     let mut parallel_attention = false;
     let mut grouped_attention_heads = true;
@@ -171,6 +188,7 @@ pub(in crate::models) fn run(
     let mut tiled_attention = false;
     let mut gpu_residual = false;
     let mut gpu_residual_prefill = false;
+    let mut tensor_prefill = false;
     let mut prefill_chunk = 1;
     let mut ngram_draft = 0;
     let mut draft_path = None;
@@ -180,6 +198,7 @@ pub(in crate::models) fn run(
     let mut max_draft_width = None;
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
+    let mut max_cold_share = 0.0f32;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
         arg == "--trace"
@@ -199,6 +218,8 @@ pub(in crate::models) fn run(
             || arg == "--wave32-matvec"
             || arg == "--no-wave32-matvec"
             || arg == "--expert-read-ahead"
+            || arg == "--direct-expert-reads"
+            || arg == "--warm-expert-cache"
             || arg == "--parallel-weight-reads"
             || arg == "--weight-read-threads"
             || arg == "--parallel-attention"
@@ -223,6 +244,7 @@ pub(in crate::models) fn run(
             || arg == "--fp16-kv"
             || arg == "--no-fp16-kv"
             || arg == "--paired-gpu-attention"
+            || arg == "--tensor-core-prefill"
             || arg == "--tiled-gpu-attention"
             || arg == "--gpu-residual"
             || arg == "--gpu-residual-prefill"
@@ -236,6 +258,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-width"
             || arg == "--dspark-backoff"
             || arg == "--expert-mode"
+            || arg == "--max-cold-share"
             || arg == "--q8-experts"
             || arg == "--legacy-expert-q8"
     }) {
@@ -257,6 +280,10 @@ pub(in crate::models) fn run(
             weight_copy_stream = true;
         } else if arg == "--gpu-router" {
             gpu_router = true;
+        } else if arg == "--direct-expert-reads" {
+            direct_expert_reads = true;
+        } else if arg == "--warm-expert-cache" {
+            warm_expert_cache = true;
         } else if arg == "--expert-read-ahead" {
             expert_read_ahead = true;
         } else if arg == "--host-expert-file-pages" {
@@ -300,6 +327,11 @@ pub(in crate::models) fn run(
             gpu_attention = Some(arg == "--gpu-attention");
         } else if arg == "--fp16-kv" || arg == "--no-fp16-kv" {
             fp16_kv = Some(arg == "--fp16-kv");
+        } else if arg == "--tensor-core-prefill" {
+            tensor_prefill = true;
+            gpu_residual_prefill = true;
+            gpu_residual = true;
+            paired_gpu_attention = true;
         } else if arg == "--paired-gpu-attention" {
             paired_gpu_attention = true;
         } else if arg == "--gpu-residual" || arg == "--gpu-residual-prefill" {
@@ -324,6 +356,12 @@ pub(in crate::models) fn run(
             if !(1..=CONTEXT).contains(&prefill_chunk) {
                 return Err("--prefill-chunk requires an integer from 1 to 128".into());
             }
+        } else if arg == "--max-cold-share" {
+            max_cold_share = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<f32>().ok())
+                .filter(|share| (0.0..=0.15).contains(share))
+                .ok_or("--max-cold-share requires a fraction from 0 to 0.15")?;
         } else if arg == "--expert-mode" {
             expert_mode = Some(
                 match args.next().as_deref().and_then(|mode| mode.to_str()) {
@@ -463,9 +501,6 @@ pub(in crate::models) fn run(
     if tiled_attention && (gpu_attention == Some(false) || fp16_kv == Some(false)) {
         return Err("--tiled-gpu-attention requires GPU attention and FP16 KV".into());
     }
-    if tiled_attention && !cfg!(feature = "hip") {
-        return Err("--tiled-gpu-attention requires a HIP build for gfx1201".into());
-    }
     let expert_mode = if cache_limit == Some(0) {
         if expert_mode.is_some_and(|mode| mode != ExpertMode::Fp32) {
             return Err("Q8 expert modes require a nonzero VRAM cache budget".into());
@@ -486,6 +521,32 @@ pub(in crate::models) fn run(
                 "--host-expert-cache-mib requires a Q8 expert mode with a VRAM cache".into(),
             );
         }
+    }
+    if tensor_prefill
+        && (!cfg!(feature = "cuda")
+            || prefill_chunk < 8
+            || q8_attention_input == Some(false)
+            || q8_attention_output == Some(false)
+            || !grouped_attention_output)
+    {
+        return Err(
+            "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
+                .into(),
+        );
+    }
+    if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
+        return Err("--max-cold-share requires Q8 with all six routes".into());
+    }
+    if warm_expert_cache && (!direct_expert_reads || placements.is_none()) {
+        return Err(
+            "--warm-expert-cache requires --direct-expert-reads and --expert-profile".into(),
+        );
+    }
+    if direct_expert_reads {
+        if !cfg!(feature = "cuda") || expert_mode == ExpertMode::Fp32 || cache_limit == Some(0) {
+            return Err("--direct-expert-reads requires CUDA and Q8 experts".into());
+        }
+        weight_read_threads.get_or_insert(3);
     }
     if host_expert_file_pages {
         if !cfg!(feature = "hip") {
@@ -580,21 +641,35 @@ pub(in crate::models) fn run(
     {
         draft.reserve_host_experts(limit, weight_read_threads, weight_copy_stream)?;
     }
+    let mut cache_profile = placements
+        .as_ref()
+        .map_or_else(Default::default, routing_profile::Profile::cache_profile);
+    cache_profile.warm = warm_expert_cache;
+    #[cfg(feature = "cuda")]
+    {
+        // With a live prefix, recent use predicts the next turn better than
+        // the startup profile. Keep the existing session eviction policy.
+        cache_profile.use_profile_for_eviction =
+            warm_expert_cache && draft_weights.is_some() && !reuse_prefix;
+    }
     let mut engine = DeepSeek41::with_cache_budget(
         &model,
         WeightCacheBudget {
             limit: cache_limit,
             headroom: vram_headroom,
+            #[cfg(feature = "cuda")]
+            direct_threads: weight_read_threads.filter(|_| direct_expert_reads),
         },
-        placements
-            .as_ref()
-            .map_or_else(Default::default, routing_profile::Profile::cache_profile),
+        cache_profile,
         expert_mode,
         bf16_residual_mix,
         context,
     )?;
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
+    }
+    if max_cold_share > 0.0 {
+        engine = engine.with_max_cold_share(max_cold_share)?;
     }
     if legacy_expert_q8 {
         engine.gpu.use_legacy_expert_q8();
@@ -672,7 +747,9 @@ pub(in crate::models) fn run(
         return Err("long contexts require FP16 GPU attention".into());
     }
     if tiled_attention && engine.gpu.tiled_attention_bytes() == 0 {
-        return Err("--tiled-gpu-attention requires resident GPU attention on gfx1201".into());
+        return Err(
+            "--tiled-gpu-attention requires resident FP16 attention on gfx1201 or sm_121".into(),
+        );
     }
     let dspark_width = if drafter.is_some() {
         max_draft_width.unwrap_or(dspark::BLOCK)
@@ -692,7 +769,9 @@ pub(in crate::models) fn run(
     }
     if workspace > 1 {
         engine = engine.with_prefill_chunk(workspace)?;
-        if paired_gpu_attention && engine.prefill_capacity() > 1 {
+        if tensor_prefill {
+            engine.gpu.reserve_attention_window(prefill_chunk)?;
+        } else if paired_gpu_attention && engine.prefill_capacity() > 1 {
             engine = engine.with_paired_gpu_attention()?;
         }
     }
@@ -760,6 +839,8 @@ pub(in crate::models) fn run(
             "wave32_matvec": engine.gpu.has_wave32_matvec(),
             "expert_read_ahead_buffer_bytes": engine.gpu.expert_read_ahead_bytes(),
             "parallel_weight_read_threads": engine.gpu.weight_read_threads(),
+            "direct_expert_reads": direct_expert_reads,
+            "warm_expert_cache": warm_expert_cache,
             "parallel_attention": engine.parallel_attention,
             "grouped_attention_heads": engine.grouped_attention_heads,
             "resident_experts_first_bytes": engine.gpu.resident_experts_first_bytes(),
@@ -778,6 +859,7 @@ pub(in crate::models) fn run(
             "gpu_attention_cache_bytes": engine.gpu.attention_cache_bytes(),
             "gpu_residual_bytes": engine.gpu.residual_bytes(),
             "gpu_residual_prefill": engine.gpu_residual_prefill,
+            "tensor_core_prefill": tensor_prefill,
             "gpu_residual_directions_bytes": engine.gpu.residual_directions_bytes(),
             "fp16_kv": engine.gpu.has_fp16_kv(),
             "attention_precision": attention_precision,
@@ -798,6 +880,7 @@ pub(in crate::models) fn run(
                 "attention_pair_bytes": draft.attention_pair_bytes(),
             })),
             "expert_mode": expert_mode.name(),
+            "max_cold_share": max_cold_share,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),
             "host_vector_bytes": engine.vectors.values().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
@@ -828,51 +911,55 @@ pub(in crate::models) fn run(
             writeln!(output, "{}", json!({"ready": true, "context":context}))?;
             output.flush()?;
         }
-        for (index, line) in io::stdin().lock().lines().enumerate() {
-            let line = line?;
+        for (index, input) in batch_input(stream_tokenizer.is_some()).enumerate() {
             let mut prompt = vec![bos];
             let mut request = GenerationSettings { ..settings };
-            if let Some(tokenizer) = &stream_tokenizer {
-                let Ok(job) = serde_json::from_str::<StreamRequest>(&line) else {
+            match input? {
+                BatchInput::Invalid => {
                     writeln!(output, "{}", json!({"error":"invalid_request"}))?;
                     output.flush()?;
                     continue;
-                };
-                let encoding = tokenizer.encode(job.prompt, false)?;
-                prompt.extend_from_slice(encoding.get_ids());
-                if prompt.len() >= context || job.max_tokens == 0 {
+                }
+                BatchInput::Stream(job, cancelled) => {
+                    engine.cancelled = cancelled;
+                    let tokenizer = stream_tokenizer.as_ref().expect("stream tokenizer");
+                    let encoding = tokenizer.encode(job.prompt, false)?;
+                    prompt.extend_from_slice(encoding.get_ids());
+                    if prompt.len() >= context || job.max_tokens == 0 {
+                        writeln!(
+                            output,
+                            "{}",
+                            json!({"error":"invalid_length", "prompt_tokens":prompt.len()})
+                        )?;
+                        output.flush()?;
+                        continue;
+                    }
+                    let Ok(images) = super::vision::load(&prompt, &job.image_files) else {
+                        writeln!(output, "{}", json!({"error":"invalid_images"}))?;
+                        output.flush()?;
+                        continue;
+                    };
+                    if let Some(cache) = prefix.as_mut() {
+                        cache.restore(&mut engine, &prompt, !images.is_empty())?;
+                    } else {
+                        engine.reset_sequence();
+                    }
+                    engine.images = images;
+                    request.limit = limit.min(job.max_tokens).min(context - prompt.len());
                     writeln!(
                         output,
                         "{}",
-                        json!({"error":"invalid_length", "prompt_tokens":prompt.len()})
+                        json!({"prefill":prompt.len(),"reused":engine.history.len()})
                     )?;
                     output.flush()?;
-                    continue;
                 }
-                let Ok(images) = super::vision::load(&prompt, &job.image_files) else {
-                    writeln!(output, "{}", json!({"error":"invalid_images"}))?;
-                    output.flush()?;
-                    continue;
-                };
-                if let Some(cache) = prefix.as_mut() {
-                    cache.restore(&mut engine, &prompt)?;
-                } else {
+                BatchInput::Ids(line) => {
+                    let ids: Vec<u32> = serde_json::from_str(&line).map_err(|_| {
+                        format!("expected a JSON array of token IDs on line {}", index + 1)
+                    })?;
                     engine.reset_sequence();
+                    prompt.extend(ids);
                 }
-                engine.images = images;
-                request.limit = limit.min(job.max_tokens).min(context - prompt.len());
-                writeln!(
-                    output,
-                    "{}",
-                    json!({"prefill":prompt.len(),"reused":engine.history.len()})
-                )?;
-                output.flush()?;
-            } else {
-                let ids: Vec<u32> = serde_json::from_str(&line).map_err(|_| {
-                    format!("expected a JSON array of token IDs on line {}", index + 1)
-                })?;
-                engine.reset_sequence();
-                prompt.extend(ids);
             }
             if let Some(draft) = &mut drafter {
                 draft.reset();
@@ -882,7 +969,7 @@ pub(in crate::models) fn run(
                 trace.started = Instant::now();
                 trace.read_bytes = process_read_bytes();
             }
-            generate(
+            let result = generate(
                 &mut engine,
                 drafter.as_mut(),
                 GenerationInput {
@@ -895,7 +982,22 @@ pub(in crate::models) fn run(
                 &request,
                 &mut trace,
                 &mut output,
-            )?;
+            );
+            if let Err(error) = result {
+                if !engine.cancelled.load(Ordering::Relaxed)
+                    || !error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
+                {
+                    return Err(error);
+                }
+                // A partially evaluated chunk has inconsistent per-layer KV counts.
+                engine.reset_sequence();
+                if let Some(cache) = prefix.as_mut() {
+                    cache.invalidate();
+                }
+                writeln!(output, "{}", json!({"finish_reason":"cancelled"}))?;
+            }
             output.flush()?;
         }
     } else {
@@ -922,10 +1024,95 @@ pub(in crate::models) fn run(
 
 #[derive(serde::Deserialize)]
 struct StreamRequest {
+    request_id: Option<u64>,
     prompt: String,
     max_tokens: usize,
     #[serde(default)]
     image_files: Vec<std::path::PathBuf>,
+}
+
+enum BatchInput {
+    Ids(String),
+    Stream(StreamRequest, Arc<AtomicBool>),
+    Invalid,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StreamLine {
+    Request(StreamRequest),
+    Cancel { cancel: u64 },
+}
+
+// The client sends one job at a time. Keep reading while the GPU is busy so a
+// cancel line can interrupt prefill even when no output has been produced.
+fn batch_input(stream: bool) -> impl Iterator<Item = io::Result<BatchInput>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut active = None;
+        for line in io::stdin().lock().lines() {
+            let input = match line {
+                Err(e) => Err(e),
+                Ok(line) if !stream => Ok(BatchInput::Ids(line)),
+                Ok(line) => match parse_stream_line(&line, &mut active) {
+                    Some(job) => Ok(job),
+                    None => continue,
+                },
+            };
+            if tx.send(input).is_err() {
+                break;
+            }
+        }
+    });
+    rx.into_iter()
+}
+
+fn parse_stream_line(
+    line: &str,
+    active: &mut Option<(u64, Arc<AtomicBool>)>,
+) -> Option<BatchInput> {
+    match serde_json::from_str(line) {
+        Ok(StreamLine::Request(job)) => {
+            let cancelled = Arc::<AtomicBool>::default();
+            *active = job.request_id.map(|id| (id, Arc::clone(&cancelled)));
+            Some(BatchInput::Stream(job, cancelled))
+        }
+        Ok(StreamLine::Cancel { cancel }) => {
+            if let Some((id, flag)) = active
+                && *id == cancel
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            None
+        }
+        Err(_) => Some(BatchInput::Invalid),
+    }
+}
+
+#[test]
+fn cancellation_only_targets_the_named_request() {
+    let mut active = None;
+    let mut submit = |line: &str| parse_stream_line(line, &mut active);
+    let Some(BatchInput::Stream(_, first)) =
+        submit(r#"{"request_id":3,"prompt":"a","max_tokens":4}"#)
+    else {
+        panic!()
+    };
+    assert!(submit(r#"{"cancel":4}"#).is_none());
+    assert!(!first.load(Ordering::Relaxed));
+    assert!(submit(r#"{"cancel":3}"#).is_none());
+    assert!(first.load(Ordering::Relaxed));
+    let Some(BatchInput::Stream(_, second)) =
+        submit(r#"{"request_id":4,"prompt":"b","max_tokens":2}"#)
+    else {
+        panic!()
+    };
+    assert!(submit(r#"{"cancel":3}"#).is_none());
+    assert!(!second.load(Ordering::Relaxed));
+    assert!(matches!(
+        submit(r#"{"prompt":"c","max_tokens":2}"#),
+        Some(BatchInput::Stream(..))
+    ));
 }
 
 struct GenerationSettings {
@@ -984,21 +1171,16 @@ fn generate(
     if let Some(trace) = trace.as_ref().filter(|trace| trace.content) {
         trace.emit("input", json!({"text": text, "token_ids": prompt}))?;
     }
-    let final_start = (prompt.len() - 1) / capacity * capacity;
-    let (preceding, final_chunk) = prompt.split_at(final_start);
+    let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, reused, capacity);
     let mut prefill_ns = 0;
-    for (index, chunk) in preceding
-        .chunks(capacity)
-        .enumerate()
-        .skip(reused / capacity)
-    {
+    for chunk in preceding {
         let started = trace.as_ref().map(|_| Instant::now());
         engine.prefill_chunk(chunk, false)?;
         if let Some(cache) = prefix.as_mut() {
             cache.save(engine, prompt_tokens, capacity)?;
         }
         if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
-            let last = index * capacity + chunk.len() - 1;
+            let last = engine.history.len() - 1;
             prefill_ns += trace.step(engine, started, (last, chunk.len()), "prefill", false)?;
         }
     }
@@ -1030,6 +1212,7 @@ fn generate(
     let mut dspark_delay = 0;
     let mut next_dspark = 0;
     let mut dspark_ns = 0;
+    let mut dspark_by_width = [DraftTiming::default(); dspark::BLOCK + 1];
     let mut dspark_commit_ns = 0;
     let mut verification_ns = 0;
     let mut verification_rounds = 0;
@@ -1076,17 +1259,23 @@ fn generate(
                     .map(|candidate| candidate.token)
                     .take_while(|&id| id != eos),
             );
-            dspark_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
+            if let Some(start) = started {
+                let elapsed = start.elapsed().as_nanos() as u64;
+                dspark_ns += elapsed;
+                dspark_by_width[proposed.len()].draft_ns += elapsed;
+            }
             &proposed
         } else {
             repeated
         };
+        let target_start = trace
+            .as_ref()
+            .filter(|_| from_dspark || !candidates.is_empty())
+            .map(|_| Instant::now());
         let (tokens, count, phase, accepted_now) = if candidates.is_empty() {
             (vec![engine.forward_greedy(token)?], 1, "decode", 0)
         } else {
-            let started = trace.as_ref().map(|_| Instant::now());
             let draft = engine.verify_greedy(token, candidates)?;
-            verification_ns += started.map_or(0, |start| start.elapsed().as_nanos() as u64);
             verification_rounds += 1;
             drafted += candidates.len();
             accepted += draft.accepted;
@@ -1096,6 +1285,18 @@ fn generate(
             }
             (draft.tokens, candidates.len() + 1, "verify", draft.accepted)
         };
+        if let Some(start) = target_start {
+            let elapsed = start.elapsed().as_nanos() as u64;
+            if !candidates.is_empty() {
+                verification_ns += elapsed;
+            }
+            if from_dspark {
+                let timing = &mut dspark_by_width[candidates.len()];
+                timing.rounds += 1;
+                timing.accepted += accepted_now;
+                timing.target_ns += elapsed;
+            }
+        }
         if from_dspark {
             dspark_empty_attempts += usize::from(candidates.is_empty());
             dspark_rejected_attempts += usize::from(!candidates.is_empty() && accepted_now == 0);
@@ -1173,6 +1374,9 @@ fn generate(
         if trace.request.is_some() {
             summary["prompt_tokens"] = json!(prompt_tokens);
             summary["output_limit"] = json!(limit);
+        }
+        if drafter.is_some() {
+            summary["dspark_by_width"] = json!(dspark_by_width);
         }
         trace.emit("summary", summary)?;
     }

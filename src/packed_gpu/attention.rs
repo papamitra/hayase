@@ -7,6 +7,9 @@ use super::{
     ds_gpu_pack_dense_q8, ds_gpu_rms_norm, ds_gpu_rms_pack_dense_q8, ds_gpu_two_input_dense_q8,
 };
 
+#[cfg(feature = "cuda")]
+mod tensor;
+
 const WIDTH: usize = 512;
 const ROTARY_PAIRS: usize = 32;
 const MAX_ROWS: usize = 262_149;
@@ -180,6 +183,8 @@ fn two_input_q8(kind: TensorType) -> bool {
 }
 
 struct PairScratch {
+    #[cfg(feature = "cuda")]
+    capacity: usize,
     buffer: Buffer,
     q8: Buffer,
     rank: usize,
@@ -188,17 +193,19 @@ struct PairScratch {
 }
 
 impl PairScratch {
-    fn reserve(shape: AttentionGeometry, rank: usize) -> io::Result<Self> {
+    fn reserve(shape: AttentionGeometry, rank: usize, capacity: usize) -> io::Result<Self> {
         let query = shape.heads * WIDTH;
         let (groups, output_rank) = shape.grouped_output;
         if query < groups * output_rank || shape.input < WIDTH {
             return Err(io::Error::other("invalid paired GPU attention geometry"));
         }
         let input = shape.input;
-        let floats = 2 * (input + rank + WIDTH + query + query);
+        let floats = capacity * (input + rank + WIDTH + query + query);
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            capacity,
             buffer: Buffer::new(floats * size_of::<f32>())?,
-            q8: Buffer::new(2 * query.max(input).max(rank).div_ceil(32) * 36)?,
+            q8: Buffer::new(capacity * query.max(input).max(rank).div_ceil(32) * 36)?,
             rank,
             query,
             input,
@@ -272,6 +279,11 @@ pub(super) struct DeviceAttention {
 }
 
 impl PackedMatvec {
+    fn supports_tiled_attention() -> bool {
+        // CUDA builds target sm_121. The HIP kernel requires a 32-lane wave.
+        cfg!(feature = "cuda") || Self::supports_wave32_matvec()
+    }
+
     pub(crate) fn local_attention_bytes(&self) -> usize {
         self.attention.as_ref().map_or(0, |a| a.raw.buffer.bytes)
     }
@@ -330,10 +342,18 @@ impl PackedMatvec {
     }
 
     pub(crate) fn reserve_attention_pair(&mut self) -> io::Result<()> {
+        self.reserve_attention_window(2)
+    }
+
+    pub(crate) fn reserve_attention_window(&mut self, capacity: usize) -> io::Result<()> {
+        if !(2..=128).contains(&capacity) {
+            return Err(io::Error::other("invalid attention window capacity"));
+        }
         if let Some(state) = &mut self.attention {
             state.pair = Some(PairScratch::reserve(
                 state.options,
                 state.layers[0].query.rank,
+                capacity,
             )?);
         }
         Ok(())
@@ -398,7 +418,7 @@ impl PackedMatvec {
         };
         let sparse = options.rows > TOP && options.compressed_banks != 0;
         let tile_partials =
-            if self.tiled_attention && options.half_kv && Self::supports_wave32_matvec() {
+            if self.tiled_attention && options.half_kv && Self::supports_tiled_attention() {
                 let bytes = unsafe {
                     ds_gpu_tiled_attention_bytes(options.heads as u32, local_rows as u32)
                 };
@@ -1266,6 +1286,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn gpu_index_preserves_head_order_and_masks_partial_batches() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4, 32 * 128, 32)?;
+        let keys = IndexKeys::reserve(7)?;
+        // Small integers make the reference independent of FMA contraction.
+        let queries: Vec<_> = (0..32 * 128)
+            .map(|i| ((i * 7 + i / 128) % 11) as f32 - 5.)
+            .collect();
+        let weights: Vec<_> = (0..32).map(|h| (h % 7) as f32 - 2.).collect();
+        let mut expected = Vec::new();
+        for row in 0..7 {
+            let key: Vec<_> = (0..128)
+                .map(|i| ((row + i * 13) % 17) as f32 - 8.)
+                .collect();
+            keys.store(&mut gpu, row, &key)?;
+            let score = queries
+                .chunks_exact(128)
+                .zip(&weights)
+                .map(|(q, w)| {
+                    let dot = q.iter().zip(&key).map(|(x, y)| x * y).sum::<f32>();
+                    dot.max(0.) * w
+                })
+                .sum::<f32>();
+            expected.push(score);
+        }
+        for count in 1..=7 {
+            let mut actual = vec![0.; count];
+            keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
+            assert_eq!(actual, &expected[..count]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn gpu_index_and_gather_reach_the_last_context_row() -> io::Result<()> {
         const N: usize = 262144;
         let mut gpu = PackedMatvec::new(4, 4096, 512)?;
@@ -1386,13 +1440,13 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_attention_reads_only_visible_local_rows_and_all_512_compressed_rows() -> io::Result<()> {
-        const HEADS: usize = 4;
+        const HEADS: usize = 8;
         const CAPACITY: usize = 512;
         const RAW_START: usize = 384;
         let mut gpu = PackedMatvec::new(4, HEADS * WIDTH, HEADS * WIDTH)?;
         let mut query = vec![0.0; HEADS * WIDTH];
-        for head in query.chunks_exact_mut(WIDTH) {
-            head[0] = 1.0;
+        for (index, head) in query.chunks_exact_mut(WIDTH).enumerate() {
+            head[0] = index as f32 - 3.0;
         }
         gpu.upload_activation(gpu.input.address, &query)?;
         let norm = Buffer::new((WIDTH + HEADS) * size_of::<f32>())?;
@@ -1427,7 +1481,7 @@ mod tests {
             compressed_source: Some(0),
         };
         let phases = [[0.0, 1.0]; ROTARY_PAIRS];
-        let step = AttentionStep {
+        let mut step = AttentionStep {
             layer: 0,
             position: CAPACITY - 1,
             compressed_rows: CAPACITY,
@@ -1437,12 +1491,9 @@ mod tests {
             inverse: &phases,
         };
         let mut modes = vec![(false, false), (true, false)];
-        if PackedMatvec::supports_wave32_matvec() {
+        if PackedMatvec::supports_tiled_attention() {
             modes.push((true, true));
         }
-        let exp = |value: f64| (value / (WIDTH as f64).sqrt()).exp();
-        let expected = (128.0 * exp(1.0) + 511.0 * 2.0 * exp(2.0) + 8.0 * exp(8.0))
-            / (1.0 + 128.0 * exp(1.0) + 511.0 * exp(2.0) + exp(8.0));
         for (half, tiled) in modes {
             let banks = KvBanks::reserve(CAPACITY, 2, half, !tiled)?;
             let local = banks.bank(0);
@@ -1491,22 +1542,34 @@ mod tests {
                     .as_ref()
                     .map_or(std::ptr::null_mut(), |buf| buf.address),
             };
-            gpu.score_attention(
-                work,
-                &step,
-                gpu.input.address,
-                gpu.output.address,
-                RAW_START..CAPACITY,
-            )?;
-            let mut actual = vec![0.0; HEADS * WIDTH];
-            gpu.download(&mut actual)?;
-            for head in actual.chunks_exact(WIDTH) {
-                assert!(
-                    (f64::from(head[0]) - expected).abs() < 3e-5,
-                    "half={half} tiled={tiled} {:?}",
-                    head[0]
-                );
-                assert!(head[1..].iter().all(|&value| value == 0.0));
+            // A partial tile can straddle the local/compressed boundary. The
+            // final compressed key has a distinct value and must stay masked
+            // until its row is visible.
+            for (raw, extra) in [(1, 0), (15, 18), (128, 0), (128, 511), (128, 512)] {
+                step.compressed_rows = extra;
+                gpu.score_attention(
+                    work,
+                    &step,
+                    gpu.input.address,
+                    gpu.output.address,
+                    CAPACITY - raw..CAPACITY,
+                )?;
+                let mut actual = vec![0.0; HEADS * WIDTH];
+                gpu.download(&mut actual)?;
+                for (index, head) in actual.chunks_exact(WIDTH).enumerate() {
+                    let q = f64::from(query[index * WIDTH]);
+                    let exp = |value: f64| (q * value / (WIDTH as f64).sqrt()).exp();
+                    let local = raw as f64 * exp(1.);
+                    let common = extra.min(CAPACITY - 1) as f64 * exp(2.);
+                    let last = if extra == CAPACITY { exp(8.) } else { 0. };
+                    let expected = (local + 2. * common + 8. * last) / (1. + local + common + last);
+                    assert!(
+                        (f64::from(head[0]) - expected).abs() < 3e-5,
+                        "half={half} tiled={tiled} raw={raw} extra={extra} head={index} got {} expected {expected}",
+                        head[0]
+                    );
+                    assert!(head[1..].iter().all(|&value| value == 0.0));
+                }
             }
         }
         Ok(())

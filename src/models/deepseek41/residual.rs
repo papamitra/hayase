@@ -1,8 +1,8 @@
 use std::io;
 
 use super::{
-    DIM, DeepSeek41, DeviceCompression, ExpertMode, LAYERS, MIX_EPS, MIX_SIZE, NORM_EPS, Output,
-    OutputHeadInput, TokenState, block, prefill::CompressionJournal,
+    DIM, DeepSeek41, ExpertMode, LAYERS, MIX_EPS, MIX_SIZE, NORM_EPS, Output, OutputHeadInput,
+    TokenState, block, prefill::CompressionJournal,
 };
 
 impl DeepSeek41<'_> {
@@ -76,7 +76,9 @@ impl DeepSeek41<'_> {
         let mut input = vec![0.0; DIM];
         let pair_width = 1 + usize::from(self.gpu.attention_pair_bytes() != 0);
         let verification = pending.is_some();
+        let mut compression = Vec::with_capacity(states.len());
         for layer in 0..LAYERS {
+            self.check_cancelled()?;
             let part = 2 * layer;
             let strength = self
                 .ablation
@@ -94,13 +96,17 @@ impl DeepSeek41<'_> {
             let compressed = usize::from(self.ratios[layer] != 0);
             let source = self.sources[layer];
             // Prepare independent residuals together, then write attention rows in causal order.
-            for (group, rows) in states.chunks_mut(pair_width).enumerate() {
-                let first = group * pair_width;
-                let mut compression = std::array::from_fn::<_, 2, _>(|_| DeviceCompression {
-                    visible: 0,
-                    appended: None,
-                    selected: None,
-                });
+            let window = pair_width;
+            #[cfg(feature = "cuda")]
+            let window = if !verification && self.gpu.supports_projection_batch(layer, states.len())
+            {
+                states.len()
+            } else {
+                window
+            };
+            for (group, rows) in states.chunks_mut(window).enumerate() {
+                let first = group * window;
+                compression.clear();
                 for (i, state) in rows.iter_mut().enumerate() {
                     let row = first + i;
                     if let Some(module) = module {
@@ -122,7 +128,7 @@ impl DeepSeek41<'_> {
                         |p| &mut p.connections_and_norm_ns,
                         |model| model.gpu.prepare_residual(row, part, NORM_EPS, MIX_EPS),
                     )?;
-                    compression[i] = self.measure(
+                    compression.push(self.measure(
                         |p| &mut p.attention_ns,
                         |model| {
                             if compressed != 0
@@ -133,7 +139,7 @@ impl DeepSeek41<'_> {
                             }
                             model.prepare_device_compression(layer, start + row, &input)
                         },
-                    )?;
+                    )?);
                     if let Some(snapshots) = &mut snapshots {
                         snapshots.push(self.attention[layer].pending.clone());
                     }
@@ -141,6 +147,24 @@ impl DeepSeek41<'_> {
                 self.measure(
                     |p| &mut p.attention_ns,
                     |model| {
+                        #[cfg(feature = "cuda")]
+                        if window > 2 {
+                            let phases = rows
+                                .iter()
+                                .map(|row| row.phases[compressed].device_pairs())
+                                .collect::<Vec<_>>();
+                            let steps = compression
+                                .iter()
+                                .zip(&phases)
+                                .enumerate()
+                                .map(|(i, (state, (forward, inverse)))| {
+                                    state.step(layer, start + i, forward, inverse)
+                                })
+                                .collect::<Vec<_>>();
+                            return model
+                                .gpu
+                                .attend_residual_batch(&steps, part, NORM_EPS, strength);
+                        }
                         let (left_forward, left_inverse) =
                             rows[0].phases[compressed].device_pairs();
                         let left =

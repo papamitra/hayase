@@ -368,6 +368,35 @@ impl Gguf {
     }
 
     #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+    pub(crate) fn gather_rows(
+        &self,
+        name: &str,
+        indices: &[u64],
+        output: &mut [u8],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        let stride = usize::try_from(self.tensor(name)?.row_bytes).map_err(io::Error::other)?;
+        if stride == 0 || stride.checked_mul(indices.len()) != Some(output.len()) {
+            return Err(invalid("invalid gathered row buffer size"));
+        }
+        let read = |(bytes, &row): (&mut [u8], &u64)| self.read_rows(name, row, bytes);
+        if let Some(pool) = pool {
+            pool.install(|| {
+                output
+                    .par_chunks_exact_mut(stride)
+                    .zip(indices)
+                    .try_for_each(read)
+            })
+        } else {
+            output
+                .chunks_exact_mut(stride)
+                .zip(indices)
+                .try_for_each(read)
+        }
+    }
+
+    #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
     pub(crate) fn read_rows_parallel(
         &self,
         name: &str,

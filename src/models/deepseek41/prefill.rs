@@ -28,6 +28,38 @@ pub(super) fn expert_plan(
     (uses, experts)
 }
 
+// Each entry in the expert plan writes a distinct slot in the reduction buffer.
+// Never prune a weight read shared by multiple tokens, or a cached expert.
+fn prune_cold(
+    uses: &[PrefillUse],
+    experts: &mut Vec<PrefillExpert<'_>>,
+    tokens: usize,
+    max_share: f32,
+    cached: impl Fn((usize, usize)) -> bool,
+) -> usize {
+    let mut candidates = vec![(0.0f32, f32::INFINITY, usize::MAX); tokens];
+    for group in experts.iter() {
+        let Some(route) = group.expert.routed else {
+            continue;
+        };
+        let single = group.uses.len() == 1 && !cached(route);
+        for usage in &uses[group.uses.clone()] {
+            let (total, smallest, index) = &mut candidates[usage.token as usize];
+            *total += usage.scale;
+            if single && usage.scale < *smallest {
+                *smallest = usage.scale;
+                *index = group.uses.start;
+            }
+        }
+    }
+    let before = experts.len();
+    experts.retain(|group| {
+        let (total, scale, index) = candidates[uses[group.uses.start].token as usize];
+        !(index == group.uses.start && total > 0.0 && scale <= total * max_share)
+    });
+    before - experts.len()
+}
+
 pub struct VerifiedDraft {
     /// Confirmed candidates followed by the target's next token (possibly EOS).
     pub tokens: Vec<u32>,
@@ -248,6 +280,7 @@ impl DeepSeek41<'_> {
         let mut inputs = Vec::with_capacity(tokens.len() * DIM);
         let mut mixes = Vec::with_capacity(tokens.len());
         for layer in 0..LAYERS {
+            self.check_cancelled()?;
             let mut snapshots = pending
                 .as_deref_mut()
                 .map(|journal| &mut journal[layer])
@@ -470,7 +503,54 @@ impl DeepSeek41<'_> {
                 ));
             }
         }
-        let (uses, experts) = expert_plan(&names, entries);
+        let (uses, mut experts) = expert_plan(&names, entries);
+        if self.max_cold_share > 0.0 {
+            let skipped = prune_cold(&uses, &mut experts, tokens, self.max_cold_share, |route| {
+                self.gpu.has_cached_expert(route)
+            });
+            if let Some(profile) = &mut self.profile {
+                profile.skipped_cold_experts += skipped as u64;
+            }
+        }
         execute(self, &uses, &experts)
+    }
+}
+
+#[cfg(test)]
+mod pruning_tests {
+    use super::*;
+
+    #[test]
+    fn skip_only_one_weak_miss_per_token_and_keep_shared_reads() {
+        let names = LayerExperts::new(5);
+        let mut entries = Vec::new();
+        for token in 0..2 {
+            // The smallest route is used twice. The second smallest is cached.
+            let base = token * 10;
+            let ids = [0, 1, base + 2, base + 3, base + 4, base + 5, base + 6];
+            let scales = [1.0, 0.01, 0.02, 0.04, 0.05, 0.38, 0.5];
+            for (i, (id, scale)) in ids.into_iter().zip(scales).enumerate() {
+                entries.push((
+                    id,
+                    PrefillUse {
+                        token: token as u32,
+                        slot: (token * 7 + i) as u32,
+                        scale,
+                    },
+                ));
+            }
+        }
+        let (uses, mut experts) = expert_plan(&names, entries);
+        let cached = |(layer, id)| layer == 5 && matches!(id, 1 | 11);
+        assert_eq!(prune_cold(&uses, &mut experts, 2, 0.03, cached), 0);
+        assert_eq!(prune_cold(&uses, &mut experts, 2, 0.06, cached), 2);
+        let mut slots = experts
+            .iter()
+            .flat_map(|w| uses[w.uses.clone()].iter().map(|u| u.slot))
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        assert_eq!(slots, [0, 1, 2, 4, 5, 6, 7, 8, 9, 11, 12, 13]);
+        assert!(experts[0].expert.routed.is_none());
+        assert_eq!(prune_cold(&uses, &mut experts, 2, 0.15, |_| true), 0);
     }
 }
