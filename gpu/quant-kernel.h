@@ -391,45 +391,55 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
 }
 
 #if defined(__HIP__)
-// The shared Q5_K gate and up projections use float activations. Keep
-// gate_up_row's 128-lane reduction tree and reuse both weights four times.
-__global__ void shared_q5k_gate_up(const uint8_t* gate, const uint8_t* up,
-    const float* input, float* hidden, const PrefillExpertUse* uses, unsigned columns) {
-    constexpr unsigned Tile = WavesPerBlock;
+// The shared expert keeps float activations. Reuse each decoded Q5_K weight
+// across positions without changing the 128-lane reduction order. The down
+// projection can fit two output rows in the same block.
+template <unsigned Tile, unsigned Outputs, bool Gate>
+__global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
+    const float* input, float* output, const PrefillExpertUse* uses, unsigned columns) {
+    constexpr unsigned Count = Outputs * (Gate ? 2 : 1);
     const unsigned lane = threadIdx.x;
     const unsigned first = blockIdx.y * Tile;
-    const auto start = uint64_t(blockIdx.x) * (columns / 256) * 176;
-    float g[Tile] = {}, u[Tile] = {};
+    const unsigned row = blockIdx.x * Outputs;
+    float sums[Count][Tile]{};
     const float* rows[Tile];
 #pragma unroll
     for (unsigned i = 0; i < Tile; ++i)
-        rows[i] = input + uint64_t(uses[first + i].token) * columns;
+        rows[i] = input + uint64_t(Gate ? uses[first + i].token : first + i) * columns;
     for (unsigned col = lane; col < columns; col += Threads) {
-        const auto offset = start + (col / 256) * 176;
-        const float a = unpack<13>(gate + offset, col % 256);
-        const float b = unpack<13>(up + offset, col % 256);
+        float x[Tile];
 #pragma unroll
-        for (unsigned i = 0; i < Tile; ++i) {
-            float x = rows[i][col];
-            g[i] = fmaf(a, x, g[i]);
-            u[i] = fmaf(b, x, u[i]);
+        for (unsigned i = 0; i < Tile; ++i) x[i] = rows[i][col];
+#pragma unroll
+        for (unsigned r = 0; r < Count; ++r) {
+            const auto offset = (uint64_t(row + r % Outputs) * (columns / 256) + col / 256) * 176;
+            const float w = unpack<13>((r < Outputs ? weights : up) + offset, col % 256);
+#pragma unroll
+            for (unsigned i = 0; i < Tile; ++i) sums[r][i] = fmaf(w, x[i], sums[r][i]);
         }
     }
-    __shared__ float gates[Tile][Threads], upper[Tile][Threads];
+    __shared__ float partial[Count][Tile][Threads];
 #pragma unroll
-    for (unsigned i = 0; i < Tile; ++i) {
-        gates[i][lane] = g[i];
-        upper[i][lane] = u[i];
+    for (unsigned r = 0; r < Count; ++r) {
+#pragma unroll
+        for (unsigned i = 0; i < Tile; ++i) partial[r][i][lane] = sums[r][i];
     }
     __syncthreads();
-    const unsigned token = lane / WaveLanes, l = lane % WaveLanes;
+    const unsigned l = lane % WaveLanes;
     const auto reduce = [&](const float* v) {
         return reduce_wave32((v[l] + v[l + 64]) + (v[l + 32] + v[l + 96]), l);
     };
-    float a = reduce(gates[token]), b = reduce(upper[token]);
-    if (l == 0)
-        hidden[uint64_t(first + token) * gridDim.x + blockIdx.x] =
-            expert_activation(a, b, uses[first + token].scale);
+#pragma unroll
+    for (unsigned i = lane / WaveLanes; i < Tile; i += WavesPerBlock) {
+        const unsigned dst = Gate ? first + i : uses[first + i].slot;
+#pragma unroll
+        for (unsigned r = 0; r < Outputs; ++r) {
+            float v = reduce(partial[r][i]);
+            if constexpr (Gate)
+                v = expert_activation(v, reduce(partial[r + Outputs][i]), uses[first + i].scale);
+            if (l == 0) output[uint64_t(dst) * gridDim.x * Outputs + row + r] = v;
+        }
+    }
 }
 
 template <bool Pair>

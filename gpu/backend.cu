@@ -635,6 +635,11 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     bool down, bool wave32) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
+    if (down && wave32 && kind == 13 && columns % 256 == 0 && rows % 2 == 0 && tokens % 16 == 0) {
+        shared_q5k<16, 2, false><<<dim3(rows / 2, tokens / 16), Threads>>>(
+            weights, nullptr, input, output, uses, columns);
+        return hipGetLastError();
+    }
     if (down && wave32) {
         const dim3 blocks((rows - 1) / WavesPerBlock + 1, (tokens + 1) / 2);
 #define LAUNCH(id, elements, bytes) \
@@ -781,7 +786,8 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes>
 static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
-    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
+    void* scratch, size_t scratch_bytes) {
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
     if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22
 #if defined(__HIP__)
@@ -789,6 +795,25 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
 #endif
     ) {
 #if defined(__HIP__)
+        const uint64_t groups = uint64_t(rows) * (columns / 8);
+        // The idle up buffer is available after activation or for a fused gate.
+        if (tokens >= 64 && scratch && groups <= 0x7fffffff &&
+            groups * sizeof(ExpertWeightGroup) * (up ? 2 : 1) <= scratch_bytes) {
+            auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
+            const auto* codes = reinterpret_cast<const uint8_t*>(decoded);
+            const dim3 grid((tokens - 1) / 4 + 1, (blocks + 3) / 4);
+            const unsigned chunks = (groups + Threads - 1) / Threads;
+            if (up) {
+                expand_iq<Kind, Bytes, true><<<chunks, Threads>>>(weights, up, decoded, groups);
+                packed_iq_rows<Kind, Bytes, true, 4, true><<<grid, Threads>>>(
+                    codes, reinterpret_cast<const uint8_t*>(decoded + groups), input, output, uses, rows, columns, tokens, false);
+            } else {
+                expand_iq<Kind, Bytes, false><<<chunks, Threads>>>(weights, nullptr, decoded, groups);
+                packed_iq_rows<Kind, Bytes, false, 4, true><<<grid, Threads>>>(
+                    codes, nullptr, input, output, uses, rows, columns, tokens, down);
+            }
+            return;
+        }
         // Amortize codebook loads across long runs of the same expert.
         if (tokens == 7 || tokens == 8 || tokens >= 13) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 8 + 1);
@@ -820,14 +845,14 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
 
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
-    unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes) {
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down); \
+        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);
@@ -919,7 +944,10 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
     if (kind == 13 && columns % 256 == 0 && tokens >= 8 && tokens % 4 == 0) {
-        shared_q5k_gate_up<<<dim3(rows, tokens / 4), Threads>>>(gate, up, input, hidden, uses, columns);
+        if (tokens % 16 == 0)
+            shared_q5k<16, 1, true><<<dim3(rows, tokens / 16), Threads>>>(gate, up, input, hidden, uses, columns);
+        else
+            shared_q5k<4, 1, true><<<dim3(rows, tokens / 4), Threads>>>(gate, up, input, hidden, uses, columns);
         return hipGetLastError();
     }
 #endif

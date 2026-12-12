@@ -289,25 +289,40 @@ __device__ __forceinline__ void apply_iq_rows(const uint8_t* weights, const uint
 }
 
 #if defined(__HIP__)
-// Reuse each Q8 activation across two output rows, including both gate
-// projections when fused. A partial pair never reads beyond the last row.
-template <unsigned Kind, unsigned Bytes, bool FusedGate>
-__device__ __forceinline__ void paired_iq_outputs(const uint8_t* weights, const uint8_t* up,
-    const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[8],
+// Long runs reuse the same signed codes and FP32 scales across token tiles.
+template <unsigned Kind, unsigned Bytes, bool Gate>
+__global__ void expand_iq(const uint8_t* weights, const uint8_t* up,
+                          ExpertWeightGroup* dst, unsigned groups) {
+    const unsigned i = blockIdx.x * Threads + threadIdx.x;
+    if (i >= groups) return;
+    const auto offset = uint64_t(i / 32) * Bytes;
+    dst[i] = expert_weight_group<Kind>(weights + offset, i % 32);
+    if constexpr (Gate) dst[groups + i] = expert_weight_group<Kind>(up + offset, i % 32);
+}
+
+// Keep the lane assignment and FMA order identical with either layout.
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded>
+__device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
+    const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[Tile],
     unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count) {
-    constexpr unsigned Matrices = FusedGate ? 4 : 2;
-    float sums[Matrices][8]{};
+    constexpr unsigned Matrices = FusedGate ? 2 * Outputs : Outputs;
+    float sums[Matrices][Tile]{};
     for (unsigned group = lane; group < columns / 8; group += Q8Width) {
         ExpertWeightGroup codes[Matrices];
 #pragma unroll
         for (unsigned m = 0; m < Matrices; ++m) {
-            const unsigned index = row + m % 2;
-            const auto offset = (uint64_t(index < rows ? index : row) * (columns / 256)
-                               + group / 32) * Bytes;
-            codes[m] = expert_weight_group<Kind>((m < 2 ? weights : up) + offset, group % 32);
+            const unsigned index = row + m % Outputs;
+            const unsigned r = index < rows ? index : row;
+            const auto* src = m < Outputs ? weights : up;
+            if constexpr (Expanded) {
+                codes[m] = reinterpret_cast<const ExpertWeightGroup*>(src)[uint64_t(r) * (columns / 8) + group];
+            } else {
+                const auto offset = (uint64_t(r) * (columns / 256) + group / 32) * Bytes;
+                codes[m] = expert_weight_group<Kind>(src + offset, group % 32);
+            }
         }
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned i = 0; i < Tile; ++i) {
             const auto* x = inputs + uint64_t(use[i].token) * (columns / Q8Width);
 #pragma unroll
             for (unsigned m = 0; m < Matrices; ++m)
@@ -319,33 +334,33 @@ __device__ __forceinline__ void paired_iq_outputs(const uint8_t* weights, const 
 #pragma unroll
         for (unsigned m = 0; m < Matrices; ++m) {
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) sums[m][i] += q8_xor(sums[m][i], d);
+            for (unsigned i = 0; i < Tile; ++i) sums[m][i] += q8_xor(sums[m][i], d);
         }
     }
     if (lane != 0) return;
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < Tile; ++i) {
         if (i >= count) continue;
 #pragma unroll
-        for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned j = 0; j < Outputs; ++j) {
             if (row + j >= rows) continue;
             float value = sums[j][i];
-            if constexpr (FusedGate) value = expert_activation(value, sums[2 + j][i], use[i].scale);
+            if constexpr (FusedGate) value = expert_activation(value, sums[Outputs + j][i], use[i].scale);
             output[uint64_t(use[i].slot) * rows + row + j] = value;
         }
     }
 }
 #endif
 
-template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile>
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
-    constexpr unsigned Outputs = Tile == 8 ? 2 : 1;
-    const unsigned row = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
+    constexpr unsigned Outputs = Expanded ? 4 : (Tile == 8 ? 2 : 1);
+    const unsigned row = Outputs * ((Expanded ? blockIdx.y : blockIdx.x) * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
-    const unsigned first = blockIdx.y * Tile;
+    const unsigned first = (Expanded ? blockIdx.x : blockIdx.y) * Tile;
     PrefillExpertUse use[Tile];
 #pragma unroll
     for (unsigned i = 0; i < Tile; ++i) {
@@ -355,8 +370,8 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         else use[i].slot = index;
     }
 #if defined(__HIP__)
-    if constexpr (Tile == 8) {
-        paired_iq_outputs<Kind, Bytes, FusedGate>(weights, up, inputs, output, use,
+    if constexpr (Expanded || Tile == 8) {
+        iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded>(weights, up, inputs, output, use,
             rows, columns, row, lane, tokens - first);
         return;
     }

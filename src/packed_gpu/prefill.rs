@@ -70,6 +70,8 @@ unsafe extern "C" {
         columns: u32,
         tokens: u32,
         down: bool,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
     ) -> i32;
     fn ds_gpu_batched_expert_q8(
         kind: u32,
@@ -174,6 +176,7 @@ struct WorkBuffers {
     input: *const c_void,
     gate: *mut c_void,
     up: *mut c_void,
+    up_bytes: usize,
     contributions: *mut c_void,
     uses: *const c_void,
     dim: usize,
@@ -449,6 +452,7 @@ impl PackedMatvec {
             input,
             gate: batch.gate.address,
             up: batch.up.address,
+            up_bytes: batch.up.bytes,
             contributions: batch.contributions.address,
             uses: batch.slots.address,
             dim: batch.dim,
@@ -542,7 +546,9 @@ impl PackedMatvec {
             if !remaining_misses.is_empty()
                 && self.prefetch.as_ref().is_some_and(|p| !p.queue_full())
             {
-                self.start_expert_read(model, (remaining_misses, 0))?;
+                // A wide pass can scan more weights than fit alongside the
+                // registered host cache. Keep short follow-ups cacheable.
+                self.start_expert_read(model, (remaining_misses, 0), n >= 2048)?;
             }
             let group = group_at(next);
             if batch_q8 && group != 0 {
@@ -974,6 +980,7 @@ impl PackedMatvec {
             input,
             gate,
             up,
+            up_bytes,
             contributions,
             uses,
             dim,
@@ -1018,6 +1025,8 @@ impl PackedMatvec {
                         columns as u32,
                         count,
                         down,
+                        if down { up } else { std::ptr::null_mut() },
+                        up_bytes,
                     )
                 })?;
                 self.record_q8_expert_products(u64::from(count));
@@ -1102,6 +1111,8 @@ impl PackedMatvec {
                     buffers.dim as u32,
                     count,
                     false,
+                    buffers.up,
+                    buffers.up_bytes,
                 )
             })?;
             self.record_q8_expert_products(2 * u64::from(count));
@@ -1436,10 +1447,10 @@ mod tests {
     #[cfg(feature = "hip")]
     #[test]
     #[ignore = "requires HIP"]
-    fn q5k_shared_gate_matches_individual_rows() -> io::Result<()> {
-        const N: usize = 12;
+    fn q5k_shared_projections_match_individual_rows() -> io::Result<()> {
+        const N: usize = 48;
         const K: usize = 5120;
-        const ROWS: usize = 17;
+        const ROWS: usize = 18;
         let bytes = ROWS * (K / 256) * 176;
         let mut w = vec![0u8; 2 * bytes];
         for (i, b) in w.chunks_exact_mut(176).enumerate() {
@@ -1456,7 +1467,7 @@ mod tests {
         let uses: Vec<_> = (0..N)
             .map(|j| PrefillUse {
                 token: ((j + 1) % N) as u32,
-                slot: j as u32,
+                slot: (N - j - 1) as u32,
                 scale: 0.1 + j as f32 / 23.,
             })
             .collect();
@@ -1501,7 +1512,39 @@ mod tests {
         };
         let expected = run(1)?;
         assert!(expected.iter().any(|b| *b != 0));
+        assert_eq!(expected, run(12)?);
         assert_eq!(expected, run(N)?);
+        let down = |width: usize| -> io::Result<Vec<u32>> {
+            let mut bits = vec![0u32; N * ROWS];
+            unsafe {
+                check("clear shared down", ds_gpu_zero(out.address, out.bytes))?;
+                for i in (0..N).step_by(width) {
+                    check(
+                        "run shared down",
+                        ds_gpu_prefill_matvec(
+                            13,
+                            w.address,
+                            input.at(i * K * 4),
+                            out.address,
+                            plan.at(i * size_of::<PrefillUse>()),
+                            ROWS as u32,
+                            K as u32,
+                            width as u32,
+                            true,
+                            true,
+                        ),
+                    )?;
+                }
+                check(
+                    "read shared down",
+                    ds_gpu_download(bits.as_mut_ptr().cast(), out.address, out.bytes),
+                )?;
+            }
+            Ok(bits)
+        };
+        let expected = down(2)?;
+        assert!(expected.iter().any(|b| *b != 0));
+        assert_eq!(expected, down(N)?);
         Ok(())
     }
 
@@ -1511,7 +1554,7 @@ mod tests {
         const ROWS: usize = 13;
         const COLS: usize = 512;
         const STRIDE: usize = COLS / 32 * 36;
-        let mut codes = vec![0u8; STRIDE * 19];
+        let mut codes = vec![0u8; STRIDE * 97];
         for (i, block) in codes.chunks_exact_mut(36).enumerate() {
             block[..4].copy_from_slice(&0.002f32.to_le_bytes());
             for (j, b) in block[4..].iter_mut().enumerate() {
@@ -1519,8 +1562,9 @@ mod tests {
             }
         }
         let input = upload(&codes)?;
-        let output = Buffer::new(ROWS * 19 * 4)?;
-        let routes = Buffer::new(19 * size_of::<PrefillUse>())?;
+        let output = Buffer::new(ROWS * 97 * 4)?;
+        let routes = Buffer::new(97 * size_of::<PrefillUse>())?;
+        let scratch = Buffer::new(ROWS * COLS * 3)?;
         for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
             let mut weights = vec![0u8; ROWS * (COLS / 256) * bytes * 2];
             for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
@@ -1530,7 +1574,7 @@ mod tests {
                 }
             }
             let matrices = upload(&weights)?;
-            for n in [3usize, 4, 7, 8, 9, 12, 13, 16, 19] {
+            for n in [3usize, 4, 7, 8, 9, 12, 13, 16, 19, 63, 64, 65, 97] {
                 let uses = (0..n)
                     .map(|i| PrefillUse {
                         token: ((i + 1) % n) as u32,
@@ -1567,6 +1611,8 @@ mod tests {
                                         COLS as u32,
                                         width.min(n - i) as u32,
                                         down,
+                                        scratch.address,
+                                        scratch.bytes,
                                     ),
                                 )?;
                             }

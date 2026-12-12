@@ -2540,7 +2540,7 @@ impl PackedMatvec {
                 scale: expert.scale,
             };
         }
-        self.start_expert_read(model, (&experts[count..], 0))?;
+        self.start_expert_read(model, (&experts[count..], 0), false)?;
         let wave32 = self.uses_wave32(down.kind, hidden_count, rows);
         self.launch("launch batched expert gate and up", |gpu| unsafe {
             ds_gpu_batched_expert_gate_up(
@@ -2631,7 +2631,7 @@ impl PackedMatvec {
             {
                 loaded = Some(self.upload_prefetched_expert(ready, claim)?);
             }
-            self.start_expert_read(model, next)?;
+            self.start_expert_read(model, next, false)?;
             self.compute_expert(model, sources, claim, loaded, scale, geometry)
         })();
         if result.is_err()
@@ -2649,6 +2649,7 @@ impl PackedMatvec {
         &mut self,
         model: &Gguf,
         (remaining, early): (&[Expert<'_>], usize),
+        streaming: bool,
     ) -> io::Result<()> {
         let read_pool = self
             .cpu_worker_pool
@@ -2702,6 +2703,7 @@ impl PackedMatvec {
                 reads,
                 self.profile.is_some(),
                 read_pool.cloned(),
+                streaming,
             )? {
                 break;
             }

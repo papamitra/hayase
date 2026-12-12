@@ -29,6 +29,7 @@ struct Request {
     route: (usize, usize),
     profile: bool,
     parallel: Option<Arc<rayon::ThreadPool>>,
+    streaming: bool,
 }
 
 struct Response {
@@ -159,6 +160,7 @@ impl Prefetcher {
         reads: [RowRead; 3],
         profile: bool,
         parallel: Option<Arc<rayon::ThreadPool>>,
+        streaming: bool,
     ) -> io::Result<bool> {
         if self.queue_full() || reads.iter().map(|part| part.bytes).sum::<usize>() > self.slot_bytes
         {
@@ -180,6 +182,7 @@ impl Prefetcher {
             route,
             profile,
             parallel,
+            streaming,
         };
         if let Err(failed) = self
             .requests
@@ -277,6 +280,7 @@ fn run_reader(files: &[File], requests: Receiver<Request>, responses: mpsc::Send
             request.reads,
             request.memory.as_mut_slice(),
             request.parallel.as_deref(),
+            request.streaming,
         )
         .map(|()| started.map_or(0, elapsed_ns));
         let response = Response {
@@ -297,12 +301,19 @@ fn read_expert(
     [gate, up, down]: [RowRead; 3],
     packed: &mut [u8],
     parallel: Option<&rayon::ThreadPool>,
+    streaming: bool,
 ) -> io::Result<()> {
     let (gate_target, rest) = packed.split_at_mut(gate.bytes);
     let (up_target, rest) = rest.split_at_mut(up.bytes);
     let down_target = &mut rest[..down.bytes];
-    let read =
-        |part: RowRead, target: &mut [u8]| files[part.shard].read_exact_at(target, part.offset);
+    let read = |part: RowRead, target: &mut [u8]| {
+        let file = &files[part.shard];
+        if streaming {
+            read_streaming(file, target, part.offset)
+        } else {
+            file.read_exact_at(target, part.offset)
+        }
+    };
     if let Some(pool) = parallel {
         let (gate, (up, down)) = pool.install(|| {
             rayon::join(
@@ -315,4 +326,42 @@ fn read_expert(
     read(gate, gate_target)?;
     read(up, up_target)?;
     read(down, down_target)
+}
+
+// Hint that newly read pages can be dropped without evicting existing hits.
+// Older kernels and some filesystems reject the hint. Complete any short
+// read through the same portable path used when the hint is unavailable.
+fn read_streaming(file: &File, target: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let position = libc::off_t::try_from(offset).map_err(io::Error::other)?;
+    let buf = libc::iovec {
+        iov_base: target.as_mut_ptr().cast(),
+        iov_len: target.len(),
+    };
+    // SAFETY: the borrowed file and exclusive output slice live until return.
+    let n = unsafe { libc::preadv2(file.as_raw_fd(), &buf, 1, position, libc::RWF_DONTCACHE) };
+    let done = usize::try_from(n).unwrap_or(0);
+    file.read_exact_at(&mut target[done..], offset + done as u64)
+}
+
+#[test]
+fn streaming_read_preserves_unaligned_bytes_and_reports_eof() -> io::Result<()> {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("hayase-read-{}", std::process::id()));
+    let mut file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    let data = (0..17000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    file.write_all(&data)?;
+    let mut out = vec![0; 12000];
+    read_streaming(&file, &mut out, 111)?;
+    assert_eq!(out, &data[111..12111]);
+    assert_eq!(
+        read_streaming(&file, &mut out, 5001).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    Ok(())
 }
