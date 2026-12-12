@@ -69,11 +69,19 @@ pub struct VerifiedDraft {
 impl DeepSeek41<'_> {
     /// Reserve work buffers for up to `chunk` prompt tokens at a time.
     pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
-        if !(1..=CONTEXT).contains(&chunk) || !self.history.is_empty() {
+        if (!(1..=CONTEXT).contains(&chunk) && !matches!(chunk, 256 | 512))
+            || !self.history.is_empty()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "select a prefill chunk of 1..=128 before processing tokens",
+                "select a prefill chunk of 1..=128, 256 or 512 before processing tokens",
             ));
+        }
+        if chunk > CONTEXT {
+            self.gpu.reserve_router_window(CONTEXT)?;
+        }
+        if let Some(index) = self.index.as_mut() {
+            index.reserve_queries(chunk);
         }
         self.gpu
             .reserve_prefill(chunk, DIM, self.expert_mode != ExpertMode::Fp32)?;
@@ -281,6 +289,8 @@ impl DeepSeek41<'_> {
         let mut mixes = Vec::with_capacity(tokens.len());
         for layer in 0..LAYERS {
             self.check_cancelled()?;
+            #[cfg(feature = "hip")]
+            let batch = pending.is_none() && self.gpu.supports_projection_batch(layer, 32);
             let mut snapshots = pending
                 .as_deref_mut()
                 .map(|journal| &mut journal[layer])
@@ -289,6 +299,15 @@ impl DeepSeek41<'_> {
             mixes.clear();
             let mut first = 0;
             let mut remaining = states.as_mut_slice();
+            #[cfg(feature = "hip")]
+            if batch {
+                let mut groups = remaining.chunks_exact_mut(32);
+                for rows in &mut groups {
+                    self.prepare_layer_batch(layer, start + first, rows, &mut mixes, &mut inputs)?;
+                    first += rows.len();
+                }
+                remaining = groups.into_remainder();
+            }
             if self.gpu.attention_pair_bytes() != 0 {
                 let mut pairs = remaining.chunks_exact_mut(2);
                 for pair in &mut pairs {
@@ -329,6 +348,55 @@ impl DeepSeek41<'_> {
             }
         }
         Ok(states)
+    }
+
+    #[cfg(feature = "hip")]
+    fn prepare_layer_batch(
+        &mut self,
+        layer: usize,
+        start: usize,
+        rows: &mut [TokenState],
+        mixes: &mut Vec<Mix>,
+        inputs: &mut Vec<f32>,
+    ) -> io::Result<()> {
+        let mut attn = Vec::with_capacity(rows.len());
+        let mut hidden = Vec::with_capacity(rows.len() * DIM);
+        let mut phases = Vec::with_capacity(rows.len());
+        let compressed = usize::from(self.ratios[layer] != 0);
+        for (i, state) in rows.iter_mut().enumerate() {
+            let (mix, input) = self.start_layer_attention(layer, start + i, state)?;
+            attn.push(mix);
+            hidden.extend(input);
+            phases.push(state.phases[compressed].device_pairs());
+        }
+        let mut output = vec![0.; hidden.len()];
+        self.measure(
+            |p| &mut p.attention_ns,
+            |model| {
+                let compression = hidden
+                    .chunks_exact(DIM)
+                    .enumerate()
+                    .map(|(i, input)| model.prepare_device_compression(layer, start + i, input))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let steps = compression
+                    .iter()
+                    .zip(&phases)
+                    .enumerate()
+                    .map(|(i, (state, (forward, inverse)))| {
+                        state.step(layer, start + i, forward, inverse)
+                    })
+                    .collect::<Vec<_>>();
+                model
+                    .gpu
+                    .attend_host_batch(&steps, &hidden, &mut output, NORM_EPS)
+            },
+        )?;
+        for ((state, mix), update) in rows.iter_mut().zip(&attn).zip(output.chunks_exact(DIM)) {
+            let (mix, input) = self.finish_layer_attention(layer, state, mix, update.to_vec())?;
+            mixes.push(mix);
+            inputs.extend(input);
+        }
+        Ok(())
     }
 
     fn prepare_layer_pair(
@@ -374,18 +442,30 @@ impl DeepSeek41<'_> {
     }
 
     pub(super) fn prefill_moe(&mut self, layer: usize, inputs: &[f32]) -> io::Result<Vec<f32>> {
-        let route = |engine: &mut Self, token| {
-            engine.route(
+        let rows = inputs.len() / DIM;
+        let prepared =
+            if rows >= 8 && self.prefill_capacity() > CONTEXT && self.gpu.has_gpu_router() {
+                self.measure(
+                    |p| &mut p.router_ns,
+                    |engine| engine.route_batch(layer, rows, Some(inputs)),
+                )?
+            } else {
+                None
+            };
+        let route = |engine: &mut Self, token| match &prepared {
+            Some(routes) => Ok(routes[token]),
+            None => engine.route(
                 layer,
                 ActivationRow::Host(&inputs[token * DIM..(token + 1) * DIM]),
-            )
+            ),
         };
-        self.run_prefill_moe(layer, inputs.len() / DIM, route, |engine, uses, experts| {
+        self.run_prefill_moe(layer, rows, route, |engine, uses, experts| {
             let edit_shared = engine.ablation.as_ref().map(|edit| {
                 move |output: &mut [f32]| edit.project(layer, Output::SharedExpert, output)
             });
-            // Both router paths leave the last token in the GPU activation buffer.
-            let inputs = if inputs.len() == DIM {
+            let inputs = if prepared.is_some() {
+                ExpertInputs::PrefillRouted(rows)
+            } else if inputs.len() == DIM {
                 ExpertInputs::Routed(1)
             } else {
                 ExpertInputs::Host(inputs)
@@ -406,7 +486,7 @@ impl DeepSeek41<'_> {
         let prepared = if rows > 1 && self.gpu.has_gpu_router() {
             self.measure(
                 |profile| &mut profile.router_ns,
-                |engine| engine.route_residual_window(layer, rows),
+                |engine| engine.route_batch(layer, rows, None),
             )?
         } else {
             None
@@ -431,18 +511,28 @@ impl DeepSeek41<'_> {
         })
     }
 
-    fn route_residual_window(
+    fn route_batch(
         &mut self,
         layer: usize,
         rows: usize,
+        host: Option<&[f32]>,
     ) -> io::Result<Option<Vec<[(usize, f32); TOP_EXPERTS]>>> {
         let mut logits = vec![[0.0; EXPERTS]; rows];
         let mut choices = vec![[RouterChoice::default(); TOP_EXPERTS]; rows];
         let gate = block(layer, "ffn_gate_inp.weight");
-        if !self
-            .gpu
-            .route_residual_window(self.model, (&gate, layer), &mut logits, &mut choices)?
-        {
+        let routed = if let Some(input) = host {
+            self.gpu.route_prefill_window(
+                self.model,
+                (&gate, layer),
+                input,
+                &mut logits,
+                &mut choices,
+            )?
+        } else {
+            self.gpu
+                .route_residual_window(self.model, (&gate, layer), &mut logits, &mut choices)?
+        };
+        if !routed {
             return Ok(None);
         }
         if choices.iter().any(|selected| selected[0].id == u32::MAX) {

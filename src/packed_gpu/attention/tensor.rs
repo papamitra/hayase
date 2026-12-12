@@ -1,4 +1,4 @@
-//! GB10 Q8_0 projections. Only independent matrix work is batched.
+//! Batched attention projections. Only independent matrix work is batched.
 //! KV writes and attention still advance one token at a time.
 use super::*;
 
@@ -11,6 +11,18 @@ unsafe extern "C" {
         packed: *mut c_void,
         tokens: u32,
     ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_hip_batch_q8(
+        kind: u32,
+        weights: *const c_void,
+        packed: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        columns: u32,
+        groups: u32,
+        tokens: u32,
+    ) -> i32;
+    #[cfg(feature = "cuda")]
     fn ds_gpu_tensor_q8(
         weights: *const c_void,
         packed: *const c_void,
@@ -36,15 +48,19 @@ impl PackedMatvec {
         let q = layer.query;
         let o = layer.output;
         let shape = state.options;
-        (8..=pair.capacity).contains(&tokens)
-            && tokens <= self.residual_rows()
-            && shape.input == self.residual_width()
+        #[cfg(feature = "cuda")]
+        let valid = tokens <= self.residual_rows() && shape.input == self.residual_width();
+        #[cfg(feature = "hip")]
+        let valid = tokens.is_multiple_of(8);
+        valid
+            && (8..=pair.capacity).contains(&tokens)
             && q.rank == pair.rank
             && self.query_q8_input.is_some()
             && self.q8_attention_output
-            && [q.q_a, q.kv, q.q_b, o.grouped, o.dense]
-                .iter()
-                .all(|m| m.kind == TensorType::Q8_0 && m.rows.is_multiple_of(64))
+            && [q.q_a, q.kv, q.q_b, o.grouped, o.dense].iter().all(|m| {
+                (m.kind == TensorType::Q8_0 || (cfg!(feature = "hip") && m.kind == TensorType::Q6K))
+                    && m.rows.is_multiple_of(64)
+            })
             && [shape.input, q.rank, o.columns, o.grouped.rows]
                 .iter()
                 .all(|n| n.is_multiple_of(32))
@@ -60,6 +76,20 @@ impl PackedMatvec {
         groups: usize,
         tokens: usize,
     ) -> io::Result<()> {
+        #[cfg(feature = "hip")]
+        self.launch("HIP batched projection", |_| unsafe {
+            ds_gpu_hip_batch_q8(
+                matrix.kind as u32,
+                matrix.weights,
+                packed,
+                output,
+                (matrix.rows / groups) as u32,
+                columns as u32,
+                groups as u32,
+                tokens as u32,
+            )
+        })?;
+        #[cfg(feature = "cuda")]
         self.launch("Q8 Tensor Core projection", |_| unsafe {
             ds_gpu_tensor_q8(
                 matrix.weights,
@@ -75,11 +105,33 @@ impl PackedMatvec {
             profile.stats.resident_weight_calls += 1;
             profile.stats.resident_weight_bytes += matrix.bytes;
             profile.stats.dense_q8_projections += tokens as u64;
-            profile.stats.tensor_q8_calls += 1;
+            profile.stats.tensor_q8_calls += u64::from(cfg!(feature = "cuda"));
         }
         Ok(())
     }
 
+    #[cfg(feature = "hip")]
+    pub(crate) fn attend_host_batch(
+        &mut self,
+        steps: &[AttentionStep<'_>],
+        inputs: &[f32],
+        outputs: &mut [f32],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let scratch = self.attention_pair_scratch()?;
+        if inputs.len() != steps.len() * scratch.input
+            || outputs.len() != inputs.len()
+            || steps.len() > scratch.capacity
+        {
+            return Err(io::Error::other("invalid host attention batch"));
+        }
+        let src = scratch.buffer.address;
+        self.upload_activation(src, inputs)?;
+        let output = self.attention_batch(steps, src, epsilon)?;
+        self.download_bytes(output, outputs.as_mut_ptr().cast(), size_of_val(outputs))
+    }
+
+    #[cfg(feature = "cuda")]
     pub(crate) fn attend_residual_batch(
         &mut self,
         steps: &[AttentionStep<'_>],
@@ -87,6 +139,17 @@ impl PackedMatvec {
         epsilon: f32,
         strength: f32,
     ) -> io::Result<()> {
+        let output = self.attention_batch(steps, self.residual_hidden(0), epsilon)?;
+        self.remove_residual_directions(output, steps.len(), self.residual_width(), strength)?;
+        self.expand_residual(0, steps.len(), part, output)
+    }
+
+    fn attention_batch(
+        &mut self,
+        steps: &[AttentionStep<'_>],
+        src: *const c_void,
+        epsilon: f32,
+    ) -> io::Result<*mut c_void> {
         let n = steps.len();
         let first = steps
             .first()
@@ -126,7 +189,7 @@ impl PackedMatvec {
                 ds_gpu_pack_dense_q8(src, packed, (n * width) as u32)
             })
         };
-        pack(self, self.residual_hidden(0), input)?;
+        pack(self, src, input)?;
         self.tensor_project(q.q_a, packed, low, input, 1, n)?;
         self.tensor_project(q.kv, packed, kv, input, 1, n)?;
         self.launch("normalize and pack Q8 query batch", |_| unsafe {
@@ -158,8 +221,7 @@ impl PackedMatvec {
             rounded.output_a_q8_1 += n as u64;
             rounded.output_b_q8_1 += n as u64;
         }
-        self.remove_residual_directions(output, n, input, strength)?;
-        self.expand_residual(0, n, part, output)
+        Ok(output)
     }
 }
 
@@ -177,8 +239,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires GB10"]
-    fn grouped_q8_mma_respects_token_and_group_boundaries() -> io::Result<()> {
+    #[ignore = "requires GPU"]
+    fn grouped_q8_batch_respects_token_and_group_boundaries() -> io::Result<()> {
         const ROWS: usize = 128;
         const GROUPS: usize = 3;
         const BLOCKS: usize = 5;
@@ -216,10 +278,16 @@ mod tests {
             .collect::<Vec<_>>();
         let (w, x) = (upload(&weights)?, upload(&inputs)?);
         for n in [8, 9, 16, 27, 32, 63, 64, 65, 127, 128] {
+            #[cfg(feature = "hip")]
+            if n % 8 != 0 {
+                continue;
+            }
             let bytes = (n + 1) * WIDTH * size_of::<f32>();
             let out = upload(&vec![0; bytes])?;
             check("launch grouped Tensor Core test", unsafe {
-                ds_gpu_tensor_q8(
+                #[cfg(feature = "hip")]
+                let result = ds_gpu_hip_batch_q8(
+                    8,
                     w.address,
                     x.address,
                     out.address,
@@ -227,7 +295,18 @@ mod tests {
                     (BLOCKS * 32) as u32,
                     GROUPS as u32,
                     n as u32,
-                )
+                );
+                #[cfg(feature = "cuda")]
+                let result = ds_gpu_tensor_q8(
+                    w.address,
+                    x.address,
+                    out.address,
+                    ROWS as u32,
+                    (BLOCKS * 32) as u32,
+                    GROUPS as u32,
+                    n as u32,
+                );
+                result
             })?;
             let mut actual = vec![0f32; (n + 1) * WIDTH];
             check("read tensor test", unsafe {
@@ -241,8 +320,80 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "hip")]
     #[test]
-    #[ignore = "requires GB10"]
+    #[ignore = "requires R9700"]
+    fn hip_attention_batch_matches_paired_projections_bitwise() -> io::Result<()> {
+        const N: usize = 32;
+        const K: usize = 1280;
+        const GROUPS: usize = 3;
+        const ROWS: usize = 17;
+        const STRIDE: usize = GROUPS * ROWS * size_of::<f32>();
+        let mut packed = vec![0u8; N * GROUPS * (K / 32) * 36];
+        for (i, b) in packed.chunks_exact_mut(36).enumerate() {
+            b[0..2].copy_from_slice(&(0x3000 + (i % 500) as u16).to_le_bytes());
+            for (j, x) in b[4..].iter_mut().enumerate() {
+                *x = (i * 13 + j * 37) as u8;
+            }
+        }
+        let x = upload(&packed)?;
+        let y = Buffer::new(N * STRIDE)?;
+        for (kind, block, count, scale) in [(8, 34, K / 32, 0), (14, 210, K / 256, 208)] {
+            let mut data = (0..GROUPS * ROWS * count * block)
+                .map(|i| (i * 19 + i / 37) as u8)
+                .collect::<Vec<_>>();
+            for b in data.chunks_exact_mut(block) {
+                b[scale..scale + 2].copy_from_slice(&0x2487u16.to_le_bytes());
+            }
+            let weights = upload(&data)?;
+            let mut paired = vec![0u8; N * STRIDE];
+            let mut wide = vec![0u8; N * STRIDE];
+            unsafe {
+                for i in (0..N).step_by(2) {
+                    check(
+                        "reference projection",
+                        ds_gpu_two_input_dense_q8(
+                            kind,
+                            weights.address,
+                            x.at(i * packed.len() / N),
+                            y.at(i * STRIDE),
+                            y.at((i + 1) * STRIDE),
+                            ROWS as u32,
+                            K as u32,
+                            GROUPS as u32,
+                        ),
+                    )?;
+                }
+                check(
+                    "read pairs",
+                    ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
+                )?;
+                let batch = Buffer::new(N * STRIDE)?;
+                check(
+                    "wide projection",
+                    ds_gpu_hip_batch_q8(
+                        kind,
+                        weights.address,
+                        x.address,
+                        batch.address,
+                        ROWS as u32,
+                        K as u32,
+                        GROUPS as u32,
+                        N as u32,
+                    ),
+                )?;
+                check(
+                    "read wide",
+                    ds_gpu_download(wide.as_mut_ptr().cast(), batch.address, wide.len()),
+                )?;
+            }
+            assert!(paired == wide, "weight kind {kind}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GPU"]
     fn batch_rms_q8_is_bitwise_equal_to_single_queries() -> io::Result<()> {
         const DIM: usize = 1280;
         const N: usize = 65;

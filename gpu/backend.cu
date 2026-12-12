@@ -396,13 +396,26 @@ extern "C" int ds_gpu_rms_pack_dense_q8(float* values, const float* weights, uns
     return RUNTIME(GetLastError)();
 }
 
-#if !defined(__HIP__)
 extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsigned width,
     float epsilon, void* packed, unsigned tokens) {
-    if (!tokens || !width || width > RmsMaxWidth || width % Q8Width) return cudaErrorInvalidValue;
+    if (!tokens || !width || width > RmsMaxWidth || width % Q8Width) return RUNTIME(ErrorInvalidValue);
     rms_norm<true, true><<<tokens, Threads>>>(values, weights, width, epsilon,
                                              static_cast<DenseQ8Block*>(packed));
-    return cudaGetLastError();
+    return RUNTIME(GetLastError)();
+}
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
+    float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
+    if (!rows || !groups || !columns || !tokens || tokens % 8) return hipErrorInvalidValue;
+    const dim3 grid((rows - 1) / Q8Waves + 1, groups, tokens / 8);
+    auto* x = static_cast<const DenseQ8Block*>(packed);
+    if (kind == 8 && columns % 32 == 0)
+        eight_input_dense_q8<8, 32, 34><<<grid, Threads>>>(weights, x, output, rows, columns);
+    else if (kind == 14 && columns % 256 == 0)
+        eight_input_dense_q8<14, 256, 210><<<grid, Threads>>>(weights, x, output, rows, columns);
+    else return hipErrorInvalidValue;
+    return hipGetLastError();
 }
 #endif
 

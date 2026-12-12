@@ -1,9 +1,14 @@
-//! Keep the live stream state and one earlier checkpoint. Only the local rings wrap.
+//! Keep the live stream state and two earlier checkpoints. Only the local rings wrap.
 //! Compressed keys and values stay at their original absolute positions.
 use super::{DeepSeek41, SLIDING_WINDOW};
 use std::io;
 
 pub(super) struct Prefix {
+    latest: Snapshot,
+    earlier: Option<Snapshot>,
+}
+
+struct Snapshot {
     len: usize,
     local: Vec<u8>,
     features: Vec<f32>,
@@ -20,27 +25,35 @@ pub(super) fn prefill_parts(
     reused: usize,
     capacity: usize,
 ) -> (impl Iterator<Item = &[u32]>, &[u32]) {
-    let last = (prompt.len() - 1) / capacity * capacity;
+    // A wide MoE batch should not force a long tail on the next request.
+    let stride = capacity.min(SLIDING_WINDOW);
+    let last = (prompt.len() - 1) / stride * stride;
     let (before, tail) = prompt.split_at(last.max(reused));
-    (before[reused..].rchunks(capacity).rev(), tail)
-}
-
-fn checkpoint(prompt: usize, capacity: usize) -> usize {
-    // Leave a variable tail for the next user message. Complete compression
-    // groups and prefill chunks avoid having to restore pending half-groups.
-    let stride = if capacity.is_multiple_of(2) {
-        capacity
+    // Keep the fallback checkpoint one local window behind the last one,
+    // even if expert batches span several windows.
+    let split = if capacity > stride {
+        last.saturating_sub(stride).max(reused)
     } else {
-        capacity * 2
+        before.len()
     };
-    prompt.saturating_sub(SLIDING_WINDOW) / stride * stride
+    let (bulk, suffix) = before.split_at(split);
+    (
+        bulk[reused..]
+            .rchunks(capacity)
+            .rev()
+            .chain(suffix.chunks(capacity)),
+        tail,
+    )
 }
 
-impl Prefix {
-    pub(super) fn invalidate(&mut self) {
-        self.len = 0;
-    }
+fn should_save(len: usize, saved: usize, prompt: usize, capacity: usize) -> bool {
+    // Only complete compression groups are safe to roll back to.
+    len > saved
+        && len.is_multiple_of(2)
+        && (saved == 0 || len - saved >= 512 || prompt - len <= capacity + SLIDING_WINDOW)
+}
 
+impl Snapshot {
     pub(super) fn reserve(engine: &DeepSeek41<'_>) -> Option<Self> {
         let mut local = Vec::new();
         let mut features = Vec::new();
@@ -60,6 +73,19 @@ impl Prefix {
         })
     }
 
+    fn matches(&self, history: &[u32], prompt: &[u32]) -> bool {
+        self.len > 0 && self.len < prompt.len() && history.get(..self.len) == prompt.get(..self.len)
+    }
+}
+
+impl Prefix {
+    pub(super) fn reserve(engine: &DeepSeek41<'_>) -> Option<Self> {
+        Some(Self {
+            latest: Snapshot::reserve(engine)?,
+            earlier: Snapshot::reserve(engine),
+        })
+    }
+
     pub(super) fn restore(
         &mut self,
         engine: &mut DeepSeek41<'_>,
@@ -72,26 +98,42 @@ impl Prefix {
             engine.verification_output_pairs = 0;
             return Ok(());
         }
-        // Never reuse an image-bearing sequence by text ID alone.
-        if self.len == 0
-            || self.len >= prompt.len()
-            || has_images
-            || !engine.images.is_empty()
-            || !prompt.starts_with(&engine.history[..self.len])
-        {
-            self.len = 0;
+        if !has_images && engine.images.is_empty() {
+            if self.latest.matches(&engine.history, prompt) {
+                return self.rollback(engine);
+            }
+            if let Some(earlier) = &mut self.earlier {
+                if earlier.matches(&engine.history, prompt) {
+                    std::mem::swap(&mut self.latest, earlier);
+                    earlier.len = 0;
+                    return self.rollback(engine);
+                }
+            }
+        }
+        self.latest.len = 0;
+        if let Some(earlier) = &mut self.earlier {
+            earlier.len = 0;
+        }
+        engine.reset_sequence();
+        Ok(())
+    }
+
+    // Cancellation may interrupt any layer. Discard the partial chunk and
+    // restore only a fully committed prefix, including the DSpark ring.
+    pub(super) fn rollback(&self, engine: &mut DeepSeek41<'_>) -> io::Result<()> {
+        if self.latest.len == 0 {
             engine.reset_sequence();
             return Ok(());
         }
-        engine.gpu.restore_local_attention(&self.local)?;
+        engine.gpu.restore_local_attention(&self.latest.local)?;
         if let Some(capture) = &mut engine.dspark_capture {
-            capture.features.copy_from_slice(&self.features);
+            capture.features.copy_from_slice(&self.latest.features);
         }
-        engine.history.truncate(self.len);
+        engine.history.truncate(self.latest.len);
         engine.verification_output_pairs = 0;
         for (layer, state) in engine.attention.iter_mut().enumerate() {
             state.pending = None;
-            if let Some(count) = self.len.checked_div(engine.ratios[layer] as usize) {
+            if let Some(count) = self.latest.len.checked_div(engine.ratios[layer] as usize) {
                 state.compressed.truncate(count);
             }
         }
@@ -105,14 +147,17 @@ impl Prefix {
         capacity: usize,
     ) -> io::Result<()> {
         let len = engine.history.len();
-        if len <= self.len || len != checkpoint(prompt, capacity) || !engine.images.is_empty() {
+        if !should_save(len, self.latest.len, prompt, capacity) || !engine.images.is_empty() {
             return Ok(());
         }
-        engine.gpu.save_local_attention(&mut self.local)?;
-        if let Some(capture) = &engine.dspark_capture {
-            self.features.copy_from_slice(&capture.features);
+        if let Some(earlier) = &mut self.earlier {
+            std::mem::swap(&mut self.latest, earlier);
         }
-        self.len = len;
+        engine.gpu.save_local_attention(&mut self.latest.local)?;
+        if let Some(capture) = &engine.dspark_capture {
+            self.latest.features.copy_from_slice(&capture.features);
+        }
+        self.latest.len = len;
         Ok(())
     }
 }
@@ -132,7 +177,7 @@ mod tests {
     #[test]
     fn partial_chunks_only_process_new_tokens() {
         let ids = (0..517).collect::<Vec<u32>>();
-        for width in [1, 3, 32, 64, 127, 128] {
+        for width in [1, 3, 32, 64, 127, 128, 256, 512] {
             for n in [1, 2, 63, 64, 65, 128, 129, 512, 517] {
                 for reused in 0..n {
                     let (chunks, tail) = prefill_parts(&ids[..n], reused, width);
@@ -140,7 +185,7 @@ mod tests {
                     for chunk in chunks {
                         assert_eq!(chunk, &ids[pos..pos + chunk.len()]);
                         pos += chunk.len();
-                        assert_eq!(pos % width, 0);
+                        assert_eq!(pos % width.min(SLIDING_WINDOW), 0);
                     }
                     assert_eq!(tail, &ids[pos..n]);
                     assert!((1..=width).contains(&tail.len()));
@@ -149,13 +194,33 @@ mod tests {
         }
     }
     #[test]
-    fn checkpoints_never_split_chunks_or_compression_groups() {
-        for capacity in 1..=128 {
-            for length in [1, 129, 512, 1031, 262144] {
-                let n = checkpoint(length, capacity);
-                assert!(n.is_multiple_of(2) && n.is_multiple_of(capacity));
-                assert!(n == 0 || n + SLIDING_WINDOW <= length);
-            }
-        }
+    fn saves_complete_groups_periodically_and_near_the_tail() {
+        assert!(should_save(128, 0, 20000, 128));
+        assert!(!should_save(256, 128, 20000, 128));
+        assert!(should_save(512, 0, 20000, 128));
+        assert!(!should_save(513, 0, 20000, 128));
+        assert!(should_save(1152, 1024, 1246, 128));
+        assert!(!should_save(1152, 1152, 1246, 128));
+    }
+
+    #[test]
+    fn wide_batches_keep_two_nearby_restore_points() {
+        let ids = [0; 1246];
+        let (chunks, tail) = prefill_parts(&ids, 0, 512);
+        assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [512, 512, 128]);
+        assert_eq!(tail.len(), 94);
+    }
+
+    #[test]
+    fn snapshot_requires_a_complete_exact_prefix_and_a_tail() {
+        let s = Snapshot {
+            len: 2,
+            local: vec![],
+            features: vec![],
+        };
+        assert!(s.matches(&[1, 2, 3], &[1, 2, 4]));
+        assert!(!s.matches(&[1, 2, 3], &[1, 4, 3]));
+        assert!(!s.matches(&[1, 2, 3], &[1, 2]));
+        assert!(!s.matches(&[1], &[1, 2, 3]));
     }
 }

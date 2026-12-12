@@ -70,6 +70,12 @@ pub(super) struct Index {
     slots: Vec<Selection>,
 }
 impl Index {
+    pub(super) fn reserve_queries(&mut self, width: usize) {
+        if width > self.slots.len() {
+            self.slots.resize_with(width, Selection::default);
+        }
+    }
+
     pub(super) fn reserve(
         model: &Gguf,
         context: usize,
@@ -153,7 +159,7 @@ impl DeepSeek41<'_> {
         if visible <= TOP {
             return Ok(None);
         }
-        let slot = position % CONTEXT;
+        let slot = position % self.index.as_ref().unwrap().slots.len();
         if source(layer) {
             let mut qr = self.matrix(&block(layer, "attn_q_a.weight"), 0, input, QUERY_RANK)?;
             self.norm(&block(layer, "attn_q_a_norm.weight"), &mut qr)?;

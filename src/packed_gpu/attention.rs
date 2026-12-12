@@ -7,7 +7,6 @@ use super::{
     ds_gpu_pack_dense_q8, ds_gpu_rms_norm, ds_gpu_rms_pack_dense_q8, ds_gpu_two_input_dense_q8,
 };
 
-#[cfg(feature = "cuda")]
 mod tensor;
 
 const WIDTH: usize = 512;
@@ -183,7 +182,6 @@ fn two_input_q8(kind: TensorType) -> bool {
 }
 
 struct PairScratch {
-    #[cfg(feature = "cuda")]
     capacity: usize,
     buffer: Buffer,
     q8: Buffer,
@@ -202,7 +200,6 @@ impl PairScratch {
         let input = shape.input;
         let floats = capacity * (input + rank + WIDTH + query + query);
         Ok(Self {
-            #[cfg(feature = "cuda")]
             capacity,
             buffer: Buffer::new(floats * size_of::<f32>())?,
             q8: Buffer::new(capacity * query.max(input).max(rank).div_ceil(32) * 36)?,

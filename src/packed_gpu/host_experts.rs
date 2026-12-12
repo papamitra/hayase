@@ -451,6 +451,11 @@ mod tests {
                 check("reset expert test buffer", unsafe {
                     ds_gpu_upload(gpu.address, expected.as_ptr().cast(), expected.len())
                 })?;
+                // The nonblocking copy stream must not race the test's pageable
+                // reset upload on the default stream.
+                check("complete expert test reset", unsafe {
+                    ds_gpu_default_stream_wait()
+                })?;
                 let destinations = offsets.map(|offset| gpu.at(offset));
                 assert!(cache.upload((0, 0), destinations, sizes, stream)?);
                 let mut received = [0u8; 768];

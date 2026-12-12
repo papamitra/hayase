@@ -26,6 +26,8 @@ pub(crate) enum ExpertInputs<'a> {
     Host(&'a [f32]),
     /// Rows still in the activation buffer from the router.
     Routed(usize),
+    /// The batch router already uploaded these rows into prefill scratch.
+    PrefillRouted(usize),
     /// Contiguous rows from the device-resident residual streams.
     Residual {
         rows: usize,
@@ -255,6 +257,40 @@ impl PackedMatvec {
             .map_or(0, ExpertQ8Scratch::bytes)
     }
 
+    pub(crate) fn route_prefill_window<const EXPERTS: usize, const TOP: usize>(
+        &mut self,
+        model: &Gguf,
+        gate: (&str, usize),
+        input: &[f32],
+        logits: &mut [[f32; EXPERTS]],
+        choices: &mut [[super::RouterChoice; TOP]],
+    ) -> io::Result<bool> {
+        let Some(batch) = &self.prefill else {
+            return Ok(false);
+        };
+        let dim = batch.dim;
+        let rows = choices.len();
+        if rows > batch.tokens || input.len() != dim * rows || logits.len() != rows {
+            return Err(io::Error::other("invalid prefill router batch"));
+        }
+        let ptr = batch.input.address;
+        self.upload_activation(ptr, input)?;
+        // Bound the logit workspace independently of the expert batch size.
+        for (i, (scores, selected)) in logits
+            .chunks_mut(128)
+            .zip(choices.chunks_mut(128))
+            .enumerate()
+        {
+            let src = ptr.wrapping_byte_add(i * 128 * dim * size_of::<f32>());
+            if selected.len() < 2
+                || !self.route_window(model, gate, (src, dim), scores, selected)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn prefill_capacity(&self) -> usize {
         self.prefill.as_ref().map_or(0, |batch| batch.tokens)
     }
@@ -351,6 +387,7 @@ impl PackedMatvec {
             ExpertInputs::Host(values) if values.len().is_multiple_of(batch.dim) => {
                 (batch.input.address, values.len() / batch.dim)
             }
+            ExpertInputs::PrefillRouted(rows) => (batch.input.address, rows),
             ExpertInputs::Routed(rows) => {
                 self.input
                     .require("routed expert input", rows * batch.dim * size_of::<f32>())?;

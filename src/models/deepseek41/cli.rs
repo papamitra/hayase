@@ -351,10 +351,10 @@ pub(in crate::models) fn run(
             prefill_chunk = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
-                .ok_or("--prefill-chunk requires an integer from 1 to 128")?
+                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256 or 512")?
                 .parse()?;
-            if !(1..=CONTEXT).contains(&prefill_chunk) {
-                return Err("--prefill-chunk requires an integer from 1 to 128".into());
+            if !(1..=CONTEXT).contains(&prefill_chunk) && !matches!(prefill_chunk, 256 | 512) {
+                return Err("--prefill-chunk requires an integer from 1 to 128, 256 or 512".into());
             }
         } else if arg == "--max-cold-share" {
             max_cold_share = args
@@ -521,6 +521,9 @@ pub(in crate::models) fn run(
                 "--host-expert-cache-mib requires a Q8 expert mode with a VRAM cache".into(),
             );
         }
+    }
+    if prefill_chunk > CONTEXT && (gpu_residual_prefill || context < prefill_chunk) {
+        return Err("wide prefill requires host residual prefill and context >= chunk".into());
     }
     if tensor_prefill
         && (!cfg!(feature = "cuda")
@@ -773,6 +776,10 @@ pub(in crate::models) fn run(
             engine.gpu.reserve_attention_window(prefill_chunk)?;
         } else if paired_gpu_attention && engine.prefill_capacity() > 1 {
             engine = engine.with_paired_gpu_attention()?;
+            #[cfg(feature = "hip")]
+            if prefill_chunk > CONTEXT {
+                engine.gpu.reserve_attention_window(32)?;
+            }
         }
     }
     let capacity = prefill_chunk.min(engine.prefill_capacity());
@@ -992,9 +999,10 @@ pub(in crate::models) fn run(
                     return Err(error);
                 }
                 // A partially evaluated chunk has inconsistent per-layer KV counts.
-                engine.reset_sequence();
-                if let Some(cache) = prefix.as_mut() {
-                    cache.invalidate();
+                if let Some(cache) = prefix.as_ref() {
+                    cache.rollback(&mut engine)?;
+                } else {
+                    engine.reset_sequence();
                 }
                 writeln!(output, "{}", json!({"finish_reason":"cancelled"}))?;
             }
