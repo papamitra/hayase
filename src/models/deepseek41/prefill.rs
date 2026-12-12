@@ -69,12 +69,12 @@ pub struct VerifiedDraft {
 impl DeepSeek41<'_> {
     /// Reserve work buffers for up to `chunk` prompt tokens at a time.
     pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
-        if (!(1..=CONTEXT).contains(&chunk) && !matches!(chunk, 256 | 512))
+        if (!(1..=CONTEXT).contains(&chunk) && !matches!(chunk, 256 | 512 | 1024 | 2048 | 4096))
             || !self.history.is_empty()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "select a prefill chunk of 1..=128, 256 or 512 before processing tokens",
+                "select a prefill chunk of 1..=128, 256, 512, 1024, 2048 or 4096 before processing tokens",
             ));
         }
         if chunk > CONTEXT {
@@ -285,6 +285,17 @@ impl DeepSeek41<'_> {
             .enumerate()
             .map(|(i, &id)| self.start_token(id, start + i))
             .collect::<io::Result<Vec<_>>>()?;
+        #[cfg(feature = "hip")]
+        if pending.is_none()
+            && tokens.len() >= 32
+            && tokens.len().is_multiple_of(32)
+            && self.prefill_capacity() > CONTEXT
+            && self.gpu.supports_ordered_mix(tokens.len())
+            && (0..LAYERS).all(|l| self.gpu.supports_projection_batch(l, 32))
+        {
+            self.ordered_prefill(start, &mut states)?;
+            return Ok(states);
+        }
         let mut inputs = Vec::with_capacity(tokens.len() * DIM);
         let mut mixes = Vec::with_capacity(tokens.len());
         for layer in 0..LAYERS {

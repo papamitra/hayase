@@ -1187,11 +1187,11 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
-    fn iq_four_rows_match_pairs_bitwise() -> io::Result<()> {
+    fn iq_tiled_rows_match_pairs_bitwise() -> io::Result<()> {
         const ROWS: usize = 13;
         const COLS: usize = 512;
         const STRIDE: usize = COLS / 32 * 36;
-        let mut codes = vec![0u8; STRIDE * 8];
+        let mut codes = vec![0u8; STRIDE * 19];
         for (i, block) in codes.chunks_exact_mut(36).enumerate() {
             block[..4].copy_from_slice(&0.002f32.to_le_bytes());
             for (j, b) in block[4..].iter_mut().enumerate() {
@@ -1199,8 +1199,8 @@ mod tests {
             }
         }
         let input = upload(&codes)?;
-        let output = Buffer::new(ROWS * 8 * 4)?;
-        let routes = Buffer::new(8 * size_of::<PrefillUse>())?;
+        let output = Buffer::new(ROWS * 19 * 4)?;
+        let routes = Buffer::new(19 * size_of::<PrefillUse>())?;
         for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (22, 82)] {
             let mut weights = vec![0u8; ROWS * (COLS / 256) * bytes * 2];
             for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
@@ -1210,7 +1210,7 @@ mod tests {
                 }
             }
             let matrices = upload(&weights)?;
-            for n in [3usize, 4, 7, 8] {
+            for n in [3usize, 4, 7, 8, 9, 12, 13, 16, 19] {
                 let uses = (0..n)
                     .map(|i| PrefillUse {
                         token: ((i + 1) % n) as u32,
@@ -1320,6 +1320,136 @@ mod tests {
             )?;
         }
         assert_eq!(result, [4.0, 6.0, 4.0, 6.0]);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "hip")]
+unsafe extern "C" {
+    fn ds_gpu_index_projection(
+        kind: u32,
+        weights: *const c_void,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        columns: u32,
+        batch: u32,
+    ) -> i32;
+    pub(super) fn ds_gpu_index_scores(
+        keys: *const c_void,
+        q: *const c_void,
+        w: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        batch: u32,
+    ) -> i32;
+}
+
+#[cfg(feature = "hip")]
+impl PackedMatvec {
+    // Before MoE starts, its input and contribution buffers are free for index queries.
+    pub(crate) fn index_projection(
+        &mut self,
+        model: &Gguf,
+        name: &str,
+        values: &[f32],
+        columns: usize,
+        rows: usize,
+    ) -> io::Result<Vec<f32>> {
+        let info = model.tensor(name)?;
+        let n = values.len() / columns;
+        let scratch = self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing index projection scratch"))?;
+        if n == 0 || n > scratch.tokens || values.len() != n * columns || rows > scratch.dim {
+            return Err(io::Error::other("invalid index projection batch"));
+        }
+        let mut result = vec![0.; rows * n];
+        if !matches!(
+            info.kind,
+            TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0
+        ) || self.uses_wave32(info.kind, columns as u32, rows as u32)
+        {
+            for (x, y) in values
+                .chunks_exact(columns)
+                .zip(result.chunks_exact_mut(rows))
+            {
+                self.rows(model, name, 0, x, y)?;
+            }
+            return Ok(result);
+        }
+        scratch.input.require("index input", size_of_val(values))?;
+        let src = scratch.input.address;
+        let dst = scratch.output.address;
+        let bytes = matrix_bytes(info, columns, rows)?;
+        let weights = self.weight_address(model, name, 0, bytes, info.row_bytes, false)?;
+        self.upload_activation(src, values)?;
+        self.launch("index projections", |_| unsafe {
+            ds_gpu_index_projection(
+                info.kind as u32,
+                weights,
+                src,
+                dst,
+                rows as u32,
+                columns as u32,
+                n as u32,
+            )
+        })?;
+        self.download_bytes(
+            dst,
+            result.as_mut_ptr().cast(),
+            size_of_val(result.as_slice()),
+        )?;
+        Ok(result)
+    }
+
+    pub(super) fn score_index_queries(
+        &mut self,
+        keys: *const c_void,
+        q: &[f32],
+        w: &[f32],
+        scores: &mut [f32],
+        rows: usize,
+    ) -> io::Result<()> {
+        let n = q.len() / 4096;
+        let scratch = self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing index score scratch"))?;
+        if n == 0
+            || q.len() != n * 4096
+            || w.len() != n * 32
+            || rows == 0
+            || scores.len() != n * rows
+        {
+            return Err(io::Error::other("invalid batched index scores"));
+        }
+        scratch.input.require("index queries", size_of_val(q))?;
+        scratch.output.require("index weights", size_of_val(w))?;
+        let query = scratch.input.address;
+        let weights = scratch.output.address;
+        let dst = scratch.contributions.address;
+        let batch = (scratch.contributions.bytes / size_of::<f32>()) / rows;
+        if batch == 0 {
+            return Err(io::Error::other("index scores exceed scratch"));
+        }
+        self.upload_activation(query, q)?;
+        self.upload_activation(weights, w)?;
+        for (i, chunk) in scores.chunks_mut(batch * rows).enumerate() {
+            let first = i * batch * size_of::<f32>();
+            self.launch("batched index scores", |_| unsafe {
+                ds_gpu_index_scores(
+                    keys,
+                    query.wrapping_byte_add(first * 4096),
+                    weights.wrapping_byte_add(first * 32),
+                    dst,
+                    rows as u32,
+                    (chunk.len() / rows) as u32,
+                )
+            })?;
+            self.download_bytes(dst, chunk.as_mut_ptr().cast(), size_of_val(chunk))?;
+        }
         Ok(())
     }
 }

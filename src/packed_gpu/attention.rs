@@ -493,12 +493,24 @@ impl PackedMatvec {
         }
         self.output
             .require("projected attention rows", count * WIDTH * size_of::<f32>())?;
+        self.store_local_batch(work, start, phases, self.output.address, epsilon)
+    }
+
+    fn store_local_batch(
+        &mut self,
+        work: AttentionRun,
+        start: usize,
+        phases: &[[[f32; 2]; ROTARY_PAIRS]],
+        projected: *const c_void,
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let count = phases.len();
         let [keys, values] = work.local;
-        self.launch("normalize and store local attention rows", |gpu| unsafe {
+        self.launch("normalize and store local attention rows", |_| unsafe {
             ds_gpu_store_normalized_attention_rows(
                 keys,
                 values,
-                gpu.output.address,
+                projected,
                 work.shape.rows as u32,
                 start as u32,
                 count as u32,
@@ -1307,6 +1319,54 @@ mod tests {
                 .sum::<f32>();
             expected.push(score);
         }
+        #[cfg(feature = "hip")]
+        {
+            // No expert cache is needed to compare the strided score kernel.
+            let qs: Vec<f32> = (0..5)
+                .flat_map(|i| queries.iter().map(move |v| v * (i + 1) as f32))
+                .collect();
+            let ws: Vec<f32> = (0..5)
+                .flat_map(|i| weights.iter().map(move |w| w - i as f32))
+                .collect();
+            let device = |data: &[f32]| -> io::Result<Buffer> {
+                let b = Buffer::new(size_of_val(data))?;
+                check("upload test index input", unsafe {
+                    ds_gpu_upload(b.address, data.as_ptr().cast(), b.bytes)
+                })?;
+                Ok(b)
+            };
+            let q = device(&qs)?;
+            let w = device(&ws)?;
+            let out = Buffer::new(5 * 7 * 4)?;
+            let mut actual = [0f32; 35];
+            unsafe {
+                check(
+                    "batched index scores",
+                    super::super::prefill::ds_gpu_index_scores(
+                        keys.keys.address,
+                        q.address,
+                        w.address,
+                        out.address,
+                        7,
+                        5,
+                    ),
+                )?;
+                check(
+                    "read batched scores",
+                    ds_gpu_download(actual.as_mut_ptr().cast(), out.address, out.bytes),
+                )?;
+            }
+            for i in 0..5 {
+                let mut single = [0.; 7];
+                keys.scores(
+                    &mut gpu,
+                    &qs[i * 4096..(i + 1) * 4096],
+                    &ws[i * 32..(i + 1) * 32],
+                    &mut single,
+                )?;
+                assert_eq!(single, actual[i * 7..(i + 1) * 7]);
+            }
+        }
         for count in 1..=7 {
             let mut actual = vec![0.; count];
             keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
@@ -1651,5 +1711,34 @@ mod tests {
             assert_eq!(store(false)?, store(true)?);
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "hip")]
+impl IndexKeys {
+    pub(crate) fn store_batch(
+        &self,
+        gpu: &mut PackedMatvec,
+        first: usize,
+        keys: &[f32],
+    ) -> io::Result<()> {
+        if !keys.len().is_multiple_of(128) || first + keys.len() / 128 > self.scores.bytes / 4 {
+            return Err(io::Error::other("invalid sparse key batch"));
+        }
+        gpu.upload_activation(self.keys.at(first * 128 * 4), keys)
+    }
+    pub(crate) fn score_batch(
+        &self,
+        gpu: &mut PackedMatvec,
+        q: &[f32],
+        w: &[f32],
+        rows: usize,
+    ) -> io::Result<Vec<f32>> {
+        if rows > self.scores.bytes / 4 {
+            return Err(io::Error::other("invalid sparse index length"));
+        }
+        let mut output = vec![0.; q.len() / 4096 * rows];
+        gpu.score_index_queries(self.keys.address, q, w, &mut output, rows)?;
+        Ok(output)
     }
 }

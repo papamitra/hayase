@@ -216,3 +216,126 @@ impl DeepSeek41<'_> {
         Ok(states)
     }
 }
+
+#[cfg(feature = "hip")]
+impl DeepSeek41<'_> {
+    fn ordered_coefficients(
+        &mut self,
+        layer: usize,
+        part: usize,
+        stats: &mut [[f32; 26]],
+    ) -> io::Result<()> {
+        use super::{Mix, STREAMS};
+        let name = if part % 2 == 0 { "attn" } else { "ffn" };
+        let base = self.vector(&block(layer, &format!("hc_{name}_base.weight")), MIX_SIZE)?;
+        let scale = self.vector(&block(layer, &format!("hc_{name}_scale.weight")), 3)?;
+        self.gpu.ordered_mix(part, stats, |stats| {
+            for row in stats {
+                let inv = |sum: f32, n: usize| (sum / n as f32 + NORM_EPS).sqrt().recip();
+                let mix = Mix::from_scores(
+                    row[..MIX_SIZE].try_into().unwrap(),
+                    inv(row[24], STREAMS * DIM),
+                    &scale,
+                    &base,
+                );
+                row[..4].copy_from_slice(&mix.pre);
+                row[4..8].copy_from_slice(&mix.post);
+                row[8..24].copy_from_slice(mix.residual.as_flattened());
+                row[25] = inv(row[25], DIM);
+            }
+        })
+    }
+
+    /// Wide prefill keeps four streams per position on device. Preserve the
+    /// host path's ordered RMS, coefficients, and final output head.
+    pub(super) fn ordered_prefill(
+        &mut self,
+        start: usize,
+        states: &mut [TokenState],
+    ) -> io::Result<()> {
+        let n = states.len();
+        let mut stats = vec![[0.; 26]; n];
+        let mut inputs = vec![0.; DIM * n];
+        for (row, state) in states.iter().enumerate() {
+            self.gpu.start_residual(row, &state.streams, &state.pre)?;
+        }
+        for layer in 0..LAYERS {
+            self.check_cancelled()?;
+            if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
+                self.measure(
+                    |p| &mut p.engram_ns,
+                    |model| {
+                        for (row, state) in states.iter_mut().enumerate() {
+                            model.gpu.read_residual_streams(row, &mut state.streams)?;
+                            model.apply_engram(layer, module, start + row, &mut state.streams)?;
+                            model.gpu.write_residual_streams(row, &state.streams)?;
+                        }
+                        Ok::<_, io::Error>(())
+                    },
+                )?;
+            }
+            let part = 2 * layer;
+            self.measure(
+                |p| &mut p.connections_and_norm_ns,
+                |m| m.ordered_coefficients(layer, part, &mut stats),
+            )?;
+            self.measure(
+                |p| &mut p.attention_ns,
+                |model| {
+                    let compressed = usize::from(model.ratios[layer] != 0);
+                    if compressed != 0
+                        && (model.sources[layer] == layer || super::indexer::source(layer))
+                    {
+                        model.gpu.read_residual_hidden(0, &mut inputs)?;
+                    }
+                    let strength = model
+                        .ablation
+                        .as_ref()
+                        .map_or(0., |e| e.strength(layer, Output::Attention));
+                    for (group, rows) in states.chunks_exact(32).enumerate() {
+                        let first = group * 32;
+                        let phases = rows
+                            .iter()
+                            .map(|r| r.phases[compressed].device_pairs())
+                            .collect::<Vec<_>>();
+                        let compression = model.wide_compression(
+                            layer,
+                            start + first,
+                            &inputs[first * DIM..(first + 32) * DIM],
+                        )?;
+                        let steps = compression
+                            .iter()
+                            .zip(&phases)
+                            .enumerate()
+                            .map(|(i, (state, (forward, inverse)))| {
+                                state.step(layer, start + first + i, forward, inverse)
+                            })
+                            .collect::<Vec<_>>();
+                        model
+                            .gpu
+                            .attend_ordered_batch(first, &steps, part, NORM_EPS, strength)?;
+                    }
+                    Ok::<_, io::Error>(())
+                },
+            )?;
+            self.measure(
+                |p| &mut p.connections_and_norm_ns,
+                |m| m.ordered_coefficients(layer, part + 1, &mut stats),
+            )?;
+            self.measure(
+                |p| &mut p.moe_ns,
+                |m| m.residual_moe(layer, n, part + 1, false),
+            )?;
+            if let Some(capture) = &mut self.dspark_capture {
+                for row in n.saturating_sub(2 * super::SLIDING_WINDOW)..n {
+                    if let Some(dst) = capture.row(layer, start + row) {
+                        self.gpu.read_residual_mean(row, dst)?;
+                    }
+                }
+            }
+        }
+        let last = &mut states[n - 1];
+        last.pre.copy_from_slice(&stats[n - 1][..4]);
+        self.gpu.read_residual_streams(n - 1, &mut last.streams)
+    }
+}

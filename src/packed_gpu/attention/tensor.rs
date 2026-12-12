@@ -1,5 +1,5 @@
 //! Batched attention projections. Only independent matrix work is batched.
-//! KV writes and attention still advance one token at a time.
+//! Each query sees only its causal window, including when KV writes are grouped.
 use super::*;
 
 unsafe extern "C" {
@@ -131,6 +131,23 @@ impl PackedMatvec {
         self.download_bytes(output, outputs.as_mut_ptr().cast(), size_of_val(outputs))
     }
 
+    #[cfg(feature = "hip")]
+    pub(crate) fn attend_ordered_batch(
+        &mut self,
+        first: usize,
+        steps: &[AttentionStep<'_>],
+        part: usize,
+        epsilon: f32,
+        strength: f32,
+    ) -> io::Result<()> {
+        if steps.len() > self.residual_rows().saturating_sub(first) {
+            return Err(io::Error::other("invalid ordered batch"));
+        }
+        let output = self.attention_batch(steps, self.residual_hidden(first), epsilon)?;
+        self.remove_residual_directions(output, steps.len(), self.residual_width(), strength)?;
+        self.expand_residual(first, steps.len(), part, output)
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) fn attend_residual_batch(
         &mut self,
@@ -196,18 +213,39 @@ impl PackedMatvec {
             ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
         })?;
         self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
-        for (i, step) in steps.iter().enumerate() {
-            self.store_compressed(work, step, output)?;
-            self.compute_attention(
+        // Prewriting local rows is safe if even the earliest visible row
+        // for the first query survives through the last write in a group.
+        let group = if work.shape.rows > MAX_DIRECT {
+            RING.saturating_sub(work.shape.local_window)
+                .saturating_add(1)
+                .min(MAX_KV_STORE_ROWS)
+        } else {
+            MAX_KV_STORE_ROWS
+        };
+        for (batch, chunk) in steps.chunks(group).enumerate() {
+            let base = batch * group;
+            let mut phases = [[[0.; 2]; ROTARY_PAIRS]; MAX_KV_STORE_ROWS];
+            for (phase, step) in phases.iter_mut().zip(chunk) {
+                *phase = *step.forward;
+            }
+            self.store_local_batch(
                 work,
-                step,
-                [
-                    row(queries, i, query),
-                    row(kv, i, WIDTH),
-                    row(attended, i, query),
-                ],
+                chunk[0].position,
+                &phases[..chunk.len()],
+                row(kv, base, WIDTH),
                 epsilon,
             )?;
+            for (j, step) in chunk.iter().enumerate() {
+                self.store_compressed(work, step, output)?;
+                let end = step.position + 1;
+                self.score_attention(
+                    work,
+                    step,
+                    row(queries, base + j, query),
+                    row(attended, base + j, query),
+                    end.saturating_sub(work.shape.local_window)..end,
+                )?;
+            }
         }
         // Queries are dead. Use that allocation for the narrower output of projection A.
         pack(self, attended, query)?;

@@ -45,7 +45,14 @@ extern "C" int ds_gpu_prepare_residual(const float* streams, const float* previo
 extern "C" int ds_gpu_expand_residual(float* streams, const float* update,
                                      const float* coefficients, unsigned width, unsigned rows) {
     const dim3 blocks((width + ResidualThreads - 1) / ResidualThreads, rows);
-    expand_residual<<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
+#if defined(__HIP__)
+    // Wide prompt batches must match the host expansion. Keep the decode
+    // and draft verification arithmetic unchanged.
+    if (rows >= 32)
+        expand_residual<true><<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
+    else
+#endif
+        expand_residual<false><<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
     return RUNTIME(GetLastError)();
 }
 
@@ -753,13 +760,26 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down) {
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
     if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+#if defined(__HIP__)
+        // Amortize codebook loads across long runs of the same expert.
+        if (tokens >= 7 && (tokens >= 13 || tokens <= 8)) {
+            const dim3 grid(blocks, (tokens - 1) / 8 + 1);
+            if (up == nullptr)
+                packed_iq_rows<Kind, Bytes, false, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+            else
+                packed_iq_rows<Kind, Bytes, true, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+            return;
+        }
+        if (tokens >= 9 || tokens == 3 || tokens == 4) {
+#else
         // A final tile of one or two wastes more work than it saves at decode sizes.
         if (tokens % 4 == 3 || tokens % 4 == 0) {
+#endif
             const dim3 grid(blocks, (tokens - 1) / 4 + 1);
             if (up == nullptr)
-                packed_iq_four<Kind, Bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+                packed_iq_rows<Kind, Bytes, false, 4><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
             else
-                packed_iq_four<Kind, Bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+                packed_iq_rows<Kind, Bytes, true, 4><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
             return;
         }
     }
@@ -1172,6 +1192,9 @@ extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* v
 #if defined(__HIP__)
 __global__ void rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores) {
+    query += blockIdx.y * 4096;
+    weights += blockIdx.y * 32;
+    scores += blockIdx.y * gridDim.x;
     __shared__ float partial[128];
     unsigned t = threadIdx.x, h = t / 4;
     float sum = 0;
@@ -1241,3 +1264,45 @@ extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query
 #endif
     return RUNTIME(GetLastError)();
 }
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_ordered_mix(const float* streams, const float* previous,
+    const float* scores, float* hidden, float* stats, unsigned width, unsigned rows) {
+    if (!rows || !width || width % 1024) return hipErrorInvalidValue;
+    if (!rows || rows % 32 || width % 32) return hipErrorInvalidValue;
+    ordered_mix_input<<<rows / 32, 32>>>(streams, previous, scores, hidden, stats, width);
+    return hipGetLastError();
+}
+
+extern "C" int ds_gpu_apply_ordered_mix(float* hidden, const float* norm, const float* mix,
+    float* coefficients, unsigned width, unsigned rows) {
+    if (!rows || !width) return hipErrorInvalidValue;
+    const dim3 grid((width + ResidualThreads - 1) / ResidualThreads, rows);
+    apply_ordered_mix<<<grid, ResidualThreads>>>(hidden, norm, mix, coefficients, width);
+    return hipGetLastError();
+}
+#endif
+
+#if defined(__HIP__)
+// Same grid and reduction as launch_matvec for each individual query.
+extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, const float* input,
+    float* output, unsigned rows, unsigned columns, unsigned batch) {
+    if (!rows || !columns || !batch || batch > 65535) return hipErrorInvalidValue;
+    const dim3 grid(rows, batch);
+    if (kind == 30)
+        return ds_gpu_batched_bf16_matvec(weights, input, output, rows, columns, batch);
+    if (kind == 8 && columns % 32 == 0)
+        packed_matvec<8, 32, 34, false, false, true><<<grid, Threads>>>(weights, input, output, columns, false);
+    else if (kind == 14 && columns % 256 == 0)
+        packed_matvec<14, 256, 210, false, false, true><<<grid, Threads>>>(weights, input, output, columns, false);
+    else return hipErrorInvalidValue;
+    return hipGetLastError();
+}
+
+extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const float* w,
+    float* output, unsigned rows, unsigned batch) {
+    if (!rows || !batch || batch > 65535) return hipErrorInvalidValue;
+    rectified_dot_scores<<<dim3(rows, batch), 128>>>(keys, q, w, output);
+    return hipGetLastError();
+}
+#endif

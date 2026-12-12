@@ -1782,13 +1782,27 @@ impl PackedMatvec {
         if !(2..=self.residual_rows()).contains(&choices.len()) {
             return Err(io::Error::other("invalid residual router window"));
         }
-        self.route_window(
-            model,
-            (tensor, layer),
-            (self.residual_hidden(0), self.residual_width()),
-            logits,
-            choices,
-        )
+        if choices.len() != logits.len() {
+            return Err(io::Error::other("invalid residual router logits"));
+        }
+        for (i, (scores, selected)) in logits
+            .chunks_mut(128)
+            .zip(choices.chunks_mut(128))
+            .enumerate()
+        {
+            if selected.len() < 2
+                || !self.route_window(
+                    model,
+                    (tensor, layer),
+                    (self.residual_hidden(i * 128), self.residual_width()),
+                    scores,
+                    selected,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn route_host_window<const EXPERTS: usize, const TOP: usize>(

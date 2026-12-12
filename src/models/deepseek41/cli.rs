@@ -351,10 +351,15 @@ pub(in crate::models) fn run(
             prefill_chunk = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
-                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256 or 512")?
+                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048 or 4096")?
                 .parse()?;
-            if !(1..=CONTEXT).contains(&prefill_chunk) && !matches!(prefill_chunk, 256 | 512) {
-                return Err("--prefill-chunk requires an integer from 1 to 128, 256 or 512".into());
+            if !(1..=CONTEXT).contains(&prefill_chunk)
+                && !matches!(prefill_chunk, 256 | 512 | 1024 | 2048 | 4096)
+            {
+                return Err(
+                    "--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048 or 4096"
+                        .into(),
+                );
             }
         } else if arg == "--max-cold-share" {
             max_cold_share = args
@@ -762,7 +767,12 @@ pub(in crate::models) fn run(
     let draft_width = dspark_width.max(ngram_draft);
     let workspace = prefill_chunk.max(draft_width + 1);
     if gpu_residual {
-        let rows = if gpu_residual_prefill {
+        let rows = if gpu_residual_prefill
+            || (cfg!(feature = "hip")
+                && paired_gpu_attention
+                && prefill_chunk > CONTEXT
+                && bf16_residual_mix)
+        {
             workspace
         } else {
             draft_width + 1

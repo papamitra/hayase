@@ -189,6 +189,7 @@ __global__ void prepare_residual(const float* streams, const float* previous,
 }
 
 // A thread reads and updates the same feature in every stream.
+template <bool Ordered>
 __global__ void expand_residual(float* streams, const float* update,
     const float* coefficients, unsigned width) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -204,9 +205,71 @@ __global__ void expand_residual(float* streams, const float* update,
         float value = __fmul_rn(delta, coefficients[ResidualStreams + dst]);
         for (unsigned src = 0; src < ResidualStreams; ++src) {
             const unsigned index = 2 * ResidualStreams + src * ResidualStreams + dst;
-            value = __fadd_rn(value, __fmul_rn(coefficients[index], original[src]));
+#if defined(__HIP__)
+            if constexpr (Ordered) {
+#pragma clang fp contract(off)
+                value += coefficients[index] * original[src];
+            } else
+#endif
+            {
+                value = __fadd_rn(value, __fmul_rn(coefficients[index], original[src]));
+            }
         }
         streams[dst * width + i] = value;
     }
 }
 } // namespace
+
+#if defined(__HIP__)
+// A lane owns one position and keeps both RMS sums in host order.
+// Read consecutive features in groups so independent loads can overlap.
+__global__ void ordered_mix_input(const float* streams, const float* previous,
+                                 const float* scores, float* hidden, float* stats,
+                                 unsigned width) {
+#pragma clang fp contract(off)
+    const unsigned row = blockIdx.x * 32 + threadIdx.x;
+    streams += row * 4 * width;
+    previous += row * 48;
+    hidden += row * width;
+    stats += row * 26;
+    float sum = -0.0f, collapsed = -0.0f;
+    constexpr unsigned Group = 8;
+    for (unsigned i = 0; i < width; i += Group) {
+        float x[Group] = {};
+#pragma unroll
+        for (unsigned s = 0; s < 4; ++s) {
+#pragma unroll
+            for (unsigned j = 0; j < Group; ++j) {
+                const float v = streams[s * width + i + j];
+                x[j] += v * previous[s];
+                if (!s) sum += v * v;
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < Group; ++j) {
+            hidden[i + j] = x[j];
+            collapsed += x[j] * x[j];
+        }
+    }
+    for (unsigned i = width; i < 4 * width; i += 32) {
+#pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            const float v = streams[i + j];
+            sum += v * v;
+        }
+    }
+    for (unsigned j = 0; j < 24; ++j) stats[j] = scores[row * 24 + j];
+    stats[24] = sum;
+    stats[25] = collapsed;
+}
+
+__global__ void apply_ordered_mix(float* hidden, const float* norm, const float* mix,
+                                  float* coefficients, unsigned width) {
+#pragma clang fp contract(off)
+    const unsigned row = blockIdx.y;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    mix += 26 * row;
+    if (i < 24) coefficients[48 * row + i] = mix[i];
+    if (i < width) hidden[row * width + i] *= norm[i] * mix[25];
+}
+#endif

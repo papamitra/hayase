@@ -204,3 +204,171 @@ mod tests {
         assert_eq!(selection.rows.len(), TOP);
     }
 }
+
+#[cfg(feature = "hip")]
+impl DeepSeek41<'_> {
+    fn index_matrix(
+        &mut self,
+        layer: usize,
+        role: &str,
+        x: &[f32],
+        cols: usize,
+        rows: usize,
+    ) -> io::Result<Vec<f32>> {
+        self.gpu
+            .index_projection(self.model, &block(layer, role), x, cols, rows)
+    }
+
+    // Combine complete compressor groups only. A group split across requests
+    // continues through the scalar path with its original pending state.
+    fn compress_batch(
+        &mut self,
+        layer: usize,
+        start: usize,
+        inputs: &[f32],
+        ratio: usize,
+    ) -> io::Result<Vec<Vec<f32>>> {
+        use super::{DIM, HEAD_DIM, apply_rms, sigmoid};
+        let latent =
+            self.index_matrix(layer, "attn_compressor_kv.weight", inputs, DIM, HEAD_DIM)?;
+        let mut values = if ratio == 2 {
+            let gates =
+                self.index_matrix(layer, "attn_compressor_gate.weight", inputs, DIM, HEAD_DIM)?;
+            let mut combined = Vec::with_capacity(latent.len() / 2);
+            for (v, g) in latent
+                .chunks_exact(2 * HEAD_DIM)
+                .zip(gates.chunks_exact(2 * HEAD_DIM))
+            {
+                for i in 0..HEAD_DIM {
+                    let weight = sigmoid(g[i + HEAD_DIM] - g[i]);
+                    combined.push(v[i] * (1. - weight) + v[i + HEAD_DIM] * weight);
+                }
+            }
+            combined
+        } else {
+            latent
+        };
+        let norm = self.vector(&block(layer, "attn_compressor_norm.weight"), HEAD_DIM)?;
+        for v in values.chunks_exact_mut(HEAD_DIM) {
+            apply_rms(&norm, v);
+        }
+        if self.context / ratio > TOP {
+            let mut keys =
+                self.index_matrix(layer, "indexer.attn_k.weight", &values, HEAD_DIM, WIDTH)?;
+            let norm = self.vector(&block(layer, "indexer.k_norm.weight"), WIDTH)?;
+            for (i, key) in keys.chunks_exact_mut(WIDTH).enumerate() {
+                apply_rms(&norm, key);
+                rotary(key, &rotary_sin_cos(start + i * ratio, true, false));
+            }
+            self.index.as_ref().unwrap().keys[self.bank(layer)].store_batch(
+                &mut self.gpu,
+                start / ratio,
+                &keys,
+            )?;
+        }
+        let mut result = Vec::with_capacity(values.len() / HEAD_DIM);
+        for (i, v) in values.chunks_exact_mut(HEAD_DIM).enumerate() {
+            rotary(v, &rotary_sin_cos(start + i * ratio, true, false));
+            result.push(v.to_vec());
+        }
+        self.attention[layer]
+            .compressed
+            .resize_with((start + inputs.len() / DIM) / ratio, Vec::new);
+        Ok(result)
+    }
+
+    fn select_batch(
+        &mut self,
+        layer: usize,
+        start: usize,
+        inputs: &[f32],
+        ratio: usize,
+    ) -> io::Result<()> {
+        use super::{DIM, apply_rms};
+        let count = (start + inputs.len() / DIM) / ratio;
+        let mut low = self.index_matrix(layer, "attn_q_a.weight", inputs, DIM, QUERY_RANK)?;
+        let norm = self.vector(&block(layer, "attn_q_a_norm.weight"), QUERY_RANK)?;
+        for v in low.chunks_exact_mut(QUERY_RANK) {
+            apply_rms(&norm, v);
+        }
+        let mut q = self.index_matrix(
+            layer,
+            "indexer.attn_q_b.weight",
+            &low,
+            QUERY_RANK,
+            HEADS * WIDTH,
+        )?;
+        for (i, query) in q.chunks_exact_mut(HEADS * WIDTH).enumerate() {
+            let phases = rotary_sin_cos(start + i, true, false);
+            for head in query.chunks_exact_mut(WIDTH) {
+                rotary(head, &phases);
+            }
+        }
+        let w = self.index_matrix(layer, "indexer.proj.weight", inputs, DIM, HEADS)?;
+        let bank = self.bank(layer);
+        let index = self.index.as_mut().unwrap();
+        let scores = index.keys[bank].score_batch(&mut self.gpu, &q, &w, count)?;
+        let slots = index.slots.len();
+        for (i, row) in scores.chunks_exact(count).enumerate() {
+            // The shared key matrix includes the last query's history. Earlier
+            // queries may rank only keys committed through their own position.
+            let visible = (start + i + 1) / ratio;
+            if visible > TOP {
+                index.slots[(start + i) % slots].update(layer, &row[..visible]);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn wide_compression(
+        &mut self,
+        layer: usize,
+        start: usize,
+        inputs: &[f32],
+    ) -> io::Result<Vec<super::DeviceCompression>> {
+        use super::{DIM, DeviceCompression};
+        let ratio = self.ratios[layer] as usize;
+        let rows = inputs.len() / DIM;
+        let src = self.sources[layer];
+        if ratio == 0
+            || !start.is_multiple_of(ratio)
+            || !rows.is_multiple_of(ratio)
+            || self.index.is_none()
+            || self.attention[layer].pending.is_some()
+            || !source(layer)
+        {
+            return inputs
+                .chunks_exact(DIM)
+                .enumerate()
+                .map(|(i, x)| self.prepare_device_compression(layer, start + i, x))
+                .collect();
+        }
+        let mut latents = if src == layer {
+            self.compress_batch(layer, start, inputs, ratio)?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        if (start + rows) / ratio > TOP {
+            self.select_batch(layer, start, inputs, ratio)?;
+        }
+        let index = self.index.as_ref().unwrap();
+        let mut result = Vec::with_capacity(rows);
+        for pos in start..start + rows {
+            let visible = (pos + 1) / ratio;
+            let selected =
+                (visible > TOP).then(|| index.slots[pos % index.slots.len()].rows.clone());
+            let appended = if (pos + 1).is_multiple_of(ratio) {
+                latents.next()
+            } else {
+                None
+            };
+            result.push(DeviceCompression {
+                visible,
+                selected,
+                appended,
+            });
+        }
+        Ok(result)
+    }
+}

@@ -431,7 +431,7 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_residual_batch_matches_individual_rows_bitwise() -> io::Result<()> {
         const WIDTH: usize = 5120;
-        const ROWS: usize = 4;
+        const ROWS: usize = 32;
         let columns = STREAMS * WIDTH;
         let weights: Vec<u16> = (0..COEFFICIENTS * columns)
             .map(|i| ((((i * 17 % 251) as f32 - 125.0) / 8192.0).to_bits() >> 16) as u16)
@@ -504,6 +504,59 @@ mod tests {
             }
             Ok(bits)
         };
+        #[cfg(feature = "hip")]
+        {
+            // Non-power-of-two inputs distinguish a sequential sum of squares
+            // from the tree reduction in the normal decode kernel.
+            let pre = [0.231f32, 0.45, -0.29, 0.711];
+            let mut expected = Vec::new();
+            let mut sums = Vec::new();
+            for row in 0..ROWS {
+                let streams: Vec<f32> = (0..columns)
+                    .map(|i| (((i * 23 + row * 37) % 107) as f32 - 53.0) / 31.1)
+                    .collect();
+                gpu.start_residual(row, &streams, &pre)?;
+                let collapsed: Vec<f32> = (0..WIDTH)
+                    .map(|i| (0..4).fold(0.0, |s, k| s + streams[k * WIDTH + i] * pre[k]))
+                    .collect();
+                let sum = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+                sums.push((sum(&streams), sum(&collapsed)));
+                let inv = (sum(&collapsed) / WIDTH as f32 + 1e-6).sqrt().recip();
+                expected.extend(
+                    collapsed
+                        .iter()
+                        .zip(&parameters)
+                        .map(|(x, w)| (x * (w * inv)).to_bits()),
+                );
+            }
+            let mut stats = [[0.; 26]; ROWS];
+            gpu.ordered_mix(0, &mut stats, |stats| {
+                for (entry, (streams, hidden)) in stats.iter_mut().zip(sums) {
+                    assert_eq!(entry[24].to_bits(), streams.to_bits());
+                    assert_eq!(entry[25].to_bits(), hidden.to_bits());
+                    entry[25] = (hidden / WIDTH as f32 + 1e-6).sqrt().recip();
+                }
+            })?;
+            let mut actual = vec![0.; WIDTH * ROWS];
+            gpu.read_residual_hidden(0, &mut actual)?;
+            assert!(actual.iter().map(|x| x.to_bits()).eq(expected));
+            let hidden = gpu.residual_hidden(0);
+            gpu.expand_residual(0, ROWS, 0, hidden)?;
+            let mut expanded = vec![0.; columns];
+            for (row, mix) in stats.iter().enumerate() {
+                gpu.read_residual_streams(row, &mut expanded)?;
+                for (i, value) in expanded.iter().enumerate() {
+                    let dst = i / WIDTH;
+                    let mut x = actual[row * WIDTH + i % WIDTH] * mix[4 + dst];
+                    for src in 0..STREAMS {
+                        let j = src * WIDTH + i % WIDTH;
+                        let original = (((j * 23 + row * 37) % 107) as f32 - 53.0) / 31.1;
+                        x += original * mix[8 + src * STREAMS + dst];
+                    }
+                    assert_eq!(value.to_bits(), x.to_bits(), "row {row}, feature {i}");
+                }
+            }
+        }
         let individual = run(&mut gpu, false)?;
         for (index, (left, right)) in individual.into_iter().zip(run(&mut gpu, true)?).enumerate() {
             assert_eq!(left, right, "residual output element {index}");
@@ -615,5 +668,92 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "hip")]
+unsafe extern "C" {
+    fn ds_gpu_ordered_mix(
+        streams: *const c_void,
+        previous: *const c_void,
+        scores: *const c_void,
+        hidden: *mut c_void,
+        stats: *mut c_void,
+        width: u32,
+        rows: u32,
+    ) -> i32;
+    fn ds_gpu_apply_ordered_mix(
+        hidden: *mut c_void,
+        norm: *const c_void,
+        mix: *const c_void,
+        coefficients: *mut c_void,
+        width: u32,
+        rows: u32,
+    ) -> i32;
+}
+
+#[cfg(feature = "hip")]
+impl PackedMatvec {
+    pub(crate) fn supports_ordered_mix(&self, rows: usize) -> bool {
+        self.residual.as_ref().is_some_and(|s| {
+            rows <= s.rows
+                && rows.is_multiple_of(32)
+                && s.width.is_multiple_of(32)
+                && s.projections.iter().all(|p| p.kind == TensorType::Bf16)
+                && self.output.bytes >= rows * 26 * 4
+        })
+    }
+
+    // Only 24 projection scores and two sums per row cross the bus. The
+    // caller applies its original exp/sqrt and Sinkhorn implementation.
+    pub(crate) fn ordered_mix(
+        &mut self,
+        part: usize,
+        stats: &mut [[f32; 26]],
+        mix: impl FnOnce(&mut [[f32; 26]]),
+    ) -> io::Result<()> {
+        let rows = stats.len();
+        if rows == 0 || !self.supports_ordered_mix(rows) {
+            return Err(io::Error::other("invalid ordered residual geometry"));
+        }
+        let s = self.residual();
+        let width = s.width;
+        let projection = s.projections[part];
+        let streams = s.streams.address;
+        let previous = s.coefficients(0, part ^ 1);
+        let coeff = s.coefficients(0, part);
+        let hidden = s.hidden.address;
+        let scores = s.scores.address;
+        let temp = self.output.address;
+        let norm = s
+            .parameters
+            .at(part * (width + COEFFICIENTS + SCALES) * size_of::<f32>());
+        self.launch("batched residual scores", |_| unsafe {
+            ds_gpu_batched_bf16_matvec(
+                projection.weights,
+                streams,
+                scores,
+                COEFFICIENTS as u32,
+                (width * STREAMS) as u32,
+                rows as u32,
+            )
+        })?;
+        self.launch("ordered residual sums", |_| unsafe {
+            ds_gpu_ordered_mix(
+                streams,
+                previous,
+                scores,
+                hidden,
+                temp,
+                width as u32,
+                rows as u32,
+            )
+        })?;
+        self.download_bytes(temp, stats.as_mut_ptr().cast(), size_of_val(stats))?;
+        mix(stats);
+        self.upload_activation(temp, stats.as_flattened())?;
+        self.launch("apply ordered residual coefficients", |_| unsafe {
+            ds_gpu_apply_ordered_mix(hidden, norm, temp, coeff, width as u32, rows as u32)
+        })
     }
 }
