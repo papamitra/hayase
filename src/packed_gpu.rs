@@ -2680,7 +2680,12 @@ impl PackedMatvec {
             let Some((layer, id)) = expert.routed else {
                 continue;
             };
-            if reader.has_route((layer, id)) {
+            if reader.has_route((layer, id))
+                || self
+                    .host_experts
+                    .as_ref()
+                    .is_some_and(|h| h.contains((layer, id)))
+            {
                 continue;
             }
             let Some([gate_bytes, up_bytes, down_bytes]) = cache.missing_sizes(layer, id) else {
@@ -2755,7 +2760,7 @@ impl PackedMatvec {
         &mut self,
         model: &Gguf,
         sources: [(&str, u64); 3],
-        claim: Option<Claim>,
+        mut claim: Option<Claim>,
         loaded: Option<PrefetchedUpload>,
         scale: f32,
         (input_len, output): (usize, ExpertOutput),
@@ -2765,6 +2770,15 @@ impl PackedMatvec {
         let [gate_source, up_source, down] = sources;
         let hidden_sources = [gate_source, up_source];
         if !self.fused_expert_hidden(model, hidden_sources, claim, scale, (input_len, width))? {
+            // Keep the same kernels as a disk miss. Only the local view of
+            // the slot becomes ready; enqueue_expert completes the real claim.
+            if loaded.is_none()
+                && let Some(slot) = claim.as_mut()
+                && !slot.hit
+                && self.upload_host_expert(slot.route(), *slot)?
+            {
+                slot.hit = true;
+            }
             self.expert_hidden(
                 model,
                 hidden_sources,

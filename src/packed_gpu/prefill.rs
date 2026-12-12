@@ -1284,6 +1284,53 @@ mod tests {
         let reference = run(false, false)?;
         assert_eq!(reference, run(true, false)?);
         assert_eq!(reference, run(true, true)?);
+
+        // Single-token decode shares the reader. Mix host hits and disk
+        // misses and check that queued reads never bypass the host cache.
+        let experts = groups.into_iter().map(|g| g.expert).collect::<Vec<_>>();
+        let decode = |host: bool, ahead: bool| -> io::Result<[f32; 32]> {
+            let mut gpu = PackedMatvec::new(4096, 32, 32)?
+                .with_expert_scratch(32, 4096, 7)?
+                .with_weight_cache_rounding(
+                    &model,
+                    vec![],
+                    &[names],
+                    RoutedCacheProfile::default(),
+                    WeightCacheBudget {
+                        limit: Some(1 << 20),
+                        headroom: Some(256 << 20),
+                    },
+                    |_| false,
+                )?;
+            gpu.enable_weight_copy_stream()?;
+            gpu.set_fused_expert_gate_up(true);
+            if host {
+                gpu.load_host_experts(&model, &[names], &counts, 2 * 3328, false)?;
+                assert_eq!(gpu.preloaded_host_experts(), 2);
+            }
+            if ahead {
+                gpu.enable_expert_read_ahead(&model)?;
+            }
+            gpu.enable_profile()?;
+            let mut output = [0.; 32];
+            assert!(gpu.sum_experts(
+                &model,
+                &experts,
+                &[0.25; 32],
+                &mut output,
+                None::<fn(&mut [f32])>
+            )?);
+            let stats = gpu.take_profile();
+            assert_eq!(stats.host_expert_cache_hits, if host { 2 } else { 0 });
+            if ahead {
+                assert!((2..=4).contains(&stats.expert_read_ahead_hits));
+            }
+            assert!(output.iter().any(|&x| x != 0.));
+            Ok(output)
+        };
+        let expected = decode(false, false)?;
+        assert_eq!(expected, decode(true, false)?);
+        assert_eq!(expected, decode(true, true)?);
         Ok(())
     }
 
