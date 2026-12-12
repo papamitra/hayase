@@ -50,6 +50,17 @@ unsafe extern "C" {
         tokens: u32,
     ) -> i32;
     #[cfg(feature = "cuda")]
+    fn ds_gpu_window_q8(
+        kind: u32,
+        weights: *const c_void,
+        packed: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        columns: u32,
+        groups: u32,
+        tokens: u32,
+    ) -> i32;
+    #[cfg(feature = "cuda")]
     fn ds_gpu_tensor_q8(
         weights: *const c_void,
         packed: *const c_void,
@@ -62,6 +73,22 @@ unsafe extern "C" {
 }
 
 impl PackedMatvec {
+    #[cfg(feature = "cuda")]
+    // Tensor Core prefill uses a different reduction. Never select it for
+    // verification or for host inputs that use the ordinary Q8_1 dot product.
+    pub(crate) fn projection_window(
+        &self,
+        layer: usize,
+        tokens: usize,
+        tensor: bool,
+    ) -> Option<usize> {
+        if tensor && tokens >= 8 && self.supports_projection_batch(layer, tokens) {
+            return Some(tokens);
+        }
+        let n = tokens.min(6);
+        (n >= 3 && self.supports_projection_batch(layer, n)).then_some(n)
+    }
+
     pub(crate) fn supports_projection_batch(&self, layer: usize, tokens: usize) -> bool {
         let Some(state) = &self.attention else {
             return false;
@@ -75,24 +102,33 @@ impl PackedMatvec {
         let q = layer.query;
         let o = layer.output;
         let shape = state.options;
-        #[cfg(feature = "cuda")]
-        let valid =
-            tokens >= 8 && tokens <= self.residual_rows() && shape.input == self.residual_width();
+        let matrices = [q.q_a, q.kv, q.q_b, o.grouped, o.dense];
         #[cfg(feature = "hip")]
-        let valid = tokens > 0;
-        valid
+        let supported = tokens > 0
+            && matrices.iter().all(|m| {
+                matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K) && m.rows.is_multiple_of(64)
+            })
+            && o.grouped.rows.is_multiple_of(64 * o.groups);
+        #[cfg(feature = "cuda")]
+        let supported = if (3..=6).contains(&tokens) {
+            matrices
+                .iter()
+                .all(|m| matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K))
+        } else {
+            tokens >= 8
+                && matrices
+                    .iter()
+                    .all(|m| m.kind == TensorType::Q8_0 && m.rows.is_multiple_of(64))
+                && o.grouped.rows.is_multiple_of(64 * o.groups)
+        };
+        supported
             && tokens <= pair.capacity
             && q.rank == pair.rank
             && self.query_q8_input.is_some()
             && self.q8_attention_output
-            && [q.q_a, q.kv, q.q_b, o.grouped, o.dense].iter().all(|m| {
-                (m.kind == TensorType::Q8_0 || (cfg!(feature = "hip") && m.kind == TensorType::Q6K))
-                    && m.rows.is_multiple_of(64)
-            })
             && [shape.input, q.rank, o.columns, o.grouped.rows]
                 .iter()
                 .all(|n| n.is_multiple_of(32))
-            && o.grouped.rows.is_multiple_of(64 * o.groups)
     }
 
     // Before the attention projections start, reuse their scratch to
@@ -189,22 +225,42 @@ impl PackedMatvec {
             )
         })?;
         #[cfg(feature = "cuda")]
-        self.launch("Q8 Tensor Core projection", |_| unsafe {
-            ds_gpu_tensor_q8(
-                matrix.weights,
-                packed,
-                output,
-                (matrix.rows / groups) as u32,
-                columns as u32,
-                groups as u32,
-                tokens as u32,
-            )
-        })?;
+        let window = tokens <= 6;
+        #[cfg(feature = "cuda")]
+        if window {
+            self.launch("project attention window with shared weights", |_| unsafe {
+                ds_gpu_window_q8(
+                    matrix.kind as u32,
+                    matrix.weights,
+                    packed,
+                    output,
+                    (matrix.rows / groups) as u32,
+                    columns as u32,
+                    groups as u32,
+                    tokens as u32,
+                )
+            })?;
+        } else {
+            self.launch("Q8 Tensor Core projection", |_| unsafe {
+                ds_gpu_tensor_q8(
+                    matrix.weights,
+                    packed,
+                    output,
+                    (matrix.rows / groups) as u32,
+                    columns as u32,
+                    groups as u32,
+                    tokens as u32,
+                )
+            })?;
+        }
         if let Some(profile) = &mut self.profile {
             profile.stats.resident_weight_calls += 1;
             profile.stats.resident_weight_bytes += matrix.bytes;
             profile.stats.dense_q8_projections += tokens as u64;
-            profile.stats.tensor_q8_calls += u64::from(cfg!(feature = "cuda"));
+            #[cfg(feature = "cuda")]
+            {
+                profile.stats.tensor_q8_calls += u64::from(!window);
+            }
         }
         Ok(())
     }
@@ -251,13 +307,38 @@ impl PackedMatvec {
     pub(crate) fn attend_residual_batch(
         &mut self,
         steps: &[AttentionStep<'_>],
+        first: usize,
         part: usize,
         epsilon: f32,
         strength: f32,
     ) -> io::Result<()> {
-        let output = self.attention_batch(steps, self.residual_hidden(0), epsilon)?;
-        self.remove_residual_directions(output, steps.len(), self.residual_width(), strength)?;
-        self.expand_residual(0, steps.len(), part, output)
+        let n = steps.len();
+        if n > self.residual_rows().saturating_sub(first)
+            || self.residual_width() != self.attention_pair_scratch()?.input
+        {
+            return Err(io::Error::other("invalid attention residual batch"));
+        }
+        let output = self.attention_batch(steps, self.residual_hidden(first), epsilon)?;
+        self.remove_residual_directions(output, n, self.residual_width(), strength)?;
+        self.expand_residual(first, n, part, output)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn attend_host_window(
+        &mut self,
+        steps: &[AttentionStep<'_>],
+        inputs: &mut [f32],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        if !(3..=6).contains(&steps.len())
+            || inputs.len() != steps.len() * self.attention_pair_scratch()?.input
+        {
+            return Err(io::Error::other("invalid attention input window"));
+        }
+        let src = self.attention_pair_scratch()?.buffer.address;
+        self.upload_activation(src, inputs)?;
+        let output = self.attention_batch(steps, src, epsilon)?;
+        self.download_bytes(output, inputs.as_mut_ptr().cast(), size_of_val(inputs))
     }
 
     #[cfg(feature = "hip")]
@@ -563,6 +644,79 @@ mod tests {
             ds_gpu_upload(device.address, bytes.as_ptr().cast(), bytes.len())
         })?;
         Ok(device)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn attention_windows_match_single_projections_bitwise() -> io::Result<()> {
+        use crate::packed_gpu::ds_gpu_grouped_dense_q8;
+        const ROWS: usize = 17;
+        const GROUPS: usize = 3;
+        const COLUMNS: usize = 1280;
+        const INPUT: usize = COLUMNS * GROUPS;
+        const OUTPUT: usize = ROWS * GROUPS;
+        let inputs: Vec<_> = (0..6 * INPUT)
+            .map(|i| ((i * 29 % 127) as f32 - 63.0) * 0.012)
+            .collect();
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 6 * OUTPUT)?;
+        gpu.reserve_dense_q8_input(inputs.len())?;
+        gpu.pack_dense_q8_rows(&inputs)?;
+        let packed = gpu.dense_q8_input.as_ref().unwrap();
+        let out = gpu.output.address;
+        for (kind, elements, bytes, scale) in [
+            (TensorType::Q8_0, 32, 34, 0),
+            (TensorType::Q6K, 256, 210, 208),
+        ] {
+            let mut data: Vec<_> = (0..OUTPUT * (COLUMNS / elements) * bytes)
+                .map(|i| (i * 23 + i / 29) as u8)
+                .collect();
+            for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
+                let bits = 0x2890u16 + (i % 31) as u16;
+                block[scale..scale + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+            let weights = upload(&data)?;
+            for i in 0..6 {
+                check("project one position", unsafe {
+                    ds_gpu_grouped_dense_q8(
+                        kind as u32,
+                        weights.address,
+                        packed.at(i * (INPUT / 32) * 36),
+                        gpu.output.at(i * OUTPUT * 4),
+                        ROWS as u32,
+                        COLUMNS as u32,
+                        GROUPS as u32,
+                    )
+                })?;
+            }
+            let mut expected = [0u32; OUTPUT * 6];
+            check("read reference projections", unsafe {
+                ds_gpu_download(expected.as_mut_ptr().cast(), out, size_of_val(&expected))
+            })?;
+            for n in 3..=6 {
+                let actual = upload(&vec![0; size_of_val(&expected)])?;
+                check("project window", unsafe {
+                    ds_gpu_window_q8(
+                        kind as u32,
+                        weights.address,
+                        packed.address,
+                        actual.address,
+                        ROWS as u32,
+                        COLUMNS as u32,
+                        GROUPS as u32,
+                        n as u32,
+                    )
+                })?;
+                let mut bits = [0u32; OUTPUT * 6];
+                check("read projection window", unsafe {
+                    ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, size_of_val(&bits))
+                })?;
+                let len = n * OUTPUT;
+                assert_eq!(&bits[..len], &expected[..len], "{kind:?}, {n} rows");
+                assert!(bits[len..].iter().all(|&x| x == 0));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -98,12 +98,10 @@ impl DeepSeek41<'_> {
             // Prepare independent residuals together, then write attention rows in causal order.
             let window = pair_width;
             #[cfg(feature = "cuda")]
-            let window = if !verification && self.gpu.supports_projection_batch(layer, states.len())
-            {
-                states.len()
-            } else {
-                window
-            };
+            let window = self
+                .gpu
+                .projection_window(layer, states.len(), !verification)
+                .unwrap_or(window);
             for (group, rows) in states.chunks_mut(window).enumerate() {
                 let first = group * window;
                 compression.clear();
@@ -148,7 +146,7 @@ impl DeepSeek41<'_> {
                     |p| &mut p.attention_ns,
                     |model| {
                         #[cfg(feature = "cuda")]
-                        if window > 2 {
+                        if rows.len() > 2 {
                             let phases = rows
                                 .iter()
                                 .map(|row| row.phases[compressed].device_pairs())
@@ -158,12 +156,12 @@ impl DeepSeek41<'_> {
                                 .zip(&phases)
                                 .enumerate()
                                 .map(|(i, (state, (forward, inverse)))| {
-                                    state.step(layer, start + i, forward, inverse)
+                                    state.step(layer, start + first + i, forward, inverse)
                                 })
                                 .collect::<Vec<_>>();
                             return model
                                 .gpu
-                                .attend_residual_batch(&steps, part, NORM_EPS, strength);
+                                .attend_residual_batch(&steps, first, part, NORM_EPS, strength);
                         }
                         let (left_forward, left_inverse) =
                             rows[0].phases[compressed].device_pairs();

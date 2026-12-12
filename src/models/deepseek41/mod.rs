@@ -971,13 +971,16 @@ impl<'a> DeepSeek41<'a> {
         Ok(engine)
     }
 
-    /// Reuse the resident projection weights for pairs of tokens in multi-token steps.
+    /// Reuse resident attention weights across adjacent positions.
     pub fn with_paired_gpu_attention(mut self) -> io::Result<Self> {
         if !self.history.is_empty() {
             return Err(io::Error::other(
                 "reserve paired GPU attention before processing tokens",
             ));
         }
+        #[cfg(feature = "cuda")]
+        self.gpu.reserve_attention_window(6)?;
+        #[cfg(feature = "hip")]
         self.gpu.reserve_attention_pair()?;
         Ok(self)
     }

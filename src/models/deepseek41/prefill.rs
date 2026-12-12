@@ -319,6 +319,24 @@ impl DeepSeek41<'_> {
                 }
                 remaining = groups.into_remainder();
             }
+            #[cfg(feature = "cuda")]
+            if let Some(window) = self.gpu.projection_window(layer, remaining.len(), false) {
+                while remaining.len() >= 3 {
+                    let n = remaining.len().min(window);
+                    let (rows, rest) = remaining.split_at_mut(n);
+                    for (mix, input) in self.prepare_layer_window(
+                        layer,
+                        start + first,
+                        rows,
+                        snapshots.as_deref_mut(),
+                    )? {
+                        mixes.push(mix);
+                        inputs.extend(input);
+                    }
+                    first += n;
+                    remaining = rest;
+                }
+            }
             if self.gpu.attention_pair_bytes() != 0 {
                 let mut pairs = remaining.chunks_exact_mut(2);
                 for pair in &mut pairs {
@@ -408,6 +426,54 @@ impl DeepSeek41<'_> {
             inputs.extend(input);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn prepare_layer_window(
+        &mut self,
+        layer: usize,
+        start: usize,
+        rows: &mut [TokenState],
+        mut snapshots: Option<&mut Vec<CompressionPending>>,
+    ) -> io::Result<Vec<(Mix, Vec<f32>)>> {
+        let mut inputs = Vec::with_capacity(rows.len() * DIM);
+        let mut mixes = Vec::with_capacity(rows.len());
+        let mut phases = Vec::with_capacity(rows.len());
+        let compressed = usize::from(self.ratios[layer] != 0);
+        for (i, state) in rows.iter_mut().enumerate() {
+            let (mix, input) = self.start_layer_attention(layer, start + i, state)?;
+            mixes.push(mix);
+            inputs.extend(input);
+            phases.push(state.phases[compressed].device_pairs());
+        }
+        self.measure(
+            |profile| &mut profile.attention_ns,
+            |model| {
+                let mut compression = Vec::with_capacity(rows.len());
+                for (i, input) in inputs.chunks_exact(DIM).enumerate() {
+                    compression.push(model.prepare_device_compression(layer, start + i, input)?);
+                    if let Some(pending) = &mut snapshots {
+                        pending.push(model.attention[layer].pending.clone());
+                    }
+                }
+                let steps = compression
+                    .iter()
+                    .zip(&phases)
+                    .enumerate()
+                    .map(|(i, (state, (forward, inverse)))| {
+                        state.step(layer, start + i, forward, inverse)
+                    })
+                    .collect::<Vec<_>>();
+                model.gpu.attend_host_window(&steps, &mut inputs, NORM_EPS)
+            },
+        )?;
+        rows.iter_mut()
+            .zip(&mixes)
+            .zip(inputs.chunks_exact(DIM))
+            .map(|((state, mix), update)| {
+                self.finish_layer_attention(layer, state, mix, update.to_vec())
+            })
+            .collect()
     }
 
     fn prepare_layer_pair(

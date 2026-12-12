@@ -18,6 +18,7 @@
 #include "dense-q8-kernel.h"
 #if !defined(__HIP__)
 #include "../cuda/q8-tensor.cuh"
+#include "../cuda/q8-window.cuh"
 #endif
 #include "tiled-attention-kernel.h"
 #include "residual-kernel.h"
