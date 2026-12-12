@@ -3305,7 +3305,7 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_batched_bf16_projection_preserves_individual_rows_bitwise() -> io::Result<()> {
         const ROWS: usize = 24;
-        for (columns, batches) in [(513, 2), (20_480, 5)] {
+        for (columns, batches) in [(513, 2), (20_480, 5), (20_480, 35)] {
             let weights: Vec<u16> = (0..columns * ROWS)
                 .map(|i| {
                     let weight = ((i * 13 % 113) as f32 - 56.0) * 0.0013;

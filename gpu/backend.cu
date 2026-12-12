@@ -297,6 +297,14 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
     const dim3 grid(rows, batch);
 #if defined(__HIP__)
     if (columns % (4 * Threads) == 0 && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
+#if defined(__gfx1201__)
+        if (rows == 24 && batch >= 32) {
+            const dim3 tiles(rows / 4, (batch + 3) / 4);
+            bf16_projection_tile<<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
+                input, output, columns, batch);
+            return hipGetLastError();
+        }
+#endif
         packed_matvec<30, 1, 2, false, true, true><<<grid, Threads>>>(weights, input, output, columns, false);
         return hipGetLastError();
     }
@@ -861,7 +869,10 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
             groups * sizeof(ExpertWeightGroup) * (up ? 2 : 1) <= scratch_bytes) {
             auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
             const auto* codes = reinterpret_cast<const uint8_t*>(decoded);
-            const dim3 grid((tokens - 1) / 4 + 1, (blocks + 3) / 4);
+            // Eight output rows share each input load. Down has one accumulator
+            // per output rather than two, leaving room for two more tokens.
+            const unsigned tile = up ? 4 : 6;
+            const dim3 grid((tokens - 1) / tile + 1, (blocks + 7) / 8);
             const unsigned chunks = (groups + Threads - 1) / Threads;
             if (up) {
                 expand_iq<Kind, Bytes, true><<<chunks, Threads>>>(weights, up, decoded, groups);
@@ -869,7 +880,7 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
                     codes, reinterpret_cast<const uint8_t*>(decoded + groups), input, output, uses, rows, columns, tokens, false);
             } else {
                 expand_iq<Kind, Bytes, false><<<chunks, Threads>>>(weights, nullptr, decoded, groups);
-                packed_iq_rows<Kind, Bytes, false, 4, true><<<grid, Threads>>>(
+                packed_iq_rows<Kind, Bytes, false, 6, true><<<grid, Threads>>>(
                     codes, nullptr, input, output, uses, rows, columns, tokens, down);
             }
             return;
@@ -1386,6 +1397,16 @@ extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query
     return RUNTIME(GetLastError)();
 }
 
+#if defined(__HIP__)
+extern "C" int ds_gpu_start_embedding_streams(const float* hidden, float* streams,
+    float* coefficients, unsigned width, unsigned rows) {
+    if (width < ResidualStreams || !rows || rows > 65535) return hipErrorInvalidValue;
+    const dim3 grid((width + ResidualThreads - 1) / ResidualThreads, rows);
+    start_embedding_streams<<<grid, ResidualThreads>>>(hidden, streams, coefficients, width);
+    return hipGetLastError();
+}
+
+#endif
 extern "C" int ds_gpu_ordered_mix(const float* streams, const float* previous,
     const float* scores, float* hidden, float* stats, unsigned width, unsigned rows) {
     if (!rows || !width || width % 1024) return RUNTIME(ErrorInvalidValue);

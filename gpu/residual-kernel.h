@@ -221,6 +221,21 @@ __global__ void expand_residual(float* streams, const float* update,
 } // namespace
 
 #if defined(__HIP__)
+// Expand token embeddings directly in device memory. The first residual
+// mix reads only the four coefficients in the second slot of each row.
+__global__ void start_embedding_streams(const float* hidden, float* streams,
+                                        float* coefficients, unsigned width) {
+    const unsigned row = blockIdx.y;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const float x = hidden[row * width + i];
+#pragma unroll
+    for (unsigned s = 0; s < ResidualStreams; ++s)
+        streams[(row * ResidualStreams + s) * width + i] = x;
+    if (i < ResidualStreams)
+        coefficients[2 * row * ResidualCoefficients + i] = (i == 0) ? 1.f : 0.f;
+}
+
 // A lane owns one position and keeps both RMS sums in host order.
 // Read consecutive features in groups so independent loads can overlap.
 __global__ void ordered_mix_input(const float* streams, const float* previous,

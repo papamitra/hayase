@@ -317,7 +317,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             const unsigned r = index < rows ? index : row;
             const auto* src = m < Outputs ? weights : up;
             if constexpr (Expanded) {
-                codes[m] = reinterpret_cast<const ExpertWeightGroup*>(src)[uint64_t(r) * (columns / 8) + group];
+                codes[m] = reinterpret_cast<const ExpertWeightGroup*>(src)[r * (columns / 8) + group];
             } else {
                 const auto offset = (uint64_t(r) * (columns / 256) + group / 32) * Bytes;
                 codes[m] = expert_weight_group<Kind>(src + offset, group % 32);
@@ -357,7 +357,7 @@ template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Exp
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
-    constexpr unsigned Outputs = Expanded ? 4 : (Tile == 8 ? 2 : 1);
+    constexpr unsigned Outputs = Expanded ? 8 : (Tile == 8 ? 2 : 1);
     const unsigned row = Outputs * ((Expanded ? blockIdx.y : blockIdx.x) * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;

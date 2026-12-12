@@ -281,11 +281,6 @@ impl DeepSeek41<'_> {
         self.validate_tokens(tokens)?;
         let start = self.history.len();
         self.history.extend_from_slice(tokens);
-        let mut states = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| self.start_token(id, start + i))
-            .collect::<io::Result<Vec<_>>>()?;
         if pending.is_none()
             && tokens.len() >= 32
             && self.prefill_capacity() > CONTEXT
@@ -295,9 +290,15 @@ impl DeepSeek41<'_> {
                     .supports_projection_batch(l, super::residual::ORDERED_ROWS)
             })
         {
-            self.ordered_prefill(start, &mut states)?;
-            return Ok(states);
+            // Only verification consumes intermediate states and it always
+            // supplies a compression journal.
+            return self.ordered_prefill(start, tokens).map(|last| vec![last]);
         }
+        let mut states = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| self.start_token(id, start + i))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut inputs = Vec::with_capacity(tokens.len() * DIM);
         let mut mixes = Vec::with_capacity(tokens.len());
         for layer in 0..LAYERS {

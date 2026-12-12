@@ -1595,7 +1595,9 @@ mod tests {
                 }
             }
             let matrices = upload(&weights)?;
-            for n in [3usize, 4, 7, 8, 9, 12, 13, 16, 19, 63, 64, 65, 97] {
+            for n in [
+                3usize, 4, 7, 8, 9, 12, 13, 16, 19, 63, 64, 65, 66, 67, 68, 69, 96, 97,
+            ] {
                 let uses = (0..n)
                     .map(|i| PrefillUse {
                         token: ((i + 1) % n) as u32,

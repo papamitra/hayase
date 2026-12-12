@@ -330,13 +330,42 @@ impl DeepSeek41<'_> {
     pub(super) fn ordered_prefill(
         &mut self,
         start: usize,
-        states: &mut [TokenState],
-    ) -> io::Result<()> {
-        let n = states.len();
+        tokens: &[u32],
+    ) -> io::Result<TokenState> {
+        use super::{RotaryPhases, STREAMS};
+        let n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
         let mut inputs = vec![0.; DIM * n];
-        for (row, state) in states.iter().enumerate() {
-            self.gpu.start_residual(row, &state.streams, &state.pre)?;
+        let mut rotations = Vec::with_capacity(n);
+        if cfg!(feature = "hip") && self.images.is_empty() {
+            if self.context > 512 && !self.gpu.has_fp16_kv() {
+                return Err(io::Error::other("long contexts require FP16 GPU attention"));
+            }
+            #[cfg(feature = "hip")]
+            self.measure(
+                |p| &mut p.embedding_ns,
+                |model| {
+                    model
+                        .gpu
+                        .start_embedding_batch(model.model, "token_embd.weight", tokens)
+                },
+            )?;
+            self.measure(
+                |p| &mut p.attention_ns,
+                |_| {
+                    rotations.extend(
+                        (start..start + n).map(|pos| {
+                            [RotaryPhases::new(pos, false), RotaryPhases::new(pos, true)]
+                        }),
+                    );
+                },
+            );
+        } else {
+            for (row, &token) in tokens.iter().enumerate() {
+                let state = self.start_token(token, start + row)?;
+                self.gpu.start_residual(row, &state.streams, &state.pre)?;
+                rotations.push(state.phases);
+            }
         }
         for layer in 0..LAYERS {
             self.check_cancelled()?;
@@ -364,11 +393,11 @@ impl DeepSeek41<'_> {
                         .ablation
                         .as_ref()
                         .map_or(0., |e| e.strength(layer, Output::Attention));
-                    for (group, rows) in states.chunks(ORDERED_ROWS).enumerate() {
+                    for (group, rows) in rotations.chunks(ORDERED_ROWS).enumerate() {
                         let first = group * ORDERED_ROWS;
                         let phases = rows
                             .iter()
-                            .map(|r| r.phases[compressed].device_pairs())
+                            .map(|r| r[compressed].device_pairs())
                             .collect::<Vec<_>>();
                         let compression = model.wide_compression(
                             layer,
@@ -406,8 +435,13 @@ impl DeepSeek41<'_> {
                 }
             }
         }
-        let last = &mut states[n - 1];
-        last.pre.copy_from_slice(&stats[n - 1][..4]);
-        self.gpu.read_residual_streams(n - 1, &mut last.streams)
+        let mut last = TokenState {
+            streams: vec![0.; STREAMS * DIM],
+            pre: [0.; STREAMS],
+            phases: rotations.pop().expect("nonempty prefill"),
+        };
+        last.pre.copy_from_slice(&stats[n - 1][..STREAMS]);
+        self.gpu.read_residual_streams(n - 1, &mut last.streams)?;
+        Ok(last)
     }
 }

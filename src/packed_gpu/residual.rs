@@ -519,6 +519,24 @@ mod tests {
             Ok(bits)
         };
         {
+            #[cfg(feature = "hip")]
+            {
+                let embeddings: Vec<_> = (0..ROWS * WIDTH).map(|i| i as f32 * -0.125).collect();
+                gpu.upload_activation(gpu.residual().hidden.address, &embeddings)?;
+                gpu.expand_embeddings(ROWS)?;
+                let mut actual = vec![0.; columns];
+                for (row, src) in embeddings.chunks_exact(WIDTH).enumerate() {
+                    gpu.read_residual_streams(row, &mut actual)?;
+                    assert!(actual.chunks_exact(WIDTH).all(|s| s == src));
+                    let mut pre = [0f32; STREAMS];
+                    gpu.download_bytes(
+                        gpu.residual().coefficients(row, 1),
+                        pre.as_mut_ptr().cast(),
+                        size_of_val(&pre),
+                    )?;
+                    assert_eq!(pre, [1., 0., 0., 0.]);
+                }
+            }
             // Non-power-of-two inputs distinguish a sequential sum of squares
             // from the tree reduction in the normal decode kernel.
             let pre = [0.231f32, 0.45, -0.29, 0.711];
@@ -687,6 +705,14 @@ mod tests {
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "hip")]
+    fn ds_gpu_start_embedding_streams(
+        hidden: *const c_void,
+        streams: *mut c_void,
+        coefficients: *mut c_void,
+        width: u32,
+        rows: u32,
+    ) -> i32;
     fn ds_gpu_ordered_mix(
         streams: *const c_void,
         previous: *const c_void,
@@ -707,6 +733,56 @@ unsafe extern "C" {
 }
 
 impl PackedMatvec {
+    #[cfg(feature = "hip")]
+    pub(crate) fn start_embedding_batch(
+        &mut self,
+        model: &Gguf,
+        table: &str,
+        tokens: &[u32],
+    ) -> io::Result<()> {
+        let tensor = model.tensor(table)?;
+        let width = self.residual_width();
+        if tensor.dimensions[0] != width as u64
+            || tokens.is_empty()
+            || tokens.len() > self.residual_rows()
+        {
+            return Err(io::Error::other("invalid residual embedding batch"));
+        }
+        // The stream storage is unused until unpack finishes on this stream.
+        let state = self.residual();
+        state.streams.require(
+            "packed embeddings",
+            super::matrix_bytes(tensor, width, tokens.len())?,
+        )?;
+        let scratch = state.streams.address;
+        let hidden = state.hidden.address;
+        for (batch, chunk) in tokens.chunks(256).enumerate() {
+            let indices: Vec<_> = chunk.iter().map(|&t| u64::from(t)).collect();
+            self.gather_input(
+                model,
+                table,
+                &indices,
+                scratch,
+                hidden.wrapping_add(batch * 256 * width * size_of::<f32>()),
+            )?;
+        }
+        self.expand_embeddings(tokens.len())
+    }
+
+    #[cfg(feature = "hip")]
+    fn expand_embeddings(&mut self, rows: usize) -> io::Result<()> {
+        self.launch("start residual streams from embeddings", |gpu| unsafe {
+            let s = gpu.residual();
+            ds_gpu_start_embedding_streams(
+                s.hidden.address,
+                s.streams.address,
+                s.coefficients(0, 1),
+                s.width as u32,
+                rows as u32,
+            )
+        })
+    }
+
     // The previous sublayer has consumed the MoE output by the time
     // the next ordered sum is enqueued on the same stream.
     fn mix_scratch(&self) -> &Buffer {

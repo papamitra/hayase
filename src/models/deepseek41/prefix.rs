@@ -28,18 +28,20 @@ pub(super) fn prefill_parts(
     // A wide MoE batch should not force a long tail on the next request.
     let stride = capacity.min(SLIDING_WINDOW);
     let last = (prompt.len() - 1) / stride * stride;
-    // The HIP ring keeps two complete windows before the aligned
-    // checkpoint plus the final partial window, even for a cold request.
-    let split_at =
-        if cfg!(feature = "hip") && reused == 0 && (512..=capacity).contains(&prompt.len()) {
-            0
-        } else {
-            last.max(reused)
-        };
+    // HIP retains two complete windows plus a partial tail. When the
+    // starting position is aligned, keep the tail in the last wide pass
+    // instead of loading every layer again just to save checkpoints.
+    let wide = cfg!(feature = "hip")
+        && capacity >= 512
+        && capacity.is_multiple_of(SLIDING_WINDOW)
+        && reused.is_multiple_of(SLIDING_WINDOW);
+    let split_at = if wide {
+        reused + (prompt.len() - reused - 1) / capacity * capacity
+    } else {
+        last.max(reused)
+    };
     let (before, tail) = prompt.split_at(split_at);
-    // A single wide pass leaves both checkpoint windows in the local rings.
-    // Keep the original intermediate checkpoints for multi-pass requests.
-    let split = if capacity > stride && before.len() - reused > capacity {
+    let split = if !wide && capacity > stride && before.len() - reused > capacity {
         last.saturating_sub(stride).max(reused)
     } else {
         before.len()
@@ -234,9 +236,9 @@ mod tests {
         let ids = [0; 7000];
         for reused in [0, 128, 6656, 6784] {
             let (chunks, tail) = prefill_parts(&ids, reused, 8192);
-            if cfg!(feature = "hip") && reused == 0 {
+            if cfg!(feature = "hip") {
                 assert_eq!(chunks.count(), 0);
-                assert_eq!(tail.len(), 7000);
+                assert_eq!(tail.len(), 7000 - reused);
                 continue;
             }
             assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [6912 - reused]);
@@ -248,8 +250,32 @@ mod tests {
     fn wide_batches_keep_two_nearby_restore_points() {
         let ids = [0; 1246];
         let (chunks, tail) = prefill_parts(&ids, 0, 512);
-        assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [512, 512, 128]);
-        assert_eq!(tail.len(), 94);
+        let lengths = chunks.map(|x| x.len()).collect::<Vec<_>>();
+        if cfg!(feature = "hip") {
+            assert_eq!(lengths, [512, 512]);
+            assert_eq!(tail.len(), 222);
+        } else {
+            assert_eq!(lengths, [512, 512, 128]);
+            assert_eq!(tail.len(), 94);
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn aligned_suffix_uses_the_fewest_wide_passes() {
+        let ids = vec![0; 3 * 8192 + 128];
+        for reused in [0, 128, 6912] {
+            for n in [129, 511, 512, 8191, 8192, 8193, 8448, 16384, 16512] {
+                let (chunks, tail) = prefill_parts(&ids[..reused + n], reused, 8192);
+                let mut pos = reused;
+                for chunk in chunks {
+                    assert_eq!(chunk.len(), 8192);
+                    pos += chunk.len();
+                }
+                assert_eq!(pos + tail.len(), reused + n);
+                assert!((1..=8192).contains(&tail.len()));
+            }
+        }
     }
 
     #[test]
