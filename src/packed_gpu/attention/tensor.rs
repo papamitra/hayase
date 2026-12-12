@@ -213,6 +213,30 @@ impl PackedMatvec {
             ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
         })?;
         self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
+        // Compressed rows never wrap. Each query still sees only the prefix
+        // bounded by its own compressed_rows and selected indices.
+        if input >= WIDTH {
+            let mut rows = Vec::new();
+            let mut start = None;
+            for step in steps {
+                if let Some(extra) = step.new_compressed {
+                    if extra.len() != WIDTH
+                        || step.compressed_rows == 0
+                        || work.compressed[1].is_null()
+                    {
+                        return Err(io::Error::other("invalid compressed GPU attention row"));
+                    }
+                    let index = step.compressed_rows - 1;
+                    if *start.get_or_insert(index) + rows.len() / WIDTH != index {
+                        return Err(io::Error::other("nonconsecutive compressed rows"));
+                    }
+                    rows.extend_from_slice(extra);
+                }
+            }
+            if let Some(first) = start {
+                self.write_compressed(work, first, &rows, output)?;
+            }
+        }
         // Prewriting local rows is safe if even the earliest visible row
         // for the first query survives through the last write in a group.
         let group = if work.shape.rows > MAX_DIRECT {
@@ -236,7 +260,9 @@ impl PackedMatvec {
                 epsilon,
             )?;
             for (j, step) in chunk.iter().enumerate() {
-                self.store_compressed(work, step, output)?;
+                if input < WIDTH {
+                    self.store_compressed(work, step, output)?;
+                }
                 let end = step.position + 1;
                 self.score_attention(
                     work,

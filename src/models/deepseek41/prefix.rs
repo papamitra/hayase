@@ -29,9 +29,9 @@ pub(super) fn prefill_parts(
     let stride = capacity.min(SLIDING_WINDOW);
     let last = (prompt.len() - 1) / stride * stride;
     let (before, tail) = prompt.split_at(last.max(reused));
-    // Keep the fallback checkpoint one local window behind the last one,
-    // even if expert batches span several windows.
-    let split = if capacity > stride {
+    // A single wide pass leaves both checkpoint windows in the local rings.
+    // Keep the original intermediate checkpoints for multi-pass requests.
+    let split = if capacity > stride && before.len() - reused > capacity {
         last.saturating_sub(stride).max(reused)
     } else {
         before.len()
@@ -157,6 +157,18 @@ impl Prefix {
         if let Some(capture) = &engine.dspark_capture {
             self.latest.features.copy_from_slice(&capture.features);
         }
+        // Both local KV and DSpark retain two windows. The older checkpoint
+        // reads only the first one. Later slots are overwritten before use,
+        // and absolute compressed rows are truncated on rollback.
+        if let Some(earlier) = &mut self.earlier
+            && capacity > SLIDING_WINDOW
+            && len > earlier.len + SLIDING_WINDOW
+            && prompt - len <= SLIDING_WINDOW
+        {
+            earlier.local.copy_from_slice(&self.latest.local);
+            earlier.features.copy_from_slice(&self.latest.features);
+            earlier.len = len - SLIDING_WINDOW;
+        }
         self.latest.len = len;
         Ok(())
     }
@@ -201,6 +213,16 @@ mod tests {
         assert!(!should_save(513, 0, 20000, 128));
         assert!(should_save(1152, 1024, 1246, 128));
         assert!(!should_save(1152, 1152, 1246, 128));
+    }
+
+    #[test]
+    fn wide_pass_includes_the_previous_checkpoint_window() {
+        let ids = [0; 7000];
+        for reused in [0, 128, 6656, 6784] {
+            let (chunks, tail) = prefill_parts(&ids, reused, 8192);
+            assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [6912 - reused]);
+            assert_eq!(tail.len(), 88);
+        }
     }
 
     #[test]

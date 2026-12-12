@@ -265,10 +265,17 @@ impl DeepSeek41<'_> {
                 self.measure(
                     |p| &mut p.engram_ns,
                     |model| {
-                        for (row, state) in states.iter_mut().enumerate() {
-                            model.gpu.read_residual_streams(row, &mut state.streams)?;
-                            model.apply_engram(layer, module, start + row, &mut state.streams)?;
-                            model.gpu.write_residual_streams(row, &state.streams)?;
+                        // Reuse the idle projection buffer for contiguous DMA.
+                        // Apply the host projections in the original token order.
+                        let width = super::STREAMS * DIM;
+                        let batch = (inputs.len() / width).min(32);
+                        for first in (0..n).step_by(batch) {
+                            let rows = &mut inputs[..batch.min(n - first) * width];
+                            model.gpu.read_residual_streams(first, rows)?;
+                            for (i, streams) in rows.chunks_exact_mut(width).enumerate() {
+                                model.apply_engram(layer, module, start + first + i, streams)?;
+                            }
+                            model.gpu.write_residual_streams(first, rows)?;
                         }
                         Ok::<_, io::Error>(())
                     },

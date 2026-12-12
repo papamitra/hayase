@@ -85,7 +85,9 @@ template <bool Normalize, typename Cache>
 __global__ void store_attention_row(Cache* keys, Cache* values, const float* row,
     unsigned capacity, unsigned index, RotaryPairs phases, bool rotate,
     const float* weights, float epsilon) {
-    store_attention_value<Normalize>(keys, values, row, capacity, index, phases, rotate, weights, epsilon);
+    const unsigned i = blockIdx.x;
+    store_attention_value<Normalize>(keys, values, row + i * AttentionWidth, capacity, index + i,
+                                     phases, rotate, weights, epsilon);
 }
 
 constexpr unsigned AttentionStoreRows = 8;

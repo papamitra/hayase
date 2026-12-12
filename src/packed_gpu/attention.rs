@@ -45,13 +45,13 @@ unsafe extern "C" {
         columns: u32,
         groups: u32,
     ) -> i32;
-    fn ds_gpu_store_attention_row(
+    fn ds_gpu_store_compressed_rows(
         keys: *mut c_void,
         values: *mut c_void,
         row: *const c_void,
         capacity: u32,
         index: u32,
-        rotary: *const f32,
+        count: u32,
         half_kv: bool,
     ) -> i32;
     fn ds_gpu_store_normalized_attention_row(
@@ -776,22 +776,35 @@ impl PackedMatvec {
             if extra.len() != WIDTH || step.compressed_rows == 0 || work.compressed[1].is_null() {
                 return Err(io::Error::other("invalid compressed GPU attention row"));
             }
-            self.upload_activation(scratch, extra)?;
-            self.launch("store compressed attention row", |_| unsafe {
-                ds_gpu_store_attention_row(
-                    work.compressed[0],
-                    work.compressed[1],
-                    scratch,
-                    work.shape.rows as u32,
-                    step.compressed_rows as u32 - 1,
-                    std::ptr::null(),
-                    work.shape.half_kv,
-                )
-            })?;
-            if let Some(profile) = &mut self.profile {
-                profile.stats.attention_rounding.compressed_kv_fp16_rows +=
-                    u64::from(work.shape.half_kv);
-            }
+            self.write_compressed(work, step.compressed_rows - 1, extra, scratch)?;
+        }
+        Ok(())
+    }
+
+    fn write_compressed(
+        &mut self,
+        work: AttentionRun,
+        start: usize,
+        rows: &[f32],
+        scratch: *mut c_void,
+    ) -> io::Result<()> {
+        let count = rows.len() / WIDTH;
+        self.upload_activation(scratch, rows)?;
+        self.launch("store compressed attention rows", |_| unsafe {
+            ds_gpu_store_compressed_rows(
+                work.compressed[0],
+                work.compressed[1],
+                scratch,
+                work.shape.rows as u32,
+                start as u32,
+                count as u32,
+                work.shape.half_kv,
+            )
+        })?;
+        if work.shape.half_kv
+            && let Some(profile) = &mut self.profile
+        {
+            profile.stats.attention_rounding.compressed_kv_fp16_rows += count as u64;
         }
         Ok(())
     }
@@ -1397,15 +1410,17 @@ mod tests {
         let dst = KvBanks::reserve(512, 1, true, true)?;
         let [k, v] = dst.bank(0);
         let src = src.bank(0)[1];
-        gpu.upload_activation(gpu.input.address, &[1.; 512])?;
-        check("store final compressed row", unsafe {
-            ds_gpu_store_attention_row(
+        let mut pair = [1.; 2 * WIDTH];
+        pair[..WIDTH].fill(-1.);
+        gpu.upload_activation(gpu.input.address, &pair)?;
+        check("store final compressed rows", unsafe {
+            ds_gpu_store_compressed_rows(
                 std::ptr::null_mut(),
                 src,
                 gpu.input.address,
                 N as u32,
-                N as u32 - 1,
-                std::ptr::null(),
+                N as u32 - 2,
+                2,
                 true,
             )
         })?;
@@ -1632,13 +1647,13 @@ mod tests {
                     (compressed, 2 + usize::from(j + 1 == CAPACITY)),
                 ] {
                     check("populate attention test bank", unsafe {
-                        ds_gpu_store_attention_row(
+                        ds_gpu_store_compressed_rows(
                             bank[0],
                             bank[1],
                             rows.at(row * WIDTH * size_of::<f32>()),
                             CAPACITY as u32,
                             j as u32,
-                            std::ptr::null(),
+                            1,
                             half,
                         )
                     })?;

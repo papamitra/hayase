@@ -435,22 +435,23 @@ static int store_local_attention_row(Cache* keys, Cache* values, const float* ro
     if (rotary != nullptr) {
         for (unsigned i = 0; i < AttentionRotaryWidth; ++i) phases.val[i] = rotary[i];
     }
-    if (norm != nullptr) {
-        store_attention_row<true><<<1, AttentionThreads>>>(
-            keys, values, row, capacity, index, phases, rotary != nullptr, norm, epsilon);
-    } else {
-        store_attention_row<false><<<1, AttentionThreads>>>(
-            keys, values, row, capacity, index, phases, rotary != nullptr, nullptr, 0.0f);
-    }
+    store_attention_row<true><<<1, AttentionThreads>>>(
+        keys, values, row, capacity, index, phases, rotary != nullptr, norm, epsilon);
     return RUNTIME(GetLastError)();
 }
 
-extern "C" int ds_gpu_store_attention_row(void* keys, void* values, const float* row,
-    unsigned capacity, unsigned index, const float* rotary, bool half_kv) {
-    if (half_kv) return store_local_attention_row(static_cast<__half*>(keys),
-        static_cast<__half*>(values), row, capacity, index, rotary, nullptr, 0.0f);
-    return store_local_attention_row(static_cast<float*>(keys), static_cast<float*>(values),
-        row, capacity, index, rotary, nullptr, 0.0f);
+extern "C" int ds_gpu_store_compressed_rows(void* keys, void* values, const float* rows,
+    unsigned capacity, unsigned start, unsigned count, bool half_kv) {
+    if (!count || capacity > 262149 || start >= capacity || count > capacity - start)
+        return RUNTIME(ErrorInvalidValue);
+    if (half_kv) {
+        store_attention_row<false><<<count, AttentionThreads>>>(static_cast<__half*>(keys),
+            static_cast<__half*>(values), rows, capacity, start, RotaryPairs{}, false, nullptr, 0.0f);
+    } else {
+        store_attention_row<false><<<count, AttentionThreads>>>(static_cast<float*>(keys),
+            static_cast<float*>(values), rows, capacity, start, RotaryPairs{}, false, nullptr, 0.0f);
+    }
+    return RUNTIME(GetLastError)();
 }
 
 extern "C" int ds_gpu_store_normalized_attention_row(void* keys, void* values, const float* row,
