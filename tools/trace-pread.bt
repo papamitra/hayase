@@ -1,0 +1,19 @@
+// Pass the Hayase PID as the first script argument.
+tracepoint:syscalls:sys_enter_pread64
+/pid == $1/
+{
+    @started[tid] = nsecs;
+}
+
+tracepoint:syscalls:sys_exit_pread64
+/pid == $1 && @started[tid]/
+{
+    @pread_us = hist((nsecs - @started[tid]) / 1000);
+    @pread_calls = count();
+    delete(@started[tid]);
+}
+
+END
+{
+    clear(@started);
+}

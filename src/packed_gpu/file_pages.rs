@@ -1,0 +1,141 @@
+use std::{ffi::c_void, fs::File, io, os::fd::AsRawFd, ptr::NonNull};
+
+use crate::gguf::RowRead;
+
+use super::check;
+
+unsafe extern "C" {
+    fn ds_gpu_host_register_file(pages: *mut c_void, bytes: usize) -> i32;
+    fn ds_gpu_host_unregister_file(pages: *mut c_void);
+}
+
+pub(super) fn page_size() -> io::Result<usize> {
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|&page| page != 0)
+        .ok_or_else(|| io::Error::other("invalid system page size"))
+}
+
+struct Mapping {
+    address: NonNull<u8>,
+    len: usize,
+}
+
+impl Mapping {
+    fn open(file: &File) -> io::Result<Self> {
+        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(address) = NonNull::new(address.cast()) else {
+            unsafe { libc::munmap(address, len) };
+            return Err(io::Error::other("GGUF mapping returned a null address"));
+        };
+        Ok(Self { address, len })
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.address.as_ptr().cast(), self.len) };
+    }
+}
+
+struct Registration(*mut c_void);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe { ds_gpu_host_unregister_file(self.0) };
+    }
+}
+
+pub(super) struct FilePages {
+    // Drop registrations before the mappings, including on partial failure.
+    registrations: Vec<Registration>,
+    mappings: Vec<Mapping>,
+    bytes: usize,
+}
+
+impl FilePages {
+    pub(super) fn register(
+        files: &[File],
+        reads: &[[RowRead; 3]],
+        page: usize,
+    ) -> io::Result<Self> {
+        let mappings = files
+            .iter()
+            .map(Mapping::open)
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut extents = Vec::with_capacity(reads.len() * 3);
+        for read in reads.iter().flatten() {
+            let offset = usize::try_from(read.offset).map_err(io::Error::other)?;
+            let end = offset
+                .checked_add(read.bytes)
+                .filter(|&end| end <= mappings[read.shard].len)
+                .and_then(|end| end.checked_next_multiple_of(page))
+                .ok_or_else(|| io::Error::other("invalid GGUF file registration range"))?;
+            extents.push((read.shard, offset / page * page, end));
+        }
+        extents.sort_unstable();
+        let mut merged: Vec<(usize, usize, usize)> = Vec::with_capacity(extents.len());
+        for (shard, start, end) in extents {
+            if let Some((prior_shard, _, prior_end)) = merged.last_mut()
+                && shard == *prior_shard
+                && start <= *prior_end
+            {
+                *prior_end = (*prior_end).max(end);
+            } else {
+                merged.push((shard, start, end));
+            }
+        }
+        let mut pages = Self {
+            registrations: Vec::with_capacity(merged.len()),
+            mappings,
+            bytes: 0,
+        };
+        for (shard, start, end) in merged {
+            let address = pages.mappings[shard]
+                .address
+                .as_ptr()
+                .wrapping_add(start)
+                .cast();
+            let bytes = end - start;
+            let status = unsafe { ds_gpu_host_register_file(address, bytes) };
+            if status == -1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "not enough memory to register GGUF file pages",
+                ));
+            }
+            check("register GGUF file pages", status)?;
+            pages.registrations.push(Registration(address));
+            pages.bytes += bytes;
+        }
+        Ok(pages)
+    }
+
+    // The read was range-checked during registration. Keep this mapping alive
+    // until the GPU finishes all uploads that use the address.
+    pub(super) fn address(&self, read: &RowRead) -> *const c_void {
+        self.mappings[read.shard]
+            .address
+            .as_ptr()
+            .wrapping_add(read.offset as usize)
+            .cast_const()
+            .cast()
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}

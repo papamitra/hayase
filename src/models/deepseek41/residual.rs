@@ -1,0 +1,194 @@
+use std::io;
+
+use super::{
+    DIM, DeepSeek41, DeviceCompression, ExpertMode, LAYERS, MIX_EPS, MIX_SIZE, NORM_EPS, Output,
+    OutputHeadInput, TokenState, block, prefill::CompressionJournal,
+};
+
+impl DeepSeek41<'_> {
+    pub(super) fn with_gpu_residual(mut self, rows: usize) -> io::Result<Self> {
+        if !self.history.is_empty()
+            || self.gpu.attention_cache_bytes() == 0
+            || self.expert_mode == ExpertMode::Fp32
+        {
+            return Err(io::Error::other(
+                "GPU residual requires reserved GPU attention and Q8 experts",
+            ));
+        }
+        let mut names = Vec::with_capacity(2 * LAYERS);
+        let mut parameters = Vec::with_capacity(2 * LAYERS * (DIM + MIX_SIZE + 3));
+        for layer in 0..LAYERS {
+            for sublayer in ["attn", "ffn"] {
+                names.push(block(layer, &format!("hc_{sublayer}_fn.weight")));
+                parameters
+                    .extend(self.vector(&block(layer, &format!("{sublayer}_norm.weight")), DIM)?);
+                parameters.extend(self.vector(
+                    &block(layer, &format!("hc_{sublayer}_base.weight")),
+                    MIX_SIZE,
+                )?);
+                parameters
+                    .extend(self.vector(&block(layer, &format!("hc_{sublayer}_scale.weight")), 3)?);
+            }
+        }
+        self.gpu
+            .reserve_residual(self.model, DIM, rows, &names, &parameters)?;
+        if let Some(edit) = &self.ablation {
+            let (basis, rank) = edit.directions();
+            self.gpu.reserve_residual_directions(basis, rank)?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn uses_gpu_residual(&self) -> bool {
+        self.gpu.residual_rows() != 0 && self.expert_mode != ExpertMode::Fp32
+    }
+
+    pub(super) fn forward_residual(
+        &mut self,
+        token: u32,
+        logits: bool,
+    ) -> io::Result<Option<Vec<f32>>> {
+        self.run_residual_window(&[token], None)?;
+        if logits {
+            self.token_logits(OutputHeadInput::Residual(0)).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn run_residual_window(
+        &mut self,
+        tokens: &[u32],
+        mut pending: Option<&mut CompressionJournal>,
+    ) -> io::Result<Vec<TokenState>> {
+        self.validate_tokens(tokens)?;
+        if tokens.is_empty() || tokens.len() > self.gpu.residual_rows() {
+            return Err(io::Error::other("invalid GPU residual window"));
+        }
+        let start = self.history.len();
+        let mut states = Vec::with_capacity(tokens.len());
+        for (row, &token) in tokens.iter().enumerate() {
+            let state = self.start_token(token, start + row)?;
+            self.gpu.start_residual(row, &state.streams, &state.pre)?;
+            states.push(state);
+        }
+        self.history.extend_from_slice(tokens);
+        let mut input = vec![0.0; DIM];
+        let pair_width = 1 + usize::from(self.gpu.attention_pair_bytes() != 0);
+        let verification = pending.is_some();
+        for layer in 0..LAYERS {
+            let part = 2 * layer;
+            let strength = self
+                .ablation
+                .as_ref()
+                .map_or(0.0, |edit| edit.strength(layer, Output::Attention));
+            let module = self
+                .engram
+                .layers
+                .iter()
+                .position(|&value| value == layer as u64);
+            let mut snapshots = pending
+                .as_deref_mut()
+                .map(|journal| &mut journal[layer])
+                .filter(|rows| !rows.is_empty());
+            let compressed = usize::from(self.ratios[layer] != 0);
+            let source = self.sources[layer];
+            // Prepare independent residuals together, then write attention rows in causal order.
+            for (group, rows) in states.chunks_mut(pair_width).enumerate() {
+                let first = group * pair_width;
+                let mut compression = std::array::from_fn::<_, 2, _>(|_| DeviceCompression {
+                    visible: 0,
+                    appended: None,
+                    selected: None,
+                });
+                for (i, state) in rows.iter_mut().enumerate() {
+                    let row = first + i;
+                    if let Some(module) = module {
+                        self.measure(
+                            |p| &mut p.engram_ns,
+                            |model| {
+                                model.gpu.read_residual_streams(row, &mut state.streams)?;
+                                model.apply_engram(
+                                    layer,
+                                    module,
+                                    start + row,
+                                    &mut state.streams,
+                                )?;
+                                model.gpu.write_residual_streams(row, &state.streams)
+                            },
+                        )?;
+                    }
+                    self.measure(
+                        |p| &mut p.connections_and_norm_ns,
+                        |model| model.gpu.prepare_residual(row, part, NORM_EPS, MIX_EPS),
+                    )?;
+                    compression[i] = self.measure(
+                        |p| &mut p.attention_ns,
+                        |model| {
+                            if compressed != 0
+                                && (source == layer
+                                    || (start + row >= 512 && super::indexer::source(layer)))
+                            {
+                                model.gpu.read_residual_hidden(row, &mut input)?;
+                            }
+                            model.prepare_device_compression(layer, start + row, &input)
+                        },
+                    )?;
+                    if let Some(snapshots) = &mut snapshots {
+                        snapshots.push(self.attention[layer].pending.clone());
+                    }
+                }
+                self.measure(
+                    |p| &mut p.attention_ns,
+                    |model| {
+                        let (left_forward, left_inverse) =
+                            rows[0].phases[compressed].device_pairs();
+                        let left =
+                            compression[0].step(layer, start + first, &left_forward, &left_inverse);
+                        if let Some(state) = rows.get(1) {
+                            let (right_forward, right_inverse) =
+                                state.phases[compressed].device_pairs();
+                            let right = compression[1].step(
+                                layer,
+                                start + first + 1,
+                                &right_forward,
+                                &right_inverse,
+                            );
+                            model.gpu.attend_residual_pair(
+                                first,
+                                part,
+                                [left, right],
+                                NORM_EPS,
+                                strength,
+                            )
+                        } else {
+                            model
+                                .gpu
+                                .attend_residual(first, part, left, NORM_EPS, strength)
+                        }
+                    },
+                )?;
+            }
+            self.measure(
+                |p| &mut p.connections_and_norm_ns,
+                |model| {
+                    model
+                        .gpu
+                        .prepare_residuals(0..states.len(), part + 1, NORM_EPS, MIX_EPS)
+                },
+            )?;
+            self.measure(
+                |p| &mut p.moe_ns,
+                |model| model.residual_moe(layer, states.len(), part + 1, verification),
+            )?;
+            if let Some(capture) = &mut self.dspark_capture {
+                for row in 0..states.len() {
+                    if let Some(output) = capture.row(layer, start + row) {
+                        self.gpu.read_residual_mean(row, output)?;
+                    }
+                }
+            }
+        }
+        Ok(states)
+    }
+}

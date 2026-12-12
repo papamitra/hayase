@@ -1,0 +1,428 @@
+//! Little-endian GGUF v3 index and bounded reads of packed tensor data.
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u32)]
+pub enum TensorType {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 8,
+    Q2K = 10,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    Iq2Xxs = 16,
+    Iq2Xs = 17,
+    Iq3Xxs = 18,
+    Iq1S = 19,
+    Iq2S = 22,
+    Bf16 = 30,
+}
+
+impl TensorType {
+    fn from_id(id: u32) -> io::Result<Self> {
+        Ok(match id {
+            0 => Self::F32,
+            1 => Self::F16,
+            8 => Self::Q8_0,
+            10 => Self::Q2K,
+            12 => Self::Q4K,
+            13 => Self::Q5K,
+            14 => Self::Q6K,
+            16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
+            18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
+            22 => Self::Iq2S,
+            30 => Self::Bf16,
+            _ => return Err(invalid(format!("unsupported GGUF tensor type {id}"))),
+        })
+    }
+
+    pub fn block(self) -> (u64, u64) {
+        match self {
+            Self::F32 => (1, 4),
+            Self::F16 | Self::Bf16 => (1, 2),
+            Self::Q8_0 => (32, 34),
+            Self::Q2K => (256, 84),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
+            Self::Q6K => (256, 210),
+            Self::Iq1S => (256, 50),
+            Self::Iq2Xxs => (256, 66),
+            Self::Iq2Xs => (256, 74),
+            Self::Iq2S => (256, 82),
+            Self::Iq3Xxs => (256, 98),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Value {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Bool(bool),
+    String(Vec<u8>),
+    Array(Vec<Value>),
+}
+
+impl Value {
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Unsigned(n) => Some(*n),
+            Self::Signed(n) => (*n).try_into().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        }
+    }
+}
+
+pub struct Tensor {
+    pub dimensions: Vec<u64>,
+    pub kind: TensorType,
+    pub row_bytes: u64,
+    pub bytes: u64,
+    shard: usize,
+    offset: u64,
+}
+
+pub struct Gguf {
+    pub metadata: BTreeMap<String, Value>,
+    pub tensors: BTreeMap<String, Tensor>,
+    files: Vec<File>,
+}
+
+#[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+pub(crate) struct RowRead {
+    pub(crate) shard: usize,
+    pub(crate) offset: u64,
+    pub(crate) bytes: usize,
+}
+
+struct Header {
+    metadata: BTreeMap<String, Value>,
+    tensors: BTreeMap<String, Tensor>,
+    file: File,
+}
+
+fn word<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn u32_le(reader: &mut impl Read) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(word(reader)?))
+}
+fn u64_le(reader: &mut impl Read) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(word(reader)?))
+}
+
+fn length(reader: &mut impl Read, maximum: usize) -> io::Result<usize> {
+    let count = u64_le(reader)?;
+    if count > maximum as u64 {
+        return Err(invalid("GGUF count exceeds reader limit"));
+    }
+    Ok(count as usize)
+}
+
+fn string(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; length(reader, 16 * 1024 * 1024)?];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn name(reader: &mut impl Read) -> io::Result<String> {
+    String::from_utf8(string(reader)?).map_err(|_| invalid("GGUF name is not UTF-8"))
+}
+
+fn value(reader: &mut impl Read, kind: u32) -> io::Result<Value> {
+    Ok(match kind {
+        0 => Value::Unsigned(u8::from_le_bytes(word(reader)?) as u64),
+        1 => Value::Signed(i8::from_le_bytes(word(reader)?) as i64),
+        2 => Value::Unsigned(u16::from_le_bytes(word(reader)?) as u64),
+        3 => Value::Signed(i16::from_le_bytes(word(reader)?) as i64),
+        4 => Value::Unsigned(u32_le(reader)? as u64),
+        5 => Value::Signed(i32::from_le_bytes(word(reader)?) as i64),
+        6 => Value::Float(f32::from_le_bytes(word(reader)?) as f64),
+        7 => match u8::from_le_bytes(word(reader)?) {
+            0 => Value::Bool(false),
+            1 => Value::Bool(true),
+            _ => return Err(invalid("invalid GGUF boolean")),
+        },
+        8 => Value::String(string(reader)?),
+        9 => {
+            let element = u32_le(reader)?;
+            if element == 9 {
+                return Err(invalid("nested GGUF arrays are unsupported"));
+            }
+            let count = length(reader, 4 * 1024 * 1024)?;
+            Value::Array(
+                (0..count)
+                    .map(|_| value(reader, element))
+                    .collect::<io::Result<_>>()?,
+            )
+        }
+        10 => Value::Unsigned(u64_le(reader)?),
+        11 => Value::Signed(i64::from_le_bytes(word(reader)?)),
+        12 => Value::Float(f64::from_le_bytes(word(reader)?)),
+        _ => return Err(invalid(format!("unknown GGUF metadata type {kind}"))),
+    })
+}
+
+impl Header {
+    fn read(path: &Path, shard: usize) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        if word::<4>(&mut reader)? != *b"GGUF" || u32_le(&mut reader)? != 3 {
+            return Err(invalid("expected little-endian GGUF v3"));
+        }
+        let tensor_count = length(&mut reader, 1_000_000)?;
+        let metadata_count = length(&mut reader, 100_000)?;
+        let mut metadata = BTreeMap::new();
+        for _ in 0..metadata_count {
+            let key = name(&mut reader)?;
+            let kind = u32_le(&mut reader)?;
+            if metadata.insert(key, value(&mut reader, kind)?).is_some() {
+                return Err(invalid("duplicate GGUF metadata key"));
+            }
+        }
+        let alignment = match metadata.get("general.alignment") {
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| invalid("invalid GGUF alignment"))?,
+            None => 32,
+        };
+        if !alignment.is_power_of_two() {
+            return Err(invalid("invalid GGUF alignment"));
+        }
+
+        let mut tensors = BTreeMap::new();
+        for _ in 0..tensor_count {
+            let name = name(&mut reader)?;
+            let rank = u32_le(&mut reader)?;
+            if !(1..=4).contains(&rank) {
+                return Err(invalid(format!("{name}: invalid tensor rank {rank}")));
+            }
+            let dimensions = (0..rank)
+                .map(|_| u64_le(&mut reader))
+                .collect::<io::Result<Vec<_>>>()?;
+            let kind = TensorType::from_id(u32_le(&mut reader)?)
+                .map_err(|err| invalid(format!("{name}: {err}")))?;
+            let offset = u64_le(&mut reader)?;
+            let (elements, block_bytes) = kind.block();
+            if dimensions.contains(&0) || dimensions[0] % elements != 0 || offset % alignment != 0 {
+                return Err(invalid(format!(
+                    "{name}: invalid tensor geometry or alignment"
+                )));
+            }
+            let row_bytes = (dimensions[0] / elements)
+                .checked_mul(block_bytes)
+                .ok_or_else(|| invalid("tensor row size overflow"))?;
+            let bytes = dimensions[1..]
+                .iter()
+                .try_fold(row_bytes, |size, &n| size.checked_mul(n))
+                .ok_or_else(|| invalid("tensor size overflow"))?;
+            if tensors
+                .insert(
+                    name,
+                    Tensor {
+                        dimensions,
+                        kind,
+                        row_bytes,
+                        bytes,
+                        shard,
+                        offset,
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid("duplicate GGUF tensor name"));
+            }
+        }
+        let data = reader
+            .stream_position()?
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(|| invalid("GGUF data offset overflow"))?;
+        for (name, tensor) in &mut tensors {
+            tensor.offset = data
+                .checked_add(tensor.offset)
+                .ok_or_else(|| invalid("GGUF offset overflow"))?;
+            if tensor
+                .offset
+                .checked_add(tensor.bytes)
+                .is_none_or(|end| end > size)
+            {
+                return Err(invalid(format!("{name}: tensor extends past end of shard")));
+            }
+        }
+        Ok(Self {
+            metadata,
+            tensors,
+            file: reader.into_inner(),
+        })
+    }
+
+    fn number(&self, key: &str) -> io::Result<Option<u64>> {
+        self.metadata
+            .get(key)
+            .map(|v| v.as_u64().ok_or_else(|| invalid(format!("invalid {key}"))))
+            .transpose()
+    }
+}
+
+#[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+/// Decode an IEEE binary16 weight without rounding the result.
+pub(crate) fn decode_f16(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 31);
+    let fraction = u32::from(bits & 1023);
+    let magnitude = match exponent {
+        0 => (fraction as f32 * (1.0 / 16777216.0)).to_bits(),
+        31 => 0x7f80_0000 | (fraction << 13),
+        _ => ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+impl Gguf {
+    /// For a split checkpoint, pass its first shard; the rest must be in the same directory.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let first = Header::read(path, 0)?;
+        let count = first.number("split.count")?.unwrap_or(1);
+        let total = first.number("split.tensors.count")?;
+        if !(1..=99999).contains(&count) || first.number("split.no")?.unwrap_or(0) != 0 {
+            return Err(invalid("pass the first shard of the GGUF checkpoint"));
+        }
+        let mut model = Self {
+            metadata: first.metadata,
+            tensors: first.tensors,
+            files: vec![first.file],
+        };
+        if count > 1 {
+            let suffix = format!("-00001-of-{count:05}.gguf");
+            let prefix = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(&suffix))
+                .ok_or_else(|| invalid("invalid split GGUF filename"))?;
+            for shard in 1..count {
+                let path =
+                    path.with_file_name(format!("{prefix}-{:05}-of-{count:05}.gguf", shard + 1));
+                let header = Header::read(&path, shard as usize).map_err(|err| {
+                    io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+                })?;
+                if header.number("split.no")? != Some(shard)
+                    || header.number("split.count")? != Some(count)
+                    || header.number("split.tensors.count")? != total
+                {
+                    return Err(invalid(format!(
+                        "{}: inconsistent GGUF split metadata",
+                        path.display()
+                    )));
+                }
+                for (name, tensor) in header.tensors {
+                    if model.tensors.insert(name, tensor).is_some() {
+                        return Err(invalid("duplicate tensor across GGUF shards"));
+                    }
+                }
+                model.files.push(header.file);
+            }
+        }
+        if total.is_some_and(|total| model.tensors.len() as u64 != total) {
+            return Err(invalid("GGUF tensor count disagrees with split metadata"));
+        }
+        Ok(model)
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn tensor(&self, name: &str) -> io::Result<&Tensor> {
+        self.tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing GGUF tensor {name}")))
+    }
+
+    /// Reads complete packed rows into a caller-owned buffer.
+    pub fn read_rows(&self, name: &str, first_row: u64, output: &mut [u8]) -> io::Result<()> {
+        let (shard, offset) = self.row_location(name, first_row, output.len())?;
+        self.files[shard].read_exact_at(output, offset)
+    }
+
+    #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+    pub(crate) fn read_rows_parallel(
+        &self,
+        name: &str,
+        first_row: u64,
+        output: &mut [u8],
+        pool: &rayon::ThreadPool,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+
+        let (shard, offset) = self.row_location(name, first_row, output.len())?;
+        let file = &self.files[shard];
+        if output.is_empty() {
+            return Ok(());
+        }
+        let part_bytes = output.len().div_ceil(pool.current_num_threads());
+        pool.install(|| {
+            output
+                .par_chunks_mut(part_bytes)
+                .enumerate()
+                .try_for_each(|(index, part)| {
+                    file.read_exact_at(part, offset + (index * part_bytes) as u64)
+                })
+        })
+    }
+
+    #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+    pub(crate) fn row_read(&self, name: &str, first_row: u64, bytes: usize) -> io::Result<RowRead> {
+        let (shard, offset) = self.row_location(name, first_row, bytes)?;
+        Ok(RowRead {
+            shard,
+            offset,
+            bytes,
+        })
+    }
+
+    #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
+    pub(crate) fn clone_shards(&self) -> io::Result<Vec<File>> {
+        self.files.iter().map(File::try_clone).collect()
+    }
+
+    fn row_location(&self, name: &str, first_row: u64, bytes: usize) -> io::Result<(usize, u64)> {
+        let tensor = self.tensor(name)?;
+        let bytes = bytes as u64;
+        if !bytes.is_multiple_of(tensor.row_bytes) {
+            return Err(invalid("row read needs a whole number of packed rows"));
+        }
+        let start = first_row
+            .checked_mul(tensor.row_bytes)
+            .ok_or_else(|| invalid("GGUF row offset overflow"))?;
+        if start
+            .checked_add(bytes)
+            .is_none_or(|end| end > tensor.bytes)
+        {
+            return Err(invalid("row read extends past tensor"));
+        }
+        Ok((tensor.shard, tensor.offset + start))
+    }
+}

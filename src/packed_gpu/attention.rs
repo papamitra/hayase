@@ -1,0 +1,1595 @@
+use std::{ffi::c_void, io, ops::Range};
+
+use crate::gguf::{Gguf, TensorType};
+
+use super::{
+    ActivationRow, Buffer, GroupedProjection, PackedMatvec, QueryProjection, ResidentProjection,
+    ds_gpu_pack_dense_q8, ds_gpu_rms_norm, ds_gpu_rms_pack_dense_q8, ds_gpu_two_input_dense_q8,
+};
+
+const WIDTH: usize = 512;
+const ROTARY_PAIRS: usize = 32;
+const MAX_ROWS: usize = 262_149;
+const MAX_DIRECT: usize = 512;
+const RING: usize = 256;
+const TOP: usize = 512;
+pub(crate) const MAX_KV_STORE_ROWS: usize = 8;
+
+pub(crate) type DeviceRotaryPhases = ([[f32; 2]; ROTARY_PAIRS], [[f32; 2]; ROTARY_PAIRS]);
+
+unsafe extern "C" {
+    fn ds_gpu_gather_attention_rows(
+        src: *const c_void,
+        keys: *mut c_void,
+        values: *mut c_void,
+        indices: *const u32,
+        count: u32,
+    ) -> i32;
+    fn ds_gpu_rectified_dot_scores(
+        keys: *const c_void,
+        query: *const c_void,
+        weights: *const c_void,
+        scores: *mut c_void,
+        rows: u32,
+    ) -> i32;
+    fn ds_gpu_projection_pair(
+        kind: u32,
+        weights: *const c_void,
+        first: *const c_void,
+        second: *const c_void,
+        first_output: *mut c_void,
+        second_output: *mut c_void,
+        rows_per_group: u32,
+        columns: u32,
+        groups: u32,
+    ) -> i32;
+    fn ds_gpu_store_attention_row(
+        keys: *mut c_void,
+        values: *mut c_void,
+        row: *const c_void,
+        capacity: u32,
+        index: u32,
+        rotary: *const f32,
+        half_kv: bool,
+    ) -> i32;
+    fn ds_gpu_store_normalized_attention_row(
+        keys: *mut c_void,
+        values: *mut c_void,
+        row: *const c_void,
+        capacity: u32,
+        index: u32,
+        rotary: *const f32,
+        weights: *const c_void,
+        epsilon: f32,
+        half_kv: bool,
+    ) -> i32;
+    fn ds_gpu_store_normalized_attention_rows(
+        keys: *mut c_void,
+        values: *mut c_void,
+        rows: *const c_void,
+        capacity: u32,
+        start: u32,
+        count: u32,
+        rotary: *const f32,
+        weights: *const c_void,
+        epsilon: f32,
+        half_kv: bool,
+    ) -> i32;
+    fn ds_gpu_attention_heads(
+        output: *mut c_void,
+        query: *const c_void,
+        keys: *const c_void,
+        values: *const c_void,
+        compressed_keys: *const c_void,
+        compressed_values: *const c_void,
+        sinks: *const c_void,
+        heads: u32,
+        capacity: u32,
+        rows: u32,
+        compressed: u32,
+        forward: *const f32,
+        inverse: *const f32,
+        sqrt_width: f32,
+        half_kv: bool,
+    ) -> i32;
+    fn ds_gpu_tiled_attention_bytes(heads: u32, capacity: u32) -> usize;
+    fn ds_gpu_attention_tiled(
+        output: *mut c_void,
+        query: *const c_void,
+        values: *const c_void,
+        compressed_values: *const c_void,
+        sinks: *const c_void,
+        scratch: *mut c_void,
+        heads: u32,
+        rows: u32,
+        compressed: u32,
+        forward: *const f32,
+        inverse: *const f32,
+        sqrt_width: f32,
+    ) -> i32;
+}
+
+pub(crate) struct AttentionLayer {
+    pub(crate) query: [String; 3],
+    pub(crate) projection: [String; 2],
+    pub(crate) kv_norm: Vec<f32>,
+    pub(crate) sink: Vec<f32>,
+    pub(crate) compressed_source: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionGeometry {
+    pub(crate) input: usize,
+    pub(crate) heads: usize,
+    pub(crate) width: usize,
+    pub(crate) rows: usize,
+    pub(crate) local_window: usize,
+    pub(crate) grouped_output: (usize, usize),
+    pub(crate) compressed_banks: usize,
+    pub(crate) half_kv: bool,
+}
+
+pub(crate) struct AttentionStep<'a> {
+    pub(crate) layer: usize,
+    pub(crate) position: usize,
+    pub(crate) compressed_rows: usize,
+    pub(crate) selected: Option<&'a [u32]>,
+    pub(crate) new_compressed: Option<&'a [f32]>,
+    pub(crate) forward: &'a [[f32; 2]; ROTARY_PAIRS],
+    pub(crate) inverse: &'a [[f32; 2]; ROTARY_PAIRS],
+}
+
+fn block_step(layer: usize, position: usize, phases: &DeviceRotaryPhases) -> AttentionStep<'_> {
+    AttentionStep {
+        layer,
+        position,
+        compressed_rows: 0,
+        selected: None,
+        new_compressed: None,
+        forward: &phases.0,
+        inverse: &phases.1,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layer {
+    query: QueryProjection,
+    output: GroupedProjection,
+    compressed_source: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct AttentionRun {
+    layer: Layer,
+    shape: AttentionGeometry,
+    local: [*mut c_void; 2],
+    compressed: [*mut c_void; 2],
+    norm: *const c_void,
+    tile_partials: *mut c_void,
+}
+
+type DevicePair = [*mut c_void; 2];
+
+enum AttentionPairInput<'a> {
+    Host(&'a [f32]),
+    Residual(usize),
+}
+
+fn two_input_q8(kind: TensorType) -> bool {
+    matches!(kind, TensorType::Q8_0 | TensorType::Q4K | TensorType::Q6K)
+}
+
+struct PairScratch {
+    buffer: Buffer,
+    q8: Buffer,
+    rank: usize,
+    query: usize,
+    input: usize,
+}
+
+impl PairScratch {
+    fn reserve(shape: AttentionGeometry, rank: usize) -> io::Result<Self> {
+        let query = shape.heads * WIDTH;
+        let (groups, output_rank) = shape.grouped_output;
+        if query < groups * output_rank || shape.input < WIDTH {
+            return Err(io::Error::other("invalid paired GPU attention geometry"));
+        }
+        let input = shape.input;
+        let floats = 2 * (input + rank + WIDTH + query + query);
+        Ok(Self {
+            buffer: Buffer::new(floats * size_of::<f32>())?,
+            q8: Buffer::new(2 * query.max(input).max(rank).div_ceil(32) * 36)?,
+            rank,
+            query,
+            input,
+        })
+    }
+
+    fn pair(&self, at: usize, stride: usize) -> DevicePair {
+        [at, at + stride].map(|offset| self.buffer.at(offset * size_of::<f32>()))
+    }
+
+    fn q8_pair(&self, columns: usize) -> io::Result<DevicePair> {
+        let row_bytes = columns.div_ceil(32) * 36;
+        self.q8.require("paired Q8_1 inputs", 2 * row_bytes)?;
+        Ok([self.q8.address, self.q8.at(row_bytes)])
+    }
+}
+
+struct KvBanks {
+    buffer: Buffer,
+    bank_bytes: usize,
+    transposed_keys: bool,
+}
+
+impl KvBanks {
+    fn reserve(
+        rows: usize,
+        banks: usize,
+        half_kv: bool,
+        transposed_keys: bool,
+    ) -> io::Result<Self> {
+        let item_bytes = if half_kv {
+            size_of::<u16>()
+        } else {
+            size_of::<f32>()
+        };
+        let bank_bytes = rows * WIDTH * item_bytes;
+        let arrays = 1 + usize::from(transposed_keys);
+        Ok(Self {
+            buffer: Buffer::new(arrays * bank_bytes * banks)?,
+            bank_bytes,
+            transposed_keys,
+        })
+    }
+
+    fn bank(&self, index: usize) -> [*mut c_void; 2] {
+        if self.transposed_keys {
+            let offset = 2 * index * self.bank_bytes;
+            [
+                self.buffer.at(offset),
+                self.buffer.at(offset + self.bank_bytes),
+            ]
+        } else {
+            [
+                std::ptr::null_mut(),
+                self.buffer.at(index * self.bank_bytes),
+            ]
+        }
+    }
+}
+
+pub(super) struct DeviceAttention {
+    layers: Vec<Layer>,
+    raw: KvBanks,
+    compressed: Option<KvBanks>,
+    gathered: Option<KvBanks>,
+    aux: Buffer,
+    options: AttentionGeometry,
+    pair: Option<PairScratch>,
+    block_queries: Option<Buffer>,
+    tile_partials: Option<Buffer>,
+}
+
+impl PackedMatvec {
+    pub(crate) fn local_attention_bytes(&self) -> usize {
+        self.attention.as_ref().map_or(0, |a| a.raw.buffer.bytes)
+    }
+    fn local_attention(&self, bytes: usize) -> io::Result<*mut c_void> {
+        self.attention
+            .as_ref()
+            .filter(|a| a.raw.buffer.bytes == bytes)
+            .map(|a| a.raw.buffer.address)
+            .ok_or_else(|| io::Error::other("invalid local attention checkpoint"))
+    }
+    pub(crate) fn save_local_attention(&mut self, dst: &mut [u8]) -> io::Result<()> {
+        self.download_bytes(
+            self.local_attention(dst.len())?,
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+        )
+    }
+    pub(crate) fn restore_local_attention(&mut self, src: &[u8]) -> io::Result<()> {
+        let dst = self.local_attention(src.len())?;
+        super::check("restore local attention", unsafe {
+            super::ds_gpu_upload(dst, src.as_ptr().cast(), src.len())
+        })
+    }
+
+    pub(crate) fn enable_tiled_attention(&mut self) {
+        self.tiled_attention = true;
+    }
+
+    pub(crate) fn attention_cache_bytes(&self) -> usize {
+        self.attention.as_ref().map_or(0, |state| {
+            state.raw.buffer.bytes
+                + state.aux.bytes
+                + state.gathered.as_ref().map_or(0, |kv| kv.buffer.bytes)
+                + state.compressed.as_ref().map_or(0, |kv| kv.buffer.bytes)
+        })
+    }
+
+    pub(crate) fn has_fp16_kv(&self) -> bool {
+        self.attention
+            .as_ref()
+            .is_some_and(|state| state.options.half_kv)
+    }
+
+    pub(crate) fn tiled_attention_bytes(&self) -> usize {
+        self.attention
+            .as_ref()
+            .and_then(|state| state.tile_partials.as_ref())
+            .map_or(0, |buffer| buffer.bytes)
+    }
+
+    pub(crate) fn attention_pair_bytes(&self) -> usize {
+        self.attention
+            .as_ref()
+            .and_then(|state| state.pair.as_ref())
+            .map_or(0, |pair| pair.buffer.bytes + pair.q8.bytes)
+    }
+
+    pub(crate) fn reserve_attention_pair(&mut self) -> io::Result<()> {
+        if let Some(state) = &mut self.attention {
+            state.pair = Some(PairScratch::reserve(
+                state.options,
+                state.layers[0].query.rank,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_attention(
+        &mut self,
+        model: &Gguf,
+        options: AttentionGeometry,
+        definitions: &[AttentionLayer],
+    ) -> io::Result<()> {
+        if options.width != WIDTH
+            || !(1..=MAX_ROWS).contains(&options.rows)
+            || options.local_window == 0
+            || options.local_window > RING / 2
+            || (options.compressed_banks > 0 && options.rows > TOP && !options.half_kv)
+            || definitions.is_empty()
+        {
+            return Err(io::Error::other("invalid GPU attention geometry"));
+        }
+        let q_rows = options.heads * WIDTH;
+        let mut layers = Vec::with_capacity(definitions.len());
+        let mut weights = Vec::with_capacity(definitions.len() * (WIDTH + options.heads));
+        for (layer, definition) in definitions.iter().enumerate() {
+            if definition.kv_norm.len() != WIDTH
+                || definition.sink.len() != options.heads
+                || definition
+                    .compressed_source
+                    .is_some_and(|i| i >= options.compressed_banks)
+            {
+                return Err(io::Error::other("invalid GPU attention layer parameters"));
+            }
+            let [a, b, kv] = definition.query.each_ref().map(String::as_str);
+            let [grouped, dense] = definition.projection.each_ref().map(String::as_str);
+            let (Some(query), Some(output)) = (
+                self.query_projection(model, [a, b, kv], layer, (q_rows, WIDTH), options.input)?,
+                self.grouped_projection(
+                    model,
+                    (grouped, dense),
+                    options.grouped_output,
+                    q_rows,
+                    options.input,
+                )?,
+            ) else {
+                // CPU KV is required from position zero if any layer cannot use this path.
+                return Ok(());
+            };
+            weights.extend_from_slice(&definition.kv_norm);
+            weights.extend_from_slice(&definition.sink);
+            layers.push(Layer {
+                query,
+                output,
+                compressed_source: definition.compressed_source,
+            });
+        }
+        let aux = Buffer::new(size_of_val(weights.as_slice()))?;
+        self.upload_activation(aux.address, &weights)?;
+        let local_rows = if options.rows > MAX_DIRECT {
+            RING * 2
+        } else {
+            options.rows
+        };
+        let sparse = options.rows > TOP && options.compressed_banks != 0;
+        let tile_partials =
+            if self.tiled_attention && options.half_kv && Self::supports_wave32_matvec() {
+                let bytes = unsafe {
+                    ds_gpu_tiled_attention_bytes(options.heads as u32, local_rows as u32)
+                };
+                (bytes != 0).then(|| Buffer::new(bytes)).transpose()?
+            } else {
+                None
+            };
+        let transposed = tile_partials.is_none();
+        let raw = KvBanks::reserve(local_rows, layers.len(), options.half_kv, transposed)?;
+        let compressed = (options.compressed_banks != 0)
+            .then(|| {
+                KvBanks::reserve(
+                    options.rows,
+                    options.compressed_banks,
+                    options.half_kv,
+                    transposed && !sparse,
+                )
+            })
+            .transpose()?;
+        let gathered = sparse
+            .then(|| KvBanks::reserve(TOP, 1, true, transposed))
+            .transpose()?;
+        self.attention = Some(DeviceAttention {
+            gathered,
+            layers,
+            raw,
+            compressed,
+            aux,
+            options,
+            pair: None,
+            block_queries: None,
+            tile_partials,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn reserve_attention_block(&mut self, tokens: usize) -> io::Result<()> {
+        let state = self
+            .attention
+            .as_mut()
+            .ok_or_else(|| io::Error::other("GPU attention is not reserved"))?;
+        if !(1..=state.options.rows).contains(&tokens) {
+            return Err(io::Error::other("invalid GPU attention block size"));
+        }
+        state.block_queries = Some(Buffer::new(
+            tokens * state.options.heads * WIDTH * size_of::<f32>(),
+        )?);
+        Ok(())
+    }
+
+    /// Normalize the projected rows in the current output buffer and write consecutive KV slots.
+    pub(crate) fn commit_projected_attention_rows(
+        &mut self,
+        layer: usize,
+        start: usize,
+        phases: &[[[f32; 2]; ROTARY_PAIRS]],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let first = phases
+            .first()
+            .ok_or_else(|| io::Error::other("empty GPU KV commit"))?;
+        let step = AttentionStep {
+            layer,
+            position: start,
+            compressed_rows: 0,
+            selected: None,
+            new_compressed: None,
+            forward: first,
+            inverse: first,
+        };
+        let work = self.attention_run(&step)?;
+        let count = phases.len();
+        if count > MAX_KV_STORE_ROWS || count > work.shape.rows - start {
+            return Err(io::Error::other("GPU KV commit exceeds the attention bank"));
+        }
+        self.output
+            .require("projected attention rows", count * WIDTH * size_of::<f32>())?;
+        let [keys, values] = work.local;
+        self.launch("normalize and store local attention rows", |gpu| unsafe {
+            ds_gpu_store_normalized_attention_rows(
+                keys,
+                values,
+                gpu.output.address,
+                work.shape.rows as u32,
+                start as u32,
+                count as u32,
+                phases.as_ptr().cast(),
+                work.norm,
+                epsilon,
+                work.shape.half_kv,
+            )
+        })?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.attention_rounding.local_kv_fp16_rows +=
+                count as u64 * u64::from(work.shape.half_kv);
+        }
+        Ok(())
+    }
+
+    /// Each query sees the committed prefix and every row of this block.
+    /// When paired projection is available, two inputs can supply the first row
+    /// and a shared unrotated projection for all other rows.
+    pub(crate) fn attend_block_on_device(
+        &mut self,
+        layer: usize,
+        start: usize,
+        phases: &[DeviceRotaryPhases],
+        inputs: &[f32],
+        output: &mut [f32],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let Some(first) = phases.first() else {
+            return Err(io::Error::other("empty GPU attention block"));
+        };
+        let work = self.attention_run(&block_step(layer, start, first))?;
+        let rows = start
+            .checked_add(phases.len())
+            .filter(|&end| end <= work.shape.rows)
+            .ok_or_else(|| io::Error::other("GPU attention block exceeds KV capacity"))?;
+        // Draft queries can see the whole proposal block and the preceding target window.
+        let local = start.saturating_sub(work.shape.local_window)..rows;
+        let width = work.shape.input;
+        let paired_rows = if self.attention_pair_bytes() > 0 {
+            phases.len() / 2 * 2
+        } else {
+            0
+        };
+        let shared_projection = paired_rows >= 2 && inputs.len() == 2 * width;
+        let projected_rows = if shared_projection { 2 } else { phases.len() };
+        if inputs.len() != projected_rows * width || output.len() != phases.len() * width {
+            return Err(io::Error::other("invalid GPU attention block buffers"));
+        }
+        let queries = self
+            .attention
+            .as_ref()
+            .and_then(|state| state.block_queries.as_ref())
+            .ok_or_else(|| io::Error::other("GPU attention block is not reserved"))?;
+        let stride = work.shape.heads * WIDTH * size_of::<f32>();
+        queries.require("attention block queries", phases.len() * stride)?;
+        let queries = queries.address.cast::<u8>();
+        let input = self.input.address;
+        let kv = self.output.address;
+        let query_at = |i: usize| {
+            queries
+                .wrapping_add(i.min(projected_rows - 1) * stride)
+                .cast()
+        };
+        if paired_rows > 0 {
+            let scratch = self.attention_pair_scratch()?;
+            let pair_input = scratch.pair(0, width);
+            let low_rank = scratch.pair(2 * width, scratch.rank);
+            let pair_kv = scratch.pair(2 * (width + scratch.rank), WIDTH);
+            for i in (0..paired_rows.min(projected_rows)).step_by(2) {
+                self.upload_activation(pair_input[0], &inputs[i * width..(i + 2) * width])?;
+                self.project_attention_query_pair(
+                    work.layer.query,
+                    width,
+                    pair_input,
+                    (low_rank, pair_kv, [query_at(i), query_at(i + 1)]),
+                    epsilon,
+                )?;
+                for (j, &kv) in pair_kv.iter().enumerate() {
+                    self.store_local_kv(
+                        work,
+                        &block_step(layer, start + i + j, &phases[i + j]),
+                        kv,
+                        epsilon,
+                    )?;
+                }
+            }
+            if shared_projection {
+                // Every mask position still has its own rotated key.
+                for (i, phase) in phases.iter().enumerate().skip(projected_rows) {
+                    self.store_local_kv(
+                        work,
+                        &block_step(layer, start + i, phase),
+                        pair_kv[1],
+                        epsilon,
+                    )?;
+                }
+            }
+        }
+        for (i, (phase, row)) in phases
+            .iter()
+            .zip(inputs.chunks_exact(width))
+            .enumerate()
+            .skip(paired_rows)
+        {
+            self.upload_activation(input, row)?;
+            self.enqueue_query_and_kv_to(
+                work.layer.query,
+                input,
+                width,
+                epsilon,
+                [query_at(i), kv],
+            )?;
+            self.store_local_kv(work, &block_step(layer, start + i, phase), kv, epsilon)?;
+        }
+        if paired_rows > 0 {
+            let scratch = self.attention_pair_scratch()?;
+            let projected = scratch.pair(0, width);
+            let buffer_start = 2 * (width + scratch.rank + WIDTH);
+            let intermediate = scratch.pair(buffer_start, scratch.query);
+            let attended = scratch.pair(buffer_start + 2 * scratch.query, scratch.query);
+            for i in (0..paired_rows).step_by(2) {
+                for (j, &attended) in attended.iter().enumerate() {
+                    self.score_attention(
+                        work,
+                        &block_step(layer, start + i + j, &phases[i + j]),
+                        query_at(i + j),
+                        attended,
+                        local.clone(),
+                    )?;
+                }
+                self.finish_attention_pair(work.layer.output, attended, intermediate, projected)?;
+                let out = &mut output[i * width..(i + 2) * width];
+                self.download_bytes(projected[0], out.as_mut_ptr().cast(), size_of_val(out))?;
+            }
+        }
+        for (i, (phase, out)) in phases
+            .iter()
+            .zip(output.chunks_exact_mut(width))
+            .enumerate()
+            .skip(paired_rows)
+        {
+            self.score_attention(
+                work,
+                &block_step(layer, start + i, phase),
+                query_at(i),
+                input,
+                local.clone(),
+            )?;
+            self.enqueue_grouped_projection(work.layer.output)?;
+            self.download_bytes(input, out.as_mut_ptr().cast(), size_of_val(out))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attend_on_device(
+        &mut self,
+        step: AttentionStep<'_>,
+        input: &[f32],
+        output: &mut [f32],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        if output.len() != input.len() {
+            return Err(io::Error::other("invalid GPU attention buffers"));
+        }
+        self.enqueue_device_attention(step, ActivationRow::Host(input), epsilon)?;
+        self.download_bytes(
+            self.input.address,
+            output.as_mut_ptr().cast(),
+            size_of_val(output),
+        )
+    }
+
+    pub(crate) fn attend_residual(
+        &mut self,
+        row: usize,
+        part: usize,
+        step: AttentionStep<'_>,
+        epsilon: f32,
+        strength: f32,
+    ) -> io::Result<()> {
+        self.enqueue_device_attention(step, ActivationRow::Residual(row), epsilon)?;
+        self.remove_residual_directions(self.input.address, 1, self.residual_width(), strength)?;
+        self.expand_residual(row, 1, part, self.input.address)
+    }
+
+    fn enqueue_device_attention(
+        &mut self,
+        step: AttentionStep<'_>,
+        input: ActivationRow<'_>,
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let work = self.attention_run(&step)?;
+        let q = self.output.address;
+        let kv = self.output.at(work.shape.heads * WIDTH * size_of::<f32>());
+        let attended = self.input.address;
+        self.store_compressed(work, &step, attended)?;
+        match input {
+            ActivationRow::Host(input) => {
+                if input.len() != work.shape.input {
+                    return Err(io::Error::other("invalid GPU attention input"));
+                }
+                self.enqueue_normalized_query_and_kv(work.layer.query, input, epsilon)?;
+            }
+            ActivationRow::Residual(row) => self.enqueue_normalized_query_and_kv_from(
+                work.layer.query,
+                self.residual_hidden(row),
+                work.shape.input,
+                epsilon,
+            )?,
+        }
+        self.compute_attention(work, &step, [q, kv, attended], epsilon)?;
+        self.enqueue_grouped_projection(work.layer.output)
+    }
+
+    fn attention_run(&self, step: &AttentionStep<'_>) -> io::Result<AttentionRun> {
+        let state = self
+            .attention
+            .as_ref()
+            .ok_or_else(|| io::Error::other("GPU attention is not reserved"))?;
+        let layer = *state
+            .layers
+            .get(step.layer)
+            .ok_or_else(|| io::Error::other("GPU attention layer out of range"))?;
+        let shape = state.options;
+        if step.position >= shape.rows
+            || step.compressed_rows > shape.rows
+            || (step.compressed_rows != 0 && layer.compressed_source.is_none())
+        {
+            return Err(io::Error::other("invalid GPU attention step"));
+        }
+        let missing = [std::ptr::null_mut(); 2];
+        let compressed = layer.compressed_source.map_or(missing, |index| {
+            state
+                .compressed
+                .as_ref()
+                .expect("reserved compressed banks")
+                .bank(index)
+        });
+        Ok(AttentionRun {
+            layer,
+            shape,
+            local: state.raw.bank(step.layer),
+            compressed,
+            tile_partials: state
+                .tile_partials
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |buffer| buffer.address),
+            norm: state
+                .aux
+                .at(step.layer * (WIDTH + shape.heads) * size_of::<f32>()),
+        })
+    }
+
+    fn store_compressed(
+        &mut self,
+        work: AttentionRun,
+        step: &AttentionStep<'_>,
+        scratch: *mut c_void,
+    ) -> io::Result<()> {
+        if let Some(extra) = step.new_compressed {
+            if extra.len() != WIDTH || step.compressed_rows == 0 || work.compressed[1].is_null() {
+                return Err(io::Error::other("invalid compressed GPU attention row"));
+            }
+            self.upload_activation(scratch, extra)?;
+            self.launch("store compressed attention row", |_| unsafe {
+                ds_gpu_store_attention_row(
+                    work.compressed[0],
+                    work.compressed[1],
+                    scratch,
+                    work.shape.rows as u32,
+                    step.compressed_rows as u32 - 1,
+                    std::ptr::null(),
+                    work.shape.half_kv,
+                )
+            })?;
+            if let Some(profile) = &mut self.profile {
+                profile.stats.attention_rounding.compressed_kv_fp16_rows +=
+                    u64::from(work.shape.half_kv);
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_attention(
+        &mut self,
+        work: AttentionRun,
+        step: &AttentionStep<'_>,
+        [q, kv, attended]: [*mut c_void; 3],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        self.store_local_kv(work, step, kv, epsilon)?;
+        let end = step.position + 1;
+        let local = end.saturating_sub(work.shape.local_window)..end;
+        self.score_attention(work, step, q, attended, local)
+    }
+
+    fn store_local_kv(
+        &mut self,
+        work: AttentionRun,
+        step: &AttentionStep<'_>,
+        kv: *const c_void,
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let [keys, values] = work.local;
+        let capacity = work.shape.rows as u32;
+        self.launch("normalize and store local attention row", |_| unsafe {
+            ds_gpu_store_normalized_attention_row(
+                keys,
+                values,
+                kv,
+                capacity,
+                step.position as u32,
+                step.forward.as_ptr().cast(),
+                work.norm,
+                epsilon,
+                work.shape.half_kv,
+            )
+        })?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.attention_rounding.local_kv_fp16_rows += u64::from(work.shape.half_kv);
+        }
+        Ok(())
+    }
+
+    fn score_attention(
+        &mut self,
+        work: AttentionRun,
+        step: &AttentionStep<'_>,
+        q: *const c_void,
+        attended: *mut c_void,
+        local: Range<usize>,
+    ) -> io::Result<()> {
+        let [keys, values] = work.local;
+        let rows = local.len();
+        let start = if work.shape.rows > MAX_DIRECT {
+            if rows > RING {
+                return Err(io::Error::other("local attention window exceeds ring"));
+            }
+            local.start % RING
+        } else {
+            local.start
+        };
+        let item_bytes = if work.shape.half_kv {
+            size_of::<u16>()
+        } else {
+            size_of::<f32>()
+        };
+        let values = values
+            .cast::<u8>()
+            .wrapping_add(start * WIDTH * item_bytes)
+            .cast();
+        let count = step.compressed_rows.min(TOP);
+        let capacity = if work.shape.rows > MAX_DIRECT {
+            RING * 2
+        } else {
+            work.shape.rows
+        } as u32;
+        let [extra_keys, extra_values] = if count > 0 && work.shape.rows > TOP {
+            let selected = match step.selected {
+                Some(ids)
+                    if ids.len() == count
+                        && ids.iter().all(|&i| (i as usize) < step.compressed_rows) =>
+                {
+                    ids.as_ptr()
+                }
+                None if step.compressed_rows <= TOP => std::ptr::null(),
+                _ => return Err(io::Error::other("invalid sparse attention selection")),
+            };
+            let bank = self
+                .attention
+                .as_ref()
+                .and_then(|s| s.gathered.as_ref())
+                .ok_or_else(|| io::Error::other("missing sparse attention scratch"))?
+                .bank(0);
+            if bank[0].is_null() && selected.is_null() {
+                work.compressed
+            } else {
+                self.launch("gather sparse attention", |_| unsafe {
+                    ds_gpu_gather_attention_rows(
+                        work.compressed[1],
+                        bank[0],
+                        bank[1],
+                        selected,
+                        count as u32,
+                    )
+                })?;
+                bank
+            }
+        } else {
+            work.compressed
+        };
+        let sinks = work.norm.cast::<f32>().wrapping_add(WIDTH);
+        let tiled = !work.tile_partials.is_null();
+        if tiled {
+            self.launch("compute and merge GPU attention tiles", |_| unsafe {
+                ds_gpu_attention_tiled(
+                    attended,
+                    q,
+                    values,
+                    extra_values,
+                    sinks.cast(),
+                    work.tile_partials,
+                    work.shape.heads as u32,
+                    rows as u32,
+                    count as u32,
+                    step.forward.as_ptr().cast(),
+                    step.inverse.as_ptr().cast(),
+                    (WIDTH as f32).sqrt(),
+                )
+            })?;
+        } else {
+            let keys = keys.cast::<u8>().wrapping_add(start * item_bytes).cast();
+            self.launch("compute GPU attention heads", |_| unsafe {
+                ds_gpu_attention_heads(
+                    attended,
+                    q,
+                    keys,
+                    values,
+                    extra_keys,
+                    extra_values,
+                    sinks.cast(),
+                    work.shape.heads as u32,
+                    capacity,
+                    rows as u32,
+                    count as u32,
+                    step.forward.as_ptr().cast(),
+                    step.inverse.as_ptr().cast(),
+                    (WIDTH as f32).sqrt(),
+                    work.shape.half_kv,
+                )
+            })?;
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.stats.device_attention_calls += 1;
+            profile.stats.tiled_attention_calls += u64::from(tiled);
+            // Tiled attention launches a second kernel to merge the partials.
+            profile.stats.kernel_calls += u64::from(tiled);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn attend_pair_on_device(
+        &mut self,
+        steps: [AttentionStep<'_>; 2],
+        activations: &[f32],
+        output: &mut [f32],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        if output.len() != activations.len() {
+            return Err(io::Error::other("invalid GPU attention pair output"));
+        }
+        let updated =
+            self.enqueue_attention_pair(steps, AttentionPairInput::Host(activations), epsilon)?;
+        self.download_bytes(updated[0], output.as_mut_ptr().cast(), size_of_val(output))
+    }
+
+    pub(crate) fn attend_residual_pair(
+        &mut self,
+        first: usize,
+        part: usize,
+        steps: [AttentionStep<'_>; 2],
+        epsilon: f32,
+        strength: f32,
+    ) -> io::Result<()> {
+        let updated =
+            self.enqueue_attention_pair(steps, AttentionPairInput::Residual(first), epsilon)?;
+        self.remove_residual_directions(
+            updated[0],
+            updated.len(),
+            self.residual_width(),
+            strength,
+        )?;
+        for (i, update) in updated.into_iter().enumerate() {
+            self.expand_residual(first + i, 1, part, update)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_attention_pair(
+        &mut self,
+        steps: [AttentionStep<'_>; 2],
+        inputs: AttentionPairInput<'_>,
+        epsilon: f32,
+    ) -> io::Result<DevicePair> {
+        let [first, second] = &steps;
+        let work = self.attention_run(first)?;
+        if first.layer != second.layer || first.position + 1 != second.position {
+            return Err(io::Error::other("invalid GPU attention pair"));
+        }
+        self.attention_run(second)?;
+        let scratch = self.attention_pair_scratch()?;
+        let output = scratch.pair(0, scratch.input);
+        let mut offset = 2 * scratch.input;
+        let mut next = |width| {
+            let addresses = scratch.pair(offset, width);
+            offset += 2 * width;
+            addresses
+        };
+        let low_rank = next(scratch.rank);
+        let kvs = next(WIDTH);
+        let queries = next(scratch.query);
+        let attended = next(scratch.query);
+        let input = match inputs {
+            AttentionPairInput::Host(activations) if activations.len() == 2 * work.shape.input => {
+                self.upload_activation(output[0], activations)?;
+                output
+            }
+            AttentionPairInput::Residual(row)
+                if self.residual_rows().saturating_sub(row) >= 2
+                    && self.residual_width() == work.shape.input =>
+            {
+                [self.residual_hidden(row), self.residual_hidden(row + 1)]
+            }
+            _ => return Err(io::Error::other("invalid GPU attention pair input")),
+        };
+        self.project_attention_query_pair(
+            work.layer.query,
+            work.shape.input,
+            input,
+            (low_rank, kvs, queries),
+            epsilon,
+        )?;
+        for (index, step) in steps.iter().enumerate() {
+            self.store_compressed(work, step, output[0])?;
+            self.compute_attention(
+                work,
+                step,
+                [queries[index], kvs[index], attended[index]],
+                epsilon,
+            )?;
+        }
+        // The head results are complete, so reuse query storage for the grouped intermediates.
+        self.finish_attention_pair(work.layer.output, attended, queries, output)?;
+        Ok(output)
+    }
+
+    fn project_attention_query_pair(
+        &mut self,
+        projection: QueryProjection,
+        width: usize,
+        input: DevicePair,
+        (low_rank, kvs, queries): (DevicePair, DevicePair, DevicePair),
+        epsilon: f32,
+    ) -> io::Result<()> {
+        let QueryProjection {
+            q_a,
+            q_b,
+            kv,
+            norm,
+            rank,
+        } = projection;
+        if self.query_pair_supports_q8(q_a, kv) {
+            for i in 0..2 {
+                self.project_query_first_pair(input[i], width, [(q_a, low_rank[i]), (kv, kvs[i])])?;
+            }
+            if let Some(profile) = &mut self.profile {
+                profile.stats.resident_weight_calls += 4;
+                profile.stats.resident_weight_bytes += 2 * (q_a.bytes + kv.bytes);
+            }
+        } else {
+            self.project_attention_pair(q_a, input, low_rank, width, 1)?;
+            self.project_attention_pair(kv, input, kvs, width, 1)?;
+        }
+        if self.query_q8_input_for(q_b.kind).is_some() && two_input_q8(q_b.kind) {
+            let packed = self.attention_pair_scratch()?.q8_pair(rank)?;
+            for (row, packed) in low_rank.into_iter().zip(packed) {
+                self.launch("normalize and pack paired Q8_1 queries", |_| unsafe {
+                    ds_gpu_rms_pack_dense_q8(row, norm, rank as u32, epsilon, packed)
+                })?;
+            }
+            self.project_two_input_q8(q_b, packed[0], queries, rank, 1)?;
+            if let Some(profile) = &mut self.profile {
+                profile.stats.dense_q8_projections += 2;
+                profile.stats.attention_rounding.q_b_q8_1 += 2;
+            }
+        } else if self.query_q8_input_for(q_b.kind).is_some() {
+            for (row, query) in low_rank.into_iter().zip(queries) {
+                self.project_normalized_q_b(q_b, row, norm, rank as u32, epsilon, query)?;
+            }
+            if let Some(profile) = &mut self.profile {
+                profile.stats.resident_weight_calls += 2;
+                profile.stats.resident_weight_bytes += 2 * q_b.bytes;
+            }
+        } else {
+            for row in low_rank {
+                self.launch("normalize paired low-rank query", |_| unsafe {
+                    ds_gpu_rms_norm(row, norm, rank as u32, epsilon)
+                })?;
+            }
+            self.project_attention_pair(q_b, low_rank, queries, rank, 1)?;
+        }
+        Ok(())
+    }
+
+    fn finish_attention_pair(
+        &mut self,
+        projection: GroupedProjection,
+        attended: DevicePair,
+        intermediate: DevicePair,
+        output: DevicePair,
+    ) -> io::Result<()> {
+        let GroupedProjection {
+            grouped,
+            dense,
+            columns,
+            groups,
+        } = projection;
+        let rounded_a =
+            self.project_attention_output_pair(grouped, attended, intermediate, columns, groups)?;
+        let rounded_b =
+            self.project_attention_output_pair(dense, intermediate, output, grouped.rows, 1)?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.device_attention_pairs += 1;
+            profile.stats.attention_rounding.output_a_q8_1 += 2 * u64::from(rounded_a);
+            profile.stats.attention_rounding.output_b_q8_1 += 2 * u64::from(rounded_b);
+            profile.stats.dense_q8_projections += 2 * (u64::from(rounded_a) + u64::from(rounded_b));
+        }
+        Ok(())
+    }
+
+    fn attention_pair_scratch(&self) -> io::Result<&PairScratch> {
+        self.attention
+            .as_ref()
+            .and_then(|state| state.pair.as_ref())
+            .ok_or_else(|| io::Error::other("GPU attention pair is not reserved"))
+    }
+
+    fn project_attention_output_pair(
+        &mut self,
+        matrix: ResidentProjection,
+        input: DevicePair,
+        output: DevicePair,
+        columns: usize,
+        groups: usize,
+    ) -> io::Result<bool> {
+        if !self.q8_attention_output || self.dense_q8_input_for(matrix.kind).is_none() {
+            self.project_attention_pair(matrix, input, output, columns, groups)?;
+            return Ok(false);
+        }
+        if two_input_q8(matrix.kind) {
+            let width = columns * groups;
+            let packed = self.attention_pair_scratch()?.q8_pair(width)?;
+            for (input, packed) in input.into_iter().zip(packed) {
+                self.launch("pack paired Q8_1 attention inputs", |_| unsafe {
+                    ds_gpu_pack_dense_q8(input, packed, width as u32)
+                })?;
+            }
+            self.project_two_input_q8(matrix, packed[0], output, columns, groups)?;
+            return Ok(true);
+        }
+        for (input, output) in input.into_iter().zip(output) {
+            self.project_dense_q8(matrix, input, output, columns, groups)?;
+        }
+        if let Some(profile) = &mut self.profile {
+            profile.stats.resident_weight_calls += 2;
+            profile.stats.resident_weight_bytes += 2 * matrix.bytes;
+        }
+        Ok(true)
+    }
+
+    fn project_two_input_q8(
+        &mut self,
+        matrix: ResidentProjection,
+        packed: *const c_void,
+        output: DevicePair,
+        columns: usize,
+        groups: usize,
+    ) -> io::Result<()> {
+        self.launch("project two Q8_1 inputs with shared weights", |_| unsafe {
+            ds_gpu_two_input_dense_q8(
+                matrix.kind as u32,
+                matrix.weights,
+                packed,
+                output[0],
+                output[1],
+                (matrix.rows / groups) as u32,
+                columns as u32,
+                groups as u32,
+            )
+        })?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.resident_weight_calls += 1;
+            profile.stats.resident_weight_bytes += matrix.bytes;
+        }
+        Ok(())
+    }
+
+    fn project_attention_pair(
+        &mut self,
+        matrix: ResidentProjection,
+        input: DevicePair,
+        output: DevicePair,
+        columns: usize,
+        groups: usize,
+    ) -> io::Result<()> {
+        let rows = (matrix.rows / groups) as u32;
+        let width = columns as u32;
+        self.launch("launch paired attention projection", |_| unsafe {
+            ds_gpu_projection_pair(
+                matrix.kind as u32,
+                matrix.weights,
+                input[0],
+                input[1],
+                output[0],
+                output[1],
+                rows,
+                width,
+                groups as u32,
+            )
+        })?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.resident_weight_calls += 1;
+            profile.stats.resident_weight_bytes += matrix.bytes;
+        }
+        Ok(())
+    }
+}
+
+/// Storage for 32-head sparse routing independent of the attention projections.
+pub(crate) struct IndexKeys {
+    keys: Buffer,
+    scores: Buffer,
+}
+impl IndexKeys {
+    pub(crate) fn reserve(rows: usize) -> io::Result<Self> {
+        Ok(Self {
+            keys: Buffer::new(rows * 128 * 4)?,
+            scores: Buffer::new(rows * 4)?,
+        })
+    }
+    pub(crate) fn store(
+        &self,
+        gpu: &mut PackedMatvec,
+        index: usize,
+        key: &[f32],
+    ) -> io::Result<()> {
+        if key.len() != 128 || index >= self.scores.bytes / 4 {
+            return Err(io::Error::other("invalid sparse key"));
+        }
+        gpu.upload_activation(self.keys.at(index * 128 * 4), key)
+    }
+    pub(crate) fn scores(
+        &self,
+        gpu: &mut PackedMatvec,
+        q: &[f32],
+        w: &[f32],
+        out: &mut [f32],
+    ) -> io::Result<()> {
+        if q.len() != 32 * 128
+            || w.len() != 32
+            || out.is_empty()
+            || size_of_val(out) > self.scores.bytes
+        {
+            return Err(io::Error::other("invalid sparse queries"));
+        }
+        gpu.input.require("sparse queries", size_of_val(q))?;
+        gpu.output.require("sparse weights", size_of_val(w))?;
+        gpu.upload_activation(gpu.input.address, q)?;
+        gpu.upload_activation(gpu.output.address, w)?;
+        gpu.launch("score index keys", |gpu| unsafe {
+            ds_gpu_rectified_dot_scores(
+                self.keys.address,
+                gpu.input.address,
+                gpu.output.address,
+                self.scores.address,
+                out.len() as u32,
+            )
+        })?;
+        gpu.download_bytes(
+            self.scores.address,
+            out.as_mut_ptr().cast(),
+            size_of_val(out),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packed_gpu::{check, ds_gpu_download, ds_gpu_upload};
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn gpu_index_and_gather_reach_the_last_context_row() -> io::Result<()> {
+        const N: usize = 262144;
+        let mut gpu = PackedMatvec::new(4, 4096, 512)?;
+        let keys = IndexKeys::reserve(N)?;
+        let mut scores = vec![0.; N];
+        keys.store(&mut gpu, 0, &[-1.; 128])?;
+        keys.store(&mut gpu, N - 1, &[1.; 128])?;
+        keys.scores(&mut gpu, &[1.; 4096], &[1.; 32], &mut scores)?;
+        assert_eq!(scores[0], 0.);
+        assert_eq!(scores[N - 1], 4096.);
+        let src = KvBanks::reserve(N, 1, true, false)?;
+        let dst = KvBanks::reserve(512, 1, true, true)?;
+        let [k, v] = dst.bank(0);
+        let src = src.bank(0)[1];
+        gpu.upload_activation(gpu.input.address, &[1.; 512])?;
+        check("store final compressed row", unsafe {
+            ds_gpu_store_attention_row(
+                std::ptr::null_mut(),
+                src,
+                gpu.input.address,
+                N as u32,
+                N as u32 - 1,
+                std::ptr::null(),
+                true,
+            )
+        })?;
+        check("gather final compressed row", unsafe {
+            ds_gpu_gather_attention_rows(src, k, v, &(N as u32 - 1), 1)
+        })?;
+        let mut row = [0u16; 512];
+        gpu.download_bytes(v, row.as_mut_ptr().cast(), 1024)?;
+        assert_eq!(row, [0x3c00; 512]);
+        gpu.download_bytes(
+            k.cast::<u8>().wrapping_add(511 * 1024).cast(),
+            row.as_mut_ptr().cast(),
+            2,
+        )?;
+        assert_eq!(row[0], 0x3c00);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn gpu_paired_q8_attention_projection_preserves_each_input_bitwise() -> io::Result<()> {
+        const COLUMNS: usize = 256;
+        const ROWS: usize = 17;
+        const GROUPS: usize = 3;
+        const INPUTS: usize = COLUMNS * GROUPS;
+        const OUTPUTS: usize = ROWS * GROUPS;
+        let inputs: Vec<f32> = (0..2 * INPUTS)
+            .map(|i| ((i * 29 % 127) as f32 - 63.0) * 0.012)
+            .collect();
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 2 * OUTPUTS)?;
+        gpu.reserve_dense_q8_input(inputs.len())?;
+        gpu.pack_dense_q8_rows(&inputs)?;
+        let packed = gpu.dense_q8_input.as_ref().unwrap();
+        let packed_rows = [packed.address, packed.at(INPUTS / 32 * 36)];
+        let output = [
+            gpu.output.address,
+            gpu.output.at(OUTPUTS * size_of::<f32>()),
+        ];
+        for (kind, block_bytes, blocks, scale_offset) in [
+            (TensorType::Q8_0, 34, COLUMNS / 32, 0),
+            (TensorType::Q4K, 144, COLUMNS / 256, 0),
+            (TensorType::Q6K, 210, COLUMNS / 256, 208),
+        ] {
+            let mut data: Vec<u8> = (0..OUTPUTS * blocks * block_bytes)
+                .map(|i| (i * 23 + i / 29) as u8)
+                .collect();
+            for block in data.chunks_exact_mut(block_bytes) {
+                block[scale_offset..scale_offset + 2].copy_from_slice(&0x2890_u16.to_le_bytes());
+                if kind == TensorType::Q4K {
+                    block[2..4].copy_from_slice(&0x2290_u16.to_le_bytes());
+                }
+            }
+            let weights = Buffer::new(data.len())?;
+            check("upload paired attention test weights", unsafe {
+                ds_gpu_upload(weights.address, data.as_ptr().cast(), weights.bytes)
+            })?;
+            for (packed, dst) in packed_rows.into_iter().zip(output) {
+                check("project one attention test input", unsafe {
+                    super::super::ds_gpu_grouped_dense_q8(
+                        kind as u32,
+                        weights.address,
+                        packed,
+                        dst,
+                        ROWS as u32,
+                        COLUMNS as u32,
+                        GROUPS as u32,
+                    )
+                })?;
+            }
+            let mut expected = [0.0; 2 * OUTPUTS];
+            gpu.download(&mut expected)?;
+            gpu.project_two_input_q8(
+                ResidentProjection {
+                    kind,
+                    weights: weights.address,
+                    bytes: weights.bytes,
+                    rows: OUTPUTS,
+                },
+                packed_rows[0],
+                output,
+                COLUMNS,
+                GROUPS,
+            )?;
+            let mut actual = [0.0; 2 * OUTPUTS];
+            gpu.download(&mut actual)?;
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn gpu_attention_reads_only_visible_local_rows_and_all_512_compressed_rows() -> io::Result<()> {
+        const HEADS: usize = 4;
+        const CAPACITY: usize = 512;
+        const RAW_START: usize = 384;
+        let mut gpu = PackedMatvec::new(4, HEADS * WIDTH, HEADS * WIDTH)?;
+        let mut query = vec![0.0; HEADS * WIDTH];
+        for head in query.chunks_exact_mut(WIDTH) {
+            head[0] = 1.0;
+        }
+        gpu.upload_activation(gpu.input.address, &query)?;
+        let norm = Buffer::new((WIDTH + HEADS) * size_of::<f32>())?;
+        gpu.upload_activation(norm.address, &[0.0; WIDTH + HEADS])?;
+        let rows = Buffer::new(4 * WIDTH * size_of::<f32>())?;
+        let values = [32.0_f32, 1.0, 2.0, 8.0];
+        let mut data = [0.0; 4 * WIDTH];
+        for (row, value) in data.chunks_exact_mut(WIDTH).zip(values) {
+            row[0] = value;
+        }
+        gpu.upload_activation(rows.address, &data)?;
+        let projection = ResidentProjection {
+            kind: TensorType::F32,
+            weights: std::ptr::null(),
+            bytes: 0,
+            rows: 0,
+        };
+        let layer = Layer {
+            query: QueryProjection {
+                q_a: projection,
+                q_b: projection,
+                kv: projection,
+                norm: std::ptr::null(),
+                rank: 0,
+            },
+            output: GroupedProjection {
+                grouped: projection,
+                dense: projection,
+                columns: 0,
+                groups: 0,
+            },
+            compressed_source: Some(0),
+        };
+        let phases = [[0.0, 1.0]; ROTARY_PAIRS];
+        let step = AttentionStep {
+            layer: 0,
+            position: CAPACITY - 1,
+            compressed_rows: CAPACITY,
+            selected: None,
+            new_compressed: None,
+            forward: &phases,
+            inverse: &phases,
+        };
+        let mut modes = vec![(false, false), (true, false)];
+        if PackedMatvec::supports_wave32_matvec() {
+            modes.push((true, true));
+        }
+        let exp = |value: f64| (value / (WIDTH as f64).sqrt()).exp();
+        let expected = (128.0 * exp(1.0) + 511.0 * 2.0 * exp(2.0) + 8.0 * exp(8.0))
+            / (1.0 + 128.0 * exp(1.0) + 511.0 * exp(2.0) + exp(8.0));
+        for (half, tiled) in modes {
+            let banks = KvBanks::reserve(CAPACITY, 2, half, !tiled)?;
+            let local = banks.bank(0);
+            let compressed = banks.bank(1);
+            for j in 0..CAPACITY {
+                for (bank, row) in [
+                    (local, usize::from(j >= RAW_START)),
+                    (compressed, 2 + usize::from(j + 1 == CAPACITY)),
+                ] {
+                    check("populate attention test bank", unsafe {
+                        ds_gpu_store_attention_row(
+                            bank[0],
+                            bank[1],
+                            rows.at(row * WIDTH * size_of::<f32>()),
+                            CAPACITY as u32,
+                            j as u32,
+                            std::ptr::null(),
+                            half,
+                        )
+                    })?;
+                }
+            }
+            let partials = tiled
+                .then(|| {
+                    Buffer::new(unsafe {
+                        ds_gpu_tiled_attention_bytes(HEADS as u32, CAPACITY as u32)
+                    })
+                })
+                .transpose()?;
+            let work = AttentionRun {
+                shape: AttentionGeometry {
+                    input: WIDTH,
+                    heads: HEADS,
+                    width: WIDTH,
+                    rows: CAPACITY,
+                    local_window: 128,
+                    grouped_output: (0, 0),
+                    compressed_banks: 1,
+                    half_kv: half,
+                },
+                layer,
+                local,
+                compressed,
+                norm: norm.address,
+                tile_partials: partials
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |buf| buf.address),
+            };
+            gpu.score_attention(
+                work,
+                &step,
+                gpu.input.address,
+                gpu.output.address,
+                RAW_START..CAPACITY,
+            )?;
+            let mut actual = vec![0.0; HEADS * WIDTH];
+            gpu.download(&mut actual)?;
+            for head in actual.chunks_exact(WIDTH) {
+                assert!(
+                    (f64::from(head[0]) - expected).abs() < 3e-5,
+                    "half={half} tiled={tiled} {:?}",
+                    head[0]
+                );
+                assert!(head[1..].iter().all(|&value| value == 0.0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn gpu_batched_attention_store_preserves_keys_and_values_bitwise() -> io::Result<()> {
+        const CAPACITY: usize = 8;
+        const START: usize = 2;
+        const COUNT: usize = CAPACITY - START;
+        let rows: Vec<f32> = (0..COUNT * WIDTH)
+            .map(|i| ((i * 47 % 157) as f32 - 78.0) * 0.013)
+            .collect();
+        let norm: Vec<f32> = (0..WIDTH).map(|i| 0.65 + (i % 19) as f32 * 0.037).collect();
+        let phases: [[[f32; 2]; ROTARY_PAIRS]; COUNT] = std::array::from_fn(|row| {
+            std::array::from_fn(|pair| {
+                let angle = ((row + 1) * (pair + 1)) as f32 * 0.0081;
+                [angle.sin(), angle.cos()]
+            })
+        });
+        let input = Buffer::new(size_of_val(rows.as_slice()))?;
+        let weights = Buffer::new(size_of_val(norm.as_slice()))?;
+        for (buffer, data) in [(&input, rows.as_slice()), (&weights, norm.as_slice())] {
+            check("upload batched attention test data", unsafe {
+                ds_gpu_upload(buffer.address, data.as_ptr().cast(), buffer.bytes)
+            })?;
+        }
+        for half in [true, false] {
+            let bytes = CAPACITY * WIDTH * if half { 2 } else { 4 };
+            let keys = Buffer::new(bytes)?;
+            let values = Buffer::new(bytes)?;
+            let store = |batch: bool| -> io::Result<Vec<u8>> {
+                let mut readback = vec![0; 2 * bytes];
+                for buffer in [&keys, &values] {
+                    check("initialize KV test buffer", unsafe {
+                        ds_gpu_upload(buffer.address, readback.as_ptr().cast(), bytes)
+                    })?;
+                }
+                if batch {
+                    check("store normalized attention test batch", unsafe {
+                        ds_gpu_store_normalized_attention_rows(
+                            keys.address,
+                            values.address,
+                            input.address,
+                            CAPACITY as u32,
+                            START as u32,
+                            COUNT as u32,
+                            phases.as_ptr().cast(),
+                            weights.address,
+                            1e-6,
+                            half,
+                        )
+                    })?;
+                } else {
+                    for (row, phase) in phases.iter().enumerate() {
+                        check("store normalized attention test row", unsafe {
+                            ds_gpu_store_normalized_attention_row(
+                                keys.address,
+                                values.address,
+                                input.at(row * WIDTH * size_of::<f32>()),
+                                CAPACITY as u32,
+                                (START + row) as u32,
+                                phase.as_ptr().cast(),
+                                weights.address,
+                                1e-6,
+                                half,
+                            )
+                        })?;
+                    }
+                }
+                for (buffer, target) in [&keys, &values]
+                    .into_iter()
+                    .zip(readback.chunks_exact_mut(bytes))
+                {
+                    check("download KV test buffer", unsafe {
+                        ds_gpu_download(target.as_mut_ptr().cast(), buffer.address, bytes)
+                    })?;
+                }
+                Ok(readback)
+            };
+            assert_eq!(store(false)?, store(true)?);
+        }
+        Ok(())
+    }
+}

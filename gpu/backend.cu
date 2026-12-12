@@ -1,0 +1,1102 @@
+// The shared kernel only depends on GPU language primitives; this file selects the runtime.
+#if defined(__HIP__)
+#include <cstring>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#define RUNTIME(name) hip##name
+#define GPU_OUT_OF_MEMORY hipErrorOutOfMemory
+#else
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#define RUNTIME(name) cuda##name
+#define GPU_OUT_OF_MEMORY cudaErrorMemoryAllocation
+#endif
+
+#include "quant-kernel.h"
+#include "attention-kernel.h"
+#include "expert-q8-kernel.h"
+#include "dense-q8-kernel.h"
+#include "tiled-attention-kernel.h"
+#include "residual-kernel.h"
+
+extern "C" int ds_gpu_remove_projection_directions(float* values, const float* basis,
+                                                   unsigned width, unsigned row_stride,
+                                                   unsigned rows, unsigned rank, float strength) {
+    if (width == 0 || row_stride < width || rows == 0 || rank == 0 || rank > 4)
+        return RUNTIME(ErrorInvalidValue);
+    remove_projection_directions<<<rows, ResidualThreads>>>(values, basis, width, row_stride, rank,
+                                                           strength);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_prepare_residual(const float* streams, const float* previous,
+                                      const float* parameters, const float* scores,
+                                      float* hidden, float* coefficients, unsigned width, unsigned rows,
+                                      float norm_epsilon, float mix_epsilon) {
+    if (width == 0 || rows == 0) return RUNTIME(ErrorInvalidValue);
+    prepare_residual<<<rows, ResidualThreads>>>(streams, previous, parameters, scores, hidden,
+                                                coefficients, width, norm_epsilon, mix_epsilon);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_expand_residual(float* streams, const float* update,
+                                     const float* coefficients, unsigned width, unsigned rows) {
+    const dim3 blocks((width + ResidualThreads - 1) / ResidualThreads, rows);
+    expand_residual<<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_residual_stream_mean(const float* streams, float* output, unsigned width) {
+    const unsigned blocks = (width + ResidualThreads - 1) / ResidualThreads;
+    residual_stream_mean<<<blocks, ResidualThreads>>>(streams, output, width);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_collapse_residual(const float* streams, const float* weights,
+                                        float* output, unsigned width) {
+    if (width == 0) return RUNTIME(ErrorInvalidValue);
+    const unsigned blocks = (width - 1) / ResidualThreads + 1;
+    collapse_residual<<<blocks, ResidualThreads>>>(streams, weights, output, width);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_alloc(void** ptr, size_t bytes) {
+    const auto status = RUNTIME(Malloc)(ptr, bytes);
+    return status == GPU_OUT_OF_MEMORY ? -1 : static_cast<int>(status);
+}
+
+extern "C" int ds_gpu_memory_info(size_t* free_bytes, size_t* total_bytes) {
+    return RUNTIME(MemGetInfo)(free_bytes, total_bytes);
+}
+
+extern "C" int ds_gpu_host_alloc(void** ptr, size_t bytes) {
+#if defined(__HIP__)
+    const auto status = hipHostMalloc(ptr, bytes);
+#else
+    const auto status = cudaMallocHost(ptr, bytes);
+#endif
+    return status == GPU_OUT_OF_MEMORY ? -1 : static_cast<int>(status);
+}
+
+extern "C" void ds_gpu_host_free(void* ptr) {
+#if defined(__HIP__)
+    (void)hipHostFree(ptr);
+#else
+    (void)cudaFreeHost(ptr);
+#endif
+}
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_host_register_file(void* pages, size_t bytes) {
+    const auto status = hipHostRegister(pages, bytes, hipHostRegisterDefault);
+    return status == GPU_OUT_OF_MEMORY ? -1 : static_cast<int>(status);
+}
+
+extern "C" void ds_gpu_host_unregister_file(void* pages) {
+    (void)hipHostUnregister(pages);
+}
+#endif
+
+extern "C" int ds_gpu_upload_async(void* dst, const void* src, size_t bytes) {
+    return RUNTIME(MemcpyAsync)(dst, src, bytes, RUNTIME(MemcpyHostToDevice), 0);
+}
+
+extern "C" int ds_gpu_stream_create(void** ptr) {
+    RUNTIME(Stream_t) stream{};
+    int status = RUNTIME(StreamCreateWithFlags)(&stream, RUNTIME(StreamNonBlocking));
+    if (status == RUNTIME(Success)) *ptr = stream;
+    return status;
+}
+
+extern "C" int ds_gpu_stream_sync(void* stream) {
+    return RUNTIME(StreamSynchronize)(static_cast<RUNTIME(Stream_t)>(stream));
+}
+
+extern "C" void ds_gpu_stream_destroy(void* stream) {
+    (void)RUNTIME(StreamDestroy)(static_cast<RUNTIME(Stream_t)>(stream));
+}
+
+extern "C" int ds_gpu_copy_to_cache(void* dst, const void* src, size_t bytes,
+                                    void* stream_ptr, void* ready_ptr) {
+    auto stream = static_cast<RUNTIME(Stream_t)>(stream_ptr);
+    auto ready = static_cast<RUNTIME(Event_t)>(ready_ptr);
+    auto status = RUNTIME(MemcpyAsync)(dst, src, bytes, RUNTIME(MemcpyHostToDevice), stream);
+    if (status == RUNTIME(Success)) status = RUNTIME(EventRecord)(ready, stream);
+    if (status == RUNTIME(Success) && stream) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
+    if (status != RUNTIME(Success)) (void)RUNTIME(StreamSynchronize)(stream);
+    return status;
+}
+
+static int upload_expert_parts(const uint8_t* const* sources, void* const* destinations,
+                               const size_t* sizes, void* stream_ptr, void* const* events) {
+    auto stream = static_cast<RUNTIME(Stream_t)>(stream_ptr);
+    auto status = RUNTIME(Success);
+    for (unsigned i = 0; i < 3 && status == RUNTIME(Success); ++i) {
+        status = RUNTIME(MemcpyAsync)(destinations[i], sources[i], sizes[i], RUNTIME(MemcpyHostToDevice), stream);
+        // When consecutive parts share an event, signal it after the last part.
+        if (status == RUNTIME(Success) && (i == 2 || (stream && events[i] != events[i + 1]))) {
+            status = RUNTIME(EventRecord)(static_cast<RUNTIME(Event_t)>(events[i]), stream);
+        }
+    }
+    if (status != RUNTIME(Success)) (void)RUNTIME(StreamSynchronize)(stream);
+    return status;
+}
+
+extern "C" int ds_gpu_upload_expert(const uint8_t* src, void* const* destinations,
+                                    const size_t* sizes, void* stream_ptr, void* const* events) {
+    const uint8_t* sources[] = {src, src + sizes[0], src + sizes[0] + sizes[1]};
+    return upload_expert_parts(sources, destinations, sizes, stream_ptr, events);
+}
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_upload_file_expert(const uint8_t* const* sources, void* const* destinations,
+                                         const size_t* sizes, void* stream_ptr, void* const* events) {
+    return upload_expert_parts(sources, destinations, sizes, stream_ptr, events);
+}
+
+struct FileExpertTransfer {
+    const uint8_t* sources[3];
+    void* destinations[3];
+    size_t sizes[3];
+    uint8_t copy_safe;
+};
+static_assert(sizeof(FileExpertTransfer) == 80);
+
+extern "C" int ds_gpu_upload_file_experts(const FileExpertTransfer* transfers, unsigned count,
+                                         void* copy, void* ready_ptr) {
+    const auto copy_stream = static_cast<RUNTIME(Stream_t)>(copy);
+    const auto ready = static_cast<RUNTIME(Event_t)>(ready_ptr);
+    auto status = RUNTIME(Success);
+    bool used_copy_stream = false;
+    for (unsigned expert = 0; expert < count && status == RUNTIME(Success); ++expert) {
+        const auto& transfer = transfers[expert];
+        const auto stream = transfer.copy_safe ? copy_stream : nullptr;
+        used_copy_stream |= stream != nullptr;
+        for (unsigned part = 0; part < 3 && status == RUNTIME(Success); ++part) {
+            status = RUNTIME(MemcpyAsync)(transfer.destinations[part], transfer.sources[part],
+                                         transfer.sizes[part], RUNTIME(MemcpyHostToDevice), stream);
+        }
+    }
+    if (status == RUNTIME(Success) && used_copy_stream) {
+        status = RUNTIME(EventRecord)(ready, copy_stream);
+        if (status == RUNTIME(Success)) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
+    }
+    if (status != RUNTIME(Success)) {
+        if (used_copy_stream) (void)RUNTIME(StreamSynchronize)(copy_stream);
+        (void)RUNTIME(StreamSynchronize)(0);
+    }
+    return status;
+}
+#endif
+
+extern "C" int ds_gpu_wait_for_weight_copy(void* ready) {
+    return RUNTIME(StreamWaitEvent)(0, static_cast<RUNTIME(Event_t)>(ready), 0);
+}
+
+extern "C" int ds_gpu_event_wait(void* event) {
+    return RUNTIME(EventSynchronize)(static_cast<RUNTIME(Event_t)>(event));
+}
+
+extern "C" int ds_gpu_event_query(void* event, bool* ready) {
+    const auto status = RUNTIME(EventQuery)(static_cast<RUNTIME(Event_t)>(event));
+    *ready = status == RUNTIME(Success);
+    return status == RUNTIME(ErrorNotReady) ? RUNTIME(Success) : status;
+}
+
+extern "C" int ds_gpu_default_stream_wait() {
+    return RUNTIME(StreamSynchronize)(0);
+}
+
+extern "C" void ds_gpu_free(void* ptr) {
+    (void)RUNTIME(Free)(ptr);
+}
+
+extern "C" int ds_gpu_upload(void* dst, const void* src, size_t bytes) {
+    return RUNTIME(Memcpy)(dst, src, bytes, RUNTIME(MemcpyHostToDevice));
+}
+
+extern "C" int ds_gpu_download(void* dst, const void* src, size_t bytes) {
+    return RUNTIME(Memcpy)(dst, src, bytes, RUNTIME(MemcpyDeviceToHost));
+}
+
+extern "C" int ds_gpu_event_create(void** ptr) {
+    RUNTIME(Event_t) event{};
+    int status = RUNTIME(EventCreate)(&event);
+    if (status == RUNTIME(Success)) *ptr = event;
+    return status;
+}
+
+extern "C" void ds_gpu_event_destroy(void* event) {
+    (void)RUNTIME(EventDestroy)(static_cast<RUNTIME(Event_t)>(event));
+}
+
+extern "C" int ds_gpu_event_record(void* event) {
+    return RUNTIME(EventRecord)(static_cast<RUNTIME(Event_t)>(event), 0);
+}
+
+extern "C" int ds_gpu_event_elapsed(float* ms, void* start, void* stop) {
+    return RUNTIME(EventElapsedTime)(ms, static_cast<RUNTIME(Event_t)>(start),
+                                    static_cast<RUNTIME(Event_t)>(stop));
+}
+
+#define QUANT_TYPES(M) \
+    M(0, 1, 4); M(1, 1, 2); M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(13, 256, 176); M(14, 256, 210); \
+    M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82); M(30, 1, 2)
+
+static int launch_matvec(unsigned kind, const uint8_t* weights, const float* input,
+                         float* output, unsigned rows, unsigned columns, bool accumulate) {
+#if defined(__HIP__)
+    if (columns != 0 && columns % (4 * Threads) == 0) {
+        if (kind == 0 && reinterpret_cast<uintptr_t>(weights) % alignof(float) == 0) {
+            packed_matvec<0, 1, 4, false, true><<<rows, Threads>>>(weights, input, output,
+                columns, accumulate);
+            return hipGetLastError();
+        }
+        if (kind == 30 && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
+            packed_matvec<30, 1, 2, false, true><<<rows, Threads>>>(weights, input, output,
+                columns, accumulate);
+            return hipGetLastError();
+        }
+    }
+#endif
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_matvec<id, elements, bytes><<<rows, Threads>>>(weights, input, output, columns, accumulate); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_matvec(unsigned kind, const uint8_t* weights, const float* input,
+                             float* output, unsigned rows, unsigned columns) {
+    return launch_matvec(kind, weights, input, output, rows, columns, false);
+}
+
+extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* input,
+                                         float* output, unsigned rows, unsigned columns,
+                                         unsigned batch) {
+    if (rows == 0 || columns == 0 || batch == 0 || batch > 65535)
+        return RUNTIME(ErrorInvalidValue);
+    const dim3 grid(rows, batch);
+#if defined(__HIP__)
+    if (columns % (4 * Threads) == 0 && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
+        packed_matvec<30, 1, 2, false, true, true><<<grid, Threads>>>(weights, input, output, columns, false);
+        return hipGetLastError();
+    }
+#endif
+    packed_matvec<30, 1, 2, false, false, true><<<grid, Threads>>>(weights, input, output, columns, false);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_matvec_accumulate(unsigned kind, const uint8_t* weights, const float* input,
+                                        float* output, unsigned rows, unsigned columns) {
+    return launch_matvec(kind, weights, input, output, rows, columns, true);
+}
+
+extern "C" int ds_gpu_paired_matvec(unsigned kind, const uint8_t* first_weights,
+                                    const uint8_t* second_weights, const float* input,
+                                    float* first_output, float* second_output,
+                                    unsigned first_rows, unsigned second_rows, unsigned columns) {
+    if (first_rows == 0 || second_rows == 0 || columns == 0 || first_rows > ~0u - second_rows)
+        return RUNTIME(ErrorInvalidValue);
+    const unsigned blocks = first_rows + second_rows;
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_paired_matvec<id, elements, bytes><<<blocks, Threads>>>(first_weights, second_weights, input, first_output, second_output, first_rows, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_grouped_matvec(unsigned kind, const uint8_t* weights, const float* input,
+                                     float* output, unsigned rows_per_group, unsigned columns,
+                                     unsigned groups, bool wave32) {
+    if (!rows_per_group || !columns || !groups) return RUNTIME(ErrorInvalidValue);
+    if (wave32) {
+#if defined(__HIP__)
+        if (kind == 14 && columns % 256 == 0) {
+            const dim3 blocks((rows_per_group - 1) / WavesPerBlock + 1, groups);
+            packed_matvec_wave32<14, 256, 210, true><<<blocks, Threads>>>(
+                weights, input, output, rows_per_group, columns, false);
+            return hipGetLastError();
+        }
+#endif
+        return RUNTIME(ErrorInvalidValue);
+    }
+    const dim3 blocks(rows_per_group, groups);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_matvec<id, elements, bytes, true><<<blocks, Threads>>>(weights, input, output, columns, false); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_projection_pair(unsigned kind, const uint8_t* weights,
+    const float* left, const float* right, float* out_left, float* out_right,
+    unsigned rows_per_group, unsigned columns, unsigned groups) {
+    const dim3 blocks(rows_per_group, groups);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_projection_pair<id, elements, bytes><<<blocks, Threads>>>(weights, left, right, out_left, out_right, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+constexpr unsigned RmsMaxWidth = 2048;
+
+template <bool PackQ8>
+__global__ void rms_norm(float* values, const float* weights, unsigned width, float epsilon,
+                         DenseQ8Block* packed) {
+    __shared__ float squares[RmsMaxWidth];
+    __shared__ float scale;
+    for (unsigned i = threadIdx.x; i < width; i += Threads) {
+        squares[i] = __fmul_rn(values[i], values[i]);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) scale = rms_inverse_scale(squares, width, epsilon);
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < width; i += Threads) {
+        const float value = __fmul_rn(values[i], __fmul_rn(weights[i], scale));
+        if constexpr (PackQ8) store_dense_q8(value, packed[i / Q8Width], i % Q8Width);
+        else values[i] = value;
+    }
+}
+
+extern "C" int ds_gpu_rms_norm(float* values, const float* weights, unsigned width, float epsilon) {
+    if (width == 0 || width > RmsMaxWidth) return RUNTIME(ErrorInvalidValue);
+    rms_norm<false><<<1, Threads>>>(values, weights, width, epsilon, nullptr);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_rms_pack_dense_q8(float* values, const float* weights, unsigned width, float epsilon,
+    void* packed) {
+    if (!width || width > RmsMaxWidth || width % Q8Width) return RUNTIME(ErrorInvalidValue);
+    rms_norm<true><<<1, Threads>>>(values, weights, width, epsilon, static_cast<DenseQ8Block*>(packed));
+    return RUNTIME(GetLastError)();
+}
+
+template <typename Cache>
+static int store_local_attention_row(Cache* keys, Cache* values, const float* row,
+    unsigned capacity, unsigned index, const float* rotary, const float* norm, float epsilon) {
+    if (capacity == 0 || capacity > 262149 || index >= capacity)
+        return RUNTIME(ErrorInvalidValue);
+    RotaryPairs phases{};
+    if (rotary != nullptr) {
+        for (unsigned i = 0; i < AttentionRotaryWidth; ++i) phases.val[i] = rotary[i];
+    }
+    if (norm != nullptr) {
+        store_attention_row<true><<<1, AttentionThreads>>>(
+            keys, values, row, capacity, index, phases, rotary != nullptr, norm, epsilon);
+    } else {
+        store_attention_row<false><<<1, AttentionThreads>>>(
+            keys, values, row, capacity, index, phases, rotary != nullptr, nullptr, 0.0f);
+    }
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_store_attention_row(void* keys, void* values, const float* row,
+    unsigned capacity, unsigned index, const float* rotary, bool half_kv) {
+    if (half_kv) return store_local_attention_row(static_cast<__half*>(keys),
+        static_cast<__half*>(values), row, capacity, index, rotary, nullptr, 0.0f);
+    return store_local_attention_row(static_cast<float*>(keys), static_cast<float*>(values),
+        row, capacity, index, rotary, nullptr, 0.0f);
+}
+
+extern "C" int ds_gpu_store_normalized_attention_row(void* keys, void* values, const float* row,
+    unsigned capacity, unsigned index, const float* rotary, const float* weights, float epsilon,
+    bool half_kv) {
+    if (weights == nullptr) return RUNTIME(ErrorInvalidValue);
+    if (half_kv) return store_local_attention_row(static_cast<__half*>(keys),
+        static_cast<__half*>(values), row, capacity, index, rotary, weights, epsilon);
+    return store_local_attention_row(static_cast<float*>(keys), static_cast<float*>(values),
+        row, capacity, index, rotary, weights, epsilon);
+}
+
+extern "C" int ds_gpu_store_normalized_attention_rows(void* keys, void* values, const float* rows,
+    unsigned capacity, unsigned start, unsigned count, const float* rotary,
+    const float* weights, float epsilon, bool half_kv) {
+    if (weights == nullptr || rotary == nullptr || count == 0 || count > AttentionStoreRows
+        || start > capacity || count > capacity - start) return RUNTIME(ErrorInvalidValue);
+    RotaryBatch phases{};
+    for (unsigned row = 0; row < count; ++row) {
+        for (unsigned i = 0; i < AttentionRotaryWidth; ++i) {
+            phases.rows[row].val[i] = rotary[row * AttentionRotaryWidth + i];
+        }
+    }
+    if (half_kv) {
+        store_attention_rows<<<count, AttentionThreads>>>(static_cast<__half*>(keys),
+            static_cast<__half*>(values), rows, capacity, start, phases, weights, epsilon);
+    } else {
+        store_attention_rows<<<count, AttentionThreads>>>(static_cast<float*>(keys),
+            static_cast<float*>(values), rows, capacity, start, phases, weights, epsilon);
+    }
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_attention_heads(float* output, const float* query,
+    const void* keys, const void* values, const void* compressed_keys,
+    const void* compressed_values, const float* sinks, unsigned heads, unsigned capacity,
+    unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width,
+    bool half_kv) {
+    if (heads == 0 || rows == 0 || rows > capacity || compressed > capacity
+        || rows + compressed > AttentionMaxScores
+        || capacity > AttentionMaxRows) return RUNTIME(ErrorInvalidValue);
+    RotaryPairs fwd, inv;
+    for (unsigned i = 0; i < AttentionRotaryWidth; ++i) {
+        fwd.val[i] = forward[i];
+        inv.val[i] = inverse[i];
+    }
+    const bool wide = rows + compressed > AttentionThreads;
+#define LAUNCH_ATTENTION(cache_type, score_capacity) \
+    attention_heads<cache_type, score_capacity><<<heads, AttentionThreads>>>(output, query, \
+        static_cast<const cache_type*>(keys), static_cast<const cache_type*>(values), \
+        static_cast<const cache_type*>(compressed_keys), static_cast<const cache_type*>(compressed_values), \
+        sinks, rows, compressed, capacity, fwd, inv, root_width)
+    if (half_kv) {
+        if (wide) LAUNCH_ATTENTION(__half, AttentionMaxScores);
+        else LAUNCH_ATTENTION(__half, AttentionThreads);
+    } else {
+        if (wide) LAUNCH_ATTENTION(float, AttentionMaxScores);
+        else LAUNCH_ATTENTION(float, AttentionThreads);
+    }
+#undef LAUNCH_ATTENTION
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" size_t ds_gpu_tiled_attention_bytes(unsigned heads, unsigned capacity) {
+    if (!heads || heads % HeadsPerTile || !capacity || capacity > AttentionMaxRows) return 0;
+    const unsigned scores = 2 * capacity < AttentionMaxScores ? 2 * capacity : AttentionMaxScores;
+    const unsigned tiles = (scores - 1) / KeysPerTile + 1;
+    return size_t(tiles) * heads * PartialStride * sizeof(float);
+}
+
+extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const void* values,
+    const void* compressed_values, const float* sinks, float* scratch, unsigned heads,
+    unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width) {
+    if (!heads || heads % HeadsPerTile || !rows || rows > AttentionMaxRows || compressed > AttentionMaxRows
+        || rows + compressed > AttentionMaxScores || values == nullptr
+        || (compressed && compressed_values == nullptr) || scratch == nullptr)
+        return RUNTIME(ErrorInvalidValue);
+    RotaryPairs fwd, inv;
+    for (unsigned i = 0; i < AttentionRotaryWidth; ++i) {
+        fwd.val[i] = forward[i];
+        inv.val[i] = inverse[i];
+    }
+    const unsigned total = rows + compressed;
+    const unsigned tiles = (total - 1) / KeysPerTile + 1;
+    attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
+        static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+        heads, rows, total, fwd, 1.0f / root_width);
+    const auto status = RUNTIME(GetLastError)();
+    if (status != RUNTIME(Success)) return status;
+    combine_attention_tiles<<<heads, AttentionThreads>>>(output, scratch, sinks, heads, tiles, inv);
+    return RUNTIME(GetLastError)();
+}
+
+#if defined(__HIP__)
+extern "C" bool ds_gpu_wave32_supported() {
+    int device;
+    hipDeviceProp_t properties{};
+    if (hipGetDevice(&device) != hipSuccess
+        || hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
+    const auto* name = properties.gcnArchName;
+    return properties.warpSize == WaveLanes && std::strncmp(name, "gfx1201", 7) == 0
+        && (name[7] == '\0' || name[7] == ':');
+}
+
+extern "C" int ds_gpu_matvec_wave32(unsigned kind, const uint8_t* weights, const float* input,
+                                    float* output, unsigned rows, unsigned columns, bool accumulate) {
+    if (rows == 0 || columns == 0) return hipErrorInvalidValue;
+    const auto blocks = (rows - 1) / WavesPerBlock + 1;
+#define LAUNCH(id, elements, bytes) \
+    case id: \
+        if (columns % elements != 0) return hipErrorInvalidValue; \
+        packed_matvec_wave32<id, elements, bytes><<<blocks, Threads>>>(weights, input, output, rows, columns, accumulate); \
+        break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return hipErrorInvalidValue;
+    }
+#undef LAUNCH
+    return hipGetLastError();
+}
+#endif
+
+extern "C" int ds_gpu_unpack_rows(unsigned kind, const uint8_t* weights, float* output,
+                                  unsigned columns, unsigned rows) {
+    if (!columns || !rows) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((columns - 1) / Threads + 1, rows);
+#define LAUNCH(id, elements, bytes) \
+    case id: \
+        if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
+        unpack_rows<id, elements, bytes><<<blocks, Threads>>>(weights, output, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_unpack_row(unsigned kind, const uint8_t* weights, float* output,
+                                 unsigned columns) {
+    return ds_gpu_unpack_rows(kind, weights, output, columns, 1);
+}
+
+__global__ void gated_activation(float* gate, const float* up, unsigned width, float scale) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        gate[i] = expert_activation(gate[i], up[i], scale);
+    }
+}
+
+extern "C" int ds_gpu_gated_activation(float* gate, const float* up, unsigned width, float scale) {
+    gated_activation<<<(width - 1) / Threads + 1, Threads>>>(gate, up, width, scale);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, const float* input,
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens,
+    bool down, bool wave32) {
+    if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
+    if (down && wave32) {
+        const dim3 blocks((rows - 1) / WavesPerBlock + 1, (tokens + 1) / 2);
+#define LAUNCH(id, elements, bytes) \
+        case id: \
+            if (columns % elements != 0) return hipErrorInvalidValue; \
+            packed_prefill_down_wave32<id, elements, bytes><<<blocks, Threads>>>(weights, input, output, uses, rows, columns, tokens); \
+            break
+        switch (kind) {
+            QUANT_TYPES(LAUNCH);
+            default: return RUNTIME(ErrorInvalidValue);
+        }
+#undef LAUNCH
+        return RUNTIME(GetLastError)();
+    }
+#endif
+    if (tokens > 1) {
+        const dim3 blocks(rows, (tokens + 1) / 2);
+#define LAUNCH(id, elements, bytes) \
+        case id: packed_prefill_pair<id, elements, bytes><<<blocks, Threads>>>(weights, input, output, uses, columns, tokens, down); break
+        switch (kind) {
+            QUANT_TYPES(LAUNCH);
+            default: return RUNTIME(ErrorInvalidValue);
+        }
+#undef LAUNCH
+        return RUNTIME(GetLastError)();
+    }
+    const dim3 blocks(rows, tokens);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_prefill_matvec<id, elements, bytes><<<blocks, Threads>>>(weights, input, output, uses, columns, down); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+static int launch_quantize_expert_q8(
+    const float* input, void* packed, unsigned columns, unsigned tokens, bool q8_1) {
+    if (columns == 0 || columns % Q8Width != 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
+    const unsigned blocks = columns / Q8Width;
+    const dim3 grid((blocks - 1) / Q8Waves + 1, tokens);
+    auto* output = static_cast<ExpertQ8Block*>(packed);
+    if (q8_1) quantize_expert_q8<true><<<grid, Threads>>>(input, output, blocks);
+    else quantize_expert_q8<false><<<grid, Threads>>>(input, output, blocks);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_quantize_expert_q8(
+    const float* input, void* packed, unsigned columns, unsigned tokens) {
+    return launch_quantize_expert_q8(input, packed, columns, tokens, false);
+}
+
+extern "C" int ds_gpu_quantize_expert_q8_1(
+    const float* input, void* packed, unsigned columns, unsigned tokens) {
+    return launch_quantize_expert_q8(input, packed, columns, tokens, true);
+}
+
+extern "C" int ds_gpu_pack_dense_q8(const float* input, void* packed, unsigned columns) {
+    if (!columns || columns % Q8Width) return RUNTIME(ErrorInvalidValue);
+    const unsigned blocks = columns / Q8Width;
+    pack_dense_q8<<<(blocks - 1) / Q8Waves + 1, Threads>>>(input,
+        static_cast<DenseQ8Block*>(packed), blocks);
+    return RUNTIME(GetLastError)();
+}
+
+template <bool SharedWeights>
+static int launch_grouped_dense_q8(unsigned kind, const uint8_t* weights, const void* packed,
+    float* output, unsigned rows, unsigned columns, unsigned groups) {
+    if (!rows || !columns || !groups) return RUNTIME(ErrorInvalidValue);
+    const auto* input = static_cast<const DenseQ8Block*>(packed);
+    const dim3 grid((rows - 1) / Q8Waves + 1, groups);
+    if (kind == 8 && columns % 32 == 0)
+        grouped_dense_q8<8, 32, 34, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
+    else if (kind == 12 && columns % 256 == 0)
+        grouped_dense_q8<12, 256, 144, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
+    else if (kind == 14 && columns % 256 == 0)
+        grouped_dense_q8<14, 256, 210, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
+    else
+        return RUNTIME(ErrorInvalidValue);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_grouped_dense_q8(unsigned kind, const uint8_t* weights, const void* packed,
+    float* output, unsigned rows, unsigned columns, unsigned groups) {
+    return launch_grouped_dense_q8<false>(kind, weights, packed, output, rows, columns, groups);
+}
+
+extern "C" int ds_gpu_shared_dense_q8(unsigned kind, const uint8_t* weights, const void* packed,
+    float* output, unsigned rows, unsigned columns, unsigned groups) {
+    return launch_grouped_dense_q8<true>(kind, weights, packed, output, rows, columns, groups);
+}
+
+extern "C" int ds_gpu_two_input_dense_q8(unsigned kind, const uint8_t* weights, const void* packed,
+    float* first, float* second, unsigned rows, unsigned columns, unsigned groups) {
+    if (!rows || !columns || !groups) return RUNTIME(ErrorInvalidValue);
+    const dim3 grid((rows - 1) / Q8Waves + 1, groups);
+    const auto* input = static_cast<const DenseQ8Block*>(packed);
+    if (kind == 8 && columns % 32 == 0)
+        two_input_dense_q8<8, 32, 34><<<grid, Threads>>>(weights, input, first, second, rows, columns);
+    else if (kind == 12 && columns % 256 == 0)
+        two_input_dense_q8<12, 256, 144><<<grid, Threads>>>(weights, input, first, second, rows, columns);
+    else if (kind == 14 && columns % 256 == 0)
+        two_input_dense_q8<14, 256, 210><<<grid, Threads>>>(weights, input, first, second, rows, columns);
+    else
+        return RUNTIME(ErrorInvalidValue);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights, const uint8_t* second_weights,
+    const void* packed, float* first, float* second, unsigned first_rows, unsigned second_rows, unsigned columns) {
+    if (!first_rows || !second_rows || !columns) return RUNTIME(ErrorInvalidValue);
+    const unsigned grid = (first_rows - 1) / Q8Waves + (second_rows - 1) / Q8Waves + 2;
+    const auto* input = static_cast<const DenseQ8Block*>(packed);
+    if (kind == 8 && columns % 32 == 0)
+        grouped_dense_q8<8, 32, 34, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
+            second_weights, second, second_rows);
+    else if (kind == 12 && columns % 256 == 0)
+        grouped_dense_q8<12, 256, 144, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
+            second_weights, second, second_rows);
+    else if (kind == 14 && columns % 256 == 0)
+        grouped_dense_q8<14, 256, 210, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
+            second_weights, second, second_rows);
+    else
+        return RUNTIME(ErrorInvalidValue);
+    return RUNTIME(GetLastError)();
+}
+
+#define Q8_EXPERT_TYPES(M) \
+    M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
+
+extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
+    const void* packed, float* output, const PrefillExpertUse* uses,
+    unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
+        return RUNTIME(ErrorInvalidValue);
+    const auto* input = static_cast<const ExpertQ8Block*>(packed);
+    const dim3 grid((rows - 1) / Q8Waves + 1, (tokens + 1) / 2);
+#define LAUNCH(id, elements, bytes) \
+    case id: \
+        if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
+        if (up == nullptr) \
+            packed_expert_q8<id, elements, bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down); \
+        else \
+            packed_expert_q8<id, elements, bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false); \
+        break
+    switch (kind) {
+        Q8_EXPERT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_batched_expert_q8(unsigned kind, const void* pairs, unsigned count,
+    const void* packed, float* output, unsigned rows, unsigned columns, bool down) {
+    if (rows == 0 || columns == 0 || count == 0 || count > MaxQ8Pairs)
+        return RUNTIME(ErrorInvalidValue);
+    Q8ExpertBatch batch{};
+    const auto* items = static_cast<const Q8ExpertPair*>(pairs);
+    for (unsigned i = 0; i < count; ++i) batch.pairs[i] = items[i];
+    const auto* input = static_cast<const ExpertQ8Block*>(packed);
+    const dim3 grid((rows - 1) / Q8Waves + 1, count);
+#define LAUNCH(id, elements, bytes) \
+    case id: \
+        if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
+        if (down) \
+            batched_expert_q8<id, elements, bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns); \
+        else \
+            batched_expert_q8<id, elements, bytes, true><<<grid, Threads>>>(batch, input, output, rows, columns); \
+        break
+    switch (kind) {
+        Q8_EXPERT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+#undef Q8_EXPERT_TYPES
+
+__global__ void prefill_activation(float* gate, const float* up, const PrefillExpertUse* uses,
+                                   unsigned width) {
+    const unsigned feature = blockIdx.x * blockDim.x + threadIdx.x;
+    if (feature < width) {
+        const auto i = uint64_t(blockIdx.y) * width + feature;
+        gate[i] = expert_activation(gate[i], up[i], uses[blockIdx.y].scale);
+    }
+}
+
+extern "C" int ds_gpu_prefill_activation(float* gate, const float* up, const PrefillExpertUse* uses,
+    unsigned width, unsigned tokens) {
+    if (width == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((width - 1) / Threads + 1, tokens);
+    prefill_activation<<<blocks, Threads>>>(gate, up, uses, width);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const uint8_t* up,
+    const float* input, float* hidden, const PrefillExpertUse* uses,
+    unsigned rows, unsigned columns, unsigned tokens) {
+    if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks(rows, tokens);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_prefill_gate_up<id, elements, bytes><<<blocks, Threads>>>(gate, up, input, hidden, uses, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+template <bool ScaleOutput>
+__global__ void sum_prefill_experts(float* output, const float* parts, const float* scales, unsigned width,
+                                    unsigned contributions) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const auto* token = parts + uint64_t(blockIdx.y) * contributions * width;
+    float sum = 0.0f;
+    if constexpr (ScaleOutput) {
+        const auto* weights = scales + uint64_t(blockIdx.y) * contributions;
+        for (unsigned rank = 1; rank < contributions; ++rank)
+            sum = __fmaf_rn(weights[rank], token[uint64_t(rank) * width + i], sum);
+        sum += token[i];
+    } else {
+        sum = token[i];  // The shared expert is first, followed by the router order.
+        for (unsigned rank = 1; rank < contributions; ++rank)
+            sum += token[uint64_t(rank) * width + i];
+    }
+    output[uint64_t(blockIdx.y) * width + i] = sum;
+}
+
+extern "C" int ds_gpu_sum_prefill_experts(float* output, const float* parts, const float* scales, unsigned width,
+    unsigned tokens, unsigned contributions) {
+    if (width == 0 || tokens == 0 || contributions == 0) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((width - 1) / Threads + 1, tokens);
+    if (scales != nullptr)
+        sum_prefill_experts<true><<<blocks, Threads>>>(output, parts, scales, width, contributions);
+    else
+        sum_prefill_experts<false><<<blocks, Threads>>>(output, parts, nullptr, width, contributions);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_fused_expert_gate_up(unsigned kind, const uint8_t* gate, const uint8_t* up,
+                                            const float* input, float* hidden, unsigned rows,
+                                            unsigned columns, float scale) {
+    if (rows == 0 || columns == 0) return RUNTIME(ErrorInvalidValue);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_gate_up<id, elements, bytes><<<rows, Threads>>>(gate, up, input, hidden, columns, scale); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_batched_expert_gate_up(unsigned kind, const ExpertBatchItem* items,
+                                             unsigned count, const float* input, float* hidden,
+                                             unsigned rows, unsigned columns) {
+    if (count == 0 || count > MaxExpertBatch || rows == 0 || columns == 0)
+        return RUNTIME(ErrorInvalidValue);
+    ExpertBatch batch{};
+    for (unsigned i = 0; i < count; ++i) batch.items[i] = items[i];
+    const dim3 blocks(rows, count);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_expert_gate_up<id, elements, bytes><<<blocks, Threads>>>(batch, input, hidden, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_batched_expert_down(unsigned kind, const ExpertBatchItem* items,
+                                          unsigned count, const float* hidden, float* output,
+                                          unsigned rows, unsigned columns, bool wave32) {
+    if (count == 0 || count > MaxExpertBatch || rows == 0 || columns == 0)
+        return RUNTIME(ErrorInvalidValue);
+    ExpertBatch batch{};
+    for (unsigned i = 0; i < count; ++i) batch.items[i] = items[i];
+#if defined(__HIP__)
+    if (wave32) {
+        const dim3 blocks((rows - 1) / WavesPerBlock + 1, count);
+#define LAUNCH_WAVE(id, elements, bytes) \
+        case id: \
+            if (columns % elements != 0) return hipErrorInvalidValue; \
+            packed_expert_down_wave32<id, elements, bytes><<<blocks, Threads>>>(batch, hidden, output, rows, columns); \
+            break
+        switch (kind) {
+            QUANT_TYPES(LAUNCH_WAVE);
+            default: return RUNTIME(ErrorInvalidValue);
+        }
+#undef LAUNCH_WAVE
+        return RUNTIME(GetLastError)();
+    }
+#else
+    if (wave32) return RUNTIME(ErrorInvalidValue);
+#endif
+    const dim3 blocks(rows, count);
+#define LAUNCH(id, elements, bytes) \
+    case id: packed_expert_down<id, elements, bytes><<<blocks, Threads>>>(batch, hidden, output, columns); break
+    switch (kind) {
+        QUANT_TYPES(LAUNCH);
+        default: return RUNTIME(ErrorInvalidValue);
+    }
+#undef LAUNCH
+    return RUNTIME(GetLastError)();
+}
+
+__global__ void sum_routed_outputs(float* output, const float* routed, unsigned rows, unsigned experts) {
+    const auto row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    float sum = output[row];
+    for (unsigned expert = 0; expert < experts; ++expert) {
+        sum += routed[size_t(expert) * rows + row];
+    }
+    output[row] = sum;
+}
+
+extern "C" int ds_gpu_sum_routed_outputs(float* output, const float* routed,
+                                         unsigned rows, unsigned experts) {
+    if (rows == 0) return RUNTIME(ErrorInvalidValue);
+    sum_routed_outputs<<<(rows - 1) / Threads + 1, Threads>>>(output, routed, rows, experts);
+    return RUNTIME(GetLastError)();
+}
+
+struct RouterChoice {
+    unsigned id;
+    float logit;
+};
+
+extern "C" int ds_gpu_f32_matvec_batch(const uint8_t* weights, const float* input,
+    float* output, unsigned columns, unsigned rows, unsigned tokens) {
+    if (!columns || !rows || !tokens) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks(rows, (tokens + 1) / 2);
+    f32_matvec_batch<<<blocks, Threads>>>(weights, input, output, columns, tokens);
+    return RUNTIME(GetLastError)();
+}
+
+constexpr unsigned RouterThreads = 512;
+constexpr unsigned NoChoice = ~0u;
+
+struct LogitChoice {
+    float score;
+    unsigned id;
+};
+
+struct LogitReduction {
+    unsigned token;
+    LogitChoice partial[Threads];
+};
+
+__device__ LogitChoice higher_logit(LogitChoice a, LogitChoice b) {
+    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
+}
+
+__device__ void reduce_logits(LogitChoice* shared, LogitChoice choice, unsigned lane) {
+    shared[lane] = choice;
+    __syncthreads();
+    for (unsigned stride = Threads / 2; stride != 0; stride /= 2) {
+        if (lane < stride) shared[lane] = higher_logit(shared[lane], shared[lane + stride]);
+        __syncthreads();
+    }
+}
+
+template <bool AddBias>
+__global__ void logit_partials(const float* logits, const float* bias,
+                              LogitReduction* result, unsigned count) {
+    __shared__ LogitChoice shared[Threads];
+    const unsigned lane = threadIdx.x;
+    LogitChoice best{-INFINITY, NoChoice};
+    for (uint64_t index = blockIdx.x * Threads + lane; index < count; index += Threads * Threads) {
+        const float score = AddBias ? logits[index] + bias[index] : logits[index];
+        // A non-finite score outranks every finite score and invalidates the result.
+        best = higher_logit(best, isfinite(score) ? LogitChoice{score, static_cast<unsigned>(index)}
+                                                 : LogitChoice{INFINITY, NoChoice});
+    }
+    reduce_logits(shared, best, lane);
+    if (lane == 0) result->partial[blockIdx.x] = shared[0];
+}
+
+__global__ void select_logit(LogitReduction* result) {
+    __shared__ LogitChoice shared[Threads];
+    const unsigned lane = threadIdx.x;
+    reduce_logits(shared, result->partial[lane], lane);
+    if (lane == 0) result->token = shared[0].id;
+}
+
+extern "C" size_t ds_gpu_greedy_workspace_bytes() {
+    return sizeof(LogitReduction);
+}
+
+extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitReduction* result,
+                                  unsigned count) {
+    if (count == 0) return RUNTIME(ErrorInvalidValue);
+    if (bias != nullptr) {
+        logit_partials<true><<<Threads, Threads>>>(logits, bias, result, count);
+    } else {
+        logit_partials<false><<<Threads, Threads>>>(logits, nullptr, result, count);
+    }
+    const auto status = RUNTIME(GetLastError)();
+    if (status != RUNTIME(Success)) return status;
+    select_logit<<<1, Threads>>>(result);
+    return RUNTIME(GetLastError)();
+}
+
+__global__ void router_topk(const float* logits, const float* bias, RouterChoice* choices,
+                            unsigned count, unsigned top) {
+    logits += size_t(blockIdx.x) * count;
+    choices += size_t(blockIdx.x) * top;
+    __shared__ float scores[RouterThreads];
+    __shared__ unsigned candidates[RouterThreads];
+    __shared__ unsigned selected;
+    __shared__ float previous;
+    __shared__ unsigned uncertain;
+    const unsigned lane = threadIdx.x;
+    if (lane == 0) uncertain = 0;
+    __syncthreads();
+    const float x = lane < count ? logits[lane] : 0.0f;
+    const float ranked = lane < count ? sqrtf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)))) + bias[lane] : 0.0f;
+    const bool valid = lane < count && isfinite(x) && isfinite(ranked);
+    if (lane < count && !valid) atomicExch(&uncertain, 1u);
+    scores[lane] = ranked;
+    bool available = valid;
+    __syncthreads();
+
+    // Select one extra expert to verify the margin at the cutoff.
+    for (unsigned rank = 0; rank <= top; ++rank) {
+        candidates[lane] = available ? lane : NoChoice;
+        __syncthreads();
+        for (unsigned stride = RouterThreads / 2; stride != 0; stride /= 2) {
+            if (lane < stride) {
+                const unsigned a = candidates[lane], b = candidates[lane + stride];
+                if (b != NoChoice && (a == NoChoice || scores[b] > scores[a]
+                    || (scores[b] == scores[a] && b < a))) {
+                    candidates[lane] = b;
+                }
+            }
+            __syncthreads();
+        }
+        if (lane == 0) {
+            selected = candidates[0];
+            if (selected == NoChoice) {
+                uncertain = 1;
+            } else {
+                const float value = scores[selected];
+                // Near ties are resolved by the reference CPU score and sort.
+                if (rank != 0) {
+                    const float scale = fmaxf(1.0f, fmaxf(fabsf(previous), fabsf(value)));
+                    if (previous - value <= 0x1p-18f * scale) uncertain = 1;
+                }
+                previous = value;
+                if (rank < top) choices[rank] = {selected, logits[selected]};
+            }
+        }
+        __syncthreads();
+        available = available && lane != selected;
+    }
+    if (lane == 0 && uncertain) choices[0].id = NoChoice;
+}
+
+extern "C" int ds_gpu_router_topk_batch(const float* logits, const float* bias,
+                                        RouterChoice* choices,
+                                        unsigned count, unsigned top, unsigned tokens) {
+    if (count > RouterThreads || top == 0 || top >= count || !tokens)
+        return RUNTIME(ErrorInvalidValue);
+    router_topk<<<tokens, RouterThreads>>>(logits, bias, choices, count, top);
+    return RUNTIME(GetLastError)();
+}
+
+extern "C" int ds_gpu_router_topk(const float* logits, const float* bias, RouterChoice* choices,
+                                  unsigned count, unsigned top) {
+    return ds_gpu_router_topk_batch(logits, bias, choices, count, top, 1);
+}
+
+// Sparse attention reads only selected rows, ordered by their original positions.
+struct AttentionSelection { unsigned rows[512]; };
+__global__ void gather_attention_rows(const __half* src, __half* keys, __half* values,
+    AttentionSelection selection) {
+    const unsigned i = blockIdx.x, j = threadIdx.x;
+    const auto pair = reinterpret_cast<const __half2*>(src)[selection.rows[i] * 256 + j];
+    reinterpret_cast<__half2*>(values)[i * 256 + j] = pair;
+    if (keys) {
+        keys[2*j * 512 + i] = __low2half(pair);
+        keys[(2*j+1) * 512 + i] = __high2half(pair);
+    }
+}
+
+extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* values,
+    const unsigned* indices, unsigned count) {
+    if (!count || count > 512) return RUNTIME(ErrorInvalidValue);
+    AttentionSelection selection{};
+    for (unsigned i = 0; i < count; ++i) selection.rows[i] = indices ? indices[i] : i;
+    gather_attention_rows<<<count, 256>>>(static_cast<const __half*>(src),
+        static_cast<__half*>(keys), static_cast<__half*>(values), selection);
+    return RUNTIME(GetLastError)();
+}
+
+// Each group of four lanes scores one 128-wide query head against a shared key.
+__global__ void rectified_dot_scores(const float* keys, const float* query,
+    const float* weights, float* scores) {
+    __shared__ float partial[128];
+    unsigned t = threadIdx.x, h = t / 4;
+    float sum = 0;
+    for (unsigned j = t % 4; j < 32; j += 4) {
+        float4 q = reinterpret_cast<const float4*>(query)[h * 32 + j];
+        float4 k = reinterpret_cast<const float4*>(keys)[blockIdx.x * 32 + j];
+        sum += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
+    }
+    partial[t] = sum;
+    __syncthreads();
+    if (t % 4 == 0) {
+        float dot = (sum + partial[t+1]) + (partial[t+2] + partial[t+3]);
+        partial[t] = fmaxf(0.f, dot) * weights[h];
+    }
+    __syncthreads();
+    if (t == 0) {
+        float score = 0;
+        for (unsigned i = 0; i < 128; i += 4) score += partial[i];
+        scores[blockIdx.x] = score;
+    }
+}
+
+extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,
+    const float* weights, float* scores, unsigned rows) {
+    rectified_dot_scores<<<rows, 128>>>(keys, query, weights, scores);
+    return RUNTIME(GetLastError)();
+}

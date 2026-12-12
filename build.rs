@@ -1,0 +1,42 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    for file in [
+        "gpu/build.sh",
+        "gpu/backend.cu",
+        "gpu/quant-kernel.h",
+        "gpu/attention-kernel.h",
+        "gpu/tiled-attention-kernel.h",
+        "gpu/expert-q8-kernel.h",
+        "gpu/dense-q8-kernel.h",
+        "gpu/residual-kernel.h",
+        "gpu/ggml-codebooks.h",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    println!("cargo:rerun-if-env-changed=HIPCC");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    let backend = match (
+        env::var_os("CARGO_FEATURE_HIP").is_some(),
+        env::var_os("CARGO_FEATURE_CUDA").is_some(),
+    ) {
+        (true, false) => "hip",
+        (false, true) => "cuda",
+        (false, false) => return,
+        (true, true) => panic!("select one of the hip and cuda features"),
+    };
+    if env::var_os("CARGO_FEATURE_PACKED_GGUF").is_none() {
+        return;
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let status = Command::new("sh")
+        .arg("gpu/build.sh")
+        .arg(backend)
+        .arg(&out)
+        .status()
+        .expect("run GPU compiler");
+    assert!(status.success(), "{backend} kernel build failed");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=dylib=inference_packed_gpu");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
+}

@@ -1,0 +1,282 @@
+#pragma once
+
+namespace {
+constexpr unsigned Q8Width = 32;
+constexpr unsigned Q8Waves = Threads / Q8Width;
+
+struct ExpertQ8Block {
+    float scale;
+    uint32_t values[8];
+};
+static_assert(sizeof(ExpertQ8Block) == 36);
+
+template <typename T>
+__device__ __forceinline__ T q8_xor(T value, unsigned distance) {
+#if defined(__HIP__)
+    return __shfl_xor(value, distance, Q8Width);
+#else
+    return __shfl_xor_sync(0xffffffffu, value, distance, Q8Width);
+#endif
+}
+
+__device__ __forceinline__ float q8_1_scale(float largest) {
+    return fminf(largest / 127.0f, 65504.0f);
+}
+
+__device__ __forceinline__ int8_t q8_1_value(float value, float scale) {
+    const float q = scale == 0.0f ? 0.0f : fmaxf(-127.0f, fminf(127.0f, roundf(value / scale)));
+    return static_cast<int8_t>(q);
+}
+
+template <bool Q8_1>
+__global__ void quantize_expert_q8(const float* input, ExpertQ8Block* output, unsigned blocks) {
+    const unsigned group = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (group >= blocks) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const uint64_t index = uint64_t(blockIdx.y) * blocks + group;
+    const float value = input[index * Q8Width + lane];
+    float max_abs = isfinite(value) ? fabsf(value) : INFINITY;
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+        max_abs = fmaxf(max_abs, q8_xor(max_abs, distance));
+    }
+    auto& packed = output[index];
+    auto* codes = reinterpret_cast<int8_t*>(packed.values);
+    if constexpr (Q8_1) {
+        const float scale = isfinite(max_abs) ? q8_1_scale(max_abs) : 0.0f;
+        codes[lane] = q8_1_value(value, scale);
+        // Expand once here so each expert dot product can load an FP32 scale.
+        if (lane == 0) packed.scale = __half2float(__float2half_rn(scale));
+    } else {
+        const float scale = max_abs / 127.0f;
+        const float q = scale > 0 && isfinite(scale) ? rintf(value / scale) : 0.0f;
+        codes[lane] = static_cast<int8_t>(q);
+        if (lane == 0) packed.scale = scale;
+    }
+}
+
+__device__ __forceinline__ int dot_four_bytes(uint32_t a, uint32_t b, int sum) {
+#if defined(__HIP__) && defined(__gfx1201__) && __has_builtin(__builtin_amdgcn_sudot4)
+    return __builtin_amdgcn_sudot4(true, a, true, b, sum, false);
+#elif !defined(__HIP__)
+    return __dp4a(static_cast<int>(a), static_cast<int>(b), sum);
+#else
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        sum += int8_t(a >> (8 * i)) * int8_t(b >> (8 * i));
+    }
+    return sum;
+#endif
+}
+
+__device__ __forceinline__ uint32_t apply_codebook_signs(uint32_t magnitudes, unsigned signs) {
+    constexpr uint32_t spread = 1u | (1u << 7) | (1u << 14) | (1u << 21);
+    const uint32_t ones = (signs * spread) & 0x01010101u;
+    // These IQ2 and IQ3 codebooks contain only positive magnitudes. Inverting
+    // a selected byte therefore leaves room to add one without a carry.
+    return (magnitudes ^ (ones * 255u)) + ones;
+}
+
+struct ExpertWeightGroup {
+    uint32_t low, high;
+    float scale;
+};
+
+template <unsigned Kind>
+__device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
+    const unsigned chunk = group / 4;
+    const unsigned slice = group % 4;
+    const float base = half_value(block);
+    if constexpr (Kind == 8) {
+        return {le(block + 2 + group * 8, 4), le(block + 6 + group * 8, 4), base};
+    }
+    uint64_t grid = 0;
+    unsigned signs = 0;
+    float scale = 0;
+    if constexpr (Kind == 16) {
+        const auto* codes = block + 2 + chunk * 8;
+        const unsigned aux = le(codes + 4, 4);
+        grid = iq2xxs_grid[codes[slice]];
+        signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
+        scale = base * (0.5f + (aux >> 28)) * 0.25f;
+    } else if constexpr (Kind == 17) {
+        const unsigned code = le(block + 2 + group * 2, 2);
+        grid = iq2xs_grid[code & 511];
+        signs = ksigns_iq2xs[code >> 9];
+        scale = base * (0.5f + ((block[66 + chunk] >> (4 * (slice / 2))) & 15)) * 0.25f;
+    } else if constexpr (Kind == 18) {
+        const unsigned aux = le(block + 66 + chunk * 4, 4);
+        const auto* codes = block + 2 + group * 2;
+        grid = iq3xxs_grid[codes[0]] | (uint64_t(iq3xxs_grid[codes[1]]) << 32);
+        signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
+        scale = base * (0.5f + (aux >> 28)) * 0.5f;
+    } else if constexpr (Kind == 19) {
+        const unsigned high = le(block + 34 + chunk * 2, 2);
+        const unsigned code = block[2 + group] | (((high >> (3 * slice)) & 7) << 8);
+        const int offset = (high & 0x8000) ? -1 : 1;
+        grid = iq1s_grid[code];
+        uint32_t values[2] = {};
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const int level = int8_t(grid >> (i * 8));
+            values[i / 4] |= uint32_t(uint8_t(level * 8 + offset)) << ((i % 4) * 8);
+        }
+        return {values[0], values[1], base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+    } else if constexpr (Kind == 22) {
+        const unsigned code = block[2 + group] | (((block[66 + chunk] >> (2 * slice)) & 3) << 8);
+        grid = iq2s_grid[code];
+        signs = block[34 + group];
+        scale = base * (0.5f + ((block[74 + chunk] >> (4 * (slice / 2))) & 15)) * 0.25f;
+    }
+    return {
+        apply_codebook_signs(static_cast<uint32_t>(grid), signs & 15),
+        apply_codebook_signs(static_cast<uint32_t>(grid >> 32), signs >> 4),
+        scale,
+    };
+}
+
+__device__ __forceinline__ float q8_partial(
+    ExpertWeightGroup weight, const ExpertQ8Block* input, unsigned group, float sum) {
+    const auto& block = input[group / 4];
+    const unsigned at = (group % 4) * 2;
+    const int dot = dot_four_bytes(weight.high, block.values[at + 1],
+                                    dot_four_bytes(weight.low, block.values[at], 0));
+    return fmaf(float(dot), weight.scale * block.scale, sum);
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Paired>
+__device__ __forceinline__ float2 expert_q8_row(const uint8_t* row, const ExpertQ8Block* lhs,
+    const ExpertQ8Block* rhs, unsigned columns, unsigned lane) {
+    float left = 0;
+    float right = 0;
+    for (unsigned group = lane; group < columns / 8; group += Q8Width) {
+        const unsigned at = group * 8;
+        const auto* block = row + (at / Elements) * Bytes;
+        const unsigned within = at % Elements;
+        if constexpr (Kind == 10 || Kind == 12) {
+            const unsigned channel = within / 32;
+            const unsigned i = within % 32;
+            unsigned packed_offset, shift, mask;
+            float scale, minimum;
+            if constexpr (Kind == 10) {
+                const unsigned sm = block[within / 16];
+                packed_offset = 16 + (within / 128) * 32 + i;
+                shift = 2 * (channel % 4);
+                mask = 0x03030303;
+                scale = half_value(block + 80) * (sm & 15);
+                minimum = half_value(block + 82) * (sm >> 4);
+            } else {
+                const auto sm = get_k_quant_scale(block + 4, channel);
+                packed_offset = 16 + (channel / 2) * 32 + i;
+                shift = 4 * (channel % 2);
+                mask = 0x0f0f0f0f;
+                scale = half_value(block) * sm.scale;
+                minimum = half_value(block + 2) * sm.offset;
+            }
+            const uint32_t a = (le(block + packed_offset, 4) >> shift) & mask;
+            const uint32_t b = (le(block + packed_offset + 4, 4) >> shift) & mask;
+            const auto apply = [&](const ExpertQ8Block* input, float sum) {
+                const auto& x = input[group / 4];
+                const uint32_t lo = x.values[i / 4], hi = x.values[i / 4 + 1];
+                const int dot = dot_four_bytes(b, hi, dot_four_bytes(a, lo, 0));
+                const int total = dot_four_bytes(0x01010101, hi, dot_four_bytes(0x01010101, lo, 0));
+                return fmaf(x.scale, scale * dot - minimum * total, sum);
+            };
+            left = apply(lhs, left);
+            if constexpr (Paired) right = apply(rhs, right);
+        } else {
+            const auto weight = expert_weight_group<Kind>(block, within / 8);
+            left = q8_partial(weight, lhs, group, left);
+            if constexpr (Paired) right = q8_partial(weight, rhs, group, right);
+        }
+    }
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+        left += q8_xor(left, distance);
+        if constexpr (Paired) right += q8_xor(right, distance);
+    }
+    return make_float2(left, right);
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate>
+__device__ __forceinline__ void apply_expert_q8_pair(const uint8_t* weights, const uint8_t* up,
+    const ExpertQ8Block* inputs, float* output, unsigned rows, unsigned columns, unsigned row_id,
+    unsigned lane, bool paired, PrefillExpertUse a, PrefillExpertUse b) {
+    const auto stride = columns / Q8Width;
+    const auto* lhs = inputs + uint64_t(a.token) * stride;
+    const auto* rhs = inputs + uint64_t(b.token) * stride;
+    const auto offset = uint64_t(row_id) * (columns / Elements) * Bytes;
+    const auto* row = weights + offset;
+    auto result = paired ? expert_q8_row<Kind, Elements, Bytes, true>(row, lhs, rhs, columns, lane)
+                         : expert_q8_row<Kind, Elements, Bytes, false>(row, lhs, rhs, columns, lane);
+    if constexpr (FusedGate) {
+        const auto* up_row = up + offset;
+        const auto u = paired ? expert_q8_row<Kind, Elements, Bytes, true>(up_row, lhs, rhs, columns, lane)
+                              : expert_q8_row<Kind, Elements, Bytes, false>(up_row, lhs, rhs, columns, lane);
+        if (lane == 0) {
+            result.x = expert_activation(result.x, u.x, a.scale);
+            if (paired) result.y = expert_activation(result.y, u.y, b.scale);
+        }
+    }
+    if (lane == 0) {
+        output[uint64_t(a.slot) * rows + row_id] = result.x;
+        if (paired) output[uint64_t(b.slot) * rows + row_id] = result.y;
+    }
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate>
+__global__ void packed_expert_q8(const uint8_t* weights, const uint8_t* up,
+    const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
+    unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    const unsigned row_id = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (row_id >= rows) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const unsigned first = blockIdx.y * 2;
+    const bool paired = first + 1 < tokens;
+    const unsigned second = first + unsigned(paired);
+    auto a = uses[first], b = uses[second];
+    if (down) {
+        a.token = first;
+        b.token = second;
+    } else {
+        a.slot = first;
+        b.slot = second;
+    }
+    apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate>(
+        weights, up, inputs, output, rows, columns, row_id, lane, paired, a, b);
+}
+
+constexpr unsigned MaxQ8Pairs = 6;
+struct Q8ExpertPair {
+    const uint8_t* gate;
+    const uint8_t* up;
+    const uint8_t* down;
+    PrefillExpertUse uses[2];
+    uint32_t hidden_slot;
+    uint32_t count;
+};
+static_assert(sizeof(Q8ExpertPair) == 56);
+
+struct Q8ExpertBatch {
+    Q8ExpertPair pairs[MaxQ8Pairs];
+};
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate>
+__global__ void batched_expert_q8(Q8ExpertBatch batch, const ExpertQ8Block* inputs, float* output,
+    unsigned rows, unsigned columns) {
+    const unsigned row_id = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (row_id >= rows) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const auto& pair = batch.pairs[blockIdx.y];
+    auto a = pair.uses[0], b = pair.uses[1];
+    const bool paired = pair.count == 2;
+    const unsigned first = pair.hidden_slot, second = first + unsigned(paired);
+    if constexpr (FusedGate) {
+        a.slot = first;
+        b.slot = second;
+    } else {
+        a.token = first;
+        b.token = second;
+    }
+    apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
+        pair.up, inputs, output, rows, columns, row_id, lane, paired, a, b);
+}
+} // namespace

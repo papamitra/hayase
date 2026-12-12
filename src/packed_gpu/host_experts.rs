@@ -1,0 +1,470 @@
+use std::{ffi::c_void, io};
+
+use rayon::prelude::*;
+
+use crate::gguf::Gguf;
+
+#[cfg(feature = "hip")]
+use super::file_pages::{FilePages, page_size};
+use super::{
+    Event, check, ds_gpu_copy_to_cache, ds_gpu_default_stream_wait, ds_gpu_upload_expert,
+    ds_gpu_wait_for_weight_copy,
+    pipeline::PinnedMemory,
+    resident::{ALIGNMENT, host_available},
+    routed::{RoutedWeights, ranked_experts},
+};
+
+fn host_cache_budget(limit: usize) -> usize {
+    let headroom = if cfg!(feature = "hip") { 16 } else { 32 } << 30;
+    let available = host_available().saturating_sub(headroom);
+    let limit = if cfg!(feature = "hip") {
+        limit.min(108 << 30)
+    } else {
+        limit
+    };
+    limit.min(available)
+}
+
+#[cfg(feature = "hip")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileExpertTransfer {
+    sources: [*const c_void; 3],
+    destinations: [*mut c_void; 3],
+    sizes: [usize; 3],
+    copy_safe: u8,
+}
+
+#[cfg(feature = "hip")]
+const _: () = assert!(size_of::<FileExpertTransfer>() == 80);
+
+#[cfg(feature = "hip")]
+unsafe extern "C" {
+    fn ds_gpu_upload_file_experts(
+        transfers: *const FileExpertTransfer,
+        count: u32,
+        copy_stream: *mut c_void,
+        ready: *mut c_void,
+    ) -> i32;
+    fn ds_gpu_upload_file_expert(
+        sources: *const *const c_void,
+        destinations: *const *mut c_void,
+        sizes: *const usize,
+        stream: *mut c_void,
+        events: *const *mut c_void,
+    ) -> i32;
+}
+
+enum Backing {
+    Copy(PinnedMemory),
+    #[cfg(feature = "hip")]
+    File(FilePages),
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Copy(usize),
+    #[cfg(feature = "hip")]
+    File([*const c_void; 3]),
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    source: Source,
+    sizes: [usize; 3],
+}
+
+struct Placement {
+    layer: usize,
+    expert: usize,
+    offset: usize,
+    sizes: [usize; 3],
+    stride: usize,
+}
+
+fn place(
+    vram: &RoutedWeights,
+    counts: &[Vec<u32>],
+    budget: usize,
+    reserved_bytes: impl Fn([usize; 3]) -> usize,
+) -> (Vec<Placement>, usize) {
+    let mut ranks = counts
+        .iter()
+        .enumerate()
+        .map(|(layer, counts)| {
+            ranked_experts(counts)
+                .into_iter()
+                .filter_map(move |expert| {
+                    vram.missing_sizes(layer, expert)
+                        .map(|sizes| (expert, sizes))
+                })
+        })
+        .collect::<Vec<_>>();
+    let mut placements = Vec::new();
+    let mut used = 0;
+    // Give each layer space for its most-used candidates before adding lower ranks.
+    loop {
+        let start = used;
+        for (layer, rank) in ranks.iter_mut().enumerate() {
+            if let Some((expert, sizes)) = rank.next() {
+                let stride = reserved_bytes(sizes);
+                if stride <= budget - used {
+                    placements.push(Placement {
+                        layer,
+                        expert,
+                        offset: used,
+                        sizes,
+                        stride,
+                    });
+                    used += stride;
+                }
+            }
+        }
+        if used == start {
+            return (placements, used);
+        }
+    }
+}
+
+/// Read-only packed expert weights in RAM, keyed by the model's layer and expert ID.
+pub(super) struct HostExperts {
+    backing: Backing,
+    slots: Vec<Vec<Option<Slot>>>,
+    count: usize,
+    upload_done: Event,
+}
+
+impl HostExperts {
+    pub(super) fn load(
+        model: &Gguf,
+        names: &[[&str; 3]],
+        counts: &[Vec<u32>],
+        vram: &RoutedWeights,
+        limit: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> io::Result<Option<Self>> {
+        let mut budget = host_cache_budget(limit);
+        let (placements, mut memory) = loop {
+            let (placements, used) = place(vram, counts, budget, |sizes| {
+                sizes.iter().sum::<usize>().next_multiple_of(ALIGNMENT)
+            });
+            if used == 0 {
+                return Ok(None);
+            }
+            match PinnedMemory::new(used) {
+                Ok(memory) => break (placements, memory),
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => budget = used / 2,
+                Err(error) => return Err(error),
+            }
+        };
+
+        let count = placements.len();
+        let mut slots = counts
+            .iter()
+            .map(|layer| vec![None; layer.len()])
+            .collect::<Vec<_>>();
+        let mut remaining = memory.as_mut_slice();
+        let mut jobs = Vec::with_capacity(count);
+        // Split the arena before launching workers so every write has a disjoint range.
+        for Placement {
+            layer,
+            expert,
+            offset,
+            sizes,
+            stride,
+        } in placements
+        {
+            let (buffer, tail) = remaining.split_at_mut(stride);
+            remaining = tail;
+            slots[layer][expert] = Some(Slot {
+                source: Source::Copy(offset),
+                sizes,
+            });
+            jobs.push((names[layer], expert as u64, sizes, buffer));
+        }
+        let load = |(names, expert, sizes, mut buffer): ([&str; 3], u64, [usize; 3], &mut [u8])| {
+            for (name, size) in names.into_iter().zip(sizes) {
+                let rows = model.tensor(name)?.dimensions[1];
+                let (part, rest) = buffer.split_at_mut(size);
+                model.read_rows(name, expert * rows, part)?;
+                buffer = rest;
+            }
+            Ok::<_, io::Error>(())
+        };
+        if let Some(pool) = pool {
+            pool.install(|| jobs.into_par_iter().try_for_each(load))?;
+        } else {
+            jobs.into_iter().try_for_each(load)?;
+        }
+        Ok(Some(Self {
+            backing: Backing::Copy(memory),
+            slots,
+            count,
+            upload_done: Event::new()?,
+        }))
+    }
+
+    #[cfg(feature = "hip")]
+    pub(super) fn load_file(
+        model: &Gguf,
+        names: &[[&str; 3]],
+        counts: &[Vec<u32>],
+        vram: &RoutedWeights,
+        limit: usize,
+    ) -> io::Result<Option<Self>> {
+        let page = page_size()?;
+        let mut budget = host_cache_budget(limit);
+        let files = model.clone_shards()?;
+        loop {
+            // Charge each tensor for the worst possible page alignment. Adjacent
+            // experts can share those pages when the ranges are registered.
+            let (placements, used) = place(vram, counts, budget, |sizes| {
+                sizes
+                    .into_iter()
+                    .map(|size| (size + page - 1).next_multiple_of(page))
+                    .sum()
+            });
+            if placements.is_empty() {
+                return Ok(None);
+            }
+            let reads = placements
+                .iter()
+                .map(|entry| {
+                    let [gate, up, down] = names[entry.layer];
+                    let [gate_size, up_size, down_size] = entry.sizes;
+                    let id = entry.expert as u64;
+                    Ok([
+                        model.row_read(gate, id * model.tensor(gate)?.dimensions[1], gate_size)?,
+                        model.row_read(up, id * model.tensor(up)?.dimensions[1], up_size)?,
+                        model.row_read(down, id * model.tensor(down)?.dimensions[1], down_size)?,
+                    ])
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let pages = match FilePages::register(&files, &reads, page) {
+                Ok(pages) => pages,
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                    budget = used / 2;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let count = placements.len();
+            let mut slots = counts
+                .iter()
+                .map(|layer| vec![None; layer.len()])
+                .collect::<Vec<_>>();
+            for (entry, reads) in placements.into_iter().zip(&reads) {
+                slots[entry.layer][entry.expert] = Some(Slot {
+                    source: Source::File(std::array::from_fn(|part| pages.address(&reads[part]))),
+                    sizes: entry.sizes,
+                });
+            }
+            return Ok(Some(Self {
+                backing: Backing::File(pages),
+                slots,
+                count,
+                upload_done: Event::new()?,
+            }));
+        }
+    }
+
+    pub(super) fn backing(&self) -> &'static str {
+        match self.backing {
+            Backing::Copy(_) => "copy",
+            #[cfg(feature = "hip")]
+            Backing::File(_) => "file",
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        match &self.backing {
+            Backing::Copy(memory) => memory.bytes(),
+            #[cfg(feature = "hip")]
+            Backing::File(pages) => pages.bytes(),
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    pub(super) fn upload_file_batch(
+        &self,
+        claims: &[Option<super::Claim>],
+        stream: Option<*mut c_void>,
+    ) -> io::Result<()> {
+        let mut transfers = [FileExpertTransfer {
+            sources: [std::ptr::null(); 3],
+            destinations: [std::ptr::null_mut(); 3],
+            sizes: [0; 3],
+            copy_safe: 0,
+        }; super::MAX_EXPERT_BATCH];
+        for (entry, claim) in transfers.iter_mut().zip(claims) {
+            let claim = claim.expect("checked host expert batch");
+            let (layer, expert) = claim.route();
+            let Some(Slot {
+                source: Source::File(sources),
+                sizes,
+            }) = self.slots[layer][expert]
+            else {
+                return Err(io::Error::other("missing GGUF pages for batched expert"));
+            };
+            if sizes != claim.sizes {
+                return Err(io::Error::other("host and device expert sizes disagree"));
+            }
+            *entry = FileExpertTransfer {
+                sources,
+                destinations: claim.addresses,
+                sizes,
+                copy_safe: u8::from(claim.copy_safe),
+            };
+        }
+        check("upload file-backed experts with one dependency", unsafe {
+            ds_gpu_upload_file_experts(
+                transfers.as_ptr(),
+                claims.len() as u32,
+                stream.unwrap_or(std::ptr::null_mut()),
+                self.upload_done.0,
+            )
+        })
+    }
+
+    pub(super) fn contains(&self, (layer, expert): (usize, usize)) -> bool {
+        self.slots
+            .get(layer)
+            .and_then(|slots| slots.get(expert))
+            .is_some_and(Option::is_some)
+    }
+
+    pub(super) fn upload(
+        &self,
+        (layer, expert): (usize, usize),
+        destinations: [*mut c_void; 3],
+        sizes: [usize; 3],
+        stream: Option<*mut c_void>,
+    ) -> io::Result<bool> {
+        let Some(slot) = self
+            .slots
+            .get(layer)
+            .and_then(|layer| layer.get(expert))
+            .copied()
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        if sizes != slot.sizes {
+            return Err(io::Error::other("host and device expert sizes disagree"));
+        }
+        let stream_address = stream.unwrap_or(std::ptr::null_mut());
+        if let (Backing::Copy(memory), Source::Copy(offset)) = (&self.backing, slot.source)
+            && destinations[1] == destinations[0].wrapping_byte_add(sizes[0])
+            && destinations[2] == destinations[1].wrapping_byte_add(sizes[1])
+        {
+            // The host cache packs the matrices without padding. When the device
+            // slot has the same layout, all three matrices share one DMA copy.
+            check("upload contiguous host-cached expert", unsafe {
+                ds_gpu_copy_to_cache(
+                    destinations[0],
+                    memory.address.wrapping_byte_add(offset),
+                    sizes.iter().sum(),
+                    stream_address,
+                    self.upload_done.0,
+                )
+            })?;
+            return Ok(true);
+        }
+        // Only the final recording is needed. Unlike read-ahead, this consumer
+        // waits for the whole expert before using any matrix.
+        let events = [self.upload_done.0; 3];
+        let status = match (&self.backing, slot.source) {
+            (Backing::Copy(memory), Source::Copy(offset)) => unsafe {
+                ds_gpu_upload_expert(
+                    memory.address.cast::<u8>().wrapping_add(offset).cast(),
+                    destinations.as_ptr(),
+                    sizes.as_ptr(),
+                    stream_address,
+                    events.as_ptr(),
+                )
+            },
+            #[cfg(feature = "hip")]
+            (Backing::File(_), Source::File(sources)) => unsafe {
+                ds_gpu_upload_file_expert(
+                    sources.as_ptr(),
+                    destinations.as_ptr(),
+                    sizes.as_ptr(),
+                    stream_address,
+                    events.as_ptr(),
+                )
+            },
+            #[cfg(feature = "hip")]
+            _ => unreachable!("expert slot and backing must match"),
+        };
+        check("upload host-cached expert", status)?;
+        if stream.is_some() {
+            check(
+                "wait for host-cached expert on the compute stream",
+                unsafe { ds_gpu_wait_for_weight_copy(self.upload_done.0) },
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for HostExperts {
+    fn drop(&mut self) {
+        // The owned copy stream is drained by Pipeline. Transfers can also use
+        // the default stream when a device slot was recently used by a kernel.
+        let _ = unsafe { ds_gpu_default_stream_wait() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{Buffer, ds_gpu_download, ds_gpu_upload, pipeline::Pipeline},
+        *,
+    };
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn copied_expert_upload_preserves_packed_and_padded_slots() -> io::Result<()> {
+        let sizes = [8, 24, 16];
+        let packed: [u8; 48] = std::array::from_fn(|i| (i * 37) as u8);
+        let mut host = PinnedMemory::new(packed.len())?;
+        host.as_mut_slice().copy_from_slice(&packed);
+        let cache = HostExperts {
+            backing: Backing::Copy(host),
+            slots: vec![vec![Some(Slot {
+                source: Source::Copy(0),
+                sizes,
+            })]],
+            count: 1,
+            upload_done: Event::new()?,
+        };
+        let gpu = Buffer::new(768)?;
+        let mut pipeline = Pipeline::reserve(1024).expect("small pinned staging buffer");
+        pipeline.enable_copy_stream()?;
+        for stream in [None, pipeline.copy_stream()] {
+            for offsets in [[0, 8, 32], [0, 256, 512]] {
+                let mut expected = [0xFFu8; 768];
+                check("reset expert test buffer", unsafe {
+                    ds_gpu_upload(gpu.address, expected.as_ptr().cast(), expected.len())
+                })?;
+                let destinations = offsets.map(|offset| gpu.at(offset));
+                assert!(cache.upload((0, 0), destinations, sizes, stream)?);
+                let mut received = [0u8; 768];
+                check("download expert slot", unsafe {
+                    ds_gpu_download(received.as_mut_ptr().cast(), gpu.address, received.len())
+                })?;
+                let mut start = 0;
+                for (offset, bytes) in offsets.into_iter().zip(sizes) {
+                    expected[offset..offset + bytes].copy_from_slice(&packed[start..start + bytes]);
+                    start += bytes;
+                }
+                assert_eq!(received, expected);
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,1222 @@
+use std::{
+    ffi::OsString,
+    io::{self, BufRead, Write},
+    path::Path,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use super::dspark;
+use super::{
+    CONTEXT, DeepSeek41, EXPERTS, ExpertMode, LAYERS, MAX_CONTEXT, MAX_WEIGHT_READ_THREADS,
+    routing_profile,
+};
+use crate::gguf::{Gguf, Value};
+use crate::packed_gpu::WeightCacheBudget;
+use serde_json::{Value as Json, json};
+use tokenizers::Tokenizer;
+
+const DEFAULT_DSPARK_BACKOFF: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::models) enum InputMode {
+    TokenIds,
+    Text,
+    Batch,
+}
+
+impl InputMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::TokenIds => "token_ids",
+            Self::Text => "text",
+            Self::Batch => "token_batch",
+        }
+    }
+}
+
+struct Trace {
+    request: Option<usize>,
+    started: Instant,
+    read_bytes: Option<u64>,
+    content: bool,
+    detail: bool,
+}
+
+impl Trace {
+    fn emit(&self, event: &str, data: Json) -> io::Result<()> {
+        let mut entry = json!({
+            "schema": 1,
+            "event": event,
+            "pid": std::process::id(),
+            "elapsed_ns": self.started.elapsed().as_nanos() as u64,
+            "unix_ns": SystemTime::now().duration_since(UNIX_EPOCH).ok()
+                .map(|time| time.as_nanos() as u64),
+            "data": data,
+        });
+        if let Some(request) = self.request {
+            entry["request"] = json!(request);
+        }
+        let mut output = io::stderr().lock();
+        writeln!(output, "{entry}")
+    }
+
+    fn step(
+        &mut self,
+        engine: &mut DeepSeek41<'_>,
+        started: Instant,
+        (position, tokens): (usize, usize),
+        phase: &str,
+        logits: bool,
+    ) -> io::Result<u64> {
+        let wall_ns = started.elapsed().as_nanos() as u64;
+        if !self.detail {
+            return Ok(wall_ns);
+        }
+        let read_bytes = process_read_bytes();
+        let storage_read_bytes = read_bytes
+            .zip(self.read_bytes)
+            .and_then(|(after, before)| after.checked_sub(before));
+        self.read_bytes = read_bytes;
+        self.emit(
+            "step",
+            json!({
+                "position": position,
+                "tokens": tokens,
+                "phase": phase,
+                "logits": logits,
+                "wall_ns": wall_ns,
+                "process_storage_read_bytes": storage_read_bytes,
+                "host_memory": process_memory(),
+                "profile": engine.take_profile(),
+            }),
+        )?;
+        Ok(wall_ns)
+    }
+}
+
+fn process_read_bytes() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/io").ok()?;
+    stat.lines()
+        .find_map(|line| line.strip_prefix("read_bytes: "))?
+        .parse()
+        .ok()
+}
+
+fn process_memory() -> Json {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let metric = |name| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|line| line.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|kib| kib * 1024)
+    };
+    json!({
+        "rss_bytes": metric("VmRSS:"),
+        "peak_rss_bytes": metric("VmHWM:"),
+    })
+}
+
+pub(in crate::models) fn run(
+    args: impl Iterator<Item = OsString>,
+    mode: InputMode,
+    mut output: impl Write,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut args = args.peekable();
+    let path = args.next().ok_or("pass the first DS GGUF shard")?;
+    let limit = args.next().ok_or("pass the number of output tokens")?;
+    let limit: usize = limit
+        .to_str()
+        .ok_or("invalid output token limit")?
+        .parse()?;
+    if !(1..=MAX_CONTEXT).contains(&limit) {
+        return Err(format!("output token limit must be 1..={MAX_CONTEXT}").into());
+    }
+    let mut context = CONTEXT;
+    let mut vector = None;
+    let mut stream_tokenizer = None;
+    let mut reuse_prefix = false;
+    let mut profile = false;
+    let mut timing = false;
+    let mut trace_content = false;
+    let mut cache_limit = None;
+    let mut vram_headroom = None;
+    let mut host_cache_limit = 0;
+    let mut host_expert_file_pages = false;
+    let mut placements = None;
+    let mut counts_output = None;
+    let mut weight_copy_stream = false;
+    let mut gpu_router = false;
+    let mut wave32_matvec = None;
+    let mut expert_read_ahead = false;
+    let mut weight_read_threads = None;
+    let mut parallel_attention = false;
+    let mut grouped_attention_heads = true;
+    let mut resident_experts_first = false;
+    let mut batch_resident_experts = false;
+    let mut fused_expert_gate_up = None;
+    let mut grouped_attention_output = true;
+    let mut q8_attention_output = None;
+    let mut q8_attention_input = None;
+    let mut bf16_residual_mix = true;
+    let mut q8_output_head = true;
+    let mut q8_engram = true;
+    let mut paired_attention_input = true;
+    let mut fused_attention_input = true;
+    let mut chained_attention_input = false;
+    let mut gpu_attention = None;
+    let mut fp16_kv = None;
+    let mut paired_gpu_attention = false;
+    let mut tiled_attention = false;
+    let mut gpu_residual = false;
+    let mut gpu_residual_prefill = false;
+    let mut prefill_chunk = 1;
+    let mut ngram_draft = 0;
+    let mut draft_path = None;
+    let mut draft_cache = None;
+    let mut draft_host_cache = None;
+    let mut draft_confidence = None;
+    let mut max_draft_width = None;
+    let mut max_draft_backoff = None;
+    let mut expert_mode = None;
+    let mut legacy_expert_q8 = false;
+    while let Some(arg) = args.next_if(|arg| {
+        arg == "--trace"
+            || arg == "--trace-content"
+            || arg == "--stream-json"
+            || arg == "--reuse-prefix"
+            || arg == "--timing"
+            || arg == "--uncensor"
+            || arg == "--vram-cache-mib"
+            || arg == "--vram-headroom-mib"
+            || arg == "--host-expert-cache-mib"
+            || arg == "--host-expert-file-pages"
+            || arg == "--expert-profile"
+            || arg == "--expert-profile-out"
+            || arg == "--weight-copy-stream"
+            || arg == "--gpu-router"
+            || arg == "--wave32-matvec"
+            || arg == "--no-wave32-matvec"
+            || arg == "--expert-read-ahead"
+            || arg == "--parallel-weight-reads"
+            || arg == "--weight-read-threads"
+            || arg == "--parallel-attention"
+            || arg == "--no-group-attention-heads"
+            || arg == "--resident-experts-first"
+            || arg == "--batch-resident-experts"
+            || arg == "--fuse-expert-gate-up"
+            || arg == "--no-fuse-expert-gate-up"
+            || arg == "--no-grouped-attention-output"
+            || arg == "--q8-attention-output"
+            || arg == "--no-q8-attention-output"
+            || arg == "--q8-attention-input"
+            || arg == "--no-q8-attention-input"
+            || arg == "--no-bf16-residual-mix"
+            || arg == "--no-q8-output-head"
+            || arg == "--no-q8-engram"
+            || arg == "--no-paired-attention-input"
+            || arg == "--no-fused-attention-input"
+            || arg == "--chain-attention-input"
+            || arg == "--gpu-attention"
+            || arg == "--no-gpu-attention"
+            || arg == "--fp16-kv"
+            || arg == "--no-fp16-kv"
+            || arg == "--paired-gpu-attention"
+            || arg == "--tiled-gpu-attention"
+            || arg == "--gpu-residual"
+            || arg == "--gpu-residual-prefill"
+            || arg == "--context"
+            || arg == "--prefill-chunk"
+            || arg == "--ngram-draft"
+            || arg == "--dspark"
+            || arg == "--dspark-cache-mib"
+            || arg == "--dspark-host-cache-mib"
+            || arg == "--dspark-confidence"
+            || arg == "--dspark-width"
+            || arg == "--dspark-backoff"
+            || arg == "--expert-mode"
+            || arg == "--q8-experts"
+            || arg == "--legacy-expert-q8"
+    }) {
+        if arg == "--trace" || arg == "--trace-content" {
+            profile = true;
+            trace_content |= arg == "--trace-content";
+        } else if arg == "--reuse-prefix" {
+            reuse_prefix = true;
+        } else if arg == "--stream-json" {
+            if mode != InputMode::Batch {
+                return Err("--stream-json requires --ds41-batch".into());
+            }
+            stream_tokenizer = Some(Tokenizer::from_file(
+                args.next().ok_or("--stream-json requires tokenizer.json")?,
+            )?);
+        } else if arg == "--timing" {
+            timing = true;
+        } else if arg == "--weight-copy-stream" {
+            weight_copy_stream = true;
+        } else if arg == "--gpu-router" {
+            gpu_router = true;
+        } else if arg == "--expert-read-ahead" {
+            expert_read_ahead = true;
+        } else if arg == "--host-expert-file-pages" {
+            host_expert_file_pages = true;
+        } else if arg == "--parallel-weight-reads" {
+            weight_read_threads.get_or_insert(3);
+        } else if arg == "--weight-read-threads" {
+            weight_read_threads = Some(
+                args.next()
+                    .and_then(|arg| arg.to_str()?.parse().ok())
+                    .filter(|threads| (1..=MAX_WEIGHT_READ_THREADS).contains(threads))
+                    .ok_or("--weight-read-threads requires an integer from 1 to 32")?,
+            );
+        } else if arg == "--parallel-attention" {
+            parallel_attention = true;
+        } else if arg == "--no-group-attention-heads" {
+            grouped_attention_heads = false;
+        } else if arg == "--resident-experts-first" {
+            resident_experts_first = true;
+        } else if arg == "--batch-resident-experts" {
+            batch_resident_experts = true;
+        } else if arg == "--no-grouped-attention-output" {
+            grouped_attention_output = false;
+        } else if arg == "--q8-attention-output" || arg == "--no-q8-attention-output" {
+            q8_attention_output = Some(arg == "--q8-attention-output");
+        } else if arg == "--q8-attention-input" || arg == "--no-q8-attention-input" {
+            q8_attention_input = Some(arg == "--q8-attention-input");
+        } else if arg == "--no-bf16-residual-mix" {
+            bf16_residual_mix = false;
+        } else if arg == "--no-q8-output-head" {
+            q8_output_head = false;
+        } else if arg == "--no-q8-engram" {
+            q8_engram = false;
+        } else if arg == "--no-paired-attention-input" {
+            paired_attention_input = false;
+        } else if arg == "--no-fused-attention-input" {
+            fused_attention_input = false;
+        } else if arg == "--chain-attention-input" {
+            chained_attention_input = true;
+        } else if arg == "--gpu-attention" || arg == "--no-gpu-attention" {
+            gpu_attention = Some(arg == "--gpu-attention");
+        } else if arg == "--fp16-kv" || arg == "--no-fp16-kv" {
+            fp16_kv = Some(arg == "--fp16-kv");
+        } else if arg == "--paired-gpu-attention" {
+            paired_gpu_attention = true;
+        } else if arg == "--gpu-residual" || arg == "--gpu-residual-prefill" {
+            gpu_residual = true;
+            gpu_residual_prefill |= arg == "--gpu-residual-prefill";
+        } else if arg == "--tiled-gpu-attention" {
+            tiled_attention = true;
+        } else if arg == "--context" {
+            context = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .filter(|length| (CONTEXT..=MAX_CONTEXT).contains(length))
+                .ok_or_else(|| {
+                    format!("--context requires an integer from {CONTEXT} to {MAX_CONTEXT}")
+                })?;
+        } else if arg == "--prefill-chunk" {
+            prefill_chunk = args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("--prefill-chunk requires an integer from 1 to 128")?
+                .parse()?;
+            if !(1..=CONTEXT).contains(&prefill_chunk) {
+                return Err("--prefill-chunk requires an integer from 1 to 128".into());
+            }
+        } else if arg == "--expert-mode" {
+            expert_mode = Some(
+                match args.next().as_deref().and_then(|mode| mode.to_str()) {
+                    Some("fp32") => ExpertMode::Fp32,
+                    Some("q8") => ExpertMode::Q8,
+                    Some("q8-skip-weakest") => ExpertMode::Q8SkipWeakest,
+                    _ => return Err("--expert-mode requires fp32, q8, or q8-skip-weakest".into()),
+                },
+            );
+        } else if arg == "--q8-experts" {
+            expert_mode = Some(ExpertMode::Q8);
+        } else if arg == "--legacy-expert-q8" {
+            legacy_expert_q8 = true;
+        } else if arg == "--ngram-draft" {
+            ngram_draft = args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("--ngram-draft requires an integer from 0 to 8")?
+                .parse()?;
+            if ngram_draft > 8 {
+                return Err("--ngram-draft requires an integer from 0 to 8".into());
+            }
+        } else if arg == "--dspark" {
+            if draft_path.is_some() {
+                return Err("pass --dspark only once".into());
+            }
+            draft_path = Some(args.next().ok_or("--dspark requires a draft GGUF path")?);
+        } else if arg == "--dspark-confidence" {
+            draft_confidence = Some(
+                args.next()
+                    .and_then(|arg| arg.to_str()?.parse::<f32>().ok())
+                    .filter(|value| (0.0..=1.0).contains(value))
+                    .ok_or("--dspark-confidence requires a number from 0 to 1")?,
+            );
+        } else if arg == "--dspark-width" {
+            max_draft_width = Some(
+                args.next()
+                    .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
+                    .filter(|value| (1..=dspark::BLOCK).contains(value))
+                    .ok_or("--dspark-width requires an integer from 1 to 5")?,
+            );
+        } else if arg == "--dspark-backoff" {
+            max_draft_backoff = Some(
+                args.next()
+                    .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
+                    .filter(|&value| value <= CONTEXT)
+                    .ok_or_else(|| {
+                        format!("--dspark-backoff requires an integer from 0 to {CONTEXT}")
+                    })?,
+            );
+        } else if arg == "--fuse-expert-gate-up" || arg == "--no-fuse-expert-gate-up" {
+            fused_expert_gate_up = Some(arg == "--fuse-expert-gate-up");
+        } else if arg == "--wave32-matvec" || arg == "--no-wave32-matvec" {
+            wave32_matvec = Some(arg == "--wave32-matvec");
+        } else if arg == "--vram-cache-mib"
+            || arg == "--vram-headroom-mib"
+            || arg == "--host-expert-cache-mib"
+            || arg == "--dspark-cache-mib"
+            || arg == "--dspark-host-cache-mib"
+        {
+            let option = arg.to_string_lossy();
+            let mib: usize = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .ok_or_else(|| format!("{option} requires a nonnegative integer"))?;
+            let bytes = mib
+                .checked_mul(1 << 20)
+                .ok_or_else(|| format!("{option} is too large"))?;
+            if arg == "--vram-cache-mib" {
+                cache_limit = Some(bytes);
+            } else if arg == "--vram-headroom-mib" {
+                if mib < 256 {
+                    return Err("--vram-headroom-mib requires at least 256 MiB".into());
+                }
+                vram_headroom = Some(bytes);
+            } else if arg == "--dspark-cache-mib" {
+                draft_cache = Some(bytes);
+            } else if arg == "--dspark-host-cache-mib" {
+                draft_host_cache = Some(bytes);
+            } else {
+                host_cache_limit = bytes;
+            }
+        } else if arg == "--expert-profile" || arg == "--expert-profile-out" {
+            let slot = if arg == "--expert-profile" {
+                &mut placements
+            } else {
+                &mut counts_output
+            };
+            if slot.is_some() {
+                return Err(format!("pass {} only once", arg.to_string_lossy()).into());
+            }
+            *slot = Some(args.next().ok_or("expert profile option requires a path")?);
+        } else {
+            if vector.is_some() {
+                return Err("pass --uncensor only once".into());
+            }
+            vector = Some(
+                args.next()
+                    .ok_or("--uncensor requires an ABL1 vector path")?,
+            );
+        }
+    }
+    if wave32_matvec == Some(true) && !cfg!(feature = "hip") {
+        return Err("--wave32-matvec requires a HIP build for gfx1201".into());
+    }
+    if ngram_draft > 0 && counts_output.is_some() {
+        return Err("--ngram-draft and --expert-profile-out cannot be used together".into());
+    }
+    if draft_path.is_some() && counts_output.is_some() {
+        return Err("--dspark and --expert-profile-out cannot be used together".into());
+    }
+    if draft_cache.is_some() && draft_path.is_none() {
+        return Err("--dspark-cache-mib requires --dspark".into());
+    }
+    if draft_host_cache.is_some() && draft_path.is_none() {
+        return Err("--dspark-host-cache-mib requires --dspark".into());
+    }
+    if draft_confidence.is_some() && draft_path.is_none() {
+        return Err("--dspark-confidence requires --dspark".into());
+    }
+    if max_draft_width.is_some() && draft_path.is_none() {
+        return Err("--dspark-width requires --dspark".into());
+    }
+    if max_draft_backoff.is_some() && draft_path.is_none() {
+        return Err("--dspark-backoff requires --dspark".into());
+    }
+    let max_draft_backoff = max_draft_backoff.unwrap_or(DEFAULT_DSPARK_BACKOFF);
+    let draft_confidence = draft_confidence.unwrap_or(dspark::DEFAULT_CONFIDENCE);
+    if draft_path.is_some() && cache_limit == Some(0) {
+        return Err("DSpark requires a nonzero target VRAM cache budget".into());
+    }
+    if gpu_attention == Some(false)
+        && (paired_gpu_attention || fp16_kv == Some(true) || q8_attention_input == Some(true))
+    {
+        return Err("--no-gpu-attention conflicts with --paired-gpu-attention, --fp16-kv or --q8-attention-input".into());
+    }
+    if tiled_attention && (gpu_attention == Some(false) || fp16_kv == Some(false)) {
+        return Err("--tiled-gpu-attention requires GPU attention and FP16 KV".into());
+    }
+    if tiled_attention && !cfg!(feature = "hip") {
+        return Err("--tiled-gpu-attention requires a HIP build for gfx1201".into());
+    }
+    let expert_mode = if cache_limit == Some(0) {
+        if expert_mode.is_some_and(|mode| mode != ExpertMode::Fp32) {
+            return Err("Q8 expert modes require a nonzero VRAM cache budget".into());
+        }
+        ExpertMode::Fp32
+    } else {
+        expert_mode.unwrap_or_default()
+    };
+    if gpu_residual && (gpu_attention == Some(false) || expert_mode == ExpertMode::Fp32) {
+        return Err("--gpu-residual requires GPU attention and Q8 experts".into());
+    }
+    if host_cache_limit > 0 {
+        if placements.is_none() {
+            return Err("--host-expert-cache-mib requires --expert-profile".into());
+        }
+        if expert_mode == ExpertMode::Fp32 {
+            return Err(
+                "--host-expert-cache-mib requires a Q8 expert mode with a VRAM cache".into(),
+            );
+        }
+    }
+    if host_expert_file_pages {
+        if !cfg!(feature = "hip") {
+            return Err("--host-expert-file-pages requires a HIP build for gfx1201".into());
+        }
+        if host_cache_limit == 0 {
+            return Err(
+                "--host-expert-file-pages requires a positive --host-expert-cache-mib".into(),
+            );
+        }
+    }
+    if reuse_prefix && (stream_tokenizer.is_none() || context <= 512 || profile || timing) {
+        return Err("--reuse-prefix requires --stream-json, context >512 and no tracing".into());
+    }
+    if limit > context {
+        return Err(format!("output token limit exceeds the {context}-token context").into());
+    }
+    if mode == InputMode::Batch && args.peek().is_some() {
+        return Err("--ds41-batch reads JSON token arrays from standard input".into());
+    }
+    let mut trace = (profile || timing).then(|| Trace {
+        request: None,
+        started: Instant::now(),
+        read_bytes: None,
+        content: trace_content,
+        detail: profile,
+    });
+    if let Some(trace) = &trace {
+        trace.emit(
+            "start",
+            json!({
+                "engine_version": env!("CARGO_PKG_VERSION"),
+                "architecture": std::env::consts::ARCH,
+                "backend": if cfg!(feature = "hip") { "hip" } else { "cuda" },
+                "model": "deepseek-v4.1-flash-1017",
+                "context_limit": context,
+                "input_kind": mode.name(),
+                "abl1": vector.is_some(),
+                "content": trace.content,
+            }),
+        )?;
+    }
+    let opened = trace.as_ref().map(|_| Instant::now());
+    let model = Gguf::open(Path::new(&path))?;
+    let model_open_ns = opened.map(|started| started.elapsed().as_nanos() as u64);
+    let bos = token_id(&model, "tokenizer.ggml.bos_token_id")?;
+    let eos = token_id(&model, "tokenizer.ggml.eos_token_id")?;
+    let mut prompt = vec![bos];
+    let mut input_text = None;
+    let tokenizer = if mode == InputMode::Text {
+        let path = args
+            .next()
+            .ok_or("pass the official DS tokenizer.json path")?;
+        let user_text = args.next().ok_or("pass a text prompt")?;
+        if args.next().is_some() {
+            return Err("quote the text prompt as one argument".into());
+        }
+        let tokenizer = Tokenizer::from_file(path)?;
+        let encoding =
+            tokenizer.encode(user_text.to_str().ok_or("prompt must be UTF-8")?, false)?;
+        prompt.extend_from_slice(encoding.get_ids());
+        if trace_content {
+            input_text = Some(user_text);
+        }
+        Some(tokenizer)
+    } else {
+        for id in args {
+            prompt.push(id.to_str().ok_or("expected a decimal token ID")?.parse()?);
+        }
+        None
+    };
+    if prompt.len() > context {
+        return Err(format!("input exceeds the {context}-token context, including BOS").into());
+    }
+    let placements = placements
+        .as_deref()
+        .map(|path| routing_profile::read(&model, Path::new(path)))
+        .transpose()?;
+    let draft_weights = draft_path
+        .as_deref()
+        .map(|path| dspark::DraftCheckpoint::open(Path::new(path)))
+        .transpose()?;
+    // Reserve the draft before target cache placement so the target cannot consume its budget.
+    let mut drafter = draft_weights
+        .as_ref()
+        .map(|checkpoint| {
+            checkpoint.drafter_for_context(draft_cache.unwrap_or(1241 << 20), context)
+        })
+        .transpose()?;
+    if let Some(draft) = &mut drafter
+        && let Some(limit) = draft_host_cache.filter(|&limit| limit != 0)
+    {
+        draft.reserve_host_experts(limit, weight_read_threads, weight_copy_stream)?;
+    }
+    let mut engine = DeepSeek41::with_cache_budget(
+        &model,
+        WeightCacheBudget {
+            limit: cache_limit,
+            headroom: vram_headroom,
+        },
+        placements
+            .as_ref()
+            .map_or_else(Default::default, routing_profile::Profile::cache_profile),
+        expert_mode,
+        bf16_residual_mix,
+        context,
+    )?;
+    if let Some(checkpoint) = &draft_weights {
+        engine.enable_dspark_capture(checkpoint)?;
+    }
+    if legacy_expert_q8 {
+        engine.gpu.use_legacy_expert_q8();
+    }
+    if weight_copy_stream {
+        engine.gpu.enable_weight_copy_stream()?;
+    }
+    if expert_read_ahead {
+        engine = engine.with_expert_read_ahead()?;
+    }
+    if let Some(threads) = weight_read_threads {
+        engine = engine.with_weight_read_threads(threads)?;
+    }
+    if parallel_attention {
+        engine = engine.with_parallel_attention()?;
+    }
+    if !grouped_attention_heads {
+        engine = engine.without_grouped_attention_heads();
+    }
+    if resident_experts_first {
+        engine = engine.with_resident_experts_first()?;
+    }
+    match fused_expert_gate_up {
+        Some(true) => engine = engine.with_fused_expert_gate_up(),
+        Some(false) => engine = engine.without_fused_expert_gate_up(),
+        None => {}
+    }
+    if batch_resident_experts {
+        engine = engine.with_resident_expert_batch()?;
+    }
+    if gpu_router {
+        engine = engine.with_gpu_router()?;
+    }
+    if !grouped_attention_output {
+        engine = engine.without_grouped_attention_output();
+    }
+    if q8_attention_output
+        .unwrap_or(grouped_attention_output && engine.gpu.resident_weight_bytes() > 0)
+    {
+        engine = engine.with_q8_attention_output()?;
+    }
+    engine = engine.with_q8_dense_projections(q8_output_head, q8_engram)?;
+    if drafter.is_some() {
+        engine.enable_dspark_output_pair()?;
+    }
+    if !paired_attention_input {
+        engine = engine.without_paired_attention_input();
+    }
+    if !fused_attention_input {
+        engine = engine.without_fused_attention_input();
+    }
+    if chained_attention_input {
+        engine = engine.with_chained_attention_input()?;
+    }
+    if tiled_attention {
+        engine.gpu.enable_tiled_attention();
+    }
+    if gpu_attention != Some(false)
+        && (gpu_attention == Some(true)
+            || paired_gpu_attention
+            || tiled_attention
+            || gpu_residual
+            || fp16_kv != Some(false)
+            || q8_attention_input != Some(false))
+    {
+        engine = engine.with_attention_cache_precision(fp16_kv.unwrap_or(true))?;
+        if fp16_kv == Some(true) && !engine.gpu.has_fp16_kv() {
+            return Err("FP16 KV requires resident GPU attention".into());
+        }
+        if q8_attention_input.unwrap_or(engine.gpu.attention_cache_bytes() != 0) {
+            engine = engine.with_q8_attention_input()?;
+        }
+    }
+    if context > 512 && !engine.gpu.has_fp16_kv() {
+        return Err("long contexts require FP16 GPU attention".into());
+    }
+    if tiled_attention && engine.gpu.tiled_attention_bytes() == 0 {
+        return Err("--tiled-gpu-attention requires resident GPU attention on gfx1201".into());
+    }
+    let dspark_width = if drafter.is_some() {
+        max_draft_width.unwrap_or(dspark::BLOCK)
+    } else {
+        0
+    };
+    let draft_width = dspark_width.max(ngram_draft);
+    let workspace = prefill_chunk.max(draft_width + 1);
+    if gpu_residual {
+        let rows = if gpu_residual_prefill {
+            workspace
+        } else {
+            draft_width + 1
+        };
+        engine = engine.with_gpu_residual(rows)?;
+        engine.gpu_residual_prefill = gpu_residual_prefill;
+    }
+    if workspace > 1 {
+        engine = engine.with_prefill_chunk(workspace)?;
+        if paired_gpu_attention && engine.prefill_capacity() > 1 {
+            engine = engine.with_paired_gpu_attention()?;
+        }
+    }
+    let capacity = prefill_chunk.min(engine.prefill_capacity());
+    let ngram_draft = ngram_draft.min(engine.prefill_capacity() - 1);
+    if engine.prefill_capacity() <= dspark_width {
+        return Err("DSpark requires a nonzero target VRAM cache budget".into());
+    }
+    match wave32_matvec {
+        Some(true) => engine = engine.with_wave32_matvec()?,
+        Some(false) => engine = engine.with_shared_matvec(),
+        None => {}
+    }
+    if counts_output.is_some() {
+        engine.routing_counts = Some(vec![vec![0; EXPERTS]; LAYERS]);
+    }
+    if let Some(vector) = vector {
+        engine = engine.with_abl1(Path::new(&vector))?;
+    }
+    if host_cache_limit > 0
+        && let Some(profile) = &placements
+    {
+        engine.preload_host_experts(
+            profile.host_counts(),
+            host_cache_limit,
+            host_expert_file_pages,
+        )?;
+    }
+    if let Some(trace) = &mut trace {
+        if trace.detail {
+            engine.enable_profile()?;
+        }
+        let attention_precision = json!({
+            "q_a_kv_q_b_activation": if engine.gpu.query_q8_bytes() > 0 { "q8_1_when_supported" } else { "fp32" },
+            "output_a_output_b_activation": if engine.gpu.attention_output_q8_bytes() > 0 { "q8_1_when_supported" } else { "fp32" },
+            "local_and_compressed_kv_storage": if engine.gpu.has_fp16_kv() { "fp16" } else { "fp32" },
+        });
+        let dense_precision = json!({
+            "residual_mix_f32_weights_rounded_to_bf16": engine.gpu.rounded_bf16_weights(),
+            "output_head_activation": if engine.q8_output_head { "q8_1" } else { "fp32" },
+            "engram_activation": if engine.q8_engram { "q8_1_when_supported" } else { "fp32" },
+        });
+        let expert_q8_rounding = match (expert_mode, legacy_expert_q8) {
+            (ExpertMode::Fp32, _) => "disabled",
+            (_, true) => "legacy",
+            (_, false) => "q8_1",
+        };
+        let Json::Object(mut ready) = json!({
+            "model_open_ns": model_open_ns,
+            "shards": model.shard_count(),
+            "prompt_tokens": (mode != InputMode::Batch).then_some(prompt.len()),
+            "output_limit": if mode == InputMode::Batch { limit } else { limit.min(context + 1 - prompt.len()) },
+            "staging_buffer_bytes": engine.gpu.staging_buffer_bytes(),
+            "resident_weight_bytes": engine.gpu.resident_weight_bytes(),
+            "routed_cache_bytes": engine.gpu.routed_cache_bytes(),
+            "expert_placement_applied": engine.gpu.expert_placement_applied(),
+            "vram_headroom_bytes": vram_headroom,
+            "preloaded_experts": engine.gpu.preloaded_experts(),
+            "host_expert_cache_bytes": engine.gpu.host_expert_cache_bytes(),
+            "host_expert_cache_backing": engine.gpu.host_expert_cache_backing(),
+            "preloaded_host_experts": engine.gpu.preloaded_host_experts(),
+            "pinned_weight_staging_bytes": engine.gpu.pinned_weight_staging_bytes(),
+            "weight_copy_stream": engine.gpu.has_weight_copy_stream(),
+            "gpu_router": engine.gpu.has_gpu_router(),
+            "wave32_matvec": engine.gpu.has_wave32_matvec(),
+            "expert_read_ahead_buffer_bytes": engine.gpu.expert_read_ahead_bytes(),
+            "parallel_weight_read_threads": engine.gpu.weight_read_threads(),
+            "parallel_attention": engine.parallel_attention,
+            "grouped_attention_heads": engine.grouped_attention_heads,
+            "resident_experts_first_bytes": engine.gpu.resident_experts_first_bytes(),
+            "resident_expert_batch_bytes": engine.gpu.resident_expert_batch_bytes(),
+            "fused_expert_gate_up": engine.gpu.has_fused_expert_gate_up(),
+        }) else {
+            unreachable!()
+        };
+        let Json::Object(precision_and_buffers) = json!({
+            "grouped_attention_output": engine.grouped_attention_output,
+            "q8_attention_output_bytes": engine.gpu.attention_output_q8_bytes(),
+            "q8_attention_input_bytes": engine.gpu.query_q8_bytes(),
+            "paired_attention_input": engine.paired_attention_input,
+            "fused_attention_input": engine.gpu.has_fused_paired_projections(),
+            "attention_query_norm_bytes": engine.gpu.query_norm_bytes(),
+            "gpu_attention_cache_bytes": engine.gpu.attention_cache_bytes(),
+            "gpu_residual_bytes": engine.gpu.residual_bytes(),
+            "gpu_residual_prefill": engine.gpu_residual_prefill,
+            "gpu_residual_directions_bytes": engine.gpu.residual_directions_bytes(),
+            "fp16_kv": engine.gpu.has_fp16_kv(),
+            "attention_precision": attention_precision,
+            "dense_precision": dense_precision,
+            "gpu_attention_pair_bytes": engine.gpu.attention_pair_bytes(),
+            "tiled_attention_bytes": engine.gpu.tiled_attention_bytes(),
+            "prefill_chunk": capacity,
+            "prefill_buffer_bytes": engine.gpu.prefill_bytes(),
+            "ngram_draft": ngram_draft,
+            "dspark": drafter.as_ref().map(|draft| json!({
+                "width": dspark_width,
+                "min_confidence": draft_confidence,
+                "max_backoff_tokens": max_draft_backoff,
+                "dense_weight_bytes": draft.weight_bytes(),
+                "resident_expert_batch_bytes": draft.resident_expert_batch_bytes(),
+                "expert_cache_bytes": draft.expert_cache_bytes(),
+                "host_expert_cache_bytes": draft.host_expert_cache_bytes(),
+                "attention_pair_bytes": draft.attention_pair_bytes(),
+            })),
+            "expert_mode": expert_mode.name(),
+            "expert_q8_rounding": expert_q8_rounding,
+            "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),
+            "host_vector_bytes": engine.vectors.values().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
+            "host_engram_gate_bytes": engine.engram.gate_weights.iter().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
+        }) else {
+            unreachable!()
+        };
+        ready.extend(precision_and_buffers);
+        trace.emit("ready", Json::Object(ready))?;
+        trace.read_bytes = process_read_bytes();
+    }
+    let settings = GenerationSettings {
+        capacity,
+        limit,
+        eos,
+        ngram_draft,
+        dspark_width,
+        draft_confidence,
+        max_draft_backoff,
+    };
+    if mode == InputMode::Batch {
+        let mut prefix = if reuse_prefix {
+            super::prefix::Prefix::reserve(&engine)
+        } else {
+            None
+        };
+        if stream_tokenizer.is_some() {
+            writeln!(output, "{}", json!({"ready": true, "context":context}))?;
+            output.flush()?;
+        }
+        for (index, line) in io::stdin().lock().lines().enumerate() {
+            let line = line?;
+            let mut prompt = vec![bos];
+            let mut request = GenerationSettings { ..settings };
+            if let Some(tokenizer) = &stream_tokenizer {
+                let Ok(job) = serde_json::from_str::<StreamRequest>(&line) else {
+                    writeln!(output, "{}", json!({"error":"invalid_request"}))?;
+                    output.flush()?;
+                    continue;
+                };
+                let encoding = tokenizer.encode(job.prompt, false)?;
+                prompt.extend_from_slice(encoding.get_ids());
+                if prompt.len() >= context || job.max_tokens == 0 {
+                    writeln!(
+                        output,
+                        "{}",
+                        json!({"error":"invalid_length", "prompt_tokens":prompt.len()})
+                    )?;
+                    output.flush()?;
+                    continue;
+                }
+                let Ok(images) = super::vision::load(&prompt, &job.image_files) else {
+                    writeln!(output, "{}", json!({"error":"invalid_images"}))?;
+                    output.flush()?;
+                    continue;
+                };
+                if let Some(cache) = prefix.as_mut() {
+                    cache.restore(&mut engine, &prompt)?;
+                } else {
+                    engine.reset_sequence();
+                }
+                engine.images = images;
+                request.limit = limit.min(job.max_tokens).min(context - prompt.len());
+                writeln!(
+                    output,
+                    "{}",
+                    json!({"prefill":prompt.len(),"reused":engine.history.len()})
+                )?;
+                output.flush()?;
+            } else {
+                let ids: Vec<u32> = serde_json::from_str(&line).map_err(|_| {
+                    format!("expected a JSON array of token IDs on line {}", index + 1)
+                })?;
+                engine.reset_sequence();
+                prompt.extend(ids);
+            }
+            if let Some(draft) = &mut drafter {
+                draft.reset();
+            }
+            if let Some(trace) = &mut trace {
+                trace.request = Some(index + 1);
+                trace.started = Instant::now();
+                trace.read_bytes = process_read_bytes();
+            }
+            generate(
+                &mut engine,
+                drafter.as_mut(),
+                GenerationInput {
+                    prompt,
+                    text: None,
+                    tokenizer: stream_tokenizer.as_ref(),
+                    stream: stream_tokenizer.is_some(),
+                    prefix: prefix.as_mut(),
+                },
+                &request,
+                &mut trace,
+                &mut output,
+            )?;
+            output.flush()?;
+        }
+    } else {
+        generate(
+            &mut engine,
+            drafter.as_mut(),
+            GenerationInput {
+                prompt,
+                text: input_text.as_deref().and_then(|text| text.to_str()),
+                tokenizer: tokenizer.as_ref(),
+                stream: false,
+                prefix: None,
+            },
+            &settings,
+            &mut trace,
+            &mut output,
+        )?;
+    }
+    if let (Some(path), Some(counts)) = (counts_output, engine.routing_counts.take()) {
+        routing_profile::write(&model, Path::new(&path), counts)?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct StreamRequest {
+    prompt: String,
+    max_tokens: usize,
+    #[serde(default)]
+    image_files: Vec<std::path::PathBuf>,
+}
+
+struct GenerationSettings {
+    capacity: usize,
+    limit: usize,
+    eos: u32,
+    ngram_draft: usize,
+    dspark_width: usize,
+    draft_confidence: f32,
+    max_draft_backoff: usize,
+}
+
+struct GenerationInput<'a> {
+    prefix: Option<&'a mut super::prefix::Prefix>,
+    stream: bool,
+    prompt: Vec<u32>,
+    text: Option<&'a str>,
+    tokenizer: Option<&'a Tokenizer>,
+}
+
+fn generate(
+    engine: &mut DeepSeek41<'_>,
+    mut drafter: Option<&mut dspark::Drafter<'_>>,
+    input: GenerationInput<'_>,
+    settings: &GenerationSettings,
+    trace: &mut Option<Trace>,
+    mut output: impl Write,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let GenerationInput {
+        mut prefix,
+        stream,
+        prompt,
+        text,
+        tokenizer,
+    } = input;
+    let GenerationSettings {
+        capacity,
+        limit,
+        eos,
+        ngram_draft,
+        dspark_width,
+        draft_confidence,
+        max_draft_backoff,
+    } = *settings;
+    if prompt.len() > engine.context {
+        return Err(format!(
+            "input exceeds the {}-token context, including BOS",
+            engine.context
+        )
+        .into());
+    }
+    let reused = engine.history.len();
+    engine.validate_tokens(&prompt[reused..])?;
+    let prompt_tokens = prompt.len();
+    let limit = limit.min(engine.context + 1 - prompt_tokens);
+    if let Some(trace) = trace.as_ref().filter(|trace| trace.content) {
+        trace.emit("input", json!({"text": text, "token_ids": prompt}))?;
+    }
+    let final_start = (prompt.len() - 1) / capacity * capacity;
+    let (preceding, final_chunk) = prompt.split_at(final_start);
+    let mut prefill_ns = 0;
+    for (index, chunk) in preceding
+        .chunks(capacity)
+        .enumerate()
+        .skip(reused / capacity)
+    {
+        let started = trace.as_ref().map(|_| Instant::now());
+        engine.prefill_chunk(chunk, false)?;
+        if let Some(cache) = prefix.as_mut() {
+            cache.save(engine, prompt_tokens, capacity)?;
+        }
+        if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
+            let last = index * capacity + chunk.len() - 1;
+            prefill_ns += trace.step(engine, started, (last, chunk.len()), "prefill", false)?;
+        }
+    }
+    let started = trace.as_ref().map(|_| Instant::now());
+    let mut token = engine.prefill_chunk_greedy(final_chunk)?;
+    let mut first_token_ns = None;
+    if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
+        if token != eos {
+            first_token_ns = Some(trace.started.elapsed().as_nanos() as u64);
+        }
+        prefill_ns += trace.step(
+            engine,
+            started,
+            (prompt.len() - 1, final_chunk.len()),
+            "prefill",
+            true,
+        )?;
+    }
+    let mut generated = Vec::with_capacity(limit);
+    let mut decode_ns = 0;
+    let mut drafted = 0;
+    let mut accepted = 0;
+    let mut ngram_drafted = 0;
+    let mut ngram_accepted = 0;
+    let mut dspark_attempts = 0;
+    let mut dspark_empty_attempts = 0;
+    let mut dspark_rejected_attempts = 0;
+    let mut dspark_skipped = 0;
+    let mut dspark_delay = 0;
+    let mut next_dspark = 0;
+    let mut dspark_ns = 0;
+    let mut dspark_commit_ns = 0;
+    let mut verification_ns = 0;
+    let mut verification_rounds = 0;
+    let decode_read_bytes = trace.as_ref().and_then(|_| process_read_bytes());
+    let mut decoder = tokenizer.filter(|_| stream).map(|t| t.decode_stream(true));
+    let mut send = |ids: &[u32]| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(decoder) = &mut decoder {
+            for &id in ids {
+                if let Some(delta) = decoder.step(id)? {
+                    writeln!(output, "{}", json!({"delta": delta}))?;
+                }
+            }
+            output.flush()?;
+        }
+        Ok(())
+    };
+    if token != eos {
+        generated.push(token);
+        send(&generated)?;
+    }
+    let mut lookup = if ngram_draft != 0 { prompt } else { Vec::new() };
+    if ngram_draft != 0 {
+        lookup.push(token);
+    }
+    while token != eos && generated.len() < limit {
+        let started = trace.as_ref().map(|_| Instant::now());
+        let position = engine.history.len();
+        let remaining = limit - generated.len() - 1;
+        let repeated = lookup_draft(&lookup, remaining.min(ngram_draft), eos);
+        let from_ngram = !repeated.is_empty();
+        let wants_dspark = !from_ngram && remaining != 0 && drafter.is_some();
+        let from_dspark = wants_dspark && position >= next_dspark;
+        dspark_skipped += usize::from(wants_dspark && !from_dspark);
+        let mut proposed = Vec::new();
+        let candidates: &[u32] = if let Some(draft) = drafter.as_mut().filter(|_| from_dspark) {
+            let started = trace.as_ref().map(|_| Instant::now());
+            dspark_attempts += 1;
+            draft.commit_target(engine)?;
+            dspark_commit_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
+            proposed.extend(
+                draft
+                    .propose(engine, token, remaining.min(dspark_width), draft_confidence)?
+                    .iter()
+                    .map(|candidate| candidate.token)
+                    .take_while(|&id| id != eos),
+            );
+            dspark_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
+            &proposed
+        } else {
+            repeated
+        };
+        let (tokens, count, phase, accepted_now) = if candidates.is_empty() {
+            (vec![engine.forward_greedy(token)?], 1, "decode", 0)
+        } else {
+            let started = trace.as_ref().map(|_| Instant::now());
+            let draft = engine.verify_greedy(token, candidates)?;
+            verification_ns += started.map_or(0, |start| start.elapsed().as_nanos() as u64);
+            verification_rounds += 1;
+            drafted += candidates.len();
+            accepted += draft.accepted;
+            if from_ngram {
+                ngram_drafted += candidates.len();
+                ngram_accepted += draft.accepted;
+            }
+            (draft.tokens, candidates.len() + 1, "verify", draft.accepted)
+        };
+        if from_dspark {
+            dspark_empty_attempts += usize::from(candidates.is_empty());
+            dspark_rejected_attempts += usize::from(!candidates.is_empty() && accepted_now == 0);
+            dspark_delay = if accepted_now == 0 {
+                (2 * dspark_delay).max(1).min(max_draft_backoff)
+            } else {
+                0
+            };
+            next_dspark = engine.history.len() + dspark_delay;
+        }
+        token = *tokens.last().expect("target token");
+        if ngram_draft != 0 {
+            lookup.extend_from_slice(&tokens);
+        }
+        let start = generated.len();
+        generated.extend(tokens.into_iter().take_while(|&token| token != eos));
+        send(&generated[start..])?;
+        if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
+            decode_ns += trace.step(engine, started, (position, count), phase, true)?;
+        }
+    }
+    let decode_storage_bytes =
+        decode_read_bytes.and_then(|before| process_read_bytes()?.checked_sub(before));
+    let output_text = tokenizer
+        .map(|tokenizer| tokenizer.decode(&generated, true))
+        .transpose()?;
+    if stream {
+        writeln!(
+            output,
+            "{}",
+            json!({
+                "finish_reason": if token == eos { "stop" } else { "length" },
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": generated.len(),
+            })
+        )?;
+    } else {
+        match &output_text {
+            Some(text) => writeln!(output, "{text}")?,
+            None => writeln!(output, "{generated:?}")?,
+        }
+    }
+    if let Some(trace) = trace {
+        if trace.content {
+            trace.emit(
+                "output",
+                json!({ "text": output_text, "token_ids": generated }),
+            )?;
+        }
+        let mut summary = json!({
+            "first_token_ns": first_token_ns,
+            "prefill_ns": prefill_ns,
+            "decode_ns": decode_ns,
+            "generated_tokens": generated.len(),
+            "drafted_tokens": drafted,
+            "accepted_draft_tokens": accepted,
+            "ngram_drafted_tokens": ngram_drafted,
+            "ngram_accepted_tokens": ngram_accepted,
+            "dspark_attempts": dspark_attempts,
+            "dspark_empty_attempts": dspark_empty_attempts,
+            "dspark_rejected_attempts": dspark_rejected_attempts,
+            "dspark_skipped": dspark_skipped,
+            "dspark_ns": dspark_ns,
+            "dspark_output_pairs": drafter.as_ref().map_or(0, |draft| draft.output_pairs),
+            "dspark_host_markov_rows": drafter.as_ref().map_or(0, |draft| draft.host_markov_rows),
+            "dspark_draft_attention_pairs": drafter.as_ref().map_or(0, |draft| draft.attention_pairs()),
+            "dspark_commit_ns": dspark_commit_ns,
+            "dspark_context_rows_skipped": drafter.as_ref().map_or(0, |draft| draft.skipped_context_rows),
+            "verification_ns": verification_ns,
+            "verification_rounds": verification_rounds,
+            "verification_output_pairs": engine.verification_output_pairs,
+            "decode_storage_read_bytes": decode_storage_bytes,
+            "finish_reason": if token == eos { "eos" } else { "limit" },
+        });
+        if trace.request.is_some() {
+            summary["prompt_tokens"] = json!(prompt_tokens);
+            summary["output_limit"] = json!(limit);
+        }
+        trace.emit("summary", summary)?;
+    }
+    Ok(())
+}
+
+fn lookup_draft(history: &[u32], max: usize, eos: u32) -> &[u32] {
+    if max == 0 {
+        return &[];
+    }
+    for n in (2..=8.min(history.len().saturating_sub(1))).rev() {
+        let suffix = &history[history.len() - n..];
+        if let Some(i) = history[..history.len() - 1]
+            .windows(n)
+            .rposition(|window| window == suffix)
+        {
+            let next = &history[i + n..];
+            let width = next.iter().take(max).take_while(|&&id| id != eos).count();
+            return &next[..width];
+        }
+    }
+    &[]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_draft;
+
+    #[test]
+    fn draft_uses_longest_recent_suffix_and_stops_before_eos() {
+        let history = [7, 1, 2, 3, 0, 8, 1, 2, 4, 7, 1, 2];
+        assert_eq!(lookup_draft(&history, 4, 0), [3]);
+        assert!(lookup_draft(&history[..9], 4, 0).is_empty());
+        assert!(lookup_draft(&history, 0, 0).is_empty());
+        assert_eq!(lookup_draft(&[1, 2, 3, 4, 1, 2], 1, 0), [3]);
+        assert_eq!(lookup_draft(&[1, 2, 3, 1, 2, 4, 1, 2], 1, 0), [4]);
+    }
+}
+
+fn token_id(model: &Gguf, key: &str) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(model
+        .metadata
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("missing GGUF {key}"))?
+        .try_into()?)
+}

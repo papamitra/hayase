@@ -1,0 +1,189 @@
+#pragma once
+
+namespace {
+// Q8_1 uses a half-precision scale and sum, followed by 32 signed bytes.
+struct DenseQ8Block {
+    __half scale, sum;
+    uint32_t values[8];
+};
+static_assert(sizeof(DenseQ8Block) == 36);
+
+__device__ __forceinline__ void store_dense_q8(float value, DenseQ8Block& packed, unsigned lane) {
+    float largest = fabsf(value);
+    float sum = value;
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+        largest = fmaxf(largest, q8_xor(largest, distance));
+        sum += q8_xor(sum, distance);
+    }
+    const float scale = q8_1_scale(largest);
+    reinterpret_cast<int8_t*>(packed.values)[lane] = q8_1_value(value, scale);
+    if (lane == 0) {
+        packed.scale = __float2half_rn(scale);
+        packed.sum = __float2half_rn(fmaxf(-65504.0f, fminf(65504.0f, sum)));
+    }
+}
+
+__global__ void pack_dense_q8(const float* input, DenseQ8Block* packed, unsigned blocks) {
+    const unsigned block = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (block >= blocks) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    store_dense_q8(input[block * Q8Width + lane], packed[block], lane);
+}
+
+// Expand four consecutive six-bit weights in one 32-bit register.
+__device__ __forceinline__ uint32_t q6_four(const uint8_t* block, unsigned col) {
+    const unsigned half = col / 128;
+    const unsigned group = (col / 32) % 4;
+    const unsigned lane = col % 32;
+    const uint32_t low = le(block + half * 64 + (group % 2) * 32 + lane, 4);
+    const uint32_t high = le(block + 128 + half * 32 + lane, 4);
+    const uint32_t codes = ((low >> (4 * (group / 2))) & 0x0f0f0f0f)
+                         | (((high >> (2 * group)) & 0x03030303) << 4);
+    const uint32_t sign = ((~codes & 0x20202020) >> 5) * 224u;
+    return (codes & 0x1f1f1f1f) | sign;
+}
+
+// One lane handles eight codes from each half of a Q4_K 64-element tile.
+struct DenseQ8Q4Chunk {
+    uint32_t first, second;
+    KQuantScale quant[2];
+    float scale, offset;
+    unsigned group, lane;
+
+    __device__ __forceinline__ float dot(const DenseQ8Block* input) const {
+        float products = 0.0f;
+        float minimum = 0.0f;
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned shift = 4 * i;
+            const auto& x = input[group + i];
+            const uint32_t a = x.values[lane];
+            const uint32_t b = x.values[lane + 4];
+            const int product = dot_four_bytes((second >> shift) & 0x0f0f0f0f, b,
+                                dot_four_bytes((first >> shift) & 0x0f0f0f0f, a, 0));
+            const int sum = dot_four_bytes(0x01010101, b, dot_four_bytes(0x01010101, a, 0));
+            const float activation_scale = __half2float(x.scale);
+            products += activation_scale * (product * int(quant[i].scale));
+            minimum += activation_scale * (sum * int(quant[i].offset));
+        }
+        return scale * products - offset * minimum;
+    }
+};
+
+__device__ __forceinline__ DenseQ8Q4Chunk dense_q8_q4_chunk(const uint8_t* weight, unsigned chunk) {
+    const unsigned group = (chunk / 4) * 2;
+    const unsigned lane = chunk % 4;
+    const auto* codes = weight + 16 + group * 16 + lane * 4;
+    return {
+        le(codes, 4), le(codes + 16, 4),
+        {get_k_quant_scale(weight + 4, group), get_k_quant_scale(weight + 4, group + 1)},
+        half_value(weight), half_value(weight + 2), group, lane,
+    };
+}
+
+struct DenseQ8WeightChunk {
+    uint32_t first, second;
+    float scale;
+
+    __device__ __forceinline__ float accumulate(const DenseQ8Block& activation, unsigned i, float sum) const {
+        const int dot = dot_four_bytes(second, activation.values[i + 1],
+                         dot_four_bytes(first, activation.values[i], 0));
+        return fmaf(float(dot), scale * __half2float(activation.scale), sum);
+    }
+};
+
+template <unsigned Kind, unsigned Elements>
+__device__ __forceinline__ DenseQ8WeightChunk dense_q8_weight_chunk(const uint8_t* block, unsigned column) {
+    const unsigned col = column % Elements;
+    if constexpr (Kind == 8) {
+        const auto* values = block + 2 + col;
+        return {le(values, 4), le(values + 4, 4), half_value(block)};
+    } else {
+        return {q6_four(block, col), q6_four(block, col + 4),
+                half_value(block + 208) * int8_t(block[192 + col / 16])};
+    }
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Pair = false, bool SharedWeights = false>
+__global__ void grouped_dense_q8(const uint8_t* weights, const DenseQ8Block* inputs,
+    float* output, unsigned rows, unsigned columns, const uint8_t* alt_weights = nullptr,
+    float* alt_output = nullptr, unsigned alt_rows = 0) {
+    unsigned block = blockIdx.x;
+    unsigned group = blockIdx.y;
+    if constexpr (Pair) {
+        const unsigned first_blocks = (rows - 1) / Q8Waves + 1;
+        if (block >= first_blocks) {
+            block -= first_blocks;
+            rows = alt_rows;
+            weights = alt_weights;
+            output = alt_output;
+        }
+        group = 0;
+    }
+    const unsigned row = block * Q8Waves + threadIdx.x / Q8Width;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const auto index = uint64_t(group) * rows + row;
+    const auto* weights_row = weights + (SharedWeights ? row : index) * (columns / Elements) * Bytes;
+    const auto* input = inputs + uint64_t(group) * (columns / Q8Width);
+    float sum = 0.0f;
+    if constexpr (Kind == 12) {
+        constexpr unsigned ChunksPerBlock = 16;
+        for (unsigned chunk = lane; chunk < (columns / 256) * ChunksPerBlock; chunk += Q8Width) {
+            const unsigned block = chunk / ChunksPerBlock;
+            const auto weights = dense_q8_q4_chunk(weights_row + block * Bytes, chunk % ChunksPerBlock);
+            sum += weights.dot(input + block * 8);
+        }
+    } else {
+        for (unsigned column = lane * 8; column < columns; column += Q8Width * 8) {
+            const auto* block = weights_row + (column / Elements) * Bytes;
+            const auto& activation = input[column / Q8Width];
+            const unsigned i = (column % Q8Width) / 4;
+            sum = dense_q8_weight_chunk<Kind, Elements>(block, column).accumulate(activation, i, sum);
+        }
+    }
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+        sum += q8_xor(sum, distance);
+    }
+    if (lane == 0) output[index] = sum;
+}
+
+// Share each weight fetch and unpack, keeping the single-input sum order on each row.
+template <unsigned Kind, unsigned Elements, unsigned Bytes>
+__global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* packed,
+    float* first_output, float* second_output, unsigned rows, unsigned columns) {
+    const unsigned group = blockIdx.y;
+    const unsigned row = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % Q8Width;
+    const auto index = uint64_t(group) * rows + row;
+    const auto* weights_row = weights + index * (columns / Elements) * Bytes;
+    const auto* first = packed + uint64_t(group) * (columns / Q8Width);
+    const auto* second = first + uint64_t(gridDim.y) * (columns / Q8Width);
+    float left = 0.0f, right = 0.0f;
+    if constexpr (Kind == 12) {
+        constexpr unsigned ChunksPerBlock = 16;
+        for (unsigned chunk = lane; chunk < (columns / 256) * ChunksPerBlock; chunk += Q8Width) {
+            const unsigned block = chunk / ChunksPerBlock;
+            const auto weights = dense_q8_q4_chunk(weights_row + block * Bytes, chunk % ChunksPerBlock);
+            left += weights.dot(first + block * 8);
+            right += weights.dot(second + block * 8);
+        }
+    } else {
+        for (unsigned column = lane * 8; column < columns; column += Q8Width * 8) {
+            const auto* block = weights_row + (column / Elements) * Bytes;
+            const auto chunk = dense_q8_weight_chunk<Kind, Elements>(block, column);
+            const unsigned i = (column % Q8Width) / 4;
+            left = chunk.accumulate(first[column / Q8Width], i, left);
+            right = chunk.accumulate(second[column / Q8Width], i, right);
+        }
+    }
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+        left += q8_xor(left, distance);
+        right += q8_xor(right, distance);
+    }
+    if (lane == 0) {
+        first_output[index] = left;
+        second_output[index] = right;
+    }
+}
+} // namespace

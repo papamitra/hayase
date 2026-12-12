@@ -1,0 +1,19 @@
+[package]
+name = "hayase"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = ["model-deepseek41"]
+hip = ["dep:libc"]
+cuda = []
+packed-gguf = ["dep:rayon", "dep:serde"]
+model-deepseek41 = ["packed-gguf", "dep:serde_json"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+rayon = { version = "1.12", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }

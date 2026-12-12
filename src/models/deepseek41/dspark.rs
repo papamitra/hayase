@@ -1,0 +1,984 @@
+//! DeepSeek V4.1 DSpark checkpoint, context, and candidate generation.
+
+use std::{io, path::Path};
+
+use crate::gguf::{Gguf, Tensor, TensorType, Value, decode_f16};
+use crate::packed_gpu::{
+    AttentionGeometry, AttentionLayer, DeviceRotaryPhases, ExpertInputs, PackedMatvec, PrefillUse,
+    RoutedCacheProfile, RouterChoice, WeightCacheBudget,
+};
+
+use super::{
+    CONTEXT, DIM, DeepSeek41, GROUPS, HEAD_DIM, HEADS, LAYERS, LayerExperts, MAX_CONTEXT, MIX_EPS,
+    MIX_SIZE, Mix, NORM_EPS, OUT_RANK, QUERY_RANK, RotaryPhases, SLIDING_WINDOW, STREAMS, VOCAB,
+    WIDTH, apply_rms, block, invalid, inverse_rms, prefill::expert_plan, router_score, sigmoid,
+};
+
+const ARCH: &str = "deepseek41-dflash-draft";
+const STAGES: usize = 3;
+pub const BLOCK: usize = 5;
+const COMMIT_ROWS: usize = BLOCK + 1;
+pub(super) const DEFAULT_CONFIDENCE: f32 = 0.6;
+const EXPERTS: usize = 128;
+const TOP: usize = 3;
+const ROUTES: usize = TOP + 1;
+const MARKOV: usize = 256;
+const CONTEXT_PROJECTION: &str = "dflash.fc.weight";
+const CONTEXT_NORM: &str = "dflash.hidden_norm.weight";
+const MARKOV_INPUT: &str = "dflash.dspark.markov.w1";
+const MARKOV_OUTPUT: &str = "dflash.dspark.markov.w2";
+
+pub struct DraftCheckpoint {
+    model: Gguf,
+    pub capture_layers: [usize; STAGES],
+    pub mask_token: u32,
+}
+
+pub(super) struct TargetCapture {
+    layers: [usize; STAGES],
+    pub(super) features: Vec<f32>,
+    mask_token: u32,
+    mask_streams: Vec<f32>,
+}
+
+impl TargetCapture {
+    pub(super) fn row(&mut self, layer: usize, position: usize) -> Option<&mut [f32; DIM]> {
+        let index = self
+            .layers
+            .iter()
+            .position(|&candidate| candidate == layer)?;
+        let offset = ((position % (2 * SLIDING_WINDOW)) * STAGES + index) * DIM;
+        self.features.get_mut(offset..offset + DIM)?.try_into().ok()
+    }
+}
+
+impl DeepSeek41<'_> {
+    /// Capture the target's residual features from the first token of the sequence.
+    pub fn enable_dspark_capture(&mut self, draft: &DraftCheckpoint) -> io::Result<()> {
+        if !self.history.is_empty() {
+            return Err(invalid("enable DSpark capture before processing tokens"));
+        }
+        let mask_streams = self
+            .unpack("token_embd.weight", u64::from(draft.mask_token), DIM)?
+            .repeat(STREAMS);
+        self.dspark_capture = Some(TargetCapture {
+            layers: draft.capture_layers,
+            features: vec![0.0; self.context.min(2 * SLIDING_WINDOW) * STAGES * DIM],
+            mask_token: draft.mask_token,
+            mask_streams,
+        });
+        self.engram.reserve_projections();
+        self.gpu.enable_recent_expert_windows();
+        Ok(())
+    }
+
+    pub(super) fn enable_dspark_output_pair(&mut self) -> io::Result<()> {
+        self.dspark_output_pair =
+            self.gpu
+                .reserve_resident_output_pair(self.model, "output.weight", DIM, VOCAB)?;
+        Ok(())
+    }
+
+    pub(super) fn capture_dspark(&mut self, layer: usize, position: usize, streams: &[f32]) {
+        if let Some(output) = self
+            .dspark_capture
+            .as_mut()
+            .and_then(|capture| capture.row(layer, position))
+        {
+            let ([a, b, c, d], []) = streams.as_chunks::<DIM>() else {
+                unreachable!("four residual streams")
+            };
+            for i in 0..DIM {
+                output[i] = 0.25 * (a[i] + b[i] + c[i] + d[i]);
+            }
+        }
+    }
+}
+
+impl DraftCheckpoint {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let model = Gguf::open(path)?;
+        if model
+            .metadata
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            != Some(ARCH)
+        {
+            return Err(invalid("expected a DeepSeek V4.1 DSpark draft GGUF"));
+        }
+        let meta = |key: &str| model.metadata.get(&format!("{ARCH}.{key}"));
+        for (key, required) in [
+            ("block_count", STAGES),
+            ("embedding_length", DIM),
+            ("vocab_size", VOCAB),
+            ("attention.head_count", HEADS),
+            ("attention.head_count_kv", 1),
+            ("attention.key_length", HEAD_DIM),
+            ("attention.value_length", HEAD_DIM),
+            ("attention.q_lora_rank", QUERY_RANK),
+            ("attention.output_group_count", GROUPS),
+            ("attention.output_lora_rank", OUT_RANK),
+            ("attention.sliding_window", SLIDING_WINDOW),
+            ("rope.dimension_count", super::ROTARY),
+            ("expert_count", EXPERTS),
+            ("expert_used_count", TOP),
+            ("expert_shared_count", 1),
+            ("expert_feed_forward_length", WIDTH),
+            ("hash_layer_count", 0),
+            ("hyper_connection.count", STREAMS),
+            ("hyper_connection.sinkhorn_iterations", 20),
+            ("dflash.block_size", BLOCK),
+            ("dflash.head_hc_enabled", 0),
+            ("dflash.dspark.enabled", 1),
+            ("dflash.dspark.markov_rank", MARKOV),
+            ("dflash.dspark.confidence_dim", DIM + MARKOV),
+        ] {
+            if meta(key).and_then(Value::as_u64) != Some(required as u64) {
+                return Err(invalid(format!("unsupported DSpark setting {key}")));
+            }
+        }
+        if !matches!(meta("attention.layer_norm_rms_epsilon"),
+            Some(Value::Float(epsilon)) if *epsilon as f32 == super::NORM_EPS)
+        {
+            return Err(invalid("unsupported DSpark RMS epsilon"));
+        }
+        for (key, expected) in [
+            ("rope.freq_base", 10000.0),
+            ("hyper_connection.epsilon", MIX_EPS),
+            ("expert_weights_scale", 1.5),
+            ("swiglu_clamp_exp", 10.0),
+        ] {
+            if let Some(value) = meta(key)
+                && !matches!(value, Value::Float(actual) if *actual as f32 == expected)
+            {
+                return Err(invalid(format!("unsupported DSpark setting {key}")));
+            }
+        }
+        if meta("expert_gating_func").and_then(Value::as_str) != Some("sqrtsoftplus") {
+            return Err(invalid("unsupported DSpark expert gating function"));
+        }
+        let mask_token = meta("dflash.mask_token_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id < VOCAB as u64)
+            .ok_or_else(|| invalid("invalid DSpark mask token"))? as u32;
+        let Some(Value::Array(captures)) = meta("dflash.capture_layer_ids") else {
+            return Err(invalid("missing DSpark capture layers"));
+        };
+        let mut capture_layers = [0; STAGES];
+        if captures.len() != STAGES {
+            return Err(invalid("DSpark needs three capture layers"));
+        }
+        for (out, value) in capture_layers.iter_mut().zip(captures) {
+            *out = value
+                .as_u64()
+                .filter(|&layer| layer < (LAYERS - 1) as u64)
+                .ok_or_else(|| invalid("DSpark capture layer outside target"))?
+                as usize;
+        }
+        if !capture_layers.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(invalid("DSpark capture layers must be strictly increasing"));
+        }
+
+        use TensorType::{F16, F32, Q2K, Q4K, Q8_0};
+        for stage in 0..STAGES {
+            for (name, columns, rows) in [
+                ("attn_q_a.weight", DIM, QUERY_RANK),
+                ("attn_q_b.weight", QUERY_RANK, HEADS * HEAD_DIM),
+                ("attn_kv.weight", DIM, HEAD_DIM),
+                (
+                    "attn_output_a.weight",
+                    HEADS / GROUPS * HEAD_DIM,
+                    GROUPS * OUT_RANK,
+                ),
+                ("attn_output_b.weight", GROUPS * OUT_RANK, DIM),
+                ("ffn_gate_shexp.weight", DIM, WIDTH),
+                ("ffn_up_shexp.weight", DIM, WIDTH),
+                ("ffn_down_shexp.weight", WIDTH, DIM),
+            ] {
+                check_tensor(&model, &block(stage, name), &[columns, rows], &[Q4K, Q8_0])?;
+            }
+            for (name, width) in [
+                ("attn_q_a_norm.weight", QUERY_RANK),
+                ("attn_kv_a_norm.weight", HEAD_DIM),
+                ("attn_norm.weight", DIM),
+                ("ffn_norm.weight", DIM),
+                ("attn_sinks.weight", HEADS),
+                ("exp_probs_b.bias", EXPERTS),
+            ] {
+                check_tensor(&model, &block(stage, name), &[width], &[F32])?;
+            }
+            check_tensor(
+                &model,
+                &block(stage, "ffn_gate_inp.weight"),
+                &[DIM, EXPERTS],
+                &[F32],
+            )?;
+            for part in ["attn", "ffn"] {
+                check_tensor(
+                    &model,
+                    &block(stage, &format!("hc_{part}_fn.weight")),
+                    &[STREAMS * DIM, MIX_SIZE],
+                    &[F16],
+                )?;
+                check_tensor(
+                    &model,
+                    &block(stage, &format!("hc_{part}_scale.weight")),
+                    &[3],
+                    &[F32],
+                )?;
+                check_tensor(
+                    &model,
+                    &block(stage, &format!("hc_{part}_base.weight")),
+                    &[MIX_SIZE],
+                    &[F32],
+                )?;
+            }
+            for (name, columns, rows) in [
+                ("ffn_gate_exps.weight", DIM, WIDTH),
+                ("ffn_up_exps.weight", DIM, WIDTH),
+                ("ffn_down_exps.weight", WIDTH, DIM),
+            ] {
+                check_tensor(
+                    &model,
+                    &block(stage, name),
+                    &[columns, rows, EXPERTS],
+                    &[Q2K],
+                )?;
+            }
+        }
+        check_tensor(
+            &model,
+            CONTEXT_PROJECTION,
+            &[STAGES * DIM, DIM],
+            &[Q4K, Q8_0],
+        )?;
+        check_tensor(&model, CONTEXT_NORM, &[DIM], &[F32])?;
+        check_tensor(&model, "output_norm.weight", &[DIM], &[F32])?;
+        for name in [MARKOV_INPUT, MARKOV_OUTPUT] {
+            check_tensor(&model, name, &[MARKOV, VOCAB], &[F16])?;
+        }
+        check_tensor(
+            &model,
+            "dflash.dspark.confidence.weight",
+            &[DIM + MARKOV],
+            &[F16],
+        )?;
+        check_tensor(&model, "dflash.dspark.confidence.bias", &[1], &[F32])?;
+        Ok(Self {
+            model,
+            capture_layers,
+            mask_token,
+        })
+    }
+
+    /// Reserve the drafter and its routed-expert cache before generation starts.
+    pub fn drafter(&self, expert_cache_bytes: usize) -> io::Result<Drafter<'_>> {
+        self.drafter_for_context(expert_cache_bytes, CONTEXT)
+    }
+
+    pub(super) fn drafter_for_context(
+        &self,
+        expert_cache_bytes: usize,
+        context: usize,
+    ) -> io::Result<Drafter<'_>> {
+        if !(CONTEXT..=MAX_CONTEXT).contains(&context) {
+            return Err(invalid("unsupported DSpark context length"));
+        }
+        let names: [LayerExperts; STAGES] = std::array::from_fn(LayerExperts::new);
+        let routed = names
+            .each_ref()
+            .map(|stage| stage.routed.each_ref().map(String::as_str));
+        let mixes: [[String; 2]; STAGES] = std::array::from_fn(|stage| {
+            ["attn", "ffn"].map(|part| block(stage, &format!("hc_{part}_fn.weight")))
+        });
+        let routers: [String; STAGES] =
+            std::array::from_fn(|stage| block(stage, "ffn_gate_inp.weight"));
+        let dense = std::iter::once(MARKOV_OUTPUT)
+            .chain(mixes.iter().flatten().map(String::as_str))
+            .chain(routers.iter().map(String::as_str))
+            .chain(
+                names
+                    .iter()
+                    .flat_map(|stage| stage.shared.iter().map(String::as_str)),
+            );
+        let mut context = self.context_projector(dense, &routed, expert_cache_bytes, context)?;
+
+        let mut parameters = Vec::with_capacity(STAGES);
+        let mut biases = Vec::with_capacity(STAGES * EXPERTS);
+        for (stage, ((experts, router), [attn, ffn])) in
+            names.into_iter().zip(routers).zip(mixes).enumerate()
+        {
+            biases.extend(context.vector(&block(stage, "exp_probs_b.bias"), EXPERTS)?);
+            parameters.push(DraftStage {
+                experts,
+                router,
+                attention: DraftMix::load(&mut context, stage, "attn", attn)?,
+                feed_forward: DraftMix::load(&mut context, stage, "ffn", ffn)?,
+            });
+        }
+        context.gpu.reserve_router(&biases, TOP)?;
+        context.gpu.reserve_router_window(BLOCK)?;
+        let head_norm = context.vector("output_norm.weight", DIM)?;
+        let confidence = context.vector("dflash.dspark.confidence.weight", DIM + MARKOV)?;
+        let confidence_bias = context.vector("dflash.dspark.confidence.bias", 1)?[0];
+        Ok(Drafter {
+            output_pairs: 0,
+            host_markov_rows: 0,
+            skipped_context_rows: 0,
+            context,
+            stages: parameters,
+            biases,
+            head_norm,
+            confidence,
+            confidence_bias,
+            capture_layers: self.capture_layers,
+            mask_token: self.mask_token,
+        })
+    }
+
+    fn context_projector<'a>(
+        &'a self,
+        dense: impl IntoIterator<Item = impl AsRef<str>>,
+        routed: &[[&str; 3]; STAGES],
+        expert_cache_bytes: usize,
+        context: usize,
+    ) -> io::Result<ContextProjector<'a>> {
+        let query = |stage| {
+            ["attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight"].map(|name| block(stage, name))
+        };
+        let projection =
+            |stage| ["attn_output_a.weight", "attn_output_b.weight"].map(|name| block(stage, name));
+        let queries: [_; STAGES] = std::array::from_fn(query);
+        let projections: [_; STAGES] = std::array::from_fn(projection);
+        let dense = dense.into_iter().collect::<Vec<_>>();
+        let names = std::iter::once(CONTEXT_PROJECTION)
+            .chain(queries.iter().flatten().map(String::as_str))
+            .chain(projections.iter().flatten().map(String::as_str))
+            .chain(dense.iter().map(AsRef::as_ref))
+            .collect::<Vec<_>>();
+        let bytes = names.iter().try_fold(0_usize, |bytes, name| {
+            Ok::<_, io::Error>(
+                bytes.next_multiple_of(256) + self.model.tensor(name)?.bytes as usize,
+            )
+        })?;
+        let max_matrix = self.model.tensor(routed[0][0])?.bytes as usize / EXPERTS;
+        let input_values = (BLOCK * DIM * STREAMS).max(HEADS * HEAD_DIM);
+        let mut gpu = PackedMatvec::new(max_matrix, input_values, VOCAB)?
+            .with_expert_scratch(WIDTH, max_matrix, ROUTES)?;
+        gpu.reserve_prefill(BLOCK, DIM, true)?;
+        gpu.set_fused_expert_gate_up(true);
+        let budget = bytes
+            .next_multiple_of(256)
+            .checked_add(expert_cache_bytes)
+            .ok_or_else(|| invalid("DSpark VRAM budget overflow"))?;
+        let mut gpu = gpu.with_weight_cache_rounding(
+            &self.model,
+            names,
+            routed,
+            RoutedCacheProfile::default(),
+            WeightCacheBudget {
+                limit: Some(budget),
+                ..Default::default()
+            },
+            |name| name.ends_with("_fn.weight"),
+        )?;
+        if gpu.resident_weight_bytes() != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "DSpark dense weights do not fit in VRAM",
+            ));
+        }
+        gpu.enable_resident_expert_batch(DIM)?;
+        gpu.reserve_attention_output_q8((COMMIT_ROWS * STAGES * DIM).max(HEADS * HEAD_DIM))?;
+        gpu.reserve_query_q8_input(DIM)?;
+        gpu.set_fused_paired_projections(true);
+        let mut norm = vec![0.0; DIM];
+        gpu.unpack_row(&self.model, CONTEXT_NORM, 0, &mut norm)?;
+        let mut definitions = Vec::with_capacity(STAGES);
+        let mut query_norms = vec![0.0; STAGES * QUERY_RANK];
+        for (stage, rank_norm) in query_norms.chunks_exact_mut(QUERY_RANK).enumerate() {
+            gpu.unpack_row(
+                &self.model,
+                &block(stage, "attn_q_a_norm.weight"),
+                0,
+                rank_norm,
+            )?;
+            let mut kv_norm = vec![0.0; HEAD_DIM];
+            gpu.unpack_row(
+                &self.model,
+                &block(stage, "attn_kv_a_norm.weight"),
+                0,
+                &mut kv_norm,
+            )?;
+            let mut sink = vec![0.0; HEADS];
+            gpu.unpack_row(
+                &self.model,
+                &block(stage, "attn_sinks.weight"),
+                0,
+                &mut sink,
+            )?;
+            definitions.push(AttentionLayer {
+                query: queries[stage].clone(),
+                projection: projections[stage].clone(),
+                kv_norm,
+                sink,
+                compressed_source: None,
+            });
+        }
+        gpu.reserve_query_norms(&query_norms, QUERY_RANK)?;
+        gpu.reserve_attention(
+            &self.model,
+            AttentionGeometry {
+                input: DIM,
+                heads: HEADS,
+                width: HEAD_DIM,
+                rows: context + BLOCK,
+                local_window: SLIDING_WINDOW,
+                grouped_output: (GROUPS, OUT_RANK),
+                compressed_banks: 0,
+                half_kv: true,
+            },
+            &definitions,
+        )?;
+        gpu.reserve_attention_block(BLOCK)?;
+        // The scalar block path can still run if there is no room for the pair scratch.
+        if let Err(error) = gpu.reserve_attention_pair()
+            && error.kind() != io::ErrorKind::OutOfMemory
+        {
+            return Err(error);
+        }
+
+        Ok(ContextProjector {
+            model: &self.model,
+            matrices: std::array::from_fn(|stage| queries[stage][2].clone()),
+            attention_pairs: 0,
+            gpu,
+            norm,
+            hidden: vec![0.0; COMMIT_ROWS * DIM],
+            committed: 0,
+            capacity: context,
+            mix_inputs: Vec::with_capacity(BLOCK * DIM * STREAMS),
+        })
+    }
+}
+
+fn check_tensor(
+    model: &Gguf,
+    name: &str,
+    dimensions: &[usize],
+    kinds: &[TensorType],
+) -> io::Result<()> {
+    let Tensor {
+        dimensions: shape,
+        kind,
+        ..
+    } = model.tensor(name)?;
+    if shape.len() != dimensions.len()
+        || !shape
+            .iter()
+            .zip(dimensions)
+            .all(|(&actual, &expected)| actual == expected as u64)
+        || !kinds.contains(kind)
+    {
+        return Err(invalid(format!(
+            "unsupported DSpark tensor {name}: {kind:?} {shape:?}"
+        )));
+    }
+    Ok(())
+}
+
+struct ContextProjector<'a> {
+    attention_pairs: u64,
+    model: &'a Gguf,
+    matrices: [String; STAGES],
+    gpu: PackedMatvec,
+    norm: Vec<f32>,
+    hidden: Vec<f32>,
+    committed: usize,
+    capacity: usize,
+    mix_inputs: Vec<f32>,
+}
+
+impl ContextProjector<'_> {
+    fn vector(&mut self, name: &str, width: usize) -> io::Result<Vec<f32>> {
+        let mut values = vec![0.0; width];
+        self.gpu.unpack_row(self.model, name, 0, &mut values)?;
+        Ok(values)
+    }
+    /// Discard the previous sequence's draft context. Subsequent commits overwrite its rows.
+    pub fn reset(&mut self) {
+        self.committed = 0;
+        self.attention_pairs = 0;
+    }
+
+    fn commit_block(&mut self, features: &[f32]) -> io::Result<()> {
+        let width = STAGES * DIM;
+        let tokens = features.len() / width;
+        let start = self.committed;
+        if !features.len().is_multiple_of(width)
+            || tokens == 0
+            || tokens > COMMIT_ROWS
+            || tokens > self.capacity - start
+        {
+            return Err(invalid("invalid DSpark context block"));
+        }
+        let hidden = &mut self.hidden[..tokens * DIM];
+        self.gpu.pack_dense_q8_rows(features)?;
+        self.gpu
+            .enqueue_shared_dense_q8(self.model, CONTEXT_PROJECTION, width, DIM, tokens)?;
+        self.gpu.download(hidden)?;
+        for row in hidden.chunks_exact_mut(DIM) {
+            apply_rms(&self.norm, row);
+        }
+        // Each stage uses the same normalized rows. Leave its KV projections on the GPU.
+        self.gpu.pack_dense_q8_rows(hidden)?;
+        let mut phases = [Default::default(); COMMIT_ROWS];
+        for (index, phase) in phases[..tokens].iter_mut().enumerate() {
+            *phase =
+                super::rotary_sin_cos(start + index, false, false).map(|(sin, cos)| [sin, cos]);
+        }
+        for (stage, matrix) in self.matrices.iter().enumerate() {
+            self.gpu
+                .enqueue_shared_dense_q8(self.model, matrix, DIM, HEAD_DIM, tokens)?;
+            self.gpu
+                .commit_projected_attention_rows(stage, start, &phases[..tokens], NORM_EPS)?;
+        }
+        self.committed += tokens;
+        Ok(())
+    }
+
+    /// Run one stage's dense attention on the pending token and four mask tokens.
+    /// Inputs have already been collapsed and normalized by the stage's attention connection.
+    /// The first stage can supply only the pending row and the common mask row.
+    pub fn attend_stage(
+        &mut self,
+        stage: usize,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> io::Result<()> {
+        let phases: [DeviceRotaryPhases; BLOCK] =
+            std::array::from_fn(|i| RotaryPhases::new(self.committed + i, false).device_pairs());
+        self.gpu
+            .attend_block_on_device(stage, self.committed, &phases, input, output, NORM_EPS)?;
+        self.attention_pairs +=
+            (BLOCK / 2) as u64 * u64::from(self.gpu.attention_pair_bytes() != 0);
+        Ok(())
+    }
+}
+
+struct DraftMix {
+    matrix: String,
+    base: Vec<f32>,
+    scale: Vec<f32>,
+    norm: Vec<f32>,
+}
+
+impl DraftMix {
+    fn load(
+        context: &mut ContextProjector<'_>,
+        stage: usize,
+        part: &str,
+        matrix: String,
+    ) -> io::Result<Self> {
+        let vector_name = |name| block(stage, &format!("hc_{part}_{name}.weight"));
+        Ok(Self {
+            matrix,
+            base: context.vector(&vector_name("base"), MIX_SIZE)?,
+            scale: context.vector(&vector_name("scale"), 3)?,
+            norm: context.vector(&block(stage, &format!("{part}_norm.weight")), DIM)?,
+        })
+    }
+}
+
+struct DraftRow {
+    streams: Vec<f32>,
+    pre: [f32; STREAMS],
+}
+
+impl DraftRow {
+    fn update(&mut self, mix: Mix, output: &[f32]) {
+        self.streams = mix.expand(output, &self.streams);
+        self.pre = mix.pre;
+    }
+}
+
+struct DraftStage {
+    experts: LayerExperts,
+    router: String,
+    attention: DraftMix,
+    feed_forward: DraftMix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Candidate {
+    pub token: u32,
+    pub confidence: f32,
+}
+
+pub struct Drafter<'a> {
+    pub(super) output_pairs: u64,
+    pub(super) host_markov_rows: u64,
+    pub(super) skipped_context_rows: usize,
+    context: ContextProjector<'a>,
+    stages: Vec<DraftStage>,
+    biases: Vec<f32>,
+    head_norm: Vec<f32>,
+    confidence: Vec<f32>,
+    confidence_bias: f32,
+    capture_layers: [usize; STAGES],
+    mask_token: u32,
+}
+
+impl Drafter<'_> {
+    pub(super) fn resident_expert_batch_bytes(&self) -> usize {
+        self.context.gpu.resident_expert_batch_bytes()
+    }
+
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.context.gpu.resident_weight_bytes()
+    }
+
+    pub(super) fn expert_cache_bytes(&self) -> usize {
+        self.context.gpu.routed_cache_bytes()
+    }
+
+    pub(super) fn host_expert_cache_bytes(&self) -> usize {
+        self.context.gpu.host_expert_cache_bytes()
+    }
+
+    pub(super) fn reserve_host_experts(
+        &mut self,
+        limit: usize,
+        read_threads: Option<usize>,
+        weight_copy_stream: bool,
+    ) -> io::Result<()> {
+        let gpu = &mut self.context.gpu;
+        if let Some(threads) = read_threads {
+            gpu.set_weight_read_threads(threads)?;
+        }
+        if weight_copy_stream {
+            gpu.enable_weight_copy_stream()?;
+        }
+        let names = self
+            .stages
+            .iter()
+            .map(|stage| stage.experts.routed.each_ref().map(String::as_str))
+            .collect::<Vec<_>>();
+        let counts = vec![vec![1; EXPERTS]; STAGES];
+        gpu.load_host_experts(self.context.model, &names, &counts, limit, false)
+    }
+
+    pub(super) fn attention_pairs(&self) -> u64 {
+        self.context.attention_pairs
+    }
+
+    pub(super) fn attention_pair_bytes(&self) -> usize {
+        self.context.gpu.attention_pair_bytes()
+    }
+
+    pub fn reset(&mut self) {
+        self.context.reset();
+        self.output_pairs = 0;
+        self.host_markov_rows = 0;
+        self.skipped_context_rows = 0;
+    }
+
+    pub fn commit(&mut self, captured: &[f32]) -> io::Result<()> {
+        if captured.len() != STAGES * DIM {
+            return Err(invalid("wrong DSpark feature width"));
+        }
+        self.context.commit_block(captured)
+    }
+
+    /// Commit only the prefix the target retained after decoding or verification.
+    pub fn commit_target(&mut self, target: &DeepSeek41<'_>) -> io::Result<()> {
+        let capture = target
+            .dspark_capture
+            .as_ref()
+            .filter(|capture| capture.layers == self.capture_layers)
+            .ok_or_else(|| invalid("DSpark target capture must match the draft"))?;
+        let end = target.history.len();
+        if self.context.committed > end {
+            return Err(invalid("DSpark target moved behind the committed prefix"));
+        }
+        let width = STAGES * DIM;
+        // As the target advances, future draft queries cannot see rows before this window.
+        // Keep absolute positions when committing rotary phases and writing GPU cache rows.
+        let start = self
+            .context
+            .committed
+            .max(end.saturating_sub(SLIDING_WINDOW));
+        self.skipped_context_rows += start - self.context.committed;
+        self.context.committed = start;
+        while self.context.committed < end {
+            let offset = self.context.committed % (2 * SLIDING_WINDOW);
+            let count = (end - self.context.committed)
+                .min(COMMIT_ROWS)
+                .min(2 * SLIDING_WINDOW - offset);
+            self.context
+                .commit_block(&capture.features[offset * width..(offset + count) * width])?;
+        }
+        Ok(())
+    }
+
+    /// Propose tokens using the target's embedding table and vocabulary projection.
+    /// Only committed target context affects future calls.
+    pub fn propose(
+        &mut self,
+        target: &mut DeepSeek41<'_>,
+        pending: u32,
+        count: usize,
+        min_confidence: f32,
+    ) -> io::Result<Vec<Candidate>> {
+        if pending as usize >= VOCAB
+            || !(1..=BLOCK).contains(&count)
+            || !(0.0..=1.0).contains(&min_confidence)
+        {
+            return Err(invalid("invalid DSpark proposal input"));
+        }
+        let embedding = target
+            .unpack("token_embd.weight", u64::from(pending), DIM)?
+            .repeat(STREAMS);
+        let fallback_mask;
+        let mask = if let Some(capture) = target
+            .dspark_capture
+            .as_ref()
+            .filter(|capture| capture.mask_token == self.mask_token)
+        {
+            &capture.mask_streams
+        } else {
+            fallback_mask = target
+                .unpack("token_embd.weight", u64::from(self.mask_token), DIM)?
+                .repeat(STREAMS);
+            &fallback_mask
+        };
+        let mut rows: [DraftRow; BLOCK] = std::array::from_fn(|i| DraftRow {
+            streams: if i == 0 {
+                embedding.clone()
+            } else {
+                mask.to_vec()
+            },
+            pre: [1.0, 0.0, 0.0, 0.0],
+        });
+        let mut input = vec![0.0; BLOCK * DIM];
+        let mut attention = vec![0.0; BLOCK * DIM];
+        for (stage, parameters) in self.stages.iter().enumerate() {
+            let share_mask_projection = stage == 0 && self.context.gpu.attention_pair_bytes() != 0;
+            let mix = if stage == 0 {
+                // Before the first attention step, all mask rows have the
+                // same residual and coefficients. Their positions diverge in attention.
+                let (unique, repeated) = input.split_at_mut(2 * DIM);
+                let mut mix =
+                    prepare_rows(&parameters.attention, &mut self.context, &rows[..2], unique)?;
+                if !share_mask_projection {
+                    for values in repeated.chunks_exact_mut(DIM) {
+                        values.copy_from_slice(&unique[DIM..]);
+                    }
+                }
+                mix.resize(BLOCK, mix[1].clone());
+                mix
+            } else {
+                prepare_rows(&parameters.attention, &mut self.context, &rows, &mut input)?
+            };
+            let attention_input = if share_mask_projection {
+                &input[..2 * DIM]
+            } else {
+                &input
+            };
+            self.context
+                .attend_stage(stage, attention_input, &mut attention)?;
+            for ((row, mix), output) in rows.iter_mut().zip(mix).zip(attention.chunks_exact(DIM)) {
+                row.update(mix, output);
+            }
+            let mix = prepare_rows(
+                &parameters.feed_forward,
+                &mut self.context,
+                &rows,
+                &mut input,
+            )?;
+            let bias = &self.biases[stage * EXPERTS..(stage + 1) * EXPERTS];
+            let output = Self::run_moe(&mut self.context, stage, parameters, bias, &input)?;
+            for ((row, mix), values) in rows.iter_mut().zip(mix).zip(output.chunks_exact(DIM)) {
+                row.update(mix, values);
+            }
+        }
+        let mut previous = pending;
+        let mut candidates = Vec::with_capacity(count);
+        let mut markov = [0.0; MARKOV];
+        let mut packed_markov = [0; MARKOV * size_of::<u16>()];
+        let mut next_output_is_ready = false;
+        for (index, row) in rows.iter().take(count).enumerate() {
+            let mut hidden = Mix::collapse(&row.streams, &row.pre);
+            // Confidence already uses this FP16 row on the host.
+            self.context
+                .model
+                .read_rows(MARKOV_INPUT, u64::from(previous), &mut packed_markov)?;
+            for (value, bytes) in markov.iter_mut().zip(packed_markov.as_chunks::<2>().0) {
+                *value = decode_f16(u16::from_le_bytes(*bytes));
+            }
+            self.host_markov_rows += 1;
+            let confidence = sigmoid(
+                hidden
+                    .iter()
+                    .chain(&markov)
+                    .zip(&self.confidence)
+                    .map(|(x, w)| x * w)
+                    .sum::<f32>()
+                    + self.confidence_bias,
+            );
+            if !confidence.is_finite() {
+                return Err(invalid("DSpark returned non-finite confidence"));
+            }
+            if confidence < min_confidence {
+                break;
+            }
+            let base_row = if std::mem::take(&mut next_output_is_ready) {
+                1
+            } else {
+                apply_rms(&self.head_norm, &mut hidden);
+                // The next base projection is independent of the token that the
+                // Markov correction will select for this row.
+                if target.dspark_output_pair && index + 1 < count {
+                    let next = &rows[index + 1];
+                    let mut next_hidden = Mix::collapse(&next.streams, &next.pre);
+                    apply_rms(&self.head_norm, &mut next_hidden);
+                    let mut pair = [0.0; 2 * DIM];
+                    pair[..DIM].copy_from_slice(&hidden);
+                    pair[DIM..].copy_from_slice(&next_hidden);
+                    target.gpu.enqueue_resident_output_pair(
+                        target.model,
+                        "output.weight",
+                        &pair,
+                        DIM,
+                        VOCAB,
+                    )?;
+                    next_output_is_ready = true;
+                    self.output_pairs += 1;
+                } else if !target.gpu.enqueue_rows_q8(
+                    target.model,
+                    "output.weight",
+                    &hidden,
+                    VOCAB,
+                )? {
+                    target
+                        .gpu
+                        .enqueue_rows(target.model, "output.weight", 0, &hidden, VOCAB)?;
+                }
+                0
+            };
+            self.context
+                .gpu
+                .enqueue_rows(self.context.model, MARKOV_OUTPUT, 0, &markov, VOCAB)?;
+            previous = self
+                .context
+                .gpu
+                .greedy_output_row(Some((&target.gpu, base_row)), VOCAB)?;
+            candidates.push(Candidate {
+                token: previous,
+                confidence,
+            });
+        }
+        Ok(candidates)
+    }
+
+    fn run_moe(
+        context: &mut ContextProjector<'_>,
+        stage: usize,
+        parameters: &DraftStage,
+        bias: &[f32],
+        input: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let model = context.model;
+        let gpu = &mut context.gpu;
+        let mut entries = Vec::with_capacity(BLOCK * ROUTES);
+        let mut output_scales = [1.0; BLOCK * ROUTES];
+        let mut logits = [[0.0; EXPERTS]; BLOCK];
+        let mut choices = [[RouterChoice::default(); TOP]; BLOCK];
+        if !gpu.route_host_window(
+            model,
+            (&parameters.router, stage),
+            input,
+            &mut logits,
+            &mut choices,
+        )? {
+            return Err(invalid("DSpark draft requires its FP32 GPU router"));
+        }
+        for (token, (mut choices, logits)) in choices.into_iter().zip(&logits).enumerate() {
+            if choices[0].id == u32::MAX {
+                choices = super::ranked_router_choices(logits, bias);
+            }
+            if choices
+                .iter()
+                .any(|choice| choice.id as usize >= EXPERTS || !choice.logit.is_finite())
+            {
+                return Err(invalid("DSpark returned an invalid expert"));
+            }
+            let scores = choices.map(|choice| router_score(choice.logit));
+            let factor = 1.5 / scores.iter().sum::<f32>().max(1.0 / 16384.0);
+            let slot = (token * ROUTES) as u32;
+            entries.push((
+                0,
+                PrefillUse {
+                    token: token as u32,
+                    slot,
+                    scale: 1.0,
+                },
+            ));
+            for (rank, choice) in choices.iter().enumerate() {
+                let output_slot = slot + rank as u32 + 1;
+                output_scales[output_slot as usize] = scores[rank] * factor;
+                entries.push((
+                    choice.id as usize + 1,
+                    PrefillUse {
+                        token: token as u32,
+                        slot: output_slot,
+                        scale: 1.0,
+                    },
+                ));
+            }
+        }
+        let (uses, experts) = expert_plan(&parameters.experts, entries);
+        gpu.sum_prefill_experts(
+            model,
+            ExpertInputs::Routed(BLOCK),
+            &uses,
+            &experts,
+            None::<fn(&mut [f32])>,
+            Some(&output_scales),
+        )
+    }
+}
+
+fn prepare_rows(
+    parameters: &DraftMix,
+    context: &mut ContextProjector<'_>,
+    rows: &[DraftRow],
+    input: &mut [f32],
+) -> io::Result<Vec<Mix>> {
+    context.mix_inputs.clear();
+    for row in rows {
+        context.mix_inputs.extend_from_slice(&row.streams);
+    }
+    context.gpu.enqueue_bf16_projection_batch(
+        &parameters.matrix,
+        &context.mix_inputs,
+        STREAMS * DIM,
+        MIX_SIZE,
+    )?;
+    // Keep the host RMS reductions in the same order while the GPU projects all rows.
+    let mut norms = [0.0; BLOCK];
+    for ((row, values), norm) in rows.iter().zip(input.chunks_exact_mut(DIM)).zip(&mut norms) {
+        values.copy_from_slice(&Mix::collapse(&row.streams, &row.pre));
+        apply_rms(&parameters.norm, values);
+        *norm = inverse_rms(&row.streams);
+    }
+    let mut scores = [[0.0; MIX_SIZE]; BLOCK];
+    context
+        .gpu
+        .download(scores[..rows.len()].as_flattened_mut())?;
+    Ok(scores[..rows.len()]
+        .iter()
+        .zip(norms)
+        .map(|(scores, norm)| Mix::from_scores(scores, norm, &parameters.scale, &parameters.base))
+        .collect())
+}

@@ -1,0 +1,476 @@
+use std::io;
+
+use crate::packed_gpu::{ActivationRow, ExpertInputs, PrefillExpert, PrefillUse};
+
+use super::{
+    CONTEXT, CompressionPending, DIM, DeepSeek41, EXPERTS, ExpertMode, LAYERS, LayerExperts, Mix,
+    NORM_EPS, Output, OutputHeadInput, RouterChoice, TOP_EXPERTS, TokenState, VOCAB, block,
+    ranked_router_choices,
+};
+
+pub(super) type CompressionJournal = [Vec<CompressionPending>; LAYERS];
+
+pub(super) fn expert_plan(
+    names: &LayerExperts,
+    mut entries: Vec<(usize, PrefillUse)>,
+) -> (Vec<PrefillUse>, Vec<PrefillExpert<'_>>) {
+    entries.sort_unstable_by_key(|(key, usage)| (*key, usage.token));
+    let mut uses = Vec::with_capacity(entries.len());
+    let mut experts = Vec::new();
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let start = uses.len();
+        uses.extend(group.iter().map(|&(_, usage)| usage));
+        experts.push(PrefillExpert {
+            expert: names.expert(group[0].0.checked_sub(1), 1.0),
+            uses: start..uses.len(),
+        });
+    }
+    (uses, experts)
+}
+
+pub struct VerifiedDraft {
+    /// Confirmed candidates followed by the target's next token (possibly EOS).
+    pub tokens: Vec<u32>,
+    pub accepted: usize,
+}
+
+impl DeepSeek41<'_> {
+    /// Reserve work buffers for up to `chunk` prompt tokens at a time.
+    pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
+        if !(1..=CONTEXT).contains(&chunk) || !self.history.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select a prefill chunk of 1..=128 before processing tokens",
+            ));
+        }
+        self.gpu
+            .reserve_prefill(chunk, DIM, self.expert_mode != ExpertMode::Fp32)?;
+        Ok(self)
+    }
+
+    /// Quantize activations for the supported packed expert projections.
+    pub fn with_q8_experts(mut self) -> io::Result<Self> {
+        if !self.history.is_empty() {
+            return Err(io::Error::other(
+                "reserve Q8 experts before processing tokens",
+            ));
+        }
+        self.gpu.reserve_expert_q8(DIM)?;
+        self.expert_mode = ExpertMode::Q8;
+        Ok(self)
+    }
+
+    pub(super) fn prefill_capacity(&self) -> usize {
+        self.gpu.prefill_capacity().max(1)
+    }
+
+    /// Append prompt tokens and return logits for the last position.
+    pub fn prefill(&mut self, tokens: &[u32]) -> io::Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty prefill input",
+            ));
+        }
+        self.validate_tokens(tokens)?;
+        let mut output = None;
+        let mut chunks = tokens.chunks(self.prefill_capacity()).peekable();
+        while let Some(chunk) = chunks.next() {
+            output = self.prefill_chunk(chunk, chunks.peek().is_none())?;
+        }
+        output.ok_or_else(|| io::Error::other("missing prefill logits"))
+    }
+
+    pub(super) fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        logits: bool,
+    ) -> io::Result<Option<Vec<f32>>> {
+        if let [token] = tokens {
+            return self.forward(*token, logits);
+        }
+        if self.gpu_residual_prefill {
+            self.run_residual_window(tokens, None)?;
+            return if logits {
+                self.token_logits(OutputHeadInput::Residual(tokens.len() - 1))
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+        let states = self.run_prefill_chunk(tokens, None)?;
+        if logits {
+            self.token_logits(OutputHeadInput::Streams(
+                states.last().expect("validated prefill chunk"),
+            ))
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn prefill_chunk_greedy(&mut self, tokens: &[u32]) -> io::Result<u32> {
+        if let [token] = tokens {
+            return self.forward_greedy(*token);
+        }
+        if self.gpu_residual_prefill {
+            self.run_residual_window(tokens, None)?;
+            return self.token_greedy(OutputHeadInput::Residual(tokens.len() - 1));
+        }
+        let states = self.run_prefill_chunk(tokens, None)?;
+        self.token_greedy(OutputHeadInput::Streams(
+            states.last().expect("validated prefill chunk"),
+        ))
+    }
+
+    /// Check candidate continuation tokens with the same greedy target used by forward.
+    /// Candidates must exclude EOS. On success, the last returned token is still pending.
+    pub fn verify_greedy(&mut self, token: u32, candidates: &[u32]) -> io::Result<VerifiedDraft> {
+        let residual = self.uses_gpu_residual();
+        if candidates.is_empty()
+            || candidates.len() >= self.prefill_capacity()
+            || self.routing_counts.is_some()
+            || (residual && candidates.len() >= self.gpu.residual_rows())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid greedy draft",
+            ));
+        }
+        let start = self.history.len();
+        let mut input = Vec::with_capacity(candidates.len() + 1);
+        input.push(token);
+        input.extend_from_slice(candidates);
+        let mut pending = std::array::from_fn(|layer| {
+            if self.ratios[layer] == 2 && self.sources[layer] == layer {
+                vec![self.attention[layer].pending.clone()]
+            } else {
+                Vec::new()
+            }
+        });
+        let result = (|| {
+            let states = if residual {
+                self.run_residual_window(&input, Some(&mut pending))?
+            } else {
+                self.run_prefill_chunk(&input, Some(&mut pending))?
+            };
+            let mut tokens = Vec::with_capacity(input.len());
+            let pair_outputs = residual && self.dspark_output_pair && self.q8_output_head;
+            let mut second_ready = false;
+            for (i, state) in states.iter().enumerate() {
+                let target = if std::mem::take(&mut second_ready) {
+                    self.measure(
+                        |profile| &mut profile.output_head_ns,
+                        |model| model.gpu.greedy_projected_row(1, VOCAB),
+                    )?
+                } else if pair_outputs && i + 1 < states.len() {
+                    let target = self.measure(
+                        |profile| &mut profile.output_head_ns,
+                        |model| {
+                            let mut hidden = [0.0; DIM * 2];
+                            model.gpu.read_residual_output_rows(i, &mut hidden)?;
+                            let weights = model.vector("output_norm.weight", DIM)?;
+                            for values in hidden.chunks_exact_mut(DIM) {
+                                super::apply_rms(&weights, values);
+                            }
+                            model.gpu.enqueue_resident_output_pair(
+                                model.model,
+                                "output.weight",
+                                &hidden,
+                                DIM,
+                                VOCAB,
+                            )?;
+                            if let Some(profile) = &mut model.profile {
+                                profile.output_head_q8_1 += 2;
+                            }
+                            model.gpu.greedy_projected_row(0, VOCAB)
+                        },
+                    )?;
+                    // The second score is only read if the first candidate matches.
+                    second_ready = true;
+                    self.verification_output_pairs += 1;
+                    target
+                } else {
+                    self.token_greedy(if residual {
+                        OutputHeadInput::Residual(i)
+                    } else {
+                        OutputHeadInput::Streams(state)
+                    })?
+                };
+                tokens.push(target);
+                if candidates.get(i) != Some(&target) {
+                    return Ok(VerifiedDraft {
+                        tokens,
+                        accepted: i,
+                    });
+                }
+            }
+            unreachable!("the target evaluates the last candidate for a bonus token")
+        })();
+        let retained = result.as_ref().map_or(0, |draft| draft.tokens.len());
+        if retained != input.len() {
+            self.history.truncate(start + retained);
+            for (layer, mut snapshots) in pending.into_iter().enumerate() {
+                let state = &mut self.attention[layer];
+                state.local.truncate(start + retained);
+                let ratio = self.ratios[layer] as usize;
+                if ratio != 0 && self.sources[layer] == layer {
+                    state.compressed.truncate((start + retained) / ratio);
+                    if !snapshots.is_empty() {
+                        state.pending = snapshots.swap_remove(retained);
+                    }
+                }
+            }
+            // Device KV beyond this position is masked and overwritten on reuse.
+        }
+        result
+    }
+
+    fn run_prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        mut pending: Option<&mut CompressionJournal>,
+    ) -> io::Result<Vec<TokenState>> {
+        if tokens.is_empty() || tokens.len() > self.prefill_capacity() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid prefill chunk length",
+            ));
+        }
+        self.validate_tokens(tokens)?;
+        let start = self.history.len();
+        self.history.extend_from_slice(tokens);
+        let mut states = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| self.start_token(id, start + i))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut inputs = Vec::with_capacity(tokens.len() * DIM);
+        let mut mixes = Vec::with_capacity(tokens.len());
+        for layer in 0..LAYERS {
+            let mut snapshots = pending
+                .as_deref_mut()
+                .map(|journal| &mut journal[layer])
+                .filter(|rows| !rows.is_empty());
+            inputs.clear();
+            mixes.clear();
+            let mut first = 0;
+            let mut remaining = states.as_mut_slice();
+            if self.gpu.attention_pair_bytes() != 0 {
+                let mut pairs = remaining.chunks_exact_mut(2);
+                for pair in &mut pairs {
+                    let [left, right] = pair else {
+                        unreachable!("attention pair")
+                    };
+                    for (mix, input) in self.prepare_layer_pair(
+                        layer,
+                        start + first,
+                        [left, right],
+                        snapshots.as_deref_mut(),
+                    )? {
+                        mixes.push(mix);
+                        inputs.extend(input);
+                    }
+                    first += 2;
+                }
+                remaining = pairs.into_remainder();
+            }
+            for (i, state) in remaining.iter_mut().enumerate() {
+                let (mix, input) = self.prepare_layer(layer, start + first + i, state)?;
+                if let Some(rows) = &mut snapshots {
+                    rows.push(self.attention[layer].pending.clone());
+                }
+                mixes.push(mix);
+                inputs.extend(input);
+            }
+            let updates =
+                self.measure(|p| &mut p.moe_ns, |model| model.prefill_moe(layer, &inputs))?;
+            for (row, ((state, mix), update)) in states
+                .iter_mut()
+                .zip(&mixes)
+                .zip(updates.chunks_exact(DIM))
+                .enumerate()
+            {
+                self.finish_layer(state, mix, update);
+                self.capture_dspark(layer, start + row, &state.streams);
+            }
+        }
+        Ok(states)
+    }
+
+    fn prepare_layer_pair(
+        &mut self,
+        layer: usize,
+        start: usize,
+        [left, right]: [&mut TokenState; 2],
+        mut snapshots: Option<&mut Vec<CompressionPending>>,
+    ) -> io::Result<[(Mix, Vec<f32>); 2]> {
+        let (left_mix, mut inputs) = self.start_layer_attention(layer, start, left)?;
+        let (right_mix, input) = self.start_layer_attention(layer, start + 1, right)?;
+        inputs.extend(input);
+        let compression_flag = usize::from(self.ratios[layer] != 0);
+        let (left_forward, left_inverse) = left.phases[compression_flag].device_pairs();
+        let (right_forward, right_inverse) = right.phases[compression_flag].device_pairs();
+        let mut output = self.measure(
+            |profile| &mut profile.attention_ns,
+            |model| {
+                let a = model.prepare_device_compression(layer, start, &inputs[..DIM])?;
+                if let Some(rows) = &mut snapshots {
+                    rows.push(model.attention[layer].pending.clone());
+                }
+                let b = model.prepare_device_compression(layer, start + 1, &inputs[DIM..])?;
+                if let Some(rows) = &mut snapshots {
+                    rows.push(model.attention[layer].pending.clone());
+                }
+                let steps = [
+                    a.step(layer, start, &left_forward, &left_inverse),
+                    b.step(layer, start + 1, &right_forward, &right_inverse),
+                ];
+                let mut output = vec![0.0; DIM * 2];
+                model
+                    .gpu
+                    .attend_pair_on_device(steps, &inputs, &mut output, NORM_EPS)?;
+                Ok::<_, io::Error>(output)
+            },
+        )?;
+        let right_output = output.split_off(DIM);
+        Ok([
+            self.finish_layer_attention(layer, left, &left_mix, output)?,
+            self.finish_layer_attention(layer, right, &right_mix, right_output)?,
+        ])
+    }
+
+    pub(super) fn prefill_moe(&mut self, layer: usize, inputs: &[f32]) -> io::Result<Vec<f32>> {
+        let route = |engine: &mut Self, token| {
+            engine.route(
+                layer,
+                ActivationRow::Host(&inputs[token * DIM..(token + 1) * DIM]),
+            )
+        };
+        self.run_prefill_moe(layer, inputs.len() / DIM, route, |engine, uses, experts| {
+            let edit_shared = engine.ablation.as_ref().map(|edit| {
+                move |output: &mut [f32]| edit.project(layer, Output::SharedExpert, output)
+            });
+            // Both router paths leave the last token in the GPU activation buffer.
+            let inputs = if inputs.len() == DIM {
+                ExpertInputs::Routed(1)
+            } else {
+                ExpertInputs::Host(inputs)
+            };
+            engine
+                .gpu
+                .sum_prefill_experts(engine.model, inputs, uses, experts, edit_shared, None)
+        })
+    }
+
+    pub(super) fn residual_moe(
+        &mut self,
+        layer: usize,
+        rows: usize,
+        part: usize,
+        verification: bool,
+    ) -> io::Result<()> {
+        let prepared = if rows > 1 && self.gpu.has_gpu_router() {
+            self.measure(
+                |profile| &mut profile.router_ns,
+                |engine| engine.route_residual_window(layer, rows),
+            )?
+        } else {
+            None
+        };
+        let route = |engine: &mut Self, row| match &prepared {
+            Some(routes) => Ok(routes[row]),
+            None => engine.route(layer, ActivationRow::Residual(row)),
+        };
+        self.run_prefill_moe(layer, rows, route, |engine, uses, experts| {
+            let strength = engine
+                .ablation
+                .as_ref()
+                .map_or(0.0, |edit| edit.strength(layer, Output::SharedExpert));
+            engine.gpu.sum_residual_experts(
+                engine.model,
+                (rows, verification),
+                part,
+                uses,
+                experts,
+                strength,
+            )
+        })
+    }
+
+    fn route_residual_window(
+        &mut self,
+        layer: usize,
+        rows: usize,
+    ) -> io::Result<Option<Vec<[(usize, f32); TOP_EXPERTS]>>> {
+        let mut logits = vec![[0.0; EXPERTS]; rows];
+        let mut choices = vec![[RouterChoice::default(); TOP_EXPERTS]; rows];
+        let gate = block(layer, "ffn_gate_inp.weight");
+        if !self
+            .gpu
+            .route_residual_window(self.model, (&gate, layer), &mut logits, &mut choices)?
+        {
+            return Ok(None);
+        }
+        if choices.iter().any(|selected| selected[0].id == u32::MAX) {
+            let bias = self.vector(&block(layer, "exp_probs_b.bias"), EXPERTS)?;
+            for (selected, logits) in choices.iter_mut().zip(&logits) {
+                if selected[0].id == u32::MAX {
+                    *selected = ranked_router_choices(logits, &bias);
+                }
+            }
+        }
+        choices
+            .into_iter()
+            .map(Self::weighted_routes)
+            .collect::<io::Result<_>>()
+            .map(Some)
+    }
+
+    fn run_prefill_moe<T>(
+        &mut self,
+        layer: usize,
+        tokens: usize,
+        route: impl Fn(&mut Self, usize) -> io::Result<[(usize, f32); TOP_EXPERTS]>,
+        execute: impl FnOnce(&mut Self, &[PrefillUse], &[PrefillExpert<'_>]) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let routed = TOP_EXPERTS - usize::from(self.expert_mode == ExpertMode::Q8SkipWeakest);
+        let names = LayerExperts::new(layer);
+        let routes = routed + 1;
+        let mut entries = Vec::with_capacity(tokens * routes);
+        for token in 0..tokens {
+            let first_slot = token * routes;
+            entries.push((
+                0,
+                PrefillUse {
+                    token: token as u32,
+                    slot: first_slot as u32,
+                    scale: 1.0,
+                },
+            ));
+            let mut selected = route(self, token)?;
+            if routed < TOP_EXPERTS {
+                let (weakest, _) = selected
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
+                    .expect("router choices");
+                selected.copy_within(weakest + 1.., weakest);
+            }
+            let selected = &selected[..routed];
+            self.record_routed_experts(layer, selected);
+            for (rank, &(id, scale)) in selected.iter().enumerate() {
+                entries.push((
+                    id + 1,
+                    PrefillUse {
+                        token: token as u32,
+                        slot: (first_slot + rank + 1) as u32,
+                        scale,
+                    },
+                ));
+            }
+        }
+        let (uses, experts) = expert_plan(&names, entries);
+        execute(self, &uses, &experts)
+    }
+}
