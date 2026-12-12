@@ -384,6 +384,29 @@ impl PackedMatvec {
         edit_shared: Option<SharedExpertEdit<impl Fn(&mut [f32])>>,
         output_scales: Option<&[f32]>,
     ) -> io::Result<(*mut c_void, usize)> {
+        let result =
+            self.run_prefill_groups(model, inputs, uses, experts, edit_shared, output_scales);
+        // A failed layer must not leave requests queued for the next prompt.
+        while self
+            .prefetch
+            .as_ref()
+            .and_then(|p| p.next_route())
+            .is_some()
+        {
+            let _ = self.finish_expert_read();
+        }
+        result
+    }
+
+    fn run_prefill_groups(
+        &mut self,
+        model: &Gguf,
+        inputs: ExpertInputs<'_>,
+        uses: &[PrefillUse],
+        experts: &[PrefillExpert<'_>],
+        edit_shared: Option<SharedExpertEdit<impl Fn(&mut [f32])>>,
+        output_scales: Option<&[f32]>,
+    ) -> io::Result<(*mut c_void, usize)> {
         let batch = self
             .prefill
             .as_ref()
@@ -498,8 +521,29 @@ impl PackedMatvec {
         };
         let group_at = |i| order.as_ref().map_or(i, |order| order[i]);
         let batch_q8 = buffers.q8.is_some() && self.resident_expert_batch_bytes() != 0;
+        // Queue only disk misses, in the same order as the GPU submissions.
+        // Resident batches and file-backed host hits don't consume queue slots.
+        let mut misses = Vec::new();
+        if cfg!(feature = "hip") && n >= 32 && self.prefetch.is_some() {
+            for i in 0..experts.len() {
+                let e = &experts[group_at(i)].expert;
+                if e.routed.is_some_and(|route| !self.has_cached_expert(route)) {
+                    misses.push(Expert {
+                        sources: e.sources,
+                        routed: e.routed,
+                        scale: e.scale,
+                    });
+                }
+            }
+        }
+        let mut remaining_misses = misses.as_slice();
         let mut next = 0;
         while next < experts.len() {
+            if !remaining_misses.is_empty()
+                && self.prefetch.as_ref().is_some_and(|p| !p.queue_full())
+            {
+                self.start_expert_read(model, (remaining_misses, 0))?;
+            }
             let group = group_at(next);
             if batch_q8 && group != 0 {
                 let remaining = (next..experts.len()).map(|i| &experts[group_at(i)]);
@@ -520,6 +564,12 @@ impl PackedMatvec {
                 .cast::<PrefillUse>()
                 .wrapping_add(work.uses.start)
                 .cast();
+            if remaining_misses
+                .first()
+                .is_some_and(|e| e.routed == work.expert.routed)
+            {
+                remaining_misses = &remaining_misses[1..];
+            }
             self.run_prefill_expert(model, &work.expert, WorkBuffers { uses, ..buffers }, count)?;
             if group == 0 {
                 match &edit_shared {
@@ -854,6 +904,17 @@ impl PackedMatvec {
         buffers: WorkBuffers,
         count: usize,
     ) -> io::Result<()> {
+        let ready = if expert.routed.is_some()
+            && self
+                .prefetch
+                .as_ref()
+                .and_then(|reader| reader.next_route())
+                == expert.routed
+        {
+            self.finish_expert_read()?
+        } else {
+            None
+        };
         let claim = expert
             .routed
             .and_then(|(layer, id)| self.routed.as_mut()?.claim(layer, id));
@@ -862,6 +923,20 @@ impl PackedMatvec {
         }
         let result = (|| {
             let mut available = claim;
+            if let (Some(ready), Some(slot)) = (ready, available.as_mut())
+                && !slot.hit
+                && slot.route() == ready.route
+                && slot.sizes == ready.sizes
+            {
+                let upload = self.upload_prefetched_expert(ready, *slot)?;
+                // The copy stream records the last event after all three
+                // matrices. One dependency suffices before the fused gate.
+                self.prefetch
+                    .as_ref()
+                    .expect("active reader")
+                    .wait_part(upload, 2)?;
+                slot.hit = true;
+            }
             if let (Some(route), Some(slot)) = (expert.routed, available.as_mut())
                 && buffers.q8.is_some()
                 && !slot.hit
@@ -1090,6 +1165,127 @@ impl PackedMatvec {
 mod tests {
     use super::*;
     use crate::packed_gpu::{ds_gpu_download, ds_gpu_upload};
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn prefill_ahead_matches_demand_with_resident_and_missing_experts() -> io::Result<()> {
+        use crate::packed_gpu::{RoutedCacheProfile, WeightCacheBudget};
+        use std::{fs::File, io::Write};
+        let path = std::env::temp_dir().join(format!("hayase-prefill-{}-gguf", std::process::id()));
+        let mut file = File::create_new(&path)?;
+        let names = ["gate", "up", "down"];
+        let mut header = Vec::from(*b"GGUF");
+        header.extend(3u32.to_le_bytes());
+        header.extend(3u64.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        for (index, name) in names.iter().enumerate() {
+            header.extend((name.len() as u64).to_le_bytes());
+            header.extend(name.as_bytes());
+            header.extend(3u32.to_le_bytes());
+            for n in [32u64, 32, 6] {
+                header.extend(n.to_le_bytes());
+            }
+            header.extend(8u32.to_le_bytes());
+            header.extend((index as u64 * 32 * 34 * 6).to_le_bytes());
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        file.write_all(&header)?;
+        for block in 0..(3 * 6 * 32) {
+            file.write_all(&[0, 0x20])?;
+            let codes = std::array::from_fn::<u8, 32, _>(|j| ((block * 17 + j * 13) % 251) as u8);
+            file.write_all(&codes)?;
+        }
+        file.sync_data()?;
+        let model = Gguf::open(&path)?;
+        std::fs::remove_file(&path)?;
+
+        const TOKENS: usize = 32;
+        let uses = (0..7)
+            .flat_map(|slot| {
+                (0..TOKENS).map(move |token| PrefillUse {
+                    token: token as u32,
+                    slot: (token * 7 + slot) as u32,
+                    scale: 0.25,
+                })
+            })
+            .collect::<Vec<_>>();
+        let groups = (0usize..7)
+            .map(|i| {
+                let route = i.checked_sub(1);
+                PrefillExpert {
+                    expert: Expert {
+                        sources: names.map(|name| (name, (route.unwrap_or(0) * 32) as u64)),
+                        routed: route.map(|id| (0, id)),
+                        scale: 1.,
+                    },
+                    uses: i * TOKENS..(i + 1) * TOKENS,
+                }
+            })
+            .collect::<Vec<_>>();
+        let counts = [vec![6, 5, 4, 3, 2, 1]];
+        let run = |ahead: bool, preload: bool| -> io::Result<Vec<f32>> {
+            let mut gpu = PackedMatvec::new(4096, 32, 32)?
+                .with_expert_scratch(32, 4096, 7)?
+                .with_weight_cache_rounding(
+                    &model,
+                    vec![],
+                    &[names],
+                    RoutedCacheProfile {
+                        counts: preload.then_some(&counts),
+                        ..Default::default()
+                    },
+                    WeightCacheBudget {
+                        limit: Some(1 << 20),
+                        headroom: Some(256 << 20),
+                    },
+                    |_| false,
+                )?;
+            gpu.enable_weight_copy_stream()?;
+            gpu.set_fused_expert_gate_up(true);
+            gpu.reserve_prefill(TOKENS, 32, true)?;
+            if ahead {
+                gpu.enable_expert_read_ahead(&model)?;
+                gpu.set_weight_read_threads(3)?;
+            }
+            gpu.enable_profile()?;
+            let input = (0..TOKENS * 32)
+                .map(|i| ((i * 13 % 113) as f32 - 55.) / 127.)
+                .collect::<Vec<_>>();
+            let pass = |gpu: &mut PackedMatvec| {
+                gpu.sum_prefill_experts(
+                    &model,
+                    ExpertInputs::Host(&input),
+                    &uses,
+                    &groups,
+                    None::<fn(&mut [f32])>,
+                    None,
+                )
+            };
+            let first = pass(&mut gpu)?;
+            let stats = gpu.take_profile();
+            if ahead {
+                // The first two reads are queued before compute. If every
+                // buffer is still in flight, later misses run on demand.
+                let misses = 6 - gpu.preloaded_experts() as u64;
+                assert!((2..=misses).contains(&stats.expert_read_ahead_hits));
+                assert_eq!(
+                    stats.expert_read_ahead_bytes as u64,
+                    stats.expert_read_ahead_hits * 3 * 32 * 34
+                );
+            } else {
+                assert_eq!(stats.expert_read_ahead_hits, 0);
+            }
+            assert!(first.iter().any(|&x| x != 0.));
+            assert_eq!(first, pass(&mut gpu)?);
+            assert_eq!(gpu.take_profile().expert_read_ahead_hits, 0);
+            Ok(first)
+        };
+        let reference = run(false, false)?;
+        assert_eq!(reference, run(true, false)?);
+        assert_eq!(reference, run(true, true)?);
+        Ok(())
+    }
 
     fn upload(data: &[u8]) -> io::Result<Buffer> {
         let buf = Buffer::new(data.len())?;
