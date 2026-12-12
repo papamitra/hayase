@@ -43,12 +43,12 @@ extern "C" int ds_gpu_prepare_residual(const float* streams, const float* previo
 }
 
 extern "C" int ds_gpu_expand_residual(float* streams, const float* update,
-                                     const float* coefficients, unsigned width, unsigned rows) {
+                                     const float* coefficients, unsigned width, unsigned rows, bool ordered) {
     const dim3 blocks((width + ResidualThreads - 1) / ResidualThreads, rows);
 #if defined(__HIP__)
     // Wide prompt batches must match the host expansion. Keep the decode
     // and draft verification arithmetic unchanged.
-    if (rows >= 32)
+    if (ordered)
         expand_residual<true><<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
     else
 #endif
@@ -414,19 +414,19 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 #if defined(__HIP__)
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
-    if (!rows || !groups || !columns || !tokens || tokens % 8) return hipErrorInvalidValue;
+    if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
     const auto grid = [&](unsigned outputs) {
-        return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, tokens / 8);
+        return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
     if (kind == 8 && columns % 32 == 0 && rows % 4 == 0)
-        eight_input_dense_q8<8, 32, 34, 4><<<grid(4), Threads>>>(weights, x, output, rows, columns);
+        eight_input_dense_q8<8, 32, 34, 4><<<grid(4), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 14 && columns % 256 == 0 && rows % 2 == 0)
-        eight_input_dense_q8<14, 256, 210, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns);
+        eight_input_dense_q8<14, 256, 210, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 8 && columns % 32 == 0)
-        eight_input_dense_q8<8, 32, 34, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns);
+        eight_input_dense_q8<8, 32, 34, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 14 && columns % 256 == 0)
-        eight_input_dense_q8<14, 256, 210, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns);
+        eight_input_dense_q8<14, 256, 210, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
     else return hipErrorInvalidValue;
     return hipGetLastError();
 }
@@ -635,9 +635,9 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     bool down, bool wave32) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
-    if (down && wave32 && kind == 13 && columns % 256 == 0 && rows % 2 == 0 && tokens % 16 == 0) {
-        shared_q5k<16, 2, false><<<dim3(rows / 2, tokens / 16), Threads>>>(
-            weights, nullptr, input, output, uses, columns);
+    if (down && wave32 && kind == 13 && columns % 256 == 0 && rows % 2 == 0 && tokens >= 16) {
+        shared_q5k<16, 2, false><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
+            weights, nullptr, input, output, uses, columns, tokens);
         return hipGetLastError();
     }
     if (down && wave32) {
@@ -943,11 +943,11 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     unsigned rows, unsigned columns, unsigned tokens) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
-    if (kind == 13 && columns % 256 == 0 && tokens >= 8 && tokens % 4 == 0) {
-        if (tokens % 16 == 0)
-            shared_q5k<16, 1, true><<<dim3(rows, tokens / 16), Threads>>>(gate, up, input, hidden, uses, columns);
+    if (kind == 13 && columns % 256 == 0 && tokens >= 8) {
+        if (tokens >= 16)
+            shared_q5k<16, 1, true><<<dim3(rows, (tokens + 15) / 16), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         else
-            shared_q5k<4, 1, true><<<dim3(rows, tokens / 4), Threads>>>(gate, up, input, hidden, uses, columns);
+            shared_q5k<4, 1, true><<<dim3(rows, (tokens + 3) / 4), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         return hipGetLastError();
     }
 #endif
@@ -1331,8 +1331,7 @@ extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query
 extern "C" int ds_gpu_ordered_mix(const float* streams, const float* previous,
     const float* scores, float* hidden, float* stats, unsigned width, unsigned rows) {
     if (!rows || !width || width % 1024) return hipErrorInvalidValue;
-    if (!rows || rows % 32 || width % 32) return hipErrorInvalidValue;
-    ordered_mix_input<<<rows / 32, 32>>>(streams, previous, scores, hidden, stats, width);
+    ordered_mix_input<<<(rows + 31) / 32, 32>>>(streams, previous, scores, hidden, stats, width, rows);
     return hipGetLastError();
 }
 

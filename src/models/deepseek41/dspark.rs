@@ -16,6 +16,7 @@ use super::{
 
 const ARCH: &str = "deepseek41-dflash-draft";
 const STAGES: usize = 3;
+pub(super) const CAPTURE_ROWS: usize = if cfg!(feature = "hip") { 3 } else { 2 } * SLIDING_WINDOW;
 pub const BLOCK: usize = 5;
 const COMMIT_ROWS: usize = BLOCK + 1;
 pub(super) const DEFAULT_CONFIDENCE: f32 = 0.6;
@@ -47,7 +48,7 @@ impl TargetCapture {
             .layers
             .iter()
             .position(|&candidate| candidate == layer)?;
-        let offset = ((position % (2 * SLIDING_WINDOW)) * STAGES + index) * DIM;
+        let offset = ((position % CAPTURE_ROWS) * STAGES + index) * DIM;
         self.features.get_mut(offset..offset + DIM)?.try_into().ok()
     }
 }
@@ -63,7 +64,7 @@ impl DeepSeek41<'_> {
             .repeat(STREAMS);
         self.dspark_capture = Some(TargetCapture {
             layers: draft.capture_layers,
-            features: vec![0.0; self.context.min(2 * SLIDING_WINDOW) * STAGES * DIM],
+            features: vec![0.0; self.context.min(CAPTURE_ROWS) * STAGES * DIM],
             mask_token: draft.mask_token,
             mask_streams,
         });
@@ -711,10 +712,10 @@ impl Drafter<'_> {
         self.skipped_context_rows += start - self.context.committed;
         self.context.committed = start;
         while self.context.committed < end {
-            let offset = self.context.committed % (2 * SLIDING_WINDOW);
+            let offset = self.context.committed % CAPTURE_ROWS;
             let count = (end - self.context.committed)
                 .min(COMMIT_ROWS)
-                .min(2 * SLIDING_WINDOW - offset);
+                .min(CAPTURE_ROWS - offset);
             self.context
                 .commit_block(&capture.features[offset * width..(offset + count) * width])?;
         }

@@ -13,7 +13,11 @@ const WIDTH: usize = 512;
 const ROTARY_PAIRS: usize = 32;
 const MAX_ROWS: usize = 262_149;
 const MAX_DIRECT: usize = 512;
-const RING: usize = 256;
+// Matches store_attention_value. The remaining local rows mirror the
+// beginning of the ring so a 128-row window always stays contiguous.
+const RING: usize = if cfg!(feature = "hip") { 384 } else { 256 };
+// The draft block can see five proposal rows beyond the target window.
+const LOCAL_ROWS: usize = if cfg!(feature = "hip") { 517 } else { 512 };
 const TOP: usize = 512;
 pub(crate) const MAX_KV_STORE_ROWS: usize = 8;
 
@@ -366,7 +370,7 @@ impl PackedMatvec {
         if options.width != WIDTH
             || !(1..=MAX_ROWS).contains(&options.rows)
             || options.local_window == 0
-            || options.local_window > RING / 2
+            || options.local_window > 128
             || (options.compressed_banks > 0 && options.rows > TOP && !options.half_kv)
             || definitions.is_empty()
         {
@@ -410,7 +414,7 @@ impl PackedMatvec {
         let aux = Buffer::new(size_of_val(weights.as_slice()))?;
         self.upload_activation(aux.address, &weights)?;
         let local_rows = if options.rows > MAX_DIRECT {
-            RING * 2
+            LOCAL_ROWS
         } else {
             options.rows
         };
@@ -861,7 +865,7 @@ impl PackedMatvec {
         let [keys, values] = work.local;
         let rows = local.len();
         let start = if work.shape.rows > MAX_DIRECT {
-            if rows > RING {
+            if rows > LOCAL_ROWS - RING {
                 return Err(io::Error::other("local attention window exceeds ring"));
             }
             local.start % RING
@@ -879,7 +883,7 @@ impl PackedMatvec {
             .cast();
         let count = step.compressed_rows.min(TOP);
         let capacity = if work.shape.rows > MAX_DIRECT {
-            RING * 2
+            LOCAL_ROWS
         } else {
             work.shape.rows
         } as u32;
@@ -1721,9 +1725,13 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_batched_attention_store_preserves_keys_and_values_bitwise() -> io::Result<()> {
-        const CAPACITY: usize = 8;
-        const START: usize = 2;
-        const COUNT: usize = CAPACITY - START;
+        const CAPACITY: usize = 1024;
+        const START: usize = if cfg!(feature = "hip") {
+            LOCAL_ROWS - 4
+        } else {
+            RING - 2
+        };
+        const COUNT: usize = 6;
         let rows: Vec<f32> = (0..COUNT * WIDTH)
             .map(|i| ((i * 47 % 157) as f32 - 78.0) * 0.013)
             .collect();
@@ -1794,7 +1802,21 @@ mod tests {
                 }
                 Ok(readback)
             };
-            assert_eq!(store(false)?, store(true)?);
+            let actual = store(true)?;
+            assert_eq!(store(false)?, actual);
+            let values = &actual[bytes..];
+            let stride = bytes / CAPACITY;
+            for i in 0..4 {
+                let row = |j: usize| &values[j * stride..(j + 1) * stride];
+                let index = if cfg!(feature = "hip") {
+                    START % RING + i
+                } else {
+                    i
+                };
+                assert!(row(index).iter().any(|&b| b != 0));
+                assert_eq!(row(index), row(index + RING));
+            }
+            assert!(values[LOCAL_ROWS * stride..].iter().all(|&b| b == 0));
         }
         Ok(())
     }

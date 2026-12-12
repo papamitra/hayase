@@ -207,12 +207,13 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
 template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs>
 __global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block* input,
-                                     float* output, unsigned rows, unsigned columns) {
+                                     float* output, unsigned rows, unsigned columns, unsigned tokens) {
     const unsigned row = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
     const unsigned group = blockIdx.y;
     const unsigned first = blockIdx.z * 8 * gridDim.y + group;
+    const unsigned remaining = tokens - blockIdx.z * 8;
     const unsigned stride = (columns / Elements) * Bytes;
     const auto* w = weights + (uint64_t(group) * rows + row) * stride;
     float sums[Outputs][8]{};
@@ -224,7 +225,7 @@ __global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block*
             chunks[r] = dense_q8_weight_chunk<Kind, Elements>(w + r * stride + offset, col);
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
-            const auto& x = input[(first + i * gridDim.y) * (columns / Q8Width) + col / Q8Width];
+            const auto& x = input[(first + (i < remaining ? i : 0) * gridDim.y) * (columns / Q8Width) + col / Q8Width];
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r)
                 sums[r][i] = chunks[r].accumulate(x, (col % Q8Width) / 4, sums[r][i]);
@@ -236,7 +237,7 @@ __global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block*
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r) sums[r][i] += q8_xor(sums[r][i], d);
         }
-        if (lane == 0) {
+        if (lane == 0 && i < remaining) {
             auto* dst = output + (first + i * gridDim.y) * rows + row;
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r) dst[r] = sums[r][i];

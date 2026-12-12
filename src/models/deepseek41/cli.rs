@@ -1204,6 +1204,12 @@ fn generate(
     }
     let started = trace.as_ref().map(|_| Instant::now());
     let mut token = engine.prefill_chunk_greedy(final_chunk)?;
+    if cfg!(feature = "hip")
+        && final_chunk.len() > super::SLIDING_WINDOW
+        && let Some(cache) = prefix.as_mut()
+    {
+        cache.save(engine, prompt_tokens, capacity)?;
+    }
     let mut first_token_ns = None;
     if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
         if token != eos {

@@ -289,7 +289,6 @@ impl DeepSeek41<'_> {
         #[cfg(feature = "hip")]
         if pending.is_none()
             && tokens.len() >= 32
-            && tokens.len().is_multiple_of(32)
             && self.prefill_capacity() > CONTEXT
             && self.gpu.supports_ordered_mix(tokens.len())
             && (0..LAYERS).all(|l| self.gpu.supports_projection_batch(l, 32))

@@ -299,7 +299,7 @@ impl DeepSeek41<'_> {
                         .ablation
                         .as_ref()
                         .map_or(0., |e| e.strength(layer, Output::Attention));
-                    for (group, rows) in states.chunks_exact(32).enumerate() {
+                    for (group, rows) in states.chunks(32).enumerate() {
                         let first = group * 32;
                         let phases = rows
                             .iter()
@@ -308,7 +308,7 @@ impl DeepSeek41<'_> {
                         let compression = model.wide_compression(
                             layer,
                             start + first,
-                            &inputs[first * DIM..(first + 32) * DIM],
+                            &inputs[first * DIM..(first + rows.len()) * DIM],
                         )?;
                         let steps = compression
                             .iter()
@@ -334,7 +334,7 @@ impl DeepSeek41<'_> {
                 |m| m.residual_moe(layer, n, part + 1, false),
             )?;
             if let Some(capture) = &mut self.dspark_capture {
-                for row in n.saturating_sub(2 * super::SLIDING_WINDOW)..n {
+                for row in n.saturating_sub(super::dspark::CAPTURE_ROWS)..n {
                     if let Some(dst) = capture.row(layer, start + row) {
                         self.gpu.read_residual_mean(row, dst)?;
                     }

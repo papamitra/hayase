@@ -48,11 +48,19 @@ __device__ __forceinline__ void store_attention_value(Cache* keys, Cache* values
         pair.y = __fmul_rn(pair.y, __fmul_rn(weights[feature + 1], scale));
     }
     if (rotate) pair = rotate_attention_pair(pair, phases, feature);
-    // Two copies make any visible local window contiguous across a ring wrap.
+    // HIP retains three 128-row windows for two checkpoints and a tail.
+    // Only the first window needs a mirror to read across the wrap.
+#if defined(__HIP__)
+    constexpr unsigned Ring = 384;
+    constexpr unsigned LocalRows = 517;
+#else
+    constexpr unsigned Ring = 256;
+    constexpr unsigned LocalRows = 512;
+#endif
     const bool ring = Normalize && capacity > 512;
     if (ring) {
-        capacity = 512;
-        index %= 256;
+        capacity = LocalRows;
+        index %= Ring;
     }
     auto* value = values + index * AttentionWidth;
     if constexpr (sizeof(Cache) == sizeof(__half)) {
@@ -62,21 +70,21 @@ __device__ __forceinline__ void store_attention_value(Cache* keys, Cache* values
             keys[(feature + 1) * capacity + index] = __high2half(packed);
         }
         reinterpret_cast<__half2*>(value)[threadIdx.x] = packed;
-        if (ring) {
+        if (ring && index < LocalRows - Ring) {
             if (keys != nullptr) {
-                keys[feature * capacity + index + 256] = __low2half(packed);
-                keys[(feature + 1) * capacity + index + 256] = __high2half(packed);
+                keys[feature * capacity + index + Ring] = __low2half(packed);
+                keys[(feature + 1) * capacity + index + Ring] = __high2half(packed);
             }
-            reinterpret_cast<__half2*>(value + 256 * AttentionWidth)[threadIdx.x] = packed;
+            reinterpret_cast<__half2*>(value + Ring * AttentionWidth)[threadIdx.x] = packed;
         }
     } else {
         keys[feature * capacity + index] = pair.x;
         keys[(feature + 1) * capacity + index] = pair.y;
         reinterpret_cast<float2*>(value)[threadIdx.x] = pair;
-        if (ring) {
-            keys[feature * capacity + index + 256] = pair.x;
-            keys[(feature + 1) * capacity + index + 256] = pair.y;
-            reinterpret_cast<float2*>(value + 256 * AttentionWidth)[threadIdx.x] = pair;
+        if (ring && index < LocalRows - Ring) {
+            keys[feature * capacity + index + Ring] = pair.x;
+            keys[(feature + 1) * capacity + index + Ring] = pair.y;
+            reinterpret_cast<float2*>(value + Ring * AttentionWidth)[threadIdx.x] = pair;
         }
     }
 }
@@ -134,10 +142,13 @@ __global__ void attention_heads(float* output, const float* query,
     const float head_sink = sink[blockIdx.x];
     for (unsigned j = lane; j < total; j += AttentionThreads) {
         const auto* key = j < rows ? keys + j : compressed_keys + (j - rows);
+        // The sparse gather bank always has 512 rows, even with a longer
+        // mirror for draft proposals in the local bank.
+        const unsigned stride = j < rows ? capacity : min(capacity, 512u);
         float sum = -0.0f;
 #pragma unroll 4
         for (unsigned i = 0; i < AttentionWidth; ++i) {
-            sum = __fadd_rn(sum, __fmul_rn(cache_to_float(key[i * capacity]), rotated[i]));
+            sum = __fadd_rn(sum, __fmul_rn(cache_to_float(key[i * stride]), rotated[i]));
         }
         scores[j] = __fdiv_rn(sum, root_width);
         if constexpr (ScoreCapacity == AttentionThreads) break;

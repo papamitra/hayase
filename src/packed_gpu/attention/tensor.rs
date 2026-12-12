@@ -49,11 +49,12 @@ impl PackedMatvec {
         let o = layer.output;
         let shape = state.options;
         #[cfg(feature = "cuda")]
-        let valid = tokens <= self.residual_rows() && shape.input == self.residual_width();
+        let valid =
+            tokens >= 8 && tokens <= self.residual_rows() && shape.input == self.residual_width();
         #[cfg(feature = "hip")]
-        let valid = tokens.is_multiple_of(8);
+        let valid = tokens > 0;
         valid
-            && (8..=pair.capacity).contains(&tokens)
+            && tokens <= pair.capacity
             && q.rank == pair.rank
             && self.query_q8_input.is_some()
             && self.q8_attention_output
@@ -145,7 +146,7 @@ impl PackedMatvec {
         }
         let output = self.attention_batch(steps, self.residual_hidden(first), epsilon)?;
         self.remove_residual_directions(output, steps.len(), self.residual_width(), strength)?;
-        self.expand_residual(first, steps.len(), part, output)
+        self.expand_residual_rows(first, steps.len(), part, output, true)
     }
 
     #[cfg(feature = "cuda")]
@@ -437,26 +438,32 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
-                let batch = Buffer::new(N * stride)?;
-                check(
-                    "wide projection",
-                    ds_gpu_hip_batch_q8(
-                        kind,
-                        weights.address,
-                        x.address,
-                        batch.address,
-                        rows as u32,
-                        K as u32,
-                        GROUPS as u32,
-                        N as u32,
-                    ),
-                )?;
-                check(
-                    "read wide",
-                    ds_gpu_download(wide.as_mut_ptr().cast(), batch.address, wide.len()),
-                )?;
+                for n in [1usize, 7, 8, 9, 24, 31, N] {
+                    let batch = Buffer::new(n * stride)?;
+                    check(
+                        "wide projection",
+                        ds_gpu_hip_batch_q8(
+                            kind,
+                            weights.address,
+                            x.address,
+                            batch.address,
+                            rows as u32,
+                            K as u32,
+                            GROUPS as u32,
+                            n as u32,
+                        ),
+                    )?;
+                    check(
+                        "read wide",
+                        ds_gpu_download(wide.as_mut_ptr().cast(), batch.address, n * stride),
+                    )?;
+                    assert_eq!(
+                        &paired[..n * stride],
+                        &wide[..n * stride],
+                        "kind={kind}, n={n}"
+                    );
+                }
             }
-            assert!(paired == wide, "weight kind {kind}");
         }
         Ok(())
     }

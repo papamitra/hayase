@@ -225,9 +225,10 @@ __global__ void expand_residual(float* streams, const float* update,
 // Read consecutive features in groups so independent loads can overlap.
 __global__ void ordered_mix_input(const float* streams, const float* previous,
                                  const float* scores, float* hidden, float* stats,
-                                 unsigned width) {
+                                 unsigned width, unsigned rows) {
 #pragma clang fp contract(off)
     const unsigned row = blockIdx.x * 32 + threadIdx.x;
+    if (row >= rows) return;
     streams += row * 4 * width;
     previous += row * 48;
     hidden += row * width;

@@ -1499,7 +1499,7 @@ mod tests {
                             plan.at(i * size_of::<PrefillUse>()),
                             ROWS as u32,
                             K as u32,
-                            width as u32,
+                            width.min(N - i) as u32,
                         ),
                     )?;
                 }
@@ -1513,6 +1513,7 @@ mod tests {
         let expected = run(1)?;
         assert!(expected.iter().any(|b| *b != 0));
         assert_eq!(expected, run(12)?);
+        assert_eq!(expected, run(19)?);
         assert_eq!(expected, run(N)?);
         let down = |width: usize| -> io::Result<Vec<u32>> {
             let mut bits = vec![0u32; N * ROWS];
@@ -1529,7 +1530,7 @@ mod tests {
                             plan.at(i * size_of::<PrefillUse>()),
                             ROWS as u32,
                             K as u32,
-                            width as u32,
+                            width.min(N - i) as u32,
                             true,
                             true,
                         ),
@@ -1544,6 +1545,7 @@ mod tests {
         };
         let expected = down(2)?;
         assert!(expected.iter().any(|b| *b != 0));
+        assert_eq!(expected, down(19)?);
         assert_eq!(expected, down(N)?);
         Ok(())
     }

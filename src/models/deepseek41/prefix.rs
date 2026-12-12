@@ -28,7 +28,15 @@ pub(super) fn prefill_parts(
     // A wide MoE batch should not force a long tail on the next request.
     let stride = capacity.min(SLIDING_WINDOW);
     let last = (prompt.len() - 1) / stride * stride;
-    let (before, tail) = prompt.split_at(last.max(reused));
+    // The HIP ring keeps two complete windows before the aligned
+    // checkpoint plus the final partial window, even for a cold request.
+    let split_at =
+        if cfg!(feature = "hip") && reused == 0 && (512..=capacity).contains(&prompt.len()) {
+            0
+        } else {
+            last.max(reused)
+        };
+    let (before, tail) = prompt.split_at(split_at);
     // A single wide pass leaves both checkpoint windows in the local rings.
     // Keep the original intermediate checkpoints for multi-pass requests.
     let split = if capacity > stride && before.len() - reused > capacity {
@@ -146,7 +154,13 @@ impl Prefix {
         prompt: usize,
         capacity: usize,
     ) -> io::Result<()> {
-        let len = engine.history.len();
+        // A combined pass has already evaluated the tail. Capture the
+        // same complete groups as if we had stopped before that tail.
+        let len = if engine.history.len() == prompt {
+            (prompt - 1) / SLIDING_WINDOW * SLIDING_WINDOW
+        } else {
+            engine.history.len()
+        };
         if !should_save(len, self.latest.len, prompt, capacity) || !engine.images.is_empty() {
             return Ok(());
         }
@@ -157,7 +171,7 @@ impl Prefix {
         if let Some(capture) = &engine.dspark_capture {
             self.latest.features.copy_from_slice(&capture.features);
         }
-        // Both local KV and DSpark retain two windows. The older checkpoint
+        // Both local KV and DSpark retain at least two windows. The older checkpoint
         // reads only the first one. Later slots are overwritten before use,
         // and absolute compressed rows are truncated on rollback.
         if let Some(earlier) = &mut self.earlier
@@ -220,6 +234,11 @@ mod tests {
         let ids = [0; 7000];
         for reused in [0, 128, 6656, 6784] {
             let (chunks, tail) = prefill_parts(&ids, reused, 8192);
+            if cfg!(feature = "hip") && reused == 0 {
+                assert_eq!(chunks.count(), 0);
+                assert_eq!(tail.len(), 7000);
+                continue;
+            }
             assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [6912 - reused]);
             assert_eq!(tail.len(), 88);
         }

@@ -396,7 +396,7 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
 // projection can fit two output rows in the same block.
 template <unsigned Tile, unsigned Outputs, bool Gate>
 __global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
-    const float* input, float* output, const PrefillExpertUse* uses, unsigned columns) {
+    const float* input, float* output, const PrefillExpertUse* uses, unsigned columns, unsigned tokens) {
     constexpr unsigned Count = Outputs * (Gate ? 2 : 1);
     const unsigned lane = threadIdx.x;
     const unsigned first = blockIdx.y * Tile;
@@ -404,8 +404,10 @@ __global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
     float sums[Count][Tile]{};
     const float* rows[Tile];
 #pragma unroll
-    for (unsigned i = 0; i < Tile; ++i)
-        rows[i] = input + uint64_t(Gate ? uses[first + i].token : first + i) * columns;
+    for (unsigned i = 0; i < Tile; ++i) {
+        const unsigned index = first + i < tokens ? first + i : first;
+        rows[i] = input + uint64_t(Gate ? uses[index].token : index) * columns;
+    }
     for (unsigned col = lane; col < columns; col += Threads) {
         float x[Tile];
 #pragma unroll
@@ -431,6 +433,7 @@ __global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
     };
 #pragma unroll
     for (unsigned i = lane / WaveLanes; i < Tile; i += WavesPerBlock) {
+        if (first + i >= tokens) continue;
         const unsigned dst = Gate ? first + i : uses[first + i].slot;
 #pragma unroll
         for (unsigned r = 0; r < Outputs; ++r) {

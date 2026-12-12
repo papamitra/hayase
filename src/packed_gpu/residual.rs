@@ -36,6 +36,7 @@ unsafe extern "C" {
         coefficients: *const c_void,
         width: u32,
         rows: u32,
+        ordered: bool,
     ) -> i32;
     fn ds_gpu_residual_stream_mean(streams: *const c_void, output: *mut c_void, width: u32) -> i32;
     fn ds_gpu_collapse_residual(
@@ -413,12 +414,25 @@ impl PackedMatvec {
         part: usize,
         update: *const c_void,
     ) -> io::Result<()> {
+        self.expand_residual_rows(row, rows, part, update, rows >= 32)
+    }
+
+    // Arithmetic depends on the parent batch, not the number of rows
+    // remaining in a partial attention tile.
+    pub(super) fn expand_residual_rows(
+        &mut self,
+        row: usize,
+        rows: usize,
+        part: usize,
+        update: *const c_void,
+        ordered: bool,
+    ) -> io::Result<()> {
         let state = self.residual();
         let streams = state.streams(row);
         let coefficients = state.coefficients(row, part);
         let width = state.width as u32;
         self.launch("expand GPU residual", |_| unsafe {
-            ds_gpu_expand_residual(streams, update, coefficients, width, rows as u32)
+            ds_gpu_expand_residual(streams, update, coefficients, width, rows as u32, ordered)
         })
     }
 }
@@ -541,7 +555,9 @@ mod tests {
             gpu.read_residual_hidden(0, &mut actual)?;
             assert!(actual.iter().map(|x| x.to_bits()).eq(expected));
             let hidden = gpu.residual_hidden(0);
-            gpu.expand_residual(0, ROWS, 0, hidden)?;
+            gpu.expand_residual_rows(0, 24, 0, hidden, true)?;
+            let tail = gpu.residual_hidden(24);
+            gpu.expand_residual_rows(24, ROWS - 24, 0, tail, true)?;
             let mut expanded = vec![0.; columns];
             for (row, mix) in stats.iter().enumerate() {
                 gpu.read_residual_streams(row, &mut expanded)?;
@@ -705,8 +721,7 @@ impl PackedMatvec {
     pub(crate) fn supports_ordered_mix(&self, rows: usize) -> bool {
         self.residual.as_ref().is_some_and(|s| {
             rows <= s.rows
-                && rows.is_multiple_of(32)
-                && s.width.is_multiple_of(32)
+                && s.width.is_multiple_of(1024)
                 && s.projections.iter().all(|p| p.kind == TensorType::Bf16)
                 && self.mix_scratch().bytes >= rows * 26 * 4
         })
