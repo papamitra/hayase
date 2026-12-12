@@ -21,12 +21,13 @@ struct AttentionSelection {
 struct LinearSelection {
     __device__ unsigned operator()(unsigned i) const { return i; }
 };
-template <typename Selection>
+template <unsigned HeadsPerWave = 1, typename Selection>
 __global__ void attention_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, RotaryPairs forward, float scale, const Selection selection) {
 #if defined(__HIP__)
-    // One wave owns a head. Keep the query and partial output in registers.
+    // Pair heads on long sequences to share each KV conversion. Dispatch
+    // pairs only for complete blocks, so neither head can be out of bounds.
     // All waves cooperate on the KV load, including those in a partial block.
     constexpr unsigned Waves = AttentionThreads / Q8Width;
     constexpr unsigned Pairs = AttentionPairs / Q8Width;
@@ -34,7 +35,7 @@ __global__ void attention_tile(float* partials, const float* query, const __half
     __shared__ __half2 keys[KeysPerTile][AttentionPairs];
     const unsigned lane = threadIdx.x % Q8Width;
     const unsigned wave = threadIdx.x / Q8Width;
-    const unsigned head = blockIdx.x * Waves + wave;
+    const unsigned head = blockIdx.x * Waves * HeadsPerWave + wave;
     const unsigned first = blockIdx.y * KeysPerTile;
     const unsigned rows = min(KeysPerTile, all_rows - first);
 #pragma unroll
@@ -48,51 +49,75 @@ __global__ void attention_tile(float* partials, const float* query, const __half
     }
     __syncthreads();
     if (head >= heads) return;
-    const auto* q = reinterpret_cast<const float2*>(query) + head * AttentionPairs;
-    float2 rotated[Pairs];
+    float2 rotated[HeadsPerWave][Pairs];
 #pragma unroll
-    for (unsigned i = 0; i < Pairs; ++i) {
-        const unsigned col = lane + i * Q8Width;
-        rotated[i] = rotate_attention_pair(q[col], forward, 2 * col);
+    for (unsigned h = 0; h < HeadsPerWave; ++h) {
+        const auto* q = reinterpret_cast<const float2*>(query) + (head + h * Waves) * AttentionPairs;
+#pragma unroll
+        for (unsigned i = 0; i < Pairs; ++i) {
+            const unsigned col = lane + i * Q8Width;
+            rotated[h][i] = rotate_attention_pair(q[col], forward, 2 * col);
+        }
     }
-    // Retain the original FMA sequence and shuffle tree for every score.
-    float logit = -INFINITY;
-#pragma unroll 4
+    // Keep the same FMA order and shuffle tree within each head.
+    float logit[HeadsPerWave];
+#pragma unroll
+    for (unsigned h = 0; h < HeadsPerWave; ++h) logit[h] = -INFINITY;
+#pragma unroll 2
     for (unsigned j = 0; j < rows; ++j) {
-        float dot = 0.0f;
+        float dot[HeadsPerWave]{};
 #pragma unroll
         for (unsigned i = 0; i < Pairs; ++i) {
             const float2 k = __half22float2(keys[j][lane + i * Q8Width]);
-            dot = fmaf(rotated[i].x, k.x, dot);
-            dot = fmaf(rotated[i].y, k.y, dot);
+#pragma unroll
+            for (unsigned h = 0; h < HeadsPerWave; ++h) {
+                dot[h] = fmaf(rotated[h][i].x, k.x, dot[h]);
+                dot[h] = fmaf(rotated[h][i].y, k.y, dot[h]);
+            }
         }
-        for (unsigned d = Q8Width / 2; d; d /= 2) dot += q8_xor(dot, d);
-        if (lane == j) logit = dot * scale;
+#pragma unroll
+        for (unsigned h = 0; h < HeadsPerWave; ++h) {
+            for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += q8_xor(dot[h], d);
+            if (lane == j) logit[h] = dot[h] * scale;
+        }
     }
-    float maximum = logit;
-    for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, q8_xor(maximum, d));
-    const float weight = lane < rows ? expf(logit - maximum) : 0.0f;
-    float denominator = weight;
-    for (unsigned d = Q8Width / 2; d; d /= 2) denominator += q8_xor(denominator, d);
-    auto* tile = partials + (blockIdx.y * heads + head) * PartialStride;
-    if (lane == 0) {
-        tile[0] = maximum;
-        tile[1] = denominator;
+    float weight[HeadsPerWave];
+#pragma unroll
+    for (unsigned h = 0; h < HeadsPerWave; ++h) {
+        float maximum = logit[h];
+        for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, q8_xor(maximum, d));
+        weight[h] = lane < rows ? expf(logit[h] - maximum) : 0.0f;
+        float denominator = weight[h];
+        for (unsigned d = Q8Width / 2; d; d /= 2) denominator += q8_xor(denominator, d);
+        auto* tile = partials + (blockIdx.y * heads + head + h * Waves) * PartialStride;
+        if (lane == 0) {
+            tile[0] = maximum;
+            tile[1] = denominator;
+        }
     }
-    float2 sums[Pairs]{};
-#pragma unroll 4
+    float2 sums[HeadsPerWave][Pairs]{};
+#pragma unroll 2
     for (unsigned j = 0; j < rows; ++j) {
-        const float w = __shfl(weight, j, Q8Width);
+        float w[HeadsPerWave];
+#pragma unroll
+        for (unsigned h = 0; h < HeadsPerWave; ++h) w[h] = __shfl(weight[h], j, Q8Width);
 #pragma unroll
         for (unsigned i = 0; i < Pairs; ++i) {
             const float2 v = __half22float2(keys[j][lane + i * Q8Width]);
-            sums[i].x = fmaf(w, v.x, sums[i].x);
-            sums[i].y = fmaf(w, v.y, sums[i].y);
+#pragma unroll
+            for (unsigned h = 0; h < HeadsPerWave; ++h) {
+                sums[h][i].x = fmaf(w[h], v.x, sums[h][i].x);
+                sums[h][i].y = fmaf(w[h], v.y, sums[h][i].y);
+            }
         }
     }
 #pragma unroll
-    for (unsigned i = 0; i < Pairs; ++i)
-        reinterpret_cast<float2*>(tile + 2)[lane + i * Q8Width] = sums[i];
+    for (unsigned h = 0; h < HeadsPerWave; ++h) {
+        auto* tile = partials + (blockIdx.y * heads + head + h * Waves) * PartialStride;
+#pragma unroll
+        for (unsigned i = 0; i < Pairs; ++i)
+            reinterpret_cast<float2*>(tile + 2)[lane + i * Q8Width] = sums[h][i];
+    }
 #else
     __shared__ __half2 keys[KeysPerTile][AttentionPairs];
     __shared__ float2 queries[HeadsPerTile][AttentionPairs];

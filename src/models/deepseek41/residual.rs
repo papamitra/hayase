@@ -246,6 +246,82 @@ impl DeepSeek41<'_> {
         })
     }
 
+    fn wide_engram(
+        &mut self,
+        layer: usize,
+        module: usize,
+        start: usize,
+        inputs: &mut [f32],
+    ) -> io::Result<()> {
+        use super::{STREAMS, TensorType};
+        use rayon::prelude::*;
+        use std::collections::HashMap;
+        const WIDTH: usize = STREAMS * DIM;
+        const PROJECTED: usize = WIDTH + DIM;
+        let n = inputs.len() / DIM;
+        let name = block(layer, "engram_kv.weight");
+        let batched = self.q8_engram
+            && n >= 128
+            && matches!(
+                self.model.tensor(&name)?.kind,
+                TensorType::Q6K | TensorType::Q8_0
+            );
+        let batch = (inputs.len() / WIDTH).min(if batched { 256 } else { 32 });
+        let mut projections = Vec::new();
+        for first in (0..n).step_by(batch) {
+            self.check_cancelled()?;
+            let count = batch.min(n - first);
+            let rows = &mut inputs[..count * WIDTH];
+            self.gpu.read_residual_streams(first, rows)?;
+            if batched {
+                // Repeated n-grams share only the table projection. Every
+                // position still evaluates its own residual-dependent gate.
+                let mut slots = HashMap::with_capacity(count);
+                let mut keys = Vec::with_capacity(count);
+                let mut indices = Vec::with_capacity(count);
+                for position in start + first..start + first + count {
+                    let key = self.engram.rows(module, &self.history[..=position]);
+                    indices.push(*slots.entry(key).or_insert_with(|| {
+                        keys.push(key);
+                        keys.len() - 1
+                    }));
+                }
+                if let Some(profile) = &mut self.profile {
+                    profile.engram_projection_cache_hits += (count - keys.len()) as u64;
+                    profile.engram_q8_1 += keys.len() as u64;
+                }
+                // Pad only the final wave group. The extra results are never selected.
+                keys.resize(keys.len().next_multiple_of(8), keys[0]);
+                projections.resize(keys.len() * PROJECTED, 0.);
+                for (keys, dst) in keys.chunks(32).zip(projections.chunks_mut(32 * PROJECTED)) {
+                    self.gpu.project_gathered_batch(
+                        self.model,
+                        "per_layer_token_embd.weight",
+                        keys,
+                        &name,
+                        dst,
+                    )?;
+                }
+                let weights = &self.engram.gate_weights[module];
+                let gate = |(stream, index): (&mut [f32], usize)| {
+                    let offset = index * PROJECTED;
+                    Self::engram_gate(stream, &projections[offset..offset + PROJECTED], weights);
+                };
+                if let Some(pool) = self.gpu.cpu_workers() {
+                    pool.install(|| rows.par_chunks_exact_mut(WIDTH).zip(indices).for_each(gate));
+                } else {
+                    rows.chunks_exact_mut(WIDTH).zip(indices).for_each(gate);
+                }
+            } else {
+                for (i, streams) in rows.chunks_exact_mut(WIDTH).enumerate() {
+                    self.apply_engram(layer, module, start + first + i, streams)?;
+                }
+            }
+            self.gpu.write_residual_streams(first, rows)?;
+        }
+        Ok(())
+    }
+
     /// Wide prefill keeps four streams per position on device. Preserve the
     /// host path's ordered RMS, coefficients, and final output head.
     pub(super) fn ordered_prefill(
@@ -264,21 +340,7 @@ impl DeepSeek41<'_> {
             if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
                 self.measure(
                     |p| &mut p.engram_ns,
-                    |model| {
-                        // Reuse the idle projection buffer for contiguous DMA.
-                        // Apply the host projections in the original token order.
-                        let width = super::STREAMS * DIM;
-                        let batch = (inputs.len() / width).min(32);
-                        for first in (0..n).step_by(batch) {
-                            let rows = &mut inputs[..batch.min(n - first) * width];
-                            model.gpu.read_residual_streams(first, rows)?;
-                            for (i, streams) in rows.chunks_exact_mut(width).enumerate() {
-                                model.apply_engram(layer, module, start + first + i, streams)?;
-                            }
-                            model.gpu.write_residual_streams(first, rows)?;
-                        }
-                        Ok::<_, io::Error>(())
-                    },
+                    |model| model.wide_engram(layer, module, start, &mut inputs),
                 )?;
             }
             let part = 2 * layer;

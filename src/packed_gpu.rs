@@ -2221,38 +2221,12 @@ impl PackedMatvec {
         let matrix = model.tensor(projection)?;
         let bytes = matrix_bytes(matrix, columns, output.len())?;
         let weights = self.weight_address(model, projection, 0, bytes, matrix.row_bytes, false)?;
-        self.staging.resize(self.staging.len().max(packed_bytes), 0);
-        let read_started = self.profile.is_some().then(Instant::now);
-        let pool = self
-            .cpu_worker_pool
-            .as_deref()
-            .filter(|_| cfg!(feature = "cuda") && self.parallel_weight_reads && rows > 1);
-        model.gather_rows(table, indices, &mut self.staging[..packed_bytes], pool)?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, read_started) {
-            profile.stats.weight_read_ns += elapsed_ns(started);
-            profile.stats.weight_read_bytes += packed_bytes;
-            profile.stats.weight_read_calls += rows as u64;
-            if pool.is_some() {
-                profile.stats.parallel_weight_read_calls += rows as u64;
-            }
-        }
-        // The projection output is free until the unpack has consumed these bytes.
-        let upload_started = self.profile.is_some().then(Instant::now);
-        check("upload gathered packed rows", unsafe {
-            ds_gpu_upload(
-                self.output.address,
-                self.staging.as_ptr().cast(),
-                packed_bytes,
-            )
-        })?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, upload_started) {
-            profile.stats.weight_upload_ns += elapsed_ns(started);
-        }
-        self.enqueue_unpack(
-            tensor.kind,
+        self.gather_input(
+            model,
+            table,
+            indices,
             self.output.address,
             self.input.address,
-            (width, rows),
         )?;
         let rounded = round_input
             && self.project_dense_q8(
@@ -2278,6 +2252,43 @@ impl PackedMatvec {
         }
         self.download(output)?;
         Ok(rounded)
+    }
+
+    fn gather_input(
+        &mut self,
+        model: &Gguf,
+        table: &str,
+        indices: &[u64],
+        scratch: *mut c_void,
+        input: *mut c_void,
+    ) -> io::Result<()> {
+        let tensor = model.tensor(table)?;
+        let width = usize::try_from(tensor.dimensions[0]).map_err(io::Error::other)?;
+        let rows = indices.len();
+        let packed_bytes = matrix_bytes(tensor, width, rows)?;
+        self.staging.resize(self.staging.len().max(packed_bytes), 0);
+        let read_started = self.profile.is_some().then(Instant::now);
+        let pool = self.cpu_worker_pool.as_deref().filter(|_| {
+            (cfg!(feature = "cuda") || rows > 32) && self.parallel_weight_reads && rows > 1
+        });
+        model.gather_rows(table, indices, &mut self.staging[..packed_bytes], pool)?;
+        if let (Some(profile), Some(started)) = (&mut self.profile, read_started) {
+            profile.stats.weight_read_ns += elapsed_ns(started);
+            profile.stats.weight_read_bytes += packed_bytes;
+            profile.stats.weight_read_calls += rows as u64;
+            if pool.is_some() {
+                profile.stats.parallel_weight_read_calls += rows as u64;
+            }
+        }
+        // The projection output is free until the unpack has consumed these bytes.
+        let upload_started = self.profile.is_some().then(Instant::now);
+        check("upload gathered packed rows", unsafe {
+            ds_gpu_upload(scratch, self.staging.as_ptr().cast(), packed_bytes)
+        })?;
+        if let (Some(profile), Some(started)) = (&mut self.profile, upload_started) {
+            profile.stats.weight_upload_ns += elapsed_ns(started);
+        }
+        self.enqueue_unpack(tensor.kind, scratch, input, (width, rows))
     }
 
     fn matrix_address(

@@ -68,6 +68,77 @@ impl PackedMatvec {
             && o.grouped.rows.is_multiple_of(64 * o.groups)
     }
 
+    // Before the attention projections start, reuse their scratch to
+    // unpack groups of table rows and apply one shared projection.
+    #[cfg(feature = "hip")]
+    pub(crate) fn project_gathered_batch<const N: usize>(
+        &mut self,
+        model: &Gguf,
+        table: &str,
+        indices: &[[u64; N]],
+        projection: &str,
+        output: &mut [f32],
+    ) -> io::Result<()> {
+        use crate::packed_gpu::matrix_bytes;
+        let n = indices.len();
+        let tensor = model.tensor(table)?;
+        let matrix = model.tensor(projection)?;
+        let width = usize::try_from(tensor.dimensions[0]).map_err(io::Error::other)?;
+        let columns = width
+            .checked_mul(N)
+            .ok_or_else(|| io::Error::other("gather width overflow"))?;
+        let scratch = self.attention_pair_scratch()?;
+        if n == 0
+            || n > scratch.capacity
+            || !n.is_multiple_of(8)
+            || !output.len().is_multiple_of(n)
+            || !columns.is_multiple_of(256)
+            || !matches!(matrix.kind, TensorType::Q8_0 | TensorType::Q6K)
+            || self.dense_q8_input_for(matrix.kind).is_none()
+        {
+            return Err(io::Error::other("invalid gathered batch"));
+        }
+        let rows = output.len() / n;
+        let bytes = matrix_bytes(matrix, columns, rows)?;
+        let packed_bytes = matrix_bytes(tensor, width, indices.as_flattened().len())?;
+        let elements = u32::try_from(
+            columns
+                .checked_mul(n)
+                .ok_or_else(|| io::Error::other("batch size overflow"))?,
+        )
+        .map_err(io::Error::other)?;
+        let input_bytes = elements as usize * size_of::<f32>();
+        scratch.buffer.require(
+            "gathered projection",
+            input_bytes + size_of_val(output).max(packed_bytes),
+        )?;
+        scratch
+            .q8
+            .require("gathered Q8 inputs", elements as usize / 32 * 36)?;
+        let input = scratch.buffer.address;
+        let dst = scratch.buffer.at(input_bytes);
+        let packed = scratch.q8.address;
+        let weights = self.weight_address(model, projection, 0, bytes, matrix.row_bytes, false)?;
+        self.gather_input(model, table, indices.as_flattened(), dst, input)?;
+        self.launch("pack gathered Q8 batch", |_| unsafe {
+            ds_gpu_pack_dense_q8(input, packed, elements)
+        })?;
+        self.tensor_project(
+            ResidentProjection {
+                kind: matrix.kind,
+                weights,
+                bytes,
+                rows,
+            },
+            packed,
+            dst,
+            columns,
+            1,
+            n,
+        )?;
+        self.download_bytes(dst, output.as_mut_ptr().cast(), size_of_val(output))
+    }
+
     fn tensor_project(
         &mut self,
         matrix: ResidentProjection,
@@ -381,6 +452,91 @@ mod tests {
                 assert_eq!(value, expected[i], "token count {n}, output {i}");
             }
             assert!(actual[n * WIDTH..].iter().all(|&x| x == 0.0));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn gathered_projection_matches_individual_q6k_rows() -> io::Result<()> {
+        use std::io::Write;
+        const N: usize = 24;
+        const K: usize = N * 256;
+        const OUTPUT: usize = 256;
+        const TABLE: usize = 64;
+        let mut data = Vec::from(*b"GGUF");
+        data.extend(3u32.to_le_bytes());
+        data.extend(2u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        for (name, width, rows, kind, offset) in [
+            ("table", 256, TABLE, 13u32, 0),
+            ("matrix", K, OUTPUT, 14, TABLE * 176),
+        ] {
+            data.extend((name.len() as u64).to_le_bytes());
+            data.extend(name.as_bytes());
+            data.extend(2u32.to_le_bytes());
+            data.extend((width as u64).to_le_bytes());
+            data.extend((rows as u64).to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend((offset as u64).to_le_bytes());
+        }
+        data.resize(data.len().next_multiple_of(32), 0);
+        for i in 0..TABLE {
+            data.extend([1, 14, 17, 16]);
+            data.extend((0..172).map(|j| (i * 17 + j * 31) as u8));
+        }
+        for i in 0..N * OUTPUT {
+            data.extend((0..208).map(|j| (i * 37 + j * 23) as u8));
+            data.extend([1, 18]);
+        }
+        let path = std::env::temp_dir().join(format!("hayase-gather-{}.gguf", std::process::id()));
+        std::fs::File::create_new(&path)?.write_all(&data)?;
+        let model = Gguf::open(&path);
+        std::fs::remove_file(path)?;
+        let model = model?;
+        let mut gpu = PackedMatvec::new(N * OUTPUT * 210, K, K)?;
+        gpu.reserve_dense_q8_input(K)?;
+        gpu.set_cpu_workers(3)?;
+        gpu.parallel_weight_reads = true;
+        let options = AttentionGeometry {
+            input: 512,
+            heads: 16,
+            width: WIDTH,
+            rows: 32,
+            local_window: 32,
+            grouped_output: (1, 512),
+            compressed_banks: 0,
+            half_kv: true,
+        };
+        gpu.attention = Some(DeviceAttention {
+            layers: vec![],
+            raw: KvBanks::reserve(32, 1, true, false)?,
+            compressed: None,
+            gathered: None,
+            aux: Buffer::new(4)?,
+            options,
+            pair: Some(PairScratch::reserve(options, 512, 32)?),
+            block_queries: None,
+            tile_partials: None,
+        });
+        let keys: Vec<[u64; N]> = (0..32)
+            .map(|i| std::array::from_fn(|j| ((i * 29 + j * 3) % TABLE) as u64))
+            .collect();
+        let mut expected = vec![0.; 32 * OUTPUT];
+        for (key, dst) in keys.iter().zip(expected.chunks_exact_mut(OUTPUT)) {
+            assert!(gpu.project_gathered_rows(&model, ("table", key), "matrix", dst, true)?);
+        }
+        assert!(expected.iter().any(|&x| x != 0.));
+        for count in [8, 16, 24, 32] {
+            let mut actual = vec![0.; count * OUTPUT];
+            gpu.project_gathered_batch(&model, "table", &keys[..count], "matrix", &mut actual)?;
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
         }
         Ok(())
     }

@@ -546,22 +546,31 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
 #if defined(__HIP__)
     constexpr unsigned waves = AttentionThreads / Q8Width;
     const unsigned blocks = (heads + waves - 1) / waves;
+    const auto launch = [&](auto selection) {
+        if (total >= 352 && heads % (2 * waves) == 0) {
+            attention_tile<2><<<dim3(blocks / 2, tiles), AttentionThreads>>>(scratch, query,
+                static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+                heads, rows, total, fwd, 1.0f / root_width, selection);
+        } else {
+            attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
+                static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+                heads, rows, total, fwd, 1.0f / root_width, selection);
+        }
+    };
     if (selected) {
         if (compressed > 512) return hipErrorInvalidValue;
         AttentionSelection selection{};
         std::memcpy(selection.rows, selected, compressed * sizeof(unsigned));
-        attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
-            static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
-            heads, rows, total, fwd, 1.0f / root_width, selection);
-    } else
+        launch(selection);
+    } else {
+        launch(LinearSelection{});
+    }
 #else
     const unsigned blocks = heads / HeadsPerTile;
+    attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
+        static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+        heads, rows, total, fwd, 1.0f / root_width, LinearSelection{});
 #endif
-    {
-        attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
-            static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
-            heads, rows, total, fwd, 1.0f / root_width, LinearSelection{});
-    }
     const auto status = RUNTIME(GetLastError)();
     if (status != RUNTIME(Success)) return status;
     combine_attention_tiles<<<heads, AttentionThreads>>>(output, scratch, sinks, heads, tiles, inv);

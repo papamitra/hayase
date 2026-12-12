@@ -1447,7 +1447,7 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn sparse_tiles_match_gathered_rows_bitwise() -> io::Result<()> {
-        const HEADS: usize = 4;
+        const HEADS: usize = 16;
         let mut gpu = PackedMatvec::new(4, HEADS * WIDTH, HEADS * WIDTH)?;
         let kv = KvBanks::reserve(512, 2, true, false)?;
         let src = kv.bank(0)[1];
@@ -1465,7 +1465,7 @@ mod tests {
             .map(|i| (i % 157) as f32 * 0.007 - 0.5)
             .collect();
         gpu.upload_activation(gpu.input.address, &query)?;
-        for count in [1, 15, 17, 512] {
+        for count in [1, 15, 17, 224, 225, 226, 512] {
             check("gather selected test values", unsafe {
                 ds_gpu_gather_attention_rows(
                     src,
@@ -1475,24 +1475,26 @@ mod tests {
                     count,
                 )
             })?;
-            let mut run = |values, ids| -> io::Result<Vec<u32>> {
-                check("run attention tiles", unsafe {
-                    ds_gpu_attention_tiled(
-                        gpu.output.address,
-                        gpu.input.address,
-                        src,
-                        values,
-                        gpu.input.address,
-                        scratch.address,
-                        HEADS as u32,
-                        127,
-                        count,
-                        phases.as_ptr().cast(),
-                        phases.as_ptr().cast(),
-                        (WIDTH as f32).sqrt(),
-                        ids,
-                    )
-                })?;
+            let mut run = |values, ids, heads: usize| -> io::Result<Vec<u32>> {
+                for h in (0..HEADS).step_by(heads) {
+                    check("run attention tiles", unsafe {
+                        ds_gpu_attention_tiled(
+                            gpu.output.at(h * WIDTH * 4),
+                            gpu.input.at(h * WIDTH * 4),
+                            src,
+                            values,
+                            gpu.input.at(h * 4),
+                            scratch.address,
+                            heads as u32,
+                            127,
+                            count,
+                            phases.as_ptr().cast(),
+                            phases.as_ptr().cast(),
+                            (WIDTH as f32).sqrt(),
+                            ids,
+                        )
+                    })?;
+                }
                 let mut bits = vec![0u32; HEADS * WIDTH];
                 gpu.download_bytes(
                     gpu.output.address,
@@ -1501,8 +1503,10 @@ mod tests {
                 )?;
                 Ok(bits)
             };
-            let expected = run(gathered, std::ptr::null())?;
-            let direct = run(src, selected.as_ptr())?;
+            // Four heads force the single-head path even for long sequences.
+            let expected = run(gathered, std::ptr::null(), 4)?;
+            assert!(expected == run(gathered, std::ptr::null(), HEADS)?);
+            let direct = run(src, selected.as_ptr(), HEADS)?;
             assert!(expected == direct, "sparse count {count}");
         }
         Ok(())

@@ -1090,8 +1090,13 @@ impl<'a> DeepSeek41<'a> {
             }
         }
         let projected = &slot.as_ref().expect("Engram projection filled").values;
+        Self::engram_gate(streams, projected, &self.engram.gate_weights[module]);
+        Ok(())
+    }
+
+    fn engram_gate(streams: &mut [f32], projected: &[f32], gate_weights: &[f32]) {
         let value = &projected[STREAMS * DIM..];
-        let weights = self.engram.gate_weights[module].chunks_exact(DIM);
+        let weights = gate_weights.chunks_exact(DIM);
         for (i, (stream, weight)) in streams.chunks_exact_mut(DIM).zip(weights).enumerate() {
             let key = &projected[i * DIM..(i + 1) * DIM];
             let dot = stream
@@ -1108,7 +1113,6 @@ impl<'a> DeepSeek41<'a> {
                 *dst += gate * src;
             }
         }
-        Ok(())
     }
 
     fn expert(&mut self, expert: &Expert<'_>, input: &[f32], output: &mut [f32]) -> io::Result<()> {
