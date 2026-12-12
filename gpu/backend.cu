@@ -28,8 +28,16 @@ extern "C" int ds_gpu_remove_projection_directions(float* values, const float* b
                                                    unsigned rows, unsigned rank, float strength) {
     if (width == 0 || row_stride < width || rows == 0 || rank == 0 || rank > 4)
         return RUNTIME(ErrorInvalidValue);
-    remove_projection_directions<<<rows, ResidualThreads>>>(values, basis, width, row_stride, rank,
-                                                           strength);
+#if defined(__HIP__)
+    // Wide prefill has enough rows to hide the latency of the scalar loads.
+    if (rows > 8) {
+        remove_projection_directions<false><<<rows, ResidualThreads>>>(
+            values, basis, width, row_stride, rank, strength);
+        return hipGetLastError();
+    }
+#endif
+    remove_projection_directions<true><<<rows, ResidualThreads>>>(
+        values, basis, width, row_stride, rank, strength);
     return RUNTIME(GetLastError)();
 }
 
@@ -174,7 +182,7 @@ struct FileExpertTransfer {
 static_assert(sizeof(FileExpertTransfer) == 80);
 
 extern "C" int ds_gpu_upload_file_experts(const FileExpertTransfer* transfers, unsigned count,
-                                         void* copy, void* ready_ptr) {
+                                         void* copy, void* ready_ptr, bool defer_wait) {
     const auto copy_stream = static_cast<RUNTIME(Stream_t)>(copy);
     const auto ready = static_cast<RUNTIME(Event_t)>(ready_ptr);
     auto status = RUNTIME(Success);
@@ -190,7 +198,7 @@ extern "C" int ds_gpu_upload_file_experts(const FileExpertTransfer* transfers, u
     }
     if (status == RUNTIME(Success) && used_copy_stream) {
         status = RUNTIME(EventRecord)(ready, copy_stream);
-        if (status == RUNTIME(Success)) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
+        if (!defer_wait && status == RUNTIME(Success)) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
     }
     if (status != RUNTIME(Success)) {
         if (used_copy_stream) (void)RUNTIME(StreamSynchronize)(copy_stream);

@@ -45,6 +45,7 @@ unsafe extern "C" {
         count: u32,
         copy_stream: *mut c_void,
         ready: *mut c_void,
+        defer_wait: bool,
     ) -> i32;
     fn ds_gpu_upload_file_expert(
         sources: *const *const c_void,
@@ -293,6 +294,7 @@ impl HostExperts {
         &self,
         claims: &[Option<super::Claim>],
         stream: Option<*mut c_void>,
+        defer_wait: bool,
     ) -> io::Result<()> {
         let mut transfers = [FileExpertTransfer {
             sources: [std::ptr::null(); 3],
@@ -326,7 +328,15 @@ impl HostExperts {
                 claims.len() as u32,
                 stream.unwrap_or(std::ptr::null_mut()),
                 self.upload_done.0,
+                defer_wait,
             )
+        })
+    }
+
+    #[cfg(feature = "hip")]
+    pub(super) fn wait_file_batch(&self) -> io::Result<()> {
+        check("wait for decode expert transfers", unsafe {
+            ds_gpu_wait_for_weight_copy(self.upload_done.0)
         })
     }
 

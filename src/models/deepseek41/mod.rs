@@ -1237,26 +1237,49 @@ impl<'a> DeepSeek41<'a> {
         Ok(output)
     }
 
+    fn compression_pair(
+        &mut self,
+        input: ActivationRow<'_>,
+        first: (&str, usize),
+        second: Option<(&str, usize)>,
+    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        match input {
+            ActivationRow::Host(x) => {
+                let a = self.matrix(first.0, 0, x, first.1)?;
+                let b = if let Some((name, rows)) = second {
+                    self.matrix(name, 0, x, rows)?
+                } else {
+                    Vec::new()
+                };
+                Ok((a, b))
+            }
+            ActivationRow::Residual(row) => {
+                let mut values = match second {
+                    Some(b) => self
+                        .gpu
+                        .residual_projections(self.model, row, &[first, b])?,
+                    None => self.gpu.residual_projections(self.model, row, &[first])?,
+                };
+                let b = values.split_off(first.1);
+                Ok((values, b))
+            }
+        }
+    }
+
     fn update_compression(
         &mut self,
         layer: usize,
         position: usize,
-        input: &[f32],
+        input: ActivationRow<'_>,
     ) -> io::Result<()> {
         let ratio = self.ratios[layer] as usize;
-        let mut latent = self.matrix(
-            &block(layer, "attn_compressor_kv.weight"),
-            0,
+        let gate = block(layer, "attn_compressor_gate.weight");
+        let (mut latent, score) = self.compression_pair(
             input,
-            HEAD_DIM,
+            (&block(layer, "attn_compressor_kv.weight"), HEAD_DIM),
+            (ratio == 2).then_some((gate.as_str(), HEAD_DIM)),
         )?;
         if ratio == 2 {
-            let score = self.matrix(
-                &block(layer, "attn_compressor_gate.weight"),
-                0,
-                input,
-                HEAD_DIM,
-            )?;
             let Some((previous, gate)) = self.attention[layer].pending.take() else {
                 self.attention[layer].pending = Some((latent, score));
                 return Ok(());
@@ -1336,7 +1359,7 @@ impl<'a> DeepSeek41<'a> {
         rotary(&mut kv, &phases.forward);
         self.attention[layer].local.push(kv);
         if compressed && self.sources[layer] == layer {
-            self.update_compression(layer, position, input)?;
+            self.update_compression(layer, position, ActivationRow::Host(input))?;
         }
 
         let sink = self.vector(&label("sinks"), HEADS)?;
@@ -1414,6 +1437,15 @@ impl<'a> DeepSeek41<'a> {
         layer: usize,
         position: usize,
         input: &[f32],
+    ) -> io::Result<DeviceCompression> {
+        self.prepare_compression_from(layer, position, ActivationRow::Host(input))
+    }
+
+    fn prepare_compression_from(
+        &mut self,
+        layer: usize,
+        position: usize,
+        input: ActivationRow<'_>,
     ) -> io::Result<DeviceCompression> {
         let source = self.sources[layer];
         let previous = self.attention[source].compressed.len();

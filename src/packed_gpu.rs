@@ -1608,11 +1608,60 @@ impl PackedMatvec {
         input: &[f32],
         rows: usize,
     ) -> io::Result<()> {
-        self.input.require("input", size_of_val(input))?;
-        self.output.require("output", rows * size_of::<f32>())?;
+        self.enqueue_rows_at(
+            model,
+            tensor,
+            first_row,
+            ActivationRow::Host(input),
+            rows,
+            0,
+        )
+    }
+
+    // The independent projections use the original matvec and rounding.
+    // Their outputs share one transfer back to the host.
+    pub(crate) fn residual_projections(
+        &mut self,
+        model: &Gguf,
+        row: usize,
+        projections: &[(&str, usize)],
+    ) -> io::Result<Vec<f32>> {
+        let mut offset = 0;
+        for &(name, rows) in projections {
+            self.enqueue_rows_at(model, name, 0, ActivationRow::Residual(row), rows, offset)?;
+            offset += rows;
+        }
+        let mut result = vec![0.; offset];
+        self.download(&mut result)?;
+        Ok(result)
+    }
+
+    fn enqueue_rows_at(
+        &mut self,
+        model: &Gguf,
+        tensor: &str,
+        first_row: u64,
+        input: ActivationRow<'_>,
+        rows: usize,
+        offset: usize,
+    ) -> io::Result<()> {
+        let (src, columns) = match input {
+            ActivationRow::Host(x) => {
+                self.input.require("input", size_of_val(x))?;
+                self.upload_activation(self.input.address, x)?;
+                (self.input.address, x.len())
+            }
+            ActivationRow::Residual(row) if row < self.residual_rows() => {
+                (self.residual_hidden(row), self.residual_width())
+            }
+            _ => return Err(io::Error::other("invalid residual projection row")),
+        };
+        self.output
+            .require("projection output", (offset + rows) * size_of::<f32>())?;
+        let dst = self.output.at(offset * size_of::<f32>());
         let info = model.tensor(tensor)?;
-        let bytes = matrix_bytes(info, input.len(), rows)?;
-        let bf16_row = size_of_val(input) / 2;
+        let bytes = matrix_bytes(info, columns, rows)?;
+        let bf16_row = columns * 2;
         let bf16_bytes = bf16_row * rows;
         if let Some(weights) = self.resident.as_ref().and_then(|resident| {
             resident.bf16_address(tensor, first_row, bf16_row as u64, bf16_bytes)
@@ -1622,25 +1671,11 @@ impl PackedMatvec {
                 profile.stats.resident_weight_calls += 1;
                 profile.stats.resident_weight_bytes += bf16_bytes;
             }
-            self.upload_activation(self.input.address, input)?;
-            return self.matvec(
-                TensorType::Bf16,
-                weights,
-                self.input.address,
-                self.output.address,
-                (input.len(), rows, false),
-            );
+            return self.matvec(TensorType::Bf16, weights, src, dst, (columns, rows, false));
         }
         let weights =
             self.weight_address(model, tensor, first_row, bytes, info.row_bytes, false)?;
-        self.upload_activation(self.input.address, input)?;
-        self.matvec(
-            info.kind,
-            weights,
-            self.input.address,
-            self.output.address,
-            (input.len(), rows, false),
-        )
+        self.matvec(info.kind, weights, src, dst, (columns, rows, false))
     }
 
     pub(crate) fn enqueue_bf16_projection_batch(

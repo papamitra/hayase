@@ -12,6 +12,7 @@ constexpr unsigned ResidualStreams = 4;
 constexpr unsigned ResidualCoefficients = 24;
 
 // Keep each direction's accumulation order the same as the CPU's.
+template <bool StageProducts>
 __global__ void remove_projection_directions(float* values, const float* basis,
     unsigned width, unsigned row_stride, unsigned rank, float strength) {
 #if defined(__HIP__)
@@ -20,47 +21,59 @@ __global__ void remove_projection_directions(float* values, const float* basis,
     __shared__ float coefficients[4];
     float* row = values + blockIdx.x * row_stride;
     const unsigned lane = threadIdx.x;
-#if defined(__HIP__)
-    if (lane < rank) {
-        // Load independent products before the ordered adds, keeping this
-        // small group in registers rather than synchronizing through LDS.
-        constexpr unsigned Group = 8;
-        float dot = 0.0f;
-        unsigned i = 0;
-        for (; i + Group <= width; i += Group) {
-            float products[Group];
-#pragma unroll
-            for (unsigned j = 0; j < Group; ++j) {
-                products[j] = basis[(i + j) * rank + lane] * row[i + j];
-            }
-#pragma unroll
-            for (unsigned j = 0; j < Group; ++j) dot += products[j];
-        }
-        for (; i < width; ++i) dot += basis[i * rank + lane] * row[i];
-        coefficients[lane] = dot;
-    }
-#else
-    constexpr unsigned Tile = 1024;
-    __shared__ float products[4 * Tile];
-    float dot = 0.0f;
-    for (unsigned base = 0; base < width; base += Tile) {
-        const unsigned length = min(Tile, width - base);
-        for (unsigned i = lane; i < length; i += blockDim.x) {
-            const float value = row[base + i];
-            for (unsigned j = 0; j < rank; ++j) {
-                products[j * Tile + i] = __fmul_rn(basis[(base + i) * rank + j], value);
-            }
-        }
-        __syncthreads();
+    if constexpr (!StageProducts) {
         if (lane < rank) {
-            for (unsigned i = 0; i < length; ++i) {
-                dot = __fadd_rn(dot, products[lane * Tile + i]);
+            // Load independent products before the ordered adds, keeping this
+            // small group in registers rather than synchronizing through LDS.
+            constexpr unsigned Group = 8;
+            float dot = 0.0f;
+            unsigned i = 0;
+            for (; i + Group <= width; i += Group) {
+                float products[Group];
+#pragma unroll
+                for (unsigned j = 0; j < Group; ++j) {
+                    products[j] = basis[(i + j) * rank + lane] * row[i + j];
+                }
+#pragma unroll
+                for (unsigned j = 0; j < Group; ++j) dot += products[j];
             }
+            for (; i < width; ++i) dot += basis[i * rank + lane] * row[i];
+            coefficients[lane] = dot;
         }
-        __syncthreads();
-    }
-    if (lane < rank) coefficients[lane] = dot;
+    } else {
+        constexpr unsigned Tile = 1024;
+        __shared__ float products[4 * Tile];
+        float dot = 0.0f;
+        for (unsigned base = 0; base < width; base += Tile) {
+            const unsigned length = min(Tile, width - base);
+            for (unsigned i = lane; i < length; i += blockDim.x) {
+                const float value = row[base + i];
+                for (unsigned j = 0; j < rank; ++j) {
+                    products[j * Tile + i] = __fmul_rn(basis[(base + i) * rank + j], value);
+                }
+            }
+            __syncthreads();
+            if (lane < rank) {
+                unsigned i = 0;
+#if defined(__HIP__)
+                // One wave handles all directions. Load ahead from LDS but
+                // keep the sequence of FP32 additions identical to the CPU.
+                for (; i + 64 <= length; i += 64) {
+                    float p[64];
+#pragma unroll
+                    for (unsigned j = 0; j < 64; ++j) p[j] = products[lane * Tile + i + j];
+#pragma unroll
+                    for (unsigned j = 0; j < 64; ++j) dot += p[j];
+                }
 #endif
+                for (; i < length; ++i) {
+                    dot = __fadd_rn(dot, products[lane * Tile + i]);
+                }
+            }
+            __syncthreads();
+        }
+        if (lane < rank) coefficients[lane] = dot;
+    }
     __syncthreads();
     for (unsigned i = lane; i < width; i += blockDim.x) {
         float component = -0.0f;

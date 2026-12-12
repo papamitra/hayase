@@ -153,7 +153,7 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         position: usize,
-        input: &[f32],
+        input: super::ActivationRow<'_>,
         visible: usize,
     ) -> io::Result<Option<Vec<u32>>> {
         if visible <= TOP {
@@ -161,7 +161,11 @@ impl DeepSeek41<'_> {
         }
         let slot = position % self.index.as_ref().unwrap().slots.len();
         if source(layer) {
-            let mut qr = self.matrix(&block(layer, "attn_q_a.weight"), 0, input, QUERY_RANK)?;
+            let (mut qr, w) = self.compression_pair(
+                input,
+                (&block(layer, "attn_q_a.weight"), QUERY_RANK),
+                Some((&block(layer, "indexer.proj.weight"), HEADS)),
+            )?;
             self.norm(&block(layer, "attn_q_a_norm.weight"), &mut qr)?;
             let mut q = self.matrix(
                 &block(layer, "indexer.attn_q_b.weight"),
@@ -173,7 +177,6 @@ impl DeepSeek41<'_> {
             for head in q.chunks_exact_mut(WIDTH) {
                 rotary(head, &phases);
             }
-            let w = self.matrix(&block(layer, "indexer.proj.weight"), 0, input, HEADS)?;
             let mut scores = vec![0.; visible];
             let bank = self.bank(layer);
             let index = self.index.as_mut().unwrap();

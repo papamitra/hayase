@@ -783,6 +783,23 @@ impl PackedMatvec {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn test_residual_input(&mut self, input: &[f32]) -> io::Result<()> {
+        let width = input.len();
+        self.residual = Some(DeviceResidual {
+            width,
+            rows: 1,
+            projections: vec![],
+            parameters: Buffer::new(4)?,
+            streams: Buffer::new(width * STREAMS * 4)?,
+            hidden: Buffer::new(width * 4)?,
+            scores: Buffer::new(COEFFICIENTS * 4)?,
+            coefficients: Buffer::new(2 * COEFFICIENTS * 4)?,
+            removed_directions: None,
+        });
+        self.upload_activation(self.residual_hidden(0), input)
+    }
+
     // The previous sublayer has consumed the MoE output by the time
     // the next ordered sum is enqueued on the same stream.
     fn mix_scratch(&self) -> &Buffer {
