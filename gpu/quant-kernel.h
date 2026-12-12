@@ -40,6 +40,14 @@ __device__ float reduce_wave32(float sum, unsigned lane) {
 #endif
 
 __device__ uint32_t le(const uint8_t* data, unsigned bytes) {
+#if !defined(__HIP__)
+    // CUDA allocations and cached matrix offsets are aligned. Every supported
+    // GGUF block and every field read here is halfword-aligned. A 32-bit
+    // load would be misaligned on every other 34-byte Q8_0 block.
+    const auto* words = reinterpret_cast<const uint16_t*>(data);
+    if (bytes == 2) return words[0];
+    if (bytes == 4) return words[0] | (uint32_t(words[1]) << 16);
+#endif
     uint32_t value = 0;
     for (unsigned i = 0; i < bytes; ++i) value |= uint32_t(data[i]) << (8 * i);
     return value;
