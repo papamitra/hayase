@@ -72,6 +72,15 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(feature = "cuda")]
+impl PairScratch {
+    // Reserve the larger batches for Tensor Core prefill only when requested.
+    // Verification can still reuse the ordinary six-position projection.
+    fn exact_capacity(&self) -> usize {
+        self.capacity.min(if self.tensor_prefill { 6 } else { 16 })
+    }
+}
+
 impl PackedMatvec {
     #[cfg(feature = "cuda")]
     // Tensor Core prefill uses a different reduction. Never select it for
@@ -80,12 +89,17 @@ impl PackedMatvec {
         &self,
         layer: usize,
         tokens: usize,
-        tensor: bool,
+        allow_tensor: bool,
     ) -> Option<usize> {
-        if tensor && tokens >= 8 && self.supports_projection_batch(layer, tokens) {
+        let pair = self.attention.as_ref()?.pair.as_ref()?;
+        if pair.tensor_prefill
+            && allow_tensor
+            && tokens >= 8
+            && self.supports_projection_batch(layer, tokens)
+        {
             return Some(tokens);
         }
-        let n = tokens.min(6);
+        let n = tokens.min(pair.exact_capacity());
         (n >= 3 && self.supports_projection_batch(layer, n)).then_some(n)
     }
 
@@ -110,12 +124,13 @@ impl PackedMatvec {
             })
             && o.grouped.rows.is_multiple_of(64 * o.groups);
         #[cfg(feature = "cuda")]
-        let supported = if (3..=6).contains(&tokens) {
+        let supported = if (3..=pair.exact_capacity()).contains(&tokens) {
             matrices
                 .iter()
                 .all(|m| matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K))
         } else {
-            tokens >= 8
+            pair.tensor_prefill
+                && tokens >= 8
                 && matrices
                     .iter()
                     .all(|m| m.kind == TensorType::Q8_0 && m.rows.is_multiple_of(64))
@@ -225,7 +240,7 @@ impl PackedMatvec {
             )
         })?;
         #[cfg(feature = "cuda")]
-        let window = tokens <= 6;
+        let window = tokens <= self.attention_pair_scratch()?.exact_capacity();
         #[cfg(feature = "cuda")]
         if window {
             self.launch("project attention window with shared weights", |_| unsafe {
@@ -330,7 +345,7 @@ impl PackedMatvec {
         inputs: &mut [f32],
         epsilon: f32,
     ) -> io::Result<()> {
-        if !(3..=6).contains(&steps.len())
+        if !(3..=self.attention_pair_scratch()?.exact_capacity()).contains(&steps.len())
             || inputs.len() != steps.len() * self.attention_pair_scratch()?.input
         {
             return Err(io::Error::other("invalid attention input window"));
@@ -656,10 +671,10 @@ mod tests {
         const COLUMNS: usize = 1280;
         const INPUT: usize = COLUMNS * GROUPS;
         const OUTPUT: usize = ROWS * GROUPS;
-        let inputs: Vec<_> = (0..6 * INPUT)
+        let inputs: Vec<_> = (0..16 * INPUT)
             .map(|i| ((i * 29 % 127) as f32 - 63.0) * 0.012)
             .collect();
-        let mut gpu = PackedMatvec::new(4, inputs.len(), 6 * OUTPUT)?;
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 16 * OUTPUT)?;
         gpu.reserve_dense_q8_input(inputs.len())?;
         gpu.pack_dense_q8_rows(&inputs)?;
         let packed = gpu.dense_q8_input.as_ref().unwrap();
@@ -676,7 +691,7 @@ mod tests {
                 block[scale..scale + 2].copy_from_slice(&bits.to_le_bytes());
             }
             let weights = upload(&data)?;
-            for i in 0..6 {
+            for i in 0..16 {
                 check("project one position", unsafe {
                     ds_gpu_grouped_dense_q8(
                         kind as u32,
@@ -689,11 +704,11 @@ mod tests {
                     )
                 })?;
             }
-            let mut expected = [0u32; OUTPUT * 6];
+            let mut expected = [0u32; OUTPUT * 16];
             check("read reference projections", unsafe {
                 ds_gpu_download(expected.as_mut_ptr().cast(), out, size_of_val(&expected))
             })?;
-            for n in 3..=6 {
+            for n in 3..=16 {
                 let actual = upload(&vec![0; size_of_val(&expected)])?;
                 check("project window", unsafe {
                     ds_gpu_window_q8(
@@ -707,7 +722,7 @@ mod tests {
                         n as u32,
                     )
                 })?;
-                let mut bits = [0u32; OUTPUT * 6];
+                let mut bits = [0u32; OUTPUT * 16];
                 check("read projection window", unsafe {
                     ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, size_of_val(&bits))
                 })?;
@@ -861,7 +876,7 @@ mod tests {
             gathered: None,
             aux: Buffer::new(4)?,
             options,
-            pair: Some(PairScratch::reserve(options, 512, 32)?),
+            pair: Some(PairScratch::reserve(options, 512, 32, false)?),
             block_queries: None,
             tile_partials: None,
         });

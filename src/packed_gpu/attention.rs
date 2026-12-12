@@ -202,6 +202,8 @@ fn two_input_q8(kind: TensorType) -> bool {
 }
 
 struct PairScratch {
+    #[cfg(feature = "cuda")]
+    tensor_prefill: bool,
     capacity: usize,
     buffer: Buffer,
     q8: Buffer,
@@ -211,7 +213,12 @@ struct PairScratch {
 }
 
 impl PairScratch {
-    fn reserve(shape: AttentionGeometry, rank: usize, capacity: usize) -> io::Result<Self> {
+    fn reserve(
+        shape: AttentionGeometry,
+        rank: usize,
+        capacity: usize,
+        _tensor_prefill: bool,
+    ) -> io::Result<Self> {
         let query = shape.heads * WIDTH;
         let (groups, output_rank) = shape.grouped_output;
         if query < groups * output_rank || shape.input < WIDTH {
@@ -220,6 +227,8 @@ impl PairScratch {
         let input = shape.input;
         let floats = capacity * (input + rank + WIDTH + query + query);
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            tensor_prefill: _tensor_prefill,
             capacity,
             buffer: Buffer::new(floats * size_of::<f32>())?,
             q8: Buffer::new(capacity * query.max(input).max(rank).div_ceil(32) * 36)?,
@@ -359,10 +368,14 @@ impl PackedMatvec {
     }
 
     pub(crate) fn reserve_attention_pair(&mut self) -> io::Result<()> {
-        self.reserve_attention_window(2)
+        self.reserve_attention_window(2, false)
     }
 
-    pub(crate) fn reserve_attention_window(&mut self, capacity: usize) -> io::Result<()> {
+    pub(crate) fn reserve_attention_window(
+        &mut self,
+        capacity: usize,
+        tensor_prefill: bool,
+    ) -> io::Result<()> {
         if !(2..=128).contains(&capacity) {
             return Err(io::Error::other("invalid attention window capacity"));
         }
@@ -371,6 +384,7 @@ impl PackedMatvec {
                 state.options,
                 state.layers[0].query.rank,
                 capacity,
+                tensor_prefill,
             )?);
         }
         Ok(())

@@ -979,7 +979,8 @@ impl<'a> DeepSeek41<'a> {
             ));
         }
         #[cfg(feature = "cuda")]
-        self.gpu.reserve_attention_window(6)?;
+        self.gpu
+            .reserve_attention_window(self.prefill_capacity().clamp(2, 16), false)?;
         #[cfg(feature = "hip")]
         self.gpu.reserve_attention_pair()?;
         Ok(self)

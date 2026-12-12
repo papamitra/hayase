@@ -43,6 +43,16 @@ int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned ro
         WINDOW(4);
         WINDOW(5);
         WINDOW(6);
+        WINDOW(7);
+        WINDOW(8);
+        WINDOW(9);
+        WINDOW(10);
+        WINDOW(11);
+        WINDOW(12);
+        WINDOW(13);
+        WINDOW(14);
+        WINDOW(15);
+        WINDOW(16);
         default: return cudaErrorInvalidValue;
     }
 #undef WINDOW

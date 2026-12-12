@@ -785,12 +785,12 @@ pub(in crate::models) fn run(
     if workspace > 1 {
         engine = engine.with_prefill_chunk(workspace)?;
         if tensor_prefill {
-            engine.gpu.reserve_attention_window(prefill_chunk)?;
+            engine.gpu.reserve_attention_window(prefill_chunk, true)?;
         } else if paired_gpu_attention && engine.prefill_capacity() > 1 {
             engine = engine.with_paired_gpu_attention()?;
             #[cfg(feature = "hip")]
             if prefill_chunk > CONTEXT {
-                engine.gpu.reserve_attention_window(32)?;
+                engine.gpu.reserve_attention_window(32, false)?;
             }
         }
     }
