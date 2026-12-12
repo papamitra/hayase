@@ -22,9 +22,9 @@ struct LinearSelection {
     __device__ unsigned operator()(unsigned i) const { return i; }
 };
 template <unsigned HeadsPerWave = 1, typename Selection>
-__global__ void attention_tile(float* partials, const float* query, const __half2* raw,
+__device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
-                               unsigned all_rows, RotaryPairs forward, float scale, const Selection selection) {
+                               unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
 #if defined(__HIP__)
     // Pair heads on long sequences to share each KV conversion. Dispatch
     // pairs only for complete blocks, so neither head can be out of bounds.
@@ -195,8 +195,15 @@ __global__ void attention_tile(float* partials, const float* query, const __half
 #endif
 }
 
-__global__ void combine_attention_tiles(float* output, const float* partials, const float* sinks,
-                                        unsigned heads, unsigned tiles, RotaryPairs inverse) {
+template <unsigned HeadsPerWave = 1, typename Selection>
+__global__ void attention_tile(float* partials, const float* query, const __half2* raw,
+                               const __half2* extra, unsigned heads, unsigned raw_rows,
+                               unsigned all_rows, RotaryPairs forward, float scale, const Selection selection) {
+    score_tile<HeadsPerWave>(partials, query, raw, extra, heads, raw_rows, all_rows, forward, scale, selection);
+}
+
+__device__ __forceinline__ void merge_tiles(float* output, const float* partials, const float* sinks,
+                                        unsigned heads, unsigned tiles, const RotaryPairs& inverse) {
     __shared__ float weights[(AttentionMaxScores + KeysPerTile - 1) / KeysPerTile];
     __shared__ float denominator;
     const unsigned tid = threadIdx.x;
@@ -255,4 +262,42 @@ __global__ void combine_attention_tiles(float* output, const float* partials, co
     reinterpret_cast<float2*>(output)[h * AttentionPairs + tid] =
         rotate_attention_pair(result, inverse, 2 * tid);
 }
+
+__global__ void combine_attention_tiles(float* output, const float* partials, const float* sinks,
+                                        unsigned heads, unsigned tiles, RotaryPairs inverse) {
+    merge_tiles(output, partials, sinks, heads, tiles, inverse);
+}
+
+#if defined(__HIP__)
+// Each query owns its causal window, rotary phases and range of partials.
+constexpr unsigned QueryBatch = 8;
+struct TileQueries {
+    struct Row {
+        RotaryPairs forward;
+        AttentionSelection slots;
+        unsigned start, rows, total;
+    } row[QueryBatch];
+};
+struct TileResults {
+    RotaryPairs inverse[QueryBatch];
+    unsigned tiles[QueryBatch];
+};
+
+__global__ void score_queries(float* partials, const float* query, const __half2* raw,
+                              const __half2* extra, unsigned heads, float scale, TileQueries batch) {
+    const unsigned i = blockIdx.z;
+    const auto& p = batch.row[i];
+    if (blockIdx.y * KeysPerTile >= p.total) return;
+    score_tile<2>(partials + i * gridDim.y * heads * PartialStride,
+                  query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
+                  heads, p.rows, p.total, p.forward, scale, p.slots);
+}
+
+__global__ void merge_queries(float* output, const float* partials, const float* sinks,
+                              unsigned heads, unsigned stride, TileResults batch) {
+    const unsigned i = blockIdx.y;
+    merge_tiles(output + i * heads * AttentionWidth, partials + i * stride * heads * PartialStride,
+                sinks, heads, batch.tiles[i], batch.inverse[i]);
+}
+#endif
 } // namespace

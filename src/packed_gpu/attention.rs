@@ -146,6 +146,21 @@ pub(crate) struct AttentionStep<'a> {
     pub(crate) inverse: &'a [[f32; 2]; ROTARY_PAIRS],
 }
 
+impl AttentionStep<'_> {
+    fn selection(&self) -> io::Result<*const u32> {
+        match self.selected {
+            Some(ids)
+                if ids.len() == self.compressed_rows.min(TOP)
+                    && ids.iter().all(|&i| (i as usize) < self.compressed_rows) =>
+            {
+                Ok(ids.as_ptr())
+            }
+            None if self.compressed_rows <= TOP => Ok(std::ptr::null()),
+            _ => Err(io::Error::other("invalid sparse attention selection")),
+        }
+    }
+}
+
 fn block_step(layer: usize, position: usize, phases: &DeviceRotaryPhases) -> AttentionStep<'_> {
     AttentionStep {
         layer,
@@ -889,16 +904,7 @@ impl PackedMatvec {
         } as u32;
         let mut direct = std::ptr::null();
         let [extra_keys, extra_values] = if count > 0 && work.shape.rows > TOP {
-            let selected = match step.selected {
-                Some(ids)
-                    if ids.len() == count
-                        && ids.iter().all(|&i| (i as usize) < step.compressed_rows) =>
-                {
-                    ids.as_ptr()
-                }
-                None if step.compressed_rows <= TOP => std::ptr::null(),
-                _ => return Err(io::Error::other("invalid sparse attention selection")),
-            };
+            let selected = step.selection()?;
             let bank = self
                 .attention
                 .as_ref()

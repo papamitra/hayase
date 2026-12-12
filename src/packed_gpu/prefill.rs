@@ -129,7 +129,7 @@ pub(super) struct PrefillScratch {
     scales: Buffer,
     input: Buffer,
     gate: Buffer,
-    up: Buffer,
+    pub(super) up: Buffer,
     contributions: Buffer,
     output: Buffer,
     tokens: usize,

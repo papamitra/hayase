@@ -2,7 +2,34 @@
 //! Each query sees only its causal window, including when KV writes are grouped.
 use super::*;
 
+#[cfg(feature = "hip")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QueryWindow {
+    forward: *const f32,
+    inverse: *const f32,
+    selected: *const u32,
+    start: u32,
+    rows: u32,
+    compressed: u32,
+}
+
 unsafe extern "C" {
+    #[cfg(feature = "hip")]
+    fn ds_gpu_attention_queries(
+        output: *mut c_void,
+        queries: *const c_void,
+        values: *const c_void,
+        extra: *const c_void,
+        sinks: *const c_void,
+        scratch: *mut c_void,
+        bytes: usize,
+        heads: u32,
+        windows: *const QueryWindow,
+        count: u32,
+        root_width: f32,
+    ) -> i32;
+
     fn ds_gpu_rms_pack_batch(
         values: *mut c_void,
         weights: *const c_void,
@@ -233,6 +260,77 @@ impl PackedMatvec {
         self.expand_residual(0, steps.len(), part, output)
     }
 
+    #[cfg(feature = "hip")]
+    fn score_query_batch(
+        &mut self,
+        work: AttentionRun,
+        steps: &[AttentionStep<'_>],
+        queries: *const c_void,
+        output: *mut c_void,
+    ) -> io::Result<bool> {
+        let shape = work.shape;
+        if steps.len() < 2
+            || steps.len() > MAX_KV_STORE_ROWS
+            || shape.input < WIDTH
+            || shape.rows <= MAX_DIRECT
+            || shape.local_window > LOCAL_ROWS - RING
+            || !shape.heads.is_multiple_of(16)
+            || work.tile_partials.is_null()
+        {
+            return Ok(false);
+        }
+        // The expert phase starts after attention on the same stream. Reuse
+        // its idle up buffer for independent partials without increasing VRAM.
+        let Some(batch) = self.prefill.as_ref() else {
+            return Ok(false);
+        };
+        let required =
+            unsafe { ds_gpu_tiled_attention_bytes(shape.heads as u32, LOCAL_ROWS as u32) };
+        let (scratch, bytes) = (batch.up.address, batch.up.bytes);
+        if required == 0 || bytes / steps.len() < required {
+            return Ok(false);
+        }
+        let mut windows = [QueryWindow::default(); MAX_KV_STORE_ROWS];
+        for (window, step) in windows.iter_mut().zip(steps) {
+            let end = step.position + 1;
+            let rows = end.min(shape.local_window);
+            *window = QueryWindow {
+                forward: step.forward.as_ptr().cast(),
+                inverse: step.inverse.as_ptr().cast(),
+                selected: if step.compressed_rows == 0 {
+                    std::ptr::null()
+                } else {
+                    step.selection()?
+                },
+                start: ((end - rows) % RING) as u32,
+                rows: rows as u32,
+                compressed: step.compressed_rows.min(TOP) as u32,
+            };
+        }
+        let sinks = work.norm.cast::<f32>().wrapping_add(WIDTH);
+        self.launch("compute and merge batched attention tiles", |_| unsafe {
+            ds_gpu_attention_queries(
+                output,
+                queries,
+                work.local[1],
+                work.compressed[1],
+                sinks.cast(),
+                scratch,
+                bytes,
+                shape.heads as u32,
+                windows.as_ptr(),
+                steps.len() as u32,
+                (WIDTH as f32).sqrt(),
+            )
+        })?;
+        if let Some(profile) = &mut self.profile {
+            profile.stats.device_attention_calls += steps.len() as u64;
+            profile.stats.tiled_attention_calls += steps.len() as u64;
+            profile.stats.kernel_calls += 1;
+        }
+        Ok(true)
+    }
+
     fn attention_batch(
         &mut self,
         steps: &[AttentionStep<'_>],
@@ -331,6 +429,15 @@ impl PackedMatvec {
                 row(kv, base, WIDTH),
                 epsilon,
             )?;
+            #[cfg(feature = "hip")]
+            if self.score_query_batch(
+                work,
+                chunk,
+                row(queries, base, query),
+                row(attended, base, query),
+            )? {
+                continue;
+            }
             for (j, step) in chunk.iter().enumerate() {
                 if input < WIDTH {
                     self.store_compressed(work, step, output)?;
@@ -365,6 +472,90 @@ impl PackedMatvec {
 mod tests {
     use super::*;
     use crate::packed_gpu::{check, ds_gpu_download, ds_gpu_upload};
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires GPU"]
+    fn batched_tiles_match_each_causal_window() -> io::Result<()> {
+        const H: usize = 16;
+        const B: usize = MAX_KV_STORE_ROWS;
+        const N: usize = H * WIDTH;
+        let mut gpu = PackedMatvec::new(4, B * N, B * N)?;
+        let kv = KvBanks::reserve(LOCAL_ROWS, 1, true, false)?;
+        let values = kv.bank(0)[1];
+        let data: Vec<u16> = (0..LOCAL_ROWS * WIDTH)
+            .map(|i| 0x2400 + ((i * 107 + i / WIDTH * 93) % 5001) as u16)
+            .collect();
+        check("upload KV test", unsafe {
+            ds_gpu_upload(values, data.as_ptr().cast(), size_of_val(data.as_slice()))
+        })?;
+        let query: Vec<f32> = (0..B * N).map(|i| (i % 157) as f32 * 0.007 - 0.5).collect();
+        gpu.upload_activation(gpu.input.address, &query)?;
+        let scratch =
+            Buffer::new(B * unsafe { ds_gpu_tiled_attention_bytes(H as u32, LOCAL_ROWS as u32) })?;
+        let phases = std::array::from_fn::<_, B, _>(|i| [[i as f32 * 0.05, 1.0]; ROTARY_PAIRS]);
+        let ids: Vec<u32> = (0..TOP + B).map(|i| ((i * 307 + 7) % TOP) as u32).collect();
+        let mut windows = [QueryWindow::default(); B];
+        let root = (WIDTH as f32).sqrt();
+        for (i, w) in windows.iter_mut().enumerate() {
+            *w = QueryWindow {
+                forward: phases[i].as_ptr().cast(),
+                inverse: phases[B - 1 - i].as_ptr().cast(),
+                selected: if i < 4 {
+                    std::ptr::null()
+                } else {
+                    ids[i..].as_ptr()
+                },
+                start: ((RING - 3 + i) % RING) as u32,
+                rows: 128,
+                compressed: [0, 15, 16, 17, 223, 224, 511, 512][i],
+            };
+            check("score single window", unsafe {
+                ds_gpu_attention_tiled(
+                    gpu.output.at(i * N * 4),
+                    gpu.input.at(i * N * 4),
+                    values.wrapping_add(w.start as usize * WIDTH * 2),
+                    values,
+                    gpu.input.address,
+                    scratch.address,
+                    H as u32,
+                    w.rows,
+                    w.compressed,
+                    w.forward,
+                    w.inverse,
+                    root,
+                    w.selected,
+                )
+            })?;
+        }
+        let mut expected = vec![0u32; B * N];
+        gpu.download_bytes(gpu.output.address, expected.as_mut_ptr().cast(), B * N * 4)?;
+        for count in [2, 5, B] {
+            gpu.upload_activation(gpu.output.address, &query)?;
+            check("score query windows", unsafe {
+                ds_gpu_attention_queries(
+                    gpu.output.address,
+                    gpu.input.address,
+                    values,
+                    values,
+                    gpu.input.address,
+                    scratch.address,
+                    scratch.bytes,
+                    H as u32,
+                    windows.as_ptr(),
+                    count as u32,
+                    root,
+                )
+            })?;
+            let mut got = vec![0u32; count * N];
+            gpu.download_bytes(gpu.output.address, got.as_mut_ptr().cast(), count * N * 4)?;
+            assert!(
+                got == expected[..count * N],
+                "different batch of {count} queries"
+            );
+        }
+        Ok(())
+    }
 
     fn upload(bytes: &[u8]) -> io::Result<Buffer> {
         let device = Buffer::new(bytes.len())?;

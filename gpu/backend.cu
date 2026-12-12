@@ -528,6 +528,51 @@ extern "C" size_t ds_gpu_tiled_attention_bytes(unsigned heads, unsigned capacity
     return size_t(tiles) * heads * PartialStride * sizeof(float);
 }
 
+#if defined(__HIP__)
+struct QueryWindow {
+    const float* forward;
+    const float* inverse;
+    const unsigned* selected;
+    unsigned start, rows, compressed;
+};
+
+extern "C" int ds_gpu_attention_queries(float* output, const float* queries, const void* values,
+    const void* extra, const float* sinks, float* scratch, size_t bytes, unsigned heads,
+    const QueryWindow* windows, unsigned count, float root_width) {
+    constexpr unsigned heads_per_block = 2 * AttentionThreads / Q8Width;
+    if (!count || count > QueryBatch || !heads || heads % heads_per_block || !scratch || !values)
+        return hipErrorInvalidValue;
+    TileQueries batch{};
+    TileResults results{};
+    unsigned tiles = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& w = windows[i];
+        if (!w.rows || w.rows > AttentionMaxRows || w.start > AttentionMaxRows - w.rows ||
+            w.compressed > 512 || (w.compressed && !extra) || w.rows + w.compressed > AttentionMaxScores)
+            return hipErrorInvalidValue;
+        auto& p = batch.row[i];
+        p.start = w.start;
+        p.rows = w.rows;
+        p.total = w.rows + w.compressed;
+        std::memcpy(p.forward.val, w.forward, sizeof(p.forward.val));
+        std::memcpy(results.inverse[i].val, w.inverse, sizeof(results.inverse[i].val));
+        if (w.selected) std::memcpy(p.slots.rows, w.selected, w.compressed * sizeof(unsigned));
+        else for (unsigned j = 0; j < w.compressed; ++j) p.slots.rows[j] = j;
+        results.tiles[i] = (p.total + KeysPerTile - 1) / KeysPerTile;
+        if (tiles < results.tiles[i]) tiles = results.tiles[i];
+    }
+    if (size_t(tiles) * count * heads * PartialStride * sizeof(float) > bytes)
+        return hipErrorInvalidValue;
+    score_queries<<<dim3(heads / heads_per_block, tiles, count), AttentionThreads>>>(
+        scratch, queries, static_cast<const __half2*>(values), static_cast<const __half2*>(extra),
+        heads, 1.0f / root_width, batch);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    merge_queries<<<dim3(heads, count), AttentionThreads>>>(output, scratch, sinks, heads, tiles, results);
+    return hipGetLastError();
+}
+#endif
+
 extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const void* values,
     const void* compressed_values, const float* sinks, float* scratch, unsigned heads,
     unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width,
