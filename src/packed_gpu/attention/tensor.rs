@@ -388,11 +388,16 @@ mod tests {
     #[test]
     #[ignore = "requires R9700"]
     fn hip_attention_batch_matches_paired_projections_bitwise() -> io::Result<()> {
+        check_hip_projection(16)?;
+        check_hip_projection(17)
+    }
+
+    #[cfg(feature = "hip")]
+    fn check_hip_projection(rows: usize) -> io::Result<()> {
         const N: usize = 32;
         const K: usize = 1280;
         const GROUPS: usize = 3;
-        const ROWS: usize = 17;
-        const STRIDE: usize = GROUPS * ROWS * size_of::<f32>();
+        let stride = GROUPS * rows * size_of::<f32>();
         let mut packed = vec![0u8; N * GROUPS * (K / 32) * 36];
         for (i, b) in packed.chunks_exact_mut(36).enumerate() {
             b[0..2].copy_from_slice(&(0x3000 + (i % 500) as u16).to_le_bytes());
@@ -401,17 +406,17 @@ mod tests {
             }
         }
         let x = upload(&packed)?;
-        let y = Buffer::new(N * STRIDE)?;
+        let y = Buffer::new(N * stride)?;
         for (kind, block, count, scale) in [(8, 34, K / 32, 0), (14, 210, K / 256, 208)] {
-            let mut data = (0..GROUPS * ROWS * count * block)
+            let mut data = (0..GROUPS * rows * count * block)
                 .map(|i| (i * 19 + i / 37) as u8)
                 .collect::<Vec<_>>();
             for b in data.chunks_exact_mut(block) {
                 b[scale..scale + 2].copy_from_slice(&0x2487u16.to_le_bytes());
             }
             let weights = upload(&data)?;
-            let mut paired = vec![0u8; N * STRIDE];
-            let mut wide = vec![0u8; N * STRIDE];
+            let mut paired = vec![0u8; N * stride];
+            let mut wide = vec![0u8; N * stride];
             unsafe {
                 for i in (0..N).step_by(2) {
                     check(
@@ -420,9 +425,9 @@ mod tests {
                             kind,
                             weights.address,
                             x.at(i * packed.len() / N),
-                            y.at(i * STRIDE),
-                            y.at((i + 1) * STRIDE),
-                            ROWS as u32,
+                            y.at(i * stride),
+                            y.at((i + 1) * stride),
+                            rows as u32,
                             K as u32,
                             GROUPS as u32,
                         ),
@@ -432,7 +437,7 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
-                let batch = Buffer::new(N * STRIDE)?;
+                let batch = Buffer::new(N * stride)?;
                 check(
                     "wide projection",
                     ds_gpu_hip_batch_q8(
@@ -440,7 +445,7 @@ mod tests {
                         weights.address,
                         x.address,
                         batch.address,
-                        ROWS as u32,
+                        rows as u32,
                         K as u32,
                         GROUPS as u32,
                         N as u32,

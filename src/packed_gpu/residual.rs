@@ -531,7 +531,7 @@ mod tests {
             }
             let mut stats = [[0.; 26]; ROWS];
             gpu.ordered_mix(0, &mut stats, |stats| {
-                for (entry, (streams, hidden)) in stats.iter_mut().zip(sums) {
+                for (entry, (streams, hidden)) in stats.iter_mut().zip(sums.iter().copied()) {
                     assert_eq!(entry[24].to_bits(), streams.to_bits());
                     assert_eq!(entry[25].to_bits(), hidden.to_bits());
                     entry[25] = (hidden / WIDTH as f32 + 1e-6).sqrt().recip();
@@ -718,7 +718,7 @@ impl PackedMatvec {
         &mut self,
         part: usize,
         stats: &mut [[f32; 26]],
-        mix: impl FnOnce(&mut [[f32; 26]]),
+        mix: impl Fn(&mut [[f32; 26]]) + Sync,
     ) -> io::Result<()> {
         let rows = stats.len();
         if rows == 0 || !self.supports_ordered_mix(rows) {
@@ -758,7 +758,14 @@ impl PackedMatvec {
             )
         })?;
         self.download_bytes(temp, stats.as_mut_ptr().cast(), size_of_val(stats))?;
-        mix(stats);
+        // Each position has an independent Sinkhorn normalization. Keep
+        // the same scalar operation order inside each position.
+        if let Some(pool) = self.cpu_workers().filter(|_| rows >= 512) {
+            use rayon::prelude::*;
+            pool.install(|| stats.par_chunks_mut(128).for_each(&mix));
+        } else {
+            mix(stats);
+        }
         self.upload_activation(temp, stats.as_flattened())?;
         self.launch("apply ordered residual coefficients", |_| unsafe {
             ds_gpu_apply_ordered_mix(hidden, norm, temp, coeff, width as u32, rows as u32)

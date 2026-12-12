@@ -415,12 +415,18 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
     if (!rows || !groups || !columns || !tokens || tokens % 8) return hipErrorInvalidValue;
-    const dim3 grid((rows - 1) / (2 * Q8Waves) + 1, groups, tokens / 8);
     auto* x = static_cast<const DenseQ8Block*>(packed);
-    if (kind == 8 && columns % 32 == 0)
-        eight_input_dense_q8<8, 32, 34><<<grid, Threads>>>(weights, x, output, rows, columns);
+    const auto grid = [&](unsigned outputs) {
+        return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, tokens / 8);
+    };
+    if (kind == 8 && columns % 32 == 0 && rows % 4 == 0)
+        eight_input_dense_q8<8, 32, 34, 4><<<grid(4), Threads>>>(weights, x, output, rows, columns);
+    else if (kind == 14 && columns % 256 == 0 && rows % 2 == 0)
+        eight_input_dense_q8<14, 256, 210, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns);
+    else if (kind == 8 && columns % 32 == 0)
+        eight_input_dense_q8<8, 32, 34, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns);
     else if (kind == 14 && columns % 256 == 0)
-        eight_input_dense_q8<14, 256, 210><<<grid, Threads>>>(weights, x, output, rows, columns);
+        eight_input_dense_q8<14, 256, 210, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns);
     else return hipErrorInvalidValue;
     return hipGetLastError();
 }
