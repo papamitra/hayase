@@ -68,7 +68,7 @@ impl Drop for PinnedMemory {
 }
 
 pub(super) struct PinnedBuffer {
-    memory: PinnedMemory,
+    memory: Option<PinnedMemory>,
     done: Event,
     state: Transfer,
 }
@@ -95,7 +95,7 @@ impl DirectTarget<'_> {
 impl PinnedBuffer {
     pub(super) fn new(bytes: usize) -> io::Result<Self> {
         Ok(Self {
-            memory: PinnedMemory::new(bytes)?,
+            memory: Some(PinnedMemory::new(bytes)?),
             done: Event::new()?,
             state: Transfer::Idle,
         })
@@ -104,7 +104,27 @@ impl PinnedBuffer {
     pub(super) fn prepare(&mut self, bytes: usize) -> io::Result<&mut [u8]> {
         self.wait()?;
         // The allocation is owned by this slot and no upload still reads it.
-        Ok(&mut self.memory.as_mut_slice()[..bytes])
+        Ok(&mut self.memory_mut()?.as_mut_slice()[..bytes])
+    }
+
+    fn memory_mut(&mut self) -> io::Result<&mut PinnedMemory> {
+        self.memory
+            .as_mut()
+            .ok_or_else(|| io::Error::other("weight read still pending"))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn take_for_read(&mut self) -> io::Result<PinnedMemory> {
+        self.wait()?;
+        self.memory
+            .take()
+            .ok_or_else(|| io::Error::other("weight read still pending"))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn return_from_read(&mut self, memory: PinnedMemory) {
+        debug_assert!(self.memory.is_none());
+        self.memory = Some(memory);
     }
 
     #[cfg(feature = "cuda")]
@@ -118,11 +138,15 @@ impl PinnedBuffer {
         impl FnOnce(DirectTarget<'_>, usize) -> io::Result<()> + '_,
     )> {
         self.wait()?;
-        let source = self.memory.address;
+        let memory = self
+            .memory
+            .as_mut()
+            .ok_or_else(|| io::Error::other("weight read still pending"))?;
+        let source = memory.address;
         let state = &mut self.state;
         let event = self.done.0;
         Ok((
-            DirectTarget(&mut self.memory),
+            DirectTarget(memory),
             move |target: DirectTarget<'_>, offset| {
                 let capacity = target.0.bytes;
                 if source != target.0.address || offset > capacity || bytes > capacity - offset {
@@ -160,10 +184,11 @@ impl PinnedBuffer {
         bytes: usize,
         copy_stream: Option<*mut c_void>,
     ) -> io::Result<()> {
-        if offset > self.memory.bytes || bytes > self.memory.bytes - offset {
+        let memory = self.memory_mut()?;
+        if offset > memory.bytes || bytes > memory.bytes - offset {
             return Err(io::Error::other("invalid pinned weight range"));
         }
-        let source = self.memory.address.wrapping_add(offset);
+        let source = memory.address.wrapping_add(offset);
         if let Some(stream) = copy_stream {
             check("enqueue cache upload and compute dependency", unsafe {
                 ds_gpu_copy_to_cache(dst, source, bytes, stream, self.done.0)

@@ -398,6 +398,10 @@ impl PackedMatvec {
         {
             let _ = self.finish_expert_read();
         }
+        #[cfg(feature = "cuda")]
+        if let Some(reader) = &mut self.direct {
+            reader.drain();
+        }
         result
     }
 
@@ -485,6 +489,24 @@ impl PackedMatvec {
         } else {
             std::ptr::null()
         };
+        let verification = matches!(
+            inputs,
+            ExpertInputs::Residual {
+                verification: true,
+                ..
+            }
+        );
+        // Only prefill exposed enough shared work to hide I/O reliably.
+        // Keep single-token decode and residual verification on demand.
+        #[cfg(feature = "cuda")]
+        if n > 1
+            && !verification
+            && self.direct.is_some()
+            && self.parallel_weight_reads
+            && self.host_experts.is_none()
+        {
+            self.start_direct_reads(model, experts)?;
+        }
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
         }
@@ -512,13 +534,6 @@ impl PackedMatvec {
             cache.record_window(experts.iter().filter_map(|work| work.expert.routed))
         });
         let order = if recent || self.resident_experts_first_bytes() != 0 {
-            let verification = matches!(
-                inputs,
-                ExpertInputs::Residual {
-                    verification: true,
-                    ..
-                }
-            );
             self.prefill_resident_first(experts, verification)
         } else {
             None
