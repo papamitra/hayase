@@ -359,7 +359,7 @@ impl Drop for Event {
 }
 
 struct Profiling {
-    kernels: Vec<(Event, Event)>,
+    kernels: Vec<(Event, Event, &'static str)>,
     stats: GpuProfile,
     // Keep this across steps and requests, just like the weight cache.
     cold_routes: HashSet<(usize, usize)>,
@@ -1023,7 +1023,7 @@ impl PackedMatvec {
         );
         self.profile = Some(Profiling {
             kernels: (0..count)
-                .map(|_| Ok((Event::new()?, Event::new()?)))
+                .map(|_| Ok((Event::new()?, Event::new()?, "")))
                 .collect::<io::Result<_>>()?,
             stats: GpuProfile::default(),
             cold_routes: HashSet::new(),
@@ -3095,10 +3095,14 @@ impl PackedMatvec {
         })
     }
 
-    fn launch(&mut self, operation: &str, launch: impl FnOnce(&Self) -> i32) -> io::Result<()> {
+    fn launch(
+        &mut self,
+        operation: &'static str,
+        launch: impl FnOnce(&Self) -> i32,
+    ) -> io::Result<()> {
         let started = self.profile.is_some().then(Instant::now);
         if let Some(profile) = &self.profile {
-            let (event, _) = profile
+            let (event, _, _) = profile
                 .kernels
                 .get(profile.pending)
                 .ok_or_else(|| io::Error::other("GPU profiling capacity exceeded"))?;
@@ -3107,6 +3111,7 @@ impl PackedMatvec {
         check(operation, launch(self))?;
         if let (Some(profile), Some(started)) = (&mut self.profile, started) {
             profile.kernels[profile.pending].1.record()?;
+            profile.kernels[profile.pending].2 = operation;
             profile.pending += 1;
             profile.stats.launch_and_download_ns += elapsed_ns(started);
         }
@@ -3138,12 +3143,17 @@ impl PackedMatvec {
         if let (Some(profile), Some(started)) = (&mut self.profile, started) {
             profile.stats.launch_and_download_ns += elapsed_ns(started);
             let kernels = std::mem::take(&mut profile.pending);
-            for (start, stop) in &profile.kernels[..kernels] {
+            for (start, stop, operation) in &profile.kernels[..kernels] {
                 let mut ms = 0.0;
                 check("measure GPU profiling event", unsafe {
                     ds_gpu_event_elapsed(&mut ms, start.0, stop.0)
                 })?;
                 profile.stats.kernel_device_ms += f64::from(ms);
+                *profile
+                    .stats
+                    .kernel_ms_by_operation
+                    .entry(operation)
+                    .or_default() += f64::from(ms);
             }
             profile.stats.kernel_calls += kernels as u64;
             profile.stats.download_bytes += output_bytes;

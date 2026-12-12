@@ -694,13 +694,21 @@ unsafe extern "C" {
 
 #[cfg(feature = "hip")]
 impl PackedMatvec {
+    // The previous sublayer has consumed the MoE output by the time
+    // the next ordered sum is enqueued on the same stream.
+    fn mix_scratch(&self) -> &Buffer {
+        self.prefill
+            .as_ref()
+            .map_or(&self.output, |p| p.mix_scratch())
+    }
+
     pub(crate) fn supports_ordered_mix(&self, rows: usize) -> bool {
         self.residual.as_ref().is_some_and(|s| {
             rows <= s.rows
                 && rows.is_multiple_of(32)
                 && s.width.is_multiple_of(32)
                 && s.projections.iter().all(|p| p.kind == TensorType::Bf16)
-                && self.output.bytes >= rows * 26 * 4
+                && self.mix_scratch().bytes >= rows * 26 * 4
         })
     }
 
@@ -724,7 +732,7 @@ impl PackedMatvec {
         let coeff = s.coefficients(0, part);
         let hidden = s.hidden.address;
         let scores = s.scores.address;
-        let temp = self.output.address;
+        let temp = self.mix_scratch().address;
         let norm = s
             .parameters
             .at(part * (width + COEFFICIENTS + SCALES) * size_of::<f32>());

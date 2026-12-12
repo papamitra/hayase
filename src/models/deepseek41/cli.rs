@@ -351,13 +351,13 @@ pub(in crate::models) fn run(
             prefill_chunk = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
-                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048 or 4096")?
+                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096 or 8192")?
                 .parse()?;
             if !(1..=CONTEXT).contains(&prefill_chunk)
-                && !matches!(prefill_chunk, 256 | 512 | 1024 | 2048 | 4096)
+                && !matches!(prefill_chunk, 256 | 512 | 1024 | 2048 | 4096 | 8192)
             {
                 return Err(
-                    "--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048 or 4096"
+                    "--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096 or 8192"
                         .into(),
                 );
             }

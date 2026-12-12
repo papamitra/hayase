@@ -12,6 +12,7 @@ pub struct GpuProfile {
     pub activation_upload_ns: u64,
     pub kernel_calls: u64,
     pub kernel_device_ms: f64,
+    pub kernel_ms_by_operation: std::collections::BTreeMap<&'static str, f64>,
     pub download_bytes: usize,
     pub launch_and_download_ns: u64,
     pub staging_buffer_bytes: usize,

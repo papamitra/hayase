@@ -69,12 +69,13 @@ pub struct VerifiedDraft {
 impl DeepSeek41<'_> {
     /// Reserve work buffers for up to `chunk` prompt tokens at a time.
     pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
-        if (!(1..=CONTEXT).contains(&chunk) && !matches!(chunk, 256 | 512 | 1024 | 2048 | 4096))
+        if (!(1..=CONTEXT).contains(&chunk)
+            && !matches!(chunk, 256 | 512 | 1024 | 2048 | 4096 | 8192))
             || !self.history.is_empty()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "select a prefill chunk of 1..=128, 256, 512, 1024, 2048 or 4096 before processing tokens",
+                "select a prefill chunk of 1..=128, 256, 512, 1024, 2048, 4096 or 8192 before processing tokens",
             ));
         }
         if chunk > CONTEXT {

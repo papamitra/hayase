@@ -391,6 +391,47 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
 }
 
 #if defined(__HIP__)
+// The shared Q5_K gate and up projections use float activations. Keep
+// gate_up_row's 128-lane reduction tree and reuse both weights four times.
+__global__ void shared_q5k_gate_up(const uint8_t* gate, const uint8_t* up,
+    const float* input, float* hidden, const PrefillExpertUse* uses, unsigned columns) {
+    constexpr unsigned Tile = WavesPerBlock;
+    const unsigned lane = threadIdx.x;
+    const unsigned first = blockIdx.y * Tile;
+    const auto start = uint64_t(blockIdx.x) * (columns / 256) * 176;
+    float g[Tile] = {}, u[Tile] = {};
+    const float* rows[Tile];
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i)
+        rows[i] = input + uint64_t(uses[first + i].token) * columns;
+    for (unsigned col = lane; col < columns; col += Threads) {
+        const auto offset = start + (col / 256) * 176;
+        const float a = unpack<13>(gate + offset, col % 256);
+        const float b = unpack<13>(up + offset, col % 256);
+#pragma unroll
+        for (unsigned i = 0; i < Tile; ++i) {
+            float x = rows[i][col];
+            g[i] = fmaf(a, x, g[i]);
+            u[i] = fmaf(b, x, u[i]);
+        }
+    }
+    __shared__ float gates[Tile][Threads], upper[Tile][Threads];
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i) {
+        gates[i][lane] = g[i];
+        upper[i][lane] = u[i];
+    }
+    __syncthreads();
+    const unsigned token = lane / WaveLanes, l = lane % WaveLanes;
+    const auto reduce = [&](const float* v) {
+        return reduce_wave32((v[l] + v[l + 64]) + (v[l + 32] + v[l + 96]), l);
+    };
+    float a = reduce(gates[token]), b = reduce(upper[token]);
+    if (l == 0)
+        hidden[uint64_t(first + token) * gridDim.x + blockIdx.x] =
+            expert_activation(a, b, uses[first + token].scale);
+}
+
 template <bool Pair>
 __device__ __forceinline__ void accumulate_q5k_wave32(const uint8_t* row,
     const float* input, const float* second_input, unsigned columns, unsigned lane,

@@ -415,7 +415,7 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
     if (!rows || !groups || !columns || !tokens || tokens % 8) return hipErrorInvalidValue;
-    const dim3 grid((rows - 1) / Q8Waves + 1, groups, tokens / 8);
+    const dim3 grid((rows - 1) / (2 * Q8Waves) + 1, groups, tokens / 8);
     auto* x = static_cast<const DenseQ8Block*>(packed);
     if (kind == 8 && columns % 32 == 0)
         eight_input_dense_q8<8, 32, 34><<<grid, Threads>>>(weights, x, output, rows, columns);
@@ -523,7 +523,8 @@ extern "C" size_t ds_gpu_tiled_attention_bytes(unsigned heads, unsigned capacity
 
 extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const void* values,
     const void* compressed_values, const float* sinks, float* scratch, unsigned heads,
-    unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width) {
+    unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width,
+    const unsigned* selected) {
     if (!heads || heads % HeadsPerTile || !rows || rows > AttentionMaxRows || compressed > AttentionMaxRows
         || rows + compressed > AttentionMaxScores || values == nullptr
         || (compressed && compressed_values == nullptr) || scratch == nullptr)
@@ -535,9 +536,21 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     }
     const unsigned total = rows + compressed;
     const unsigned tiles = (total - 1) / KeysPerTile + 1;
-    attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
-        static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
-        heads, rows, total, fwd, 1.0f / root_width);
+#if defined(__HIP__)
+    if (selected) {
+        if (compressed > 512) return hipErrorInvalidValue;
+        AttentionSelection selection{};
+        std::memcpy(selection.rows, selected, compressed * sizeof(unsigned));
+        attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
+            static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+            heads, rows, total, fwd, 1.0f / root_width, selection);
+    } else
+#endif
+    {
+        attention_tile<<<dim3(heads / HeadsPerTile, tiles), AttentionThreads>>>(scratch, query,
+            static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
+            heads, rows, total, fwd, 1.0f / root_width, LinearSelection{});
+    }
     const auto status = RUNTIME(GetLastError)();
     if (status != RUNTIME(Success)) return status;
     combine_attention_tiles<<<heads, AttentionThreads>>>(output, scratch, sinks, heads, tiles, inv);
@@ -759,10 +772,14 @@ template <unsigned Kind, unsigned Elements, unsigned Bytes>
 static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down) {
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
-    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22
+#if defined(__HIP__)
+                  || Kind == 19
+#endif
+    ) {
 #if defined(__HIP__)
         // Amortize codebook loads across long runs of the same expert.
-        if (tokens >= 7 && (tokens >= 13 || tokens <= 8)) {
+        if (tokens == 7 || tokens == 8 || tokens >= 13) {
             const dim3 grid(blocks, (tokens - 1) / 8 + 1);
             if (up == nullptr)
                 packed_iq_rows<Kind, Bytes, false, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
@@ -889,6 +906,12 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     const float* input, float* hidden, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
+    if (kind == 13 && columns % 256 == 0 && tokens >= 8 && tokens % 4 == 0) {
+        shared_q5k_gate_up<<<dim3(rows, tokens / 4), Threads>>>(gate, up, input, hidden, uses, columns);
+        return hipGetLastError();
+    }
+#endif
     const dim3 blocks(rows, tokens);
 #define LAUNCH(id, elements, bytes) \
     case id: packed_prefill_gate_up<id, elements, bytes><<<blocks, Threads>>>(gate, up, input, hidden, uses, columns); break
@@ -1166,7 +1189,7 @@ extern "C" int ds_gpu_router_topk(const float* logits, const float* bias, Router
 }
 
 // Sparse attention reads only selected rows, ordered by their original positions.
-struct AttentionSelection { unsigned rows[512]; };
+
 __global__ void gather_attention_rows(const __half* src, __half* keys, __half* values,
     AttentionSelection selection) {
     const unsigned i = blockIdx.x, j = threadIdx.x;

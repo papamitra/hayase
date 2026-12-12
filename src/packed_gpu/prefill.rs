@@ -182,6 +182,11 @@ struct WorkBuffers {
 }
 
 impl PrefillScratch {
+    #[cfg(feature = "hip")]
+    pub(super) fn mix_scratch(&self) -> &Buffer {
+        &self.output
+    }
+
     pub(super) fn profile_capacity(&self) -> usize {
         // At most four launches per expert, plus Q8 packing of input and hidden rows.
         self.tokens * self.routes * (4 + usize::from(self.q8.is_some())) + 2
@@ -1108,7 +1113,7 @@ mod tests {
         }
         let input = upload(&input)?;
         let output = Buffer::new(6 * ROWS * 4)?;
-        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (22, 82)] {
+        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
             let stride = ROWS * (COLS / 256) * bytes;
             let mut data = vec![0; 4 * stride];
             for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
@@ -1185,6 +1190,78 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn q5k_shared_gate_matches_individual_rows() -> io::Result<()> {
+        const N: usize = 12;
+        const K: usize = 5120;
+        const ROWS: usize = 17;
+        let bytes = ROWS * (K / 256) * 176;
+        let mut w = vec![0u8; 2 * bytes];
+        for (i, b) in w.chunks_exact_mut(176).enumerate() {
+            b[..4].copy_from_slice(&[1, 14, 17, 16]);
+            for (j, v) in b[4..].iter_mut().enumerate() {
+                *v = (i * 53 + j * 47) as u8;
+            }
+        }
+        let w = upload(&w)?;
+        let x: Vec<f32> = (0..K * N)
+            .map(|j| ((17 * j % 213) as f32 - 106.) / 127.)
+            .collect();
+        let input = Buffer::new(x.len() * 4)?;
+        let uses: Vec<_> = (0..N)
+            .map(|j| PrefillUse {
+                token: ((j + 1) % N) as u32,
+                slot: j as u32,
+                scale: 0.1 + j as f32 / 23.,
+            })
+            .collect();
+        let plan = Buffer::new(size_of_val(uses.as_slice()))?;
+        let out = Buffer::new(N * ROWS * 4)?;
+        unsafe {
+            check(
+                "upload activations",
+                ds_gpu_upload(input.address, x.as_ptr().cast(), input.bytes),
+            )?;
+            check(
+                "upload routes",
+                ds_gpu_upload(plan.address, uses.as_ptr().cast(), plan.bytes),
+            )?;
+        }
+        let run = |width: usize| -> io::Result<Vec<u32>> {
+            let mut bits = vec![0u32; N * ROWS];
+            unsafe {
+                check("clear shared output", ds_gpu_zero(out.address, out.bytes))?;
+                for i in (0..N).step_by(width) {
+                    check(
+                        "run shared gate",
+                        ds_gpu_prefill_gate_up(
+                            13,
+                            w.address,
+                            w.at(bytes),
+                            input.address,
+                            out.at(i * ROWS * 4),
+                            plan.at(i * size_of::<PrefillUse>()),
+                            ROWS as u32,
+                            K as u32,
+                            width as u32,
+                        ),
+                    )?;
+                }
+                check(
+                    "read shared output",
+                    ds_gpu_download(bits.as_mut_ptr().cast(), out.address, out.bytes),
+                )?;
+            }
+            Ok(bits)
+        };
+        let expected = run(1)?;
+        assert!(expected.iter().any(|b| *b != 0));
+        assert_eq!(expected, run(N)?);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the configured GPU"]
     fn iq_tiled_rows_match_pairs_bitwise() -> io::Result<()> {
@@ -1201,7 +1278,7 @@ mod tests {
         let input = upload(&codes)?;
         let output = Buffer::new(ROWS * 19 * 4)?;
         let routes = Buffer::new(19 * size_of::<PrefillUse>())?;
-        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (22, 82)] {
+        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
             let mut weights = vec![0u8; ROWS * (COLS / 256) * bytes * 2];
             for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
                 block[..2].copy_from_slice(&0x1800u16.to_le_bytes());

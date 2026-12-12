@@ -14,9 +14,17 @@ constexpr unsigned AttentionPairs = AttentionWidth / 2;
 // Each partial stores the local maximum, denominator, and unnormalized value sum.
 constexpr unsigned PartialStride = AttentionWidth + 2;
 
+struct AttentionSelection {
+    unsigned rows[512];
+    __device__ unsigned operator()(unsigned i) const { return rows[i]; }
+};
+struct LinearSelection {
+    __device__ unsigned operator()(unsigned i) const { return i; }
+};
+template <typename Selection>
 __global__ void attention_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
-                               unsigned all_rows, RotaryPairs forward, float scale) {
+                               unsigned all_rows, RotaryPairs forward, float scale, const Selection selection) {
     __shared__ __half2 keys[KeysPerTile][AttentionPairs];
     __shared__ float2 queries[HeadsPerTile][AttentionPairs];
     __shared__ float logits[HeadsPerTile][KeysPerTile];
@@ -28,8 +36,13 @@ __global__ void attention_tile(float* partials, const float* query, const __half
     const auto* q = reinterpret_cast<const float2*>(query) + first_head * AttentionPairs;
     for (unsigned j = 0; j < rows; ++j) {
         const unsigned index = first_row + j;
-        const auto* source = index < raw_rows
-            ? raw + index * AttentionPairs : extra + (index - raw_rows) * AttentionPairs;
+        const __half2* source;
+        if (index < raw_rows) {
+            source = raw + index * AttentionPairs;
+        } else {
+            const unsigned slot = selection(index - raw_rows);
+            source = extra + slot * AttentionPairs;
+        }
         keys[j][thread] = source[thread];
     }
 #pragma unroll
@@ -96,6 +109,32 @@ __global__ void combine_attention_tiles(float* output, const float* partials, co
     const unsigned stride = heads * PartialStride;
     const auto* first = partials + h * PartialStride;
     // Rescale the tile partials to one maximum and count the sink once.
+#if defined(__HIP__)
+    // Fetch every tile statistic in parallel, then preserve the original
+    // order of the maximum and denominator reductions in LDS.
+    __shared__ float maxima[AttentionMaxScores / KeysPerTile];
+    __shared__ float sums[AttentionMaxScores / KeysPerTile];
+    __shared__ float maximum;
+    if (tid < tiles) {
+        maxima[tid] = first[tid * stride];
+        sums[tid] = first[tid * stride + 1];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m = sinks[h];
+        for (unsigned i = 0; i < tiles; ++i) m = fmaxf(m, maxima[i]);
+        maximum = m;
+    }
+    __syncthreads();
+    if (tid < tiles) weights[tid] = expf(maxima[tid] - maximum);
+    __syncthreads();
+    if (tid == 0) {
+        float sum = expf(sinks[h] - maximum);
+        for (unsigned i = 0; i < tiles; ++i) sum = fmaf(weights[i], sums[i], sum);
+        denominator = 1.0f / sum;
+    }
+    __syncthreads();
+#else
     if (tid == 0) {
         const float sink = sinks[h];
         float maximum = sink;
@@ -109,6 +148,7 @@ __global__ void combine_attention_tiles(float* output, const float* partials, co
         denominator = 1.0f / sum;
     }
     __syncthreads();
+#endif
     float2 result{};
     for (unsigned i = 0; i < tiles; ++i) {
         const auto v = reinterpret_cast<const float2*>(first + i * stride + 2)[tid];

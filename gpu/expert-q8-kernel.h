@@ -275,8 +275,34 @@ __device__ __forceinline__ void apply_iq_rows(const uint8_t* weights, const uint
     unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count) {
     const auto offset = uint64_t(row) * (columns / 256) * Bytes;
     float result[Tile] = {}, u[Tile] = {};
-    iq_rows<Kind, Bytes>(weights + offset, inputs, use, columns, lane, result);
-    if constexpr (FusedGate) iq_rows<Kind, Bytes>(up + offset, inputs, use, columns, lane, u);
+#if defined(__HIP__)
+    if constexpr (FusedGate && Tile == 8) {
+        // Both projections consume the same packed activation. Load it once
+        // while retaining the per-projection dot and shuffle order.
+        for (unsigned group = lane; group < columns / 8; group += Q8Width) {
+            const auto pos = offset + (group / 32) * Bytes;
+            const auto gate = expert_weight_group<Kind>(weights + pos, group % 32);
+            const auto upper = expert_weight_group<Kind>(up + pos, group % 32);
+#pragma unroll
+            for (unsigned i = 0; i < Tile; ++i) {
+                const auto* x = inputs + uint64_t(use[i].token) * (columns / Q8Width);
+                result[i] = q8_partial(gate, x, group, result[i]);
+                u[i] = q8_partial(upper, x, group, u[i]);
+            }
+        }
+        for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+#pragma unroll
+            for (unsigned i = 0; i < Tile; ++i) {
+                result[i] += q8_xor(result[i], distance);
+                u[i] += q8_xor(u[i], distance);
+            }
+        }
+    } else
+#endif
+    {
+        iq_rows<Kind, Bytes>(weights + offset, inputs, use, columns, lane, result);
+        if constexpr (FusedGate) iq_rows<Kind, Bytes>(up + offset, inputs, use, columns, lane, u);
+    }
     if (lane == 0) {
 #pragma unroll
         for (unsigned i = 0; i < Tile; ++i) {

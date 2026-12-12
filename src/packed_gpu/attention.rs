@@ -108,6 +108,7 @@ unsafe extern "C" {
         forward: *const f32,
         inverse: *const f32,
         sqrt_width: f32,
+        selected: *const u32,
     ) -> i32;
 }
 
@@ -869,6 +870,7 @@ impl PackedMatvec {
         } else {
             work.shape.rows
         } as u32;
+        let mut direct = std::ptr::null();
         let [extra_keys, extra_values] = if count > 0 && work.shape.rows > TOP {
             let selected = match step.selected {
                 Some(ids)
@@ -886,7 +888,10 @@ impl PackedMatvec {
                 .and_then(|s| s.gathered.as_ref())
                 .ok_or_else(|| io::Error::other("missing sparse attention scratch"))?
                 .bank(0);
-            if bank[0].is_null() && selected.is_null() {
+            if cfg!(feature = "hip") && !work.tile_partials.is_null() {
+                direct = selected;
+                work.compressed
+            } else if bank[0].is_null() && selected.is_null() {
                 work.compressed
             } else {
                 self.launch("gather sparse attention", |_| unsafe {
@@ -920,6 +925,7 @@ impl PackedMatvec {
                     step.forward.as_ptr().cast(),
                     step.inverse.as_ptr().cast(),
                     (WIDTH as f32).sqrt(),
+                    direct,
                 )
             })?;
         } else {
@@ -1415,6 +1421,71 @@ mod tests {
             2,
         )?;
         assert_eq!(row[0], 0x3c00);
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn sparse_tiles_match_gathered_rows_bitwise() -> io::Result<()> {
+        const HEADS: usize = 4;
+        let mut gpu = PackedMatvec::new(4, HEADS * WIDTH, HEADS * WIDTH)?;
+        let kv = KvBanks::reserve(512, 2, true, false)?;
+        let src = kv.bank(0)[1];
+        let gathered = kv.bank(1)[1];
+        let data: Vec<u16> = (0..512 * WIDTH)
+            .map(|i| 0x2400 + ((i * 107 + i / WIDTH * 93) % 5001) as u16)
+            .collect();
+        check("upload compressed test values", unsafe {
+            super::super::ds_gpu_upload(src, data.as_ptr().cast(), size_of_val(data.as_slice()))
+        })?;
+        let selected: Vec<u32> = (0..512).map(|i| (i * 307 + 7) % 512).collect();
+        let scratch = Buffer::new(unsafe { ds_gpu_tiled_attention_bytes(HEADS as u32, 512) })?;
+        let phases = [[0.0f32, 1.0]; ROTARY_PAIRS];
+        let query: Vec<f32> = (0..HEADS * WIDTH)
+            .map(|i| (i % 157) as f32 * 0.007 - 0.5)
+            .collect();
+        gpu.upload_activation(gpu.input.address, &query)?;
+        for count in [1, 15, 17, 512] {
+            check("gather selected test values", unsafe {
+                ds_gpu_gather_attention_rows(
+                    src,
+                    std::ptr::null_mut(),
+                    gathered,
+                    selected.as_ptr(),
+                    count,
+                )
+            })?;
+            let mut run = |values, ids| -> io::Result<Vec<u32>> {
+                check("run attention tiles", unsafe {
+                    ds_gpu_attention_tiled(
+                        gpu.output.address,
+                        gpu.input.address,
+                        src,
+                        values,
+                        gpu.input.address,
+                        scratch.address,
+                        HEADS as u32,
+                        127,
+                        count,
+                        phases.as_ptr().cast(),
+                        phases.as_ptr().cast(),
+                        (WIDTH as f32).sqrt(),
+                        ids,
+                    )
+                })?;
+                let mut bits = vec![0u32; HEADS * WIDTH];
+                gpu.download_bytes(
+                    gpu.output.address,
+                    bits.as_mut_ptr().cast(),
+                    size_of_val(bits.as_slice()),
+                )?;
+                Ok(bits)
+            };
+            let expected = run(gathered, std::ptr::null())?;
+            let direct = run(src, selected.as_ptr())?;
+            assert!(expected == direct, "sparse count {count}");
+        }
         Ok(())
     }
 
