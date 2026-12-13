@@ -134,7 +134,7 @@ impl Gather {
                 }
             }
         }
-        for (rows, dst) in indices.chunks(64).zip(output.chunks_mut(stride * 64)) {
+        for (rows, dst) in indices.chunks(DEPTH).zip(output.chunks_mut(stride * DEPTH)) {
             self.queue(model, table, rows)?;
             self.finish()?;
             if !self.valid {
@@ -187,9 +187,9 @@ mod tests {
             files: vec![file.into()],
         };
         let mut reader = Gather::new()?;
-        let mut rows: Vec<_> = (0..129).map(|i| (i * 37) % 100).collect();
+        let mut rows: Vec<_> = (0..768).map(|i| (i * 37) % 100).collect();
         let mut dst = vec![0; rows.len() * 176];
-        for n in [8, 24, 64, 65, 129] {
+        for n in [8, 24, 64, 65, 129, 255, 256, 257, 768] {
             let mut expected = vec![0; n * 176];
             model.gather_rows("t", &rows[..n], &mut expected, None)?;
             assert!(reader.read(&model, "t", &rows[..n], &mut dst[..n * 176])?);
