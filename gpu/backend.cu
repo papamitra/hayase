@@ -669,11 +669,15 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     constexpr unsigned waves = AttentionThreads / Q8Width;
     const unsigned blocks = (heads + waves - 1) / waves;
     const auto launch = [&](auto selection) {
+#if defined(__HIP__)
         if (matrix && heads % 16 == 0) {
             matrix_attention<<<dim3(heads/16,tiles),512>>>(scratch,query,
                 static_cast<const __half2*>(values),static_cast<const __half2*>(compressed_values),
                 heads,rows,total,fwd,1.0f/root_width,selection);
-        } else if (total >= 352 && heads % (2 * waves) == 0) {
+            return;
+        }
+#endif
+        if (total >= 352 && heads % (2 * waves) == 0) {
             attention_tile<2><<<dim3(blocks / 2, tiles), AttentionThreads>>>(scratch, query,
                 static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
                 heads, rows, total, fwd, 1.0f / root_width, selection);

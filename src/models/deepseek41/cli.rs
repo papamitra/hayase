@@ -1173,8 +1173,6 @@ pub(in crate::models) fn run(
             "host_tail_keep": host_tail_keep,
             "ssd_skip_coverage_pct":ssd_skip_coverage_pct,
             "tail_skip_w": engine.tail_skip_w,
-            "disk_keep": disk_keep,
-            "disk_skip_below": disk_skip_below,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),
             "host_vector_bytes": engine.vectors.values().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
@@ -1183,6 +1181,8 @@ pub(in crate::models) fn run(
             unreachable!()
         };
         ready.extend(policies);
+        ready.insert("disk_keep".into(), json!(disk_keep));
+        ready.insert("disk_skip_below".into(), json!(disk_skip_below));
         trace.emit("ready", Json::Object(ready))?;
         trace.read_bytes = process_read_bytes();
     }

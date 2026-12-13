@@ -24,6 +24,8 @@ With a routed Q8 cache, `--disk-keep 3 --disk-skip-below 0.15` protects the top 
 
 The default keeps all six routes. Using `--disk-keep 2` alone protects only the top two ranks on cache misses. This approximation applies to prompt processing, decoding and target verification. Outputs can vary with cache contents and batch boundaries. It cannot be combined with `--max-cold-share`. In TOML, use `disk_keep` and `disk_skip_below` under `[engine]`. The `--timing` summary counts skipped uses in `skipped_disk_routes`, including rejected verification positions.
 
+With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-skip-coverage-pct` threshold) takes precedence for single-token batches and speculative verification. Multi-token prompt batches continue to use `--disk-keep` and `--disk-skip-below`.
+
 ## Refusal suppression
 
 Set `first_shard` to the first DeepSeek V4.1 Flash 1017 GGUF shard and `tokenizer_json` to the official tokenizer file. Run the command from the repository root. [Official tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
