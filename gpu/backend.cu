@@ -959,7 +959,26 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
             }
             return;
         }
+        const bool use_eight = tokens == 7 || tokens == 8 || tokens >= 13;
 #else
+        // Avoid rereading the weights for pairs and four-position groups
+        // when a single wider group covers the short run.
+        if (!up && (tokens == 5 || tokens == 6)) {
+            const dim3 grid((blocks + 1) / 2, 1);
+            packed_iq_rows<Kind, Bytes, false, 6><<<grid, Threads>>>(
+                weights, up, input, output, uses, rows, columns, tokens, down);
+            return;
+        }
+        if ((tokens >= 9 && tokens <= 12) || (tokens >= 17 && (!up || tokens <= 24))) {
+            const dim3 grid((blocks + 1) / 2, (tokens - 1) / 12 + 1);
+            if (up)
+                packed_iq_rows<Kind, Bytes, true, 12><<<grid, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+            else
+                packed_iq_rows<Kind, Bytes, false, 12><<<grid, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, down);
+            return;
+        }
         // A partially filled 16-position tile still computes every position.
         // Keep the 8-position path when it saves a half tile on short runs.
         if (up && tokens >= 13 && (tokens >= 41 || (tokens - 1) % 16 >= 8)) {
@@ -968,9 +987,10 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
                 weights, up, input, output, uses, rows, columns, tokens, false);
             return;
         }
+        const bool use_eight = tokens >= (up ? 4 : 7);
 #endif
         // Amortize codebook loads across long runs of the same expert.
-        if (tokens == 7 || tokens == 8 || tokens >= 13) {
+        if (use_eight) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 8 + 1);
             if (up == nullptr)
                 packed_iq_rows<Kind, Bytes, false, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
