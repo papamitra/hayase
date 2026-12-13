@@ -1340,14 +1340,16 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_index_preserves_head_order_and_masks_partial_batches() -> io::Result<()> {
         let mut gpu = PackedMatvec::new(4, 32 * 128, 32)?;
-        let keys = IndexKeys::reserve(7)?;
+        // Exercise full tiles followed by a partial tile on both backends.
+        const ROWS: usize = 17;
+        let keys = IndexKeys::reserve(ROWS)?;
         // Small integers make the reference independent of FMA contraction.
         let queries: Vec<_> = (0..32 * 128)
             .map(|i| ((i * 7 + i / 128) % 11) as f32 - 5.)
             .collect();
         let weights: Vec<_> = (0..32).map(|h| (h % 7) as f32 - 2.).collect();
         let mut expected = Vec::new();
-        for row in 0..7 {
+        for row in 0..ROWS {
             let key: Vec<_> = (0..128)
                 .map(|i| ((row + i * 13) % 17) as f32 - 8.)
                 .collect();
@@ -1379,8 +1381,8 @@ mod tests {
             };
             let q = device(&qs)?;
             let w = device(&ws)?;
-            let out = Buffer::new(5 * 7 * 4)?;
-            let mut actual = [0f32; 35];
+            let out = Buffer::new(5 * ROWS * 4)?;
+            let mut actual = [0f32; 5 * ROWS];
             unsafe {
                 check(
                     "batched index scores",
@@ -1389,7 +1391,7 @@ mod tests {
                         q.address,
                         w.address,
                         out.address,
-                        7,
+                        ROWS as u32,
                         5,
                     ),
                 )?;
@@ -1399,17 +1401,17 @@ mod tests {
                 )?;
             }
             for i in 0..5 {
-                let mut single = [0.; 7];
+                let mut single = [0.; ROWS];
                 keys.scores(
                     &mut gpu,
                     &qs[i * 4096..(i + 1) * 4096],
                     &ws[i * 32..(i + 1) * 32],
                     &mut single,
                 )?;
-                assert_eq!(single, actual[i * 7..(i + 1) * 7]);
+                assert_eq!(single, actual[i * ROWS..(i + 1) * ROWS]);
             }
         }
-        for count in 1..=7 {
+        for count in 1..=ROWS {
             let mut actual = vec![0.; count];
             keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
             assert_eq!(actual, &expected[..count]);

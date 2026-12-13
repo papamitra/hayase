@@ -1363,10 +1363,15 @@ __global__ void rectified_dot_scores(const float* keys, const float* query,
     }
 }
 
+#endif
+
+// Share each 128-wide query head across several keys. The XOR reductions
+// preserve (lane0 + lane1) + (lane2 + lane3), then sum heads in order.
+#if defined(__HIP__)
+constexpr unsigned IndexBatch = 8;
 #else
-// GB10 amortizes each query load across four keys. The XOR reductions
-// preserve (lane0 + lane1) + (lane2 + lane3), followed by the same head order.
 constexpr unsigned IndexBatch = 4;
+#endif
 __global__ void batched_dot_scores(const float* keys, const float* query,
                                     const float* weights, float* scores, unsigned rows) {
     query += blockIdx.y * 4096;
@@ -1400,7 +1405,6 @@ __global__ void batched_dot_scores(const float* keys, const float* query,
         scores[first + t] = score;
     }
 }
-#endif
 
 extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores, unsigned rows) {
@@ -1461,11 +1465,7 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
 extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const float* w,
     float* output, unsigned rows, unsigned batch) {
     if (!rows || !batch || batch > 65535) return RUNTIME(ErrorInvalidValue);
-#if defined(__HIP__)
-    rectified_dot_scores<<<dim3(rows, batch), 128>>>(keys, q, w, output);
-#else
     const dim3 grid((rows - 1) / IndexBatch + 1, batch);
     batched_dot_scores<<<grid, 128>>>(keys, q, w, output, rows);
-#endif
     return RUNTIME(GetLastError)();
 }
