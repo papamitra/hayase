@@ -22,12 +22,7 @@ impl Shards {
         let files: Vec<File> = model
             .clone_shards()?
             .iter()
-            .map(|f| {
-                File::options()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(format!("/proc/self/fd/{}", f.as_raw_fd()))
-            })
+            .map(reopen_direct)
             .collect::<io::Result<Vec<_>>>()?;
         let alignment: Vec<_> = files.iter().map(Alignment::query).collect();
         let extra = alignment
@@ -43,7 +38,14 @@ impl Shards {
     }
 }
 
-#[derive(Clone, Copy)]
+pub(super) fn reopen_direct(file: &File) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Alignment {
     memory: usize,
     offset: usize,

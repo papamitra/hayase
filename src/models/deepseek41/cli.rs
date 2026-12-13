@@ -587,10 +587,8 @@ pub(in crate::models) fn run(
         );
     }
     if direct_expert_reads {
-        if cfg!(feature = "hip")
-            && (!io_uring || host_expert_file_pages || expert_mirror.is_some() || warm_expert_cache)
-        {
-            return Err("HIP --direct-expert-reads requires --io-uring without file-backed host pages, mirror or warm preload".into());
+        if cfg!(feature = "hip") && (!io_uring || host_expert_file_pages || warm_expert_cache) {
+            return Err("HIP --direct-expert-reads requires --io-uring without file-backed host pages or warm preload".into());
         }
         if expert_mode == ExpertMode::Fp32 || cache_limit == Some(0) {
             return Err("--direct-expert-reads requires cached Q8 experts".into());
