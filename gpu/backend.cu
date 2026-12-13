@@ -459,6 +459,25 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 }
 
 #if defined(__HIP__)
+// Match short verification windows exactly. Large projections have enough
+// rows to keep the GPU occupied while sharing input loads across four rows.
+template <unsigned Kind, unsigned Outputs>
+static void short_projection(const uint8_t* weights, const DenseQ8Block* input, float* output,
+                             unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
+    constexpr unsigned Elements = Kind == 8 ? 32 : 256;
+    constexpr unsigned Bytes = Kind == 8 ? 34 : 210;
+    const dim3 grid((rows - 1) / (Outputs * Q8Waves) + 1, groups);
+#define SHORT_WINDOW(n) window_dense_q8<Kind, Elements, Bytes, Outputs, n><<<grid, Threads>>>(weights, input, output, rows, columns, tokens)
+    switch (tokens) {
+    case 3: SHORT_WINDOW(3); break;
+    case 4: SHORT_WINDOW(4); break;
+    case 5: SHORT_WINDOW(5); break;
+    case 6: SHORT_WINDOW(6); break;
+    default: SHORT_WINDOW(2); break;
+    }
+#undef SHORT_WINDOW
+}
+
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens, bool wmma) {
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
@@ -475,20 +494,15 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     const auto grid = [&](unsigned outputs) {
         return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
-    // A short verification window need not compute eight dot products.
-    // A single z block suffices for each specialized width below.
     if (tokens <= 6 && rows % 4 == 0 && columns % 256 == 0 && (kind == 8 || kind == 14)) {
-#define SHORT_WINDOW(k, e, b, n) window_dense_q8<k, e, b, 2, n><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens)
+        const bool wide = tokens >= 3 && rows >= 5120;
         if (kind == 8) {
-            if (tokens <= 2) SHORT_WINDOW(8, 32, 34, 2);
-            else if (tokens <= 4) SHORT_WINDOW(8, 32, 34, 4);
-            else SHORT_WINDOW(8, 32, 34, 6);
+            if (wide) short_projection<8, 4>(weights, x, output, rows, columns, groups, tokens);
+            else short_projection<8, 2>(weights, x, output, rows, columns, groups, tokens);
         } else {
-            if (tokens <= 2) SHORT_WINDOW(14, 256, 210, 2);
-            else if (tokens <= 4) SHORT_WINDOW(14, 256, 210, 4);
-            else SHORT_WINDOW(14, 256, 210, 6);
+            if (wide) short_projection<14, 4>(weights, x, output, rows, columns, groups, tokens);
+            else short_projection<14, 2>(weights, x, output, rows, columns, groups, tokens);
         }
-#undef SHORT_WINDOW
         return hipGetLastError();
     }
     if (kind == 8 && columns % 32 == 0 && rows % 4 == 0)

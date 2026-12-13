@@ -929,7 +929,8 @@ mod tests {
     #[ignore = "requires R9700"]
     fn hip_attention_batch_matches_paired_projections_bitwise() -> io::Result<()> {
         check_hip_projection(16)?;
-        check_hip_projection(17)
+        check_hip_projection(17)?;
+        check_hip_projection(5120)
     }
 
     #[cfg(feature = "hip")]
