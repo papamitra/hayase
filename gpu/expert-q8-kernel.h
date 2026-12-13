@@ -81,7 +81,7 @@ struct ExpertWeightGroup {
     float scale;
 };
 
-template <unsigned Kind>
+template <unsigned Kind, bool WideGate = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
     const unsigned slice = group % 4;
@@ -96,7 +96,17 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         const auto* codes = block + 2 + chunk * 8;
         const unsigned aux = le(codes + 4, 4);
         grid = iq2xxs_grid[codes[slice]];
-        signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
+        const unsigned raw = (aux >> (7 * slice)) & 127;
+#if !defined(__HIP__)
+        if constexpr (WideGate) {
+            // IQ2_XXS stores seven signs and completes even parity.
+            signs = raw | ((__popc(raw) & 1) << 7);
+        } else {
+            signs = ksigns_iq2xs[raw];
+        }
+#else
+        signs = ksigns_iq2xs[raw];
+#endif
         scale = base * (0.5f + (aux >> 28)) * 0.25f;
     } else if constexpr (Kind == 17) {
         const unsigned code = le(block + 2 + group * 2, 2);
@@ -115,6 +125,20 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         const int offset = (high & 0x8000) ? -1 : 1;
         grid = iq1s_grid[code];
         uint32_t values[2] = {};
+#if !defined(__HIP__)
+        if constexpr (WideGate) {
+            // 8*x - 1 = 8*(x - 1) + 7. Mask to five bits per byte
+            // before adding 31 so carries cannot cross byte boundaries.
+#pragma unroll
+            for (unsigned i = 0; i < 2; ++i) {
+                constexpr uint32_t mask = 0x1f1f1f1fu;
+                const uint32_t x = uint32_t(grid >> (32 * i)) & mask;
+                const uint32_t y = x + (offset < 0 ? mask : 0u);
+                values[i] = ((y & mask) << 3) | (offset < 0 ? 0x07070707u : 0x01010101u);
+            }
+            return {values[0], values[1], base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+        }
+#endif
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             const int level = int8_t(grid >> (i * 8));
@@ -321,7 +345,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             } else {
                 constexpr unsigned groups = Kind == 8 ? 4 : 32;
                 const auto offset = (uint64_t(r) * (columns / (groups * 8)) + group / groups) * Bytes;
-                codes[m] = expert_weight_group<Kind>(src + offset, group % groups);
+                codes[m] = expert_weight_group<Kind, FusedGate>(src + offset, group % groups);
             }
         }
 #pragma unroll

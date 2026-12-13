@@ -975,6 +975,16 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         }
         const bool use_eight = tokens == 7 || tokens == 8 || tokens >= 13;
 #else
+        // On GB10 the ten-position gate/up kernel is faster than eight
+        // even with a short tail for IQ1_S and IQ2_S.
+        if constexpr (Kind == 19 || Kind == 22) {
+            if (up && ((tokens >= 4 && tokens <= 10) || (tokens >= 17 && tokens <= 20))) {
+                const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
+                packed_iq_rows<Kind, Bytes, true, 10><<<grid, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+                return;
+            }
+        }
         // Avoid rereading the weights for pairs and four-position groups
         // when a single wider group covers the short run.
         if (!up && (tokens == 5 || tokens == 6)) {
