@@ -143,7 +143,12 @@ pub(super) struct PrefillScratch {
     q8: Option<ExpertQ8Scratch>,
 }
 
+#[cfg(feature = "cuda")]
+mod graph;
+
 struct ExpertQ8Scratch {
+    #[cfg(feature = "cuda")]
+    graph: Option<graph::Graph>,
     input: Buffer,
     hidden: Buffer,
 }
@@ -157,6 +162,8 @@ impl ExpertQ8Scratch {
         }
         let allocate = |columns| Buffer::new(tokens * (columns / 32) * 36);
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            graph: (tokens >= 3).then(graph::Graph::new).transpose()?,
             input: allocate(dim)?,
             hidden: allocate(width)?,
         })
@@ -1176,6 +1183,10 @@ impl PackedMatvec {
             q8,
         } = buffers;
         let count = count as u32;
+        #[cfg(feature = "cuda")]
+        if self.try_expert_graph(model, sources, claim, buffers, count)? {
+            return Ok(());
+        }
         let fused =
             self.run_prefill_gate_up(model, [sources[0], sources[1]], claim, buffers, count)?;
         let geometry = [(dim, width), (dim, width), (width, dim)];

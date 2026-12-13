@@ -918,10 +918,10 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 #define Q8_EXPERT_TYPES(M) \
     M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes>
-static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
+template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
+static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
-    void* scratch, size_t scratch_bytes, bool wmma) {
+    void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false) {
 #if defined(__HIP__)
     if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
         // The per-16 scales in IQ2_XS and IQ2_S require twice as many
@@ -945,11 +945,9 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         if (tokens >= 16) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
             if (up)
-                packed_iq_rows<Kind, Bytes, true, 10><<<grid, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 10>, grid);
             else
-                packed_iq_rows<Kind, Bytes, false, 10><<<grid, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, down);
+                submit(packed_iq_rows<Kind, Bytes, false, 10>, grid);
             return;
         }
     }
@@ -984,8 +982,7 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         // registers for direct loads instead of shared-memory staging.
         if constexpr (Kind == 19 || Kind == 22) {
             if (up && tokens >= 4 && tokens <= 6) {
-                packed_iq_rows<Kind, Bytes, true, 6><<<(blocks + 1) / 2, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 6>, (blocks + 1) / 2);
                 return;
             }
         }
@@ -995,35 +992,29 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
             const unsigned x = blocks / 2;
             if constexpr (Kind == 16 || Kind == 19 || Kind == 22) {
                 if (Kind == 16 && up && ((tokens >= 11 && tokens <= 12) || (tokens >= 21 && tokens <= 24))) {
-                    packed_iq_rows<Kind, Bytes, true, 12, false, true><<<dim3(x, (tokens + 11) / 12), Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, false);
+                    submit(packed_iq_rows<Kind, Bytes, true, 12, false, true>, dim3(x, (tokens + 11) / 12));
                     return;
                 }
                 if (up && ((tokens >= 13 && tokens <= 16) || tokens >= 25)) {
-                    packed_iq_rows<Kind, Bytes, true, 16, false, true><<<dim3(x, (tokens + 15) / 16), Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, false);
+                    submit(packed_iq_rows<Kind, Bytes, true, 16, false, true>, dim3(x, (tokens + 15) / 16));
                     return;
                 }
             }
             if constexpr (Kind == 18 || Kind == 22) {
                 if (Kind == 18 && down && !up && tokens >= 7 && tokens <= 8) {
-                    packed_iq_rows<Kind, Bytes, false, 8, false, true><<<x, Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, true);
+                    submit(packed_iq_rows<Kind, Bytes, false, 8, false, true>, x);
                     return;
                 }
                 if (down && !up && tokens >= 9 && tokens <= 10) {
-                    packed_iq_rows<Kind, Bytes, false, 10, false, true><<<x, Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, true);
+                    submit(packed_iq_rows<Kind, Bytes, false, 10, false, true>, x);
                     return;
                 }
                 if (Kind == 18 && down && !up && tokens >= 11 && tokens <= 12) {
-                    packed_iq_rows<Kind, Bytes, false, 12, false, true><<<x, Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, true);
+                    submit(packed_iq_rows<Kind, Bytes, false, 12, false, true>, x);
                     return;
                 }
                 if (down && !up && tokens >= 13 && tokens <= 16) {
-                    packed_iq_rows<Kind, Bytes, false, 16, false, true><<<x, Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, true);
+                    submit(packed_iq_rows<Kind, Bytes, false, 16, false, true>, x);
                     return;
                 }
             }
@@ -1031,8 +1022,7 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         if constexpr (Kind == 16 || Kind == 19 || Kind == 22) {
             if (up && ((tokens >= 9 && tokens <= 10) || (tokens >= 17 && tokens <= 20))) {
                 const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
-                packed_iq_rows<Kind, Bytes, true, 10><<<grid, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 10>, grid);
                 return;
             }
         }
@@ -1040,26 +1030,22 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         // when a single wider group covers the short run.
         if (!up && (tokens == 5 || tokens == 6)) {
             const dim3 grid((blocks + 1) / 2, 1);
-            packed_iq_rows<Kind, Bytes, false, 6><<<grid, Threads>>>(
-                weights, up, input, output, uses, rows, columns, tokens, down);
+            submit(packed_iq_rows<Kind, Bytes, false, 6>, grid);
             return;
         }
         if ((tokens >= 9 && tokens <= 12) || (tokens >= 17 && (!up || tokens <= 24))) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 12 + 1);
             if (up)
-                packed_iq_rows<Kind, Bytes, true, 12><<<grid, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 12>, grid);
             else
-                packed_iq_rows<Kind, Bytes, false, 12><<<grid, Threads>>>(
-                    weights, up, input, output, uses, rows, columns, tokens, down);
+                submit(packed_iq_rows<Kind, Bytes, false, 12>, grid);
             return;
         }
         // A partially filled 16-position tile still computes every position.
         // Keep the 8-position path when it saves a half tile on short runs.
         if (up && tokens >= 13 && (tokens >= 41 || (tokens - 1) % 16 >= 8)) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 16 + 1);
-            packed_iq_rows<Kind, Bytes, true, 16><<<grid, Threads>>>(
-                weights, up, input, output, uses, rows, columns, tokens, false);
+            submit(packed_iq_rows<Kind, Bytes, true, 16>, grid);
             return;
         }
         const bool use_eight = tokens >= (up ? 4 : 7);
@@ -1068,27 +1054,31 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         if (use_eight) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 8 + 1);
             if (up == nullptr)
-                packed_iq_rows<Kind, Bytes, false, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+                submit(packed_iq_rows<Kind, Bytes, false, 8>, grid);
             else
-                packed_iq_rows<Kind, Bytes, true, 8><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 8>, grid);
             return;
         }
         // A pair is cheaper than a four-row tail for five or six tokens.
         if (tokens >= 9 || tokens == 3 || tokens == 4) {
             const dim3 grid(blocks, (tokens - 1) / 4 + 1);
             if (up == nullptr)
-                packed_iq_rows<Kind, Bytes, false, 4><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+                submit(packed_iq_rows<Kind, Bytes, false, 4>, grid);
             else
-                packed_iq_rows<Kind, Bytes, true, 4><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+                submit(packed_iq_rows<Kind, Bytes, true, 4>, grid);
             return;
         }
     }
     const dim3 grid(blocks, (tokens - 1) / 2 + 1);
     if (up == nullptr)
-        packed_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+        submit(packed_expert_q8<Kind, Elements, Bytes, false>, grid);
     else
-        packed_expert_q8<Kind, Elements, Bytes, true><<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, false);
+        submit(packed_expert_q8<Kind, Elements, Bytes, true>, grid);
 }
+
+#if !defined(__HIP__)
+#include "../cuda/expert-graph.cuh"
+#endif
 
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
@@ -1096,10 +1086,13 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
+    auto launch = [&](auto kernel, dim3 grid) {
+        kernel<<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+    };
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, wmma); \
+        dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, launch, wmma); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);
