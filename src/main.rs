@@ -11,6 +11,22 @@ use tokenizers::Tokenizer;
 const FIXED_TOKENS: &[(u32, &str)] = &[(1, "Hello"), (2, ", world"), (3, "!")];
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "hip")]
+    if env::var_os("HSA_ENABLE_MWAITX").is_none() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        // ROCr can read its settings before main. Re-exec once with the default
+        // in the initial environment, keeping the same PID and standard streams.
+        let mut args = env::args_os();
+        let mut command = Command::new("/proc/self/exe");
+        if let Some(name) = args.next() {
+            command.arg0(name);
+        }
+        command.env("HSA_ENABLE_MWAITX", "0").args(args);
+        return Err(command.exec().into());
+    }
+
     let mut args = env::args_os().skip(1);
     let stdin = io::stdin();
     let mut output = io::stdout().lock();

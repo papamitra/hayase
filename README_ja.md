@@ -69,6 +69,8 @@ cargo build --locked --release --features hip --target-dir target
 cargo build --locked --release --features cuda --target-dir target
 ```
 
+HIP版ではAMD製CPUの待ち時間を短縮するため、`HSA_ENABLE_MWAITX=0` を既定にしています。消費電力が増える場合があります。ROCrの省電力動作に戻すには、起動時に `HSA_ENABLE_MWAITX=1` を指定してください。
+
 ## SSDからのexpert読み出しを減らす
 
 Q8のexpertキャッシュを使う場合、`--disk-keep 3 --disk-skip-below 0.15` で上位3件と寄与率15%以上の経路を残せます。キャッシュにないexpertを使うすべての位置で、順位が4位以下かつ寄与率が15%未満のときだけ読み出しを省きます。共有expertとキャッシュにあるexpertはすべて計算し、残した経路の重みは変えません。

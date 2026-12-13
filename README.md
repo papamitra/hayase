@@ -69,6 +69,8 @@ cargo build --locked --release --features hip --target-dir target
 cargo build --locked --release --features cuda --target-dir target
 ```
 
+The HIP executable defaults to `HSA_ENABLE_MWAITX=0` to reduce CPU wait latency on AMD processors. This can increase power use. Set `HSA_ENABLE_MWAITX=1` before launching Hayase to restore ROCr's power-saving behavior.
+
 ## Optional disk expert pruning
 
 With a routed Q8 cache, `--disk-keep 3 --disk-skip-below 0.15` protects the top three routes and any route carrying at least 15% of the normalized weight. Hayase skips an uncached expert only if all uses in the current batch fall below both thresholds. Shared experts and cached experts are retained. The remaining weights keep their original scale.
