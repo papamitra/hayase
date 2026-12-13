@@ -213,6 +213,7 @@ pub(in crate::models) fn run(
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
     let mut max_cold_share = None;
+    let mut ssd_tail_keep = 0usize;
     let mut tail_skip_w = None;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
@@ -286,6 +287,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-confidence"
             || arg == "--dspark-width"
             || arg == "--dspark-backoff"
+            || arg == "--ssd-tail-keep"
             || arg == "--expert-mode"
             || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
@@ -417,6 +419,12 @@ pub(in crate::models) fn run(
             } else {
                 max_cold_share = Some(share);
             }
+        } else if arg == "--ssd-tail-keep" {
+            ssd_tail_keep = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .filter(|&n| n < super::TOP_EXPERTS)
+                .ok_or("--ssd-tail-keep requires 0 to 5")?;
         } else if arg == "--expert-mode" {
             expert_mode = Some(
                 match args.next().as_deref().and_then(|mode| mode.to_str()) {
@@ -614,6 +622,18 @@ pub(in crate::models) fn run(
                 .into(),
         );
     }
+    if ssd_tail_keep > 0 {
+        if expert_mode != ExpertMode::Q8
+            || !gpu_residual
+            || max_cold_share.is_some()
+            || tail_skip_w.is_some_and(|v| v > 0.)
+        {
+            return Err(
+                "--ssd-tail-keep requires Q8 and --gpu-residual without other pruning".into(),
+            );
+        }
+        tail_skip_w = Some(0.);
+    }
     if tail_skip_w.is_some_and(|v| v > 0.0)
         && (expert_mode != ExpertMode::Q8 || max_cold_share.is_some())
     {
@@ -808,6 +828,10 @@ pub(in crate::models) fn run(
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
     }
+    if ssd_tail_keep > 0 && engine.gpu.routed_cache_slots() == 0 {
+        return Err("--ssd-tail-keep requires a routed cache".into());
+    }
+    engine.ssd_tail_keep = ssd_tail_keep;
     if let Some(share) = tail_skip_w {
         engine = engine.with_tail_skip_w(share)?;
     }
@@ -1062,6 +1086,7 @@ pub(in crate::models) fn run(
             })),
             "expert_mode": expert_mode.name(),
             "max_cold_share": max_cold_share,
+            "ssd_tail_keep":ssd_tail_keep,
             "tail_skip_w": engine.tail_skip_w,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),

@@ -100,6 +100,24 @@ fn append_routes(
     }
 }
 
+// Router output is ordered by the bias-adjusted score, not by scale.
+// In a verification window the best rank across all rows protects every
+// use of that expert. Keep original slots and weights, including gaps.
+fn prune_disk_tail(
+    entries: &mut Vec<(usize, PrefillUse)>,
+    keep: usize,
+    cached: impl Fn(usize) -> bool,
+) {
+    let mut protected = [false; EXPERTS + 1];
+    protected[0] = true; // shared expert
+    for &(key, usage) in entries.iter() {
+        if usage.slot as usize % (TOP_EXPERTS + 1) <= keep {
+            protected[key] = true;
+        }
+    }
+    entries.retain(|&(key, _)| protected[key] || cached(key - 1));
+}
+
 // Each entry in the expert plan writes a distinct slot in the reduction buffer.
 // Never prune a weight read shared by multiple tokens, or a cached expert.
 fn prune_cold(
@@ -779,6 +797,11 @@ impl DeepSeek41<'_> {
                 self.gpu.has_cached_expert((layer, id))
             });
         }
+        if self.ssd_tail_keep > 0 && (tokens == 1 || verification) {
+            prune_disk_tail(&mut entries, self.ssd_tail_keep, |id| {
+                self.gpu.has_cached_expert((layer, id))
+            });
+        }
         let (mut uses, mut experts) = expert_plan(&names, entries);
         let omitted = tokens * routes - uses.len();
         if omitted != 0 {
@@ -839,6 +862,34 @@ mod pruning_tests {
         assert_eq!(entries.len(), 7);
     }
 
+    #[test]
+    fn rank_is_window_wide_without_reweighting() {
+        let mut entries = Vec::new();
+        let mut routes = [
+            (0, 0.01),
+            (1, 0.02),
+            (2, 0.03),
+            (3, 0.04),
+            (4, 0.05),
+            (5, 0.85),
+        ];
+        append_routes(&mut entries, 0, &routes, 0., |_| false);
+        routes.swap(0, 5);
+        append_routes(&mut entries, 1, &routes, 0., |_| false);
+        for keep in 1..=5 {
+            let mut plan = entries.clone();
+            prune_disk_tail(&mut plan, keep, |id| id == 4);
+            let slots = plan.iter().map(|(_, u)| u.slot).collect::<Vec<_>>();
+            let expected = (0..14)
+                .filter(|s| s % 7 <= keep as u32 || s % 7 >= 5)
+                .collect::<Vec<_>>();
+            assert_eq!(slots, expected);
+            assert_eq!(
+                plan.iter().find(|(_, u)| u.slot == 6).unwrap().1.scale,
+                0.85
+            );
+        }
+    }
     #[test]
     fn nearly_resident_models_disable_tail_skip() {
         use super::super::effective_tail_skip;

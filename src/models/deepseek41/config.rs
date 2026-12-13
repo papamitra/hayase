@@ -38,6 +38,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.trace", "trace", OFF),
     ("engine.trace_content", "trace-content", OFF),
     ("engine.expert_mode", "expert-mode", Text),
+    ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
     ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
@@ -300,6 +301,7 @@ fn defaults(values: &mut Settings) -> Result<()> {
     }
     for (key, n) in [
         ("engine.context", 128),
+        ("engine.ssd_tail_keep", 0),
         ("engine.prefill_chunk", 1),
         (
             "speculative.ngram_draft",
@@ -319,20 +321,31 @@ fn defaults(values: &mut Settings) -> Result<()> {
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
     let legacy = values.contains_key("engine.max_cold_share");
-    let tail = values
-        .entry("engine.tail_skip_w")
-        .or_insert(Value::Float(if q8 && !legacy {
-            DEFAULT_TAIL_SKIP_W
-        } else {
-            0.0
-        }));
+    let ranked = values["engine.ssd_tail_keep"].as_integer() != Some(0);
+    if ranked
+        && (!q8
+            || legacy
+            || values["gpu.residual"].as_bool() != Some(true)
+                && values["gpu.residual_prefill"].as_bool() != Some(true)
+                && values["gpu.tensor_core_prefill"].as_bool() != Some(true))
+    {
+        return Err("ssd_tail_keep requires cached Q8, GPU residual and no max_cold_share".into());
+    }
+    let tail =
+        values
+            .entry("engine.tail_skip_w")
+            .or_insert(Value::Float(if q8 && !legacy && !ranked {
+                DEFAULT_TAIL_SKIP_W
+            } else {
+                0.0
+            }));
     if tail
         .as_float()
         .unwrap_or_else(|| tail.as_integer().unwrap() as f64)
         > 0.0
-        && (!q8 || legacy)
+        && (!q8 || legacy || ranked)
     {
-        return Err("tail_skip_w requires cached Q8 without max_cold_share".into());
+        return Err("tail_skip_w requires cached Q8 without max_cold_share or rank pruning".into());
     }
     if values["gpu.tensor_core_prefill"].as_bool() == Some(true) {
         values.insert("gpu.residual_prefill", Value::Boolean(true));
@@ -441,6 +454,26 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--host-expert-file-pages"));
     }
 
+    #[test]
+    fn rank_skip_replaces_implicit_weight_threshold() {
+        let args = ["--print-config", "--gpu-residual", "--ssd-tail-keep", "3"];
+        let cfg = printed(&args);
+        assert_eq!(cfg["engine"]["tail_skip_w"].as_float(), Some(0.));
+        assert_eq!(cfg["engine"]["ssd_tail_keep"].as_integer(), Some(3));
+        assert!(
+            run(&[
+                "--print-config",
+                "--gpu-residual",
+                "--ssd-tail-keep",
+                "2",
+                "--tail-skip-w",
+                "0.02"
+            ])
+            .is_err()
+        );
+        assert!(run(&["--print-config", "--gpu-residual", "--ssd-tail-keep", "6"]).is_err());
+        assert!(run(&["--print-config", "--ssd-tail-keep", "1"]).is_err());
+    }
     #[test]
     fn disk_tail_defaults_and_overrides() {
         assert_eq!(

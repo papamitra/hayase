@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- GPU残差とQ8キャッシュを使うDeepSeek V4.1の単一トークン処理・投機検証に `--ssd-tail-keep`（TOMLの `engine.ssd_tail_keep`）を追加した。1〜5を指定すると上位指定数を必ず残し、下位のうちVRAMにもRAMにもないexpertを再正規化せず省略する。検証窓内で一度でも上位に入ったexpertは全行で保持する。順位指定時は既定の2%省略を解除する。順位省略の既定は0（無効）。出力が変わり得る。
+
 - GPU残差を使う通常デコードで、ホストキャッシュにあるVRAM未常駐のIQ系expertを各層最大1件CPUで並行計算する `--cpu-expert`（`engine.cpu_expert`）を追加した。CPU側はFP32で積和する。
 - R9700の一括処理で、16行以上のキャッシュ済みIQ系expertに対してQ8のMMQとFP16展開GEMMを実測して選ぶ `--auto-expert-gemm`（`gpu.auto_expert_gemm`）を追加した。初回は両方式を同じ入力で実行し、形式と行数帯ごとに選択を保存する。どちらの機能も既定で無効。
 
