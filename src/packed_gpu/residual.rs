@@ -338,6 +338,7 @@ impl PackedMatvec {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_residual(
         &mut self,
         row: usize,

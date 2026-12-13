@@ -39,6 +39,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.trace_content", "trace-content", OFF),
     ("engine.expert_mode", "expert-mode", Text),
     ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
+    ("engine.host_tail_keep", "host-tail-keep", Number(0, 5)),
     ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
@@ -302,6 +303,7 @@ fn defaults(values: &mut Settings) -> Result<()> {
     for (key, n) in [
         ("engine.context", 128),
         ("engine.ssd_tail_keep", 0),
+        ("engine.host_tail_keep", 0),
         ("engine.prefill_chunk", 1),
         (
             "speculative.ngram_draft",
@@ -321,7 +323,12 @@ fn defaults(values: &mut Settings) -> Result<()> {
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
     let legacy = values.contains_key("engine.max_cold_share");
-    let ranked = values["engine.ssd_tail_keep"].as_integer() != Some(0);
+    let disk = values["engine.ssd_tail_keep"].as_integer().unwrap_or(0);
+    let host = values["engine.host_tail_keep"].as_integer().unwrap_or(0);
+    if host > 0 && !(1..=host).contains(&disk) {
+        return Err("host_tail_keep requires 1 <= ssd_tail_keep <= host_tail_keep".into());
+    }
+    let ranked = disk > 0;
     if ranked
         && (!q8
             || legacy
@@ -456,6 +463,25 @@ mod tests {
 
     #[test]
     fn rank_skip_replaces_implicit_weight_threshold() {
+        for (ssd, host, ok) in [
+            ("0", "2", false),
+            ("3", "2", false),
+            ("1", "2", true),
+            ("1", "6", false),
+        ] {
+            assert_eq!(
+                run(&[
+                    "--print-config",
+                    "--gpu-residual",
+                    "--ssd-tail-keep",
+                    ssd,
+                    "--host-tail-keep",
+                    host
+                ])
+                .is_ok(),
+                ok
+            );
+        }
         let args = ["--print-config", "--gpu-residual", "--ssd-tail-keep", "3"];
         let cfg = printed(&args);
         assert_eq!(cfg["engine"]["tail_skip_w"].as_float(), Some(0.));

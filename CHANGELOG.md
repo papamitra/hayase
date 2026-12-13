@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- R9700で短い投機検証窓のQ8行列演算を2・4・6行用に分け、Attentionの圧縮時にGPU上の残差を直接参照するようにした。残差の正規化は窓ごとにまとめて実行する。
+- `--host-tail-keep`（`engine.host_tail_keep`）で、VRAMにはなくRAMにあるexpertにも順位による省略を指定できるようにした。1〜5でSSDの保持順位以上の値を指定する。VRAM常駐分と共有expertはすべて使う。出力が変わり得るため既定は0（無効）。R9700の2台のSSDとDSparkを使う速度優先の設定例を `configs/r9700-fast.toml` に追加した。
+
 - GPU残差とQ8キャッシュを使うDeepSeek V4.1の単一トークン処理・投機検証に `--ssd-tail-keep`（TOMLの `engine.ssd_tail_keep`）を追加した。1〜5を指定すると上位指定数を必ず残し、下位のうちVRAMにもRAMにもないexpertを再正規化せず省略する。検証窓内で一度でも上位に入ったexpertは全行で保持する。順位指定時は既定の2%省略を解除する。順位省略の既定は0（無効）。出力が変わり得る。
 
 - GPU残差を使う通常デコードで、ホストキャッシュにあるVRAM未常駐のIQ系expertを各層最大1件CPUで並行計算する `--cpu-expert`（`engine.cpu_expert`）を追加した。CPU側はFP32で積和する。

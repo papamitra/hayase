@@ -950,7 +950,7 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
-                for n in [1usize, 7, 8, 9, 24, 31, N] {
+                for n in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 24, 31, N] {
                     let batch = Buffer::new(n * stride)?;
                     check(
                         "wide projection",

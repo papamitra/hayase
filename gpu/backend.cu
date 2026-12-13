@@ -459,14 +459,30 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     const auto grid = [&](unsigned outputs) {
         return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
+    // A short verification window need not compute eight dot products.
+    // A single z block suffices for each specialized width below.
+    if (tokens <= 6 && rows % 4 == 0 && columns % 256 == 0 && (kind == 8 || kind == 14)) {
+#define SHORT_WINDOW(k, e, b, n) window_dense_q8<k, e, b, 2, n><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens)
+        if (kind == 8) {
+            if (tokens <= 2) SHORT_WINDOW(8, 32, 34, 2);
+            else if (tokens <= 4) SHORT_WINDOW(8, 32, 34, 4);
+            else SHORT_WINDOW(8, 32, 34, 6);
+        } else {
+            if (tokens <= 2) SHORT_WINDOW(14, 256, 210, 2);
+            else if (tokens <= 4) SHORT_WINDOW(14, 256, 210, 4);
+            else SHORT_WINDOW(14, 256, 210, 6);
+        }
+#undef SHORT_WINDOW
+        return hipGetLastError();
+    }
     if (kind == 8 && columns % 32 == 0 && rows % 4 == 0)
-        eight_input_dense_q8<8, 32, 34, 4><<<grid(4), Threads>>>(weights, x, output, rows, columns, tokens);
+        window_dense_q8<8, 32, 34, 4><<<grid(4), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 14 && columns % 256 == 0 && rows % 2 == 0)
-        eight_input_dense_q8<14, 256, 210, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens);
+        window_dense_q8<14, 256, 210, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 8 && columns % 32 == 0)
-        eight_input_dense_q8<8, 32, 34, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
+        window_dense_q8<8, 32, 34, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
     else if (kind == 14 && columns % 256 == 0)
-        eight_input_dense_q8<14, 256, 210, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
+        window_dense_q8<14, 256, 210, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
     else return hipErrorInvalidValue;
     return hipGetLastError();
 }

@@ -103,19 +103,27 @@ fn append_routes(
 // Router output is ordered by the bias-adjusted score, not by scale.
 // In a verification window the best rank across all rows protects every
 // use of that expert. Keep original slots and weights, including gaps.
-fn prune_disk_tail(
+fn prune_ranked_tail(
     entries: &mut Vec<(usize, PrefillUse)>,
-    keep: usize,
+    disk_keep: usize,
+    host_keep: usize,
+    resident: impl Fn(usize) -> bool,
     cached: impl Fn(usize) -> bool,
 ) {
-    let mut protected = [false; EXPERTS + 1];
-    protected[0] = true; // shared expert
+    let mut best = [usize::MAX; EXPERTS + 1];
     for &(key, usage) in entries.iter() {
-        if usage.slot as usize % (TOP_EXPERTS + 1) <= keep {
-            protected[key] = true;
-        }
+        best[key] = best[key].min(usage.slot as usize % (TOP_EXPERTS + 1));
     }
-    entries.retain(|&(key, _)| protected[key] || cached(key - 1));
+    entries.retain(|&(key, _)| {
+        if key == 0 || best[key] <= disk_keep {
+            return true;
+        }
+        if host_keep > 0 && best[key] > host_keep {
+            resident(key - 1)
+        } else {
+            cached(key - 1)
+        }
+    });
 }
 
 // Each entry in the expert plan writes a distinct slot in the reduction buffer.
@@ -798,9 +806,13 @@ impl DeepSeek41<'_> {
             });
         }
         if self.ssd_tail_keep > 0 && (tokens == 1 || verification) {
-            prune_disk_tail(&mut entries, self.ssd_tail_keep, |id| {
-                self.gpu.has_cached_expert((layer, id))
-            });
+            prune_ranked_tail(
+                &mut entries,
+                self.ssd_tail_keep,
+                self.host_tail_keep,
+                |id| self.gpu.cached_route(layer, id),
+                |id| self.gpu.has_cached_expert((layer, id)),
+            );
         }
         let (mut uses, mut experts) = expert_plan(&names, entries);
         let omitted = tokens * routes - uses.len();
@@ -876,9 +888,21 @@ mod pruning_tests {
         append_routes(&mut entries, 0, &routes, 0., |_| false);
         routes.swap(0, 5);
         append_routes(&mut entries, 1, &routes, 0., |_| false);
+        let mut tiered = entries.clone();
+        prune_ranked_tail(
+            &mut tiered,
+            1,
+            3,
+            |id| id == 4,
+            |id| matches!(id, 1 | 3 | 4),
+        );
+        assert_eq!(
+            tiered.iter().map(|(_, u)| u.slot).collect::<Vec<_>>(),
+            [0, 1, 2, 5, 6, 7, 8, 9, 12, 13]
+        );
         for keep in 1..=5 {
             let mut plan = entries.clone();
-            prune_disk_tail(&mut plan, keep, |id| id == 4);
+            prune_ranked_tail(&mut plan, keep, 0, |_| false, |id| id == 4);
             let slots = plan.iter().map(|(_, u)| u.slot).collect::<Vec<_>>();
             let expected = (0..14)
                 .filter(|s| s % 7 <= keep as u32 || s % 7 >= 5)

@@ -214,6 +214,7 @@ pub(in crate::models) fn run(
     let mut expert_mode = None;
     let mut max_cold_share = None;
     let mut ssd_tail_keep = 0usize;
+    let mut host_tail_keep = 0usize;
     let mut tail_skip_w = None;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
@@ -288,6 +289,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-width"
             || arg == "--dspark-backoff"
             || arg == "--ssd-tail-keep"
+            || arg == "--host-tail-keep"
             || arg == "--expert-mode"
             || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
@@ -419,12 +421,17 @@ pub(in crate::models) fn run(
             } else {
                 max_cold_share = Some(share);
             }
-        } else if arg == "--ssd-tail-keep" {
-            ssd_tail_keep = args
+        } else if arg == "--ssd-tail-keep" || arg == "--host-tail-keep" {
+            let count = args
                 .next()
                 .and_then(|s| s.to_str()?.parse::<usize>().ok())
                 .filter(|&n| n < super::TOP_EXPERTS)
-                .ok_or("--ssd-tail-keep requires 0 to 5")?;
+                .ok_or("tail rank requires 0 to 5")?;
+            if arg == "--host-tail-keep" {
+                host_tail_keep = count;
+            } else {
+                ssd_tail_keep = count;
+            }
         } else if arg == "--expert-mode" {
             expert_mode = Some(
                 match args.next().as_deref().and_then(|mode| mode.to_str()) {
@@ -621,6 +628,9 @@ pub(in crate::models) fn run(
             "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
                 .into(),
         );
+    }
+    if host_tail_keep > 0 && !(1..=host_tail_keep).contains(&ssd_tail_keep) {
+        return Err("--host-tail-keep requires 1 <= --ssd-tail-keep <= --host-tail-keep".into());
     }
     if ssd_tail_keep > 0 {
         if expert_mode != ExpertMode::Q8
@@ -832,6 +842,7 @@ pub(in crate::models) fn run(
         return Err("--ssd-tail-keep requires a routed cache".into());
     }
     engine.ssd_tail_keep = ssd_tail_keep;
+    engine.host_tail_keep = host_tail_keep;
     if let Some(share) = tail_skip_w {
         engine = engine.with_tail_skip_w(share)?;
     }
@@ -1086,7 +1097,8 @@ pub(in crate::models) fn run(
             })),
             "expert_mode": expert_mode.name(),
             "max_cold_share": max_cold_share,
-            "ssd_tail_keep":ssd_tail_keep,
+            "ssd_tail_keep": ssd_tail_keep,
+            "host_tail_keep": host_tail_keep,
             "tail_skip_w": engine.tail_skip_w,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),

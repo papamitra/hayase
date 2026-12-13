@@ -205,18 +205,18 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
 #if defined(__HIP__)
 // Q8_0 fits four outputs per wave. Q6_K needs more registers to unpack,
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
-template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs>
-__global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block* input,
+template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8>
+__global__ void window_dense_q8(const uint8_t* weights, const DenseQ8Block* input,
                                      float* output, unsigned rows, unsigned columns, unsigned tokens) {
     const unsigned row = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
     const unsigned group = blockIdx.y;
-    const unsigned first = blockIdx.z * 8 * gridDim.y + group;
-    const unsigned remaining = tokens - blockIdx.z * 8;
+    const unsigned first = blockIdx.z * Tile * gridDim.y + group;
+    const unsigned remaining = tokens - blockIdx.z * Tile;
     const unsigned stride = (columns / Elements) * Bytes;
     const auto* w = weights + (uint64_t(group) * rows + row) * stride;
-    float sums[Outputs][8]{};
+    float sums[Outputs][Tile]{};
     for (unsigned col = lane * 8; col < columns; col += Q8Width * 8) {
         const unsigned offset = (col / Elements) * Bytes;
         DenseQ8WeightChunk chunks[Outputs];
@@ -224,7 +224,7 @@ __global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block*
         for (unsigned r = 0; r < Outputs; ++r)
             chunks[r] = dense_q8_weight_chunk<Kind, Elements>(w + r * stride + offset, col);
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned i = 0; i < Tile; ++i) {
             const auto& x = input[(first + (i < remaining ? i : 0) * gridDim.y) * (columns / Q8Width) + col / Q8Width];
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r)
@@ -232,7 +232,7 @@ __global__ void eight_input_dense_q8(const uint8_t* weights, const DenseQ8Block*
         }
     }
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < Tile; ++i) {
         for (unsigned d = Q8Width / 2; d; d /= 2) {
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r) sums[r][i] += q8_xor(sums[r][i], d);

@@ -141,14 +141,23 @@ impl DeepSeek41<'_> {
                             },
                         )?;
                     }
-                    self.measure(
-                        |p| &mut p.connections_and_norm_ns,
-                        |model| model.gpu.prepare_residual(row, part, NORM_EPS, MIX_EPS),
-                    )?;
+                }
+                self.measure(
+                    |p| &mut p.connections_and_norm_ns,
+                    |model| {
+                        model.gpu.prepare_residuals(
+                            first..first + rows.len(),
+                            part,
+                            NORM_EPS,
+                            MIX_EPS,
+                        )
+                    },
+                )?;
+                for row in first..first + rows.len() {
                     compression.push(self.measure(
                         |p| &mut p.attention_ns,
                         |model| {
-                            if cfg!(feature = "hip") && tokens.len() == 1 && !verification {
+                            if cfg!(feature = "hip") && (tokens.len() == 1 || verification) {
                                 return model.prepare_compression_from(
                                     layer,
                                     start + row,
