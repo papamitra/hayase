@@ -872,7 +872,7 @@ impl PackedMatvec {
                             self.routed
                                 .as_mut()
                                 .expect("routed cache")
-                                .set_file_cache(&cache);
+                                .set_host_cache(&cache);
                         }
                         self.host_experts = Some(cache);
                         return Ok(());
@@ -896,6 +896,17 @@ impl PackedMatvec {
                 #[cfg(feature = "hip")]
                 self.direct_shards.as_deref(),
             )?;
+            // With direct I/O there is no page cache behind a disk miss.
+            // Prefer replacing older experts we can reload from pinned RAM.
+            #[cfg(feature = "hip")]
+            if self.direct_shards.is_some()
+                && let Some(host) = &self.host_experts
+            {
+                self.routed
+                    .as_mut()
+                    .expect("routed cache")
+                    .set_host_cache(host);
+            }
         }
         Ok(())
     }

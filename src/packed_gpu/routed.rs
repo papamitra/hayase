@@ -342,7 +342,7 @@ fn host_victim(
 
 impl RoutedWeights {
     #[cfg(feature = "hip")]
-    pub(super) fn set_file_cache(&mut self, cache: &super::host_experts::HostExperts) {
+    pub(super) fn set_host_cache(&mut self, cache: &super::host_experts::HostExperts) {
         for (layer, bank) in self.layers.iter_mut().enumerate() {
             bank.host = (0..bank.layout.experts)
                 .map(|id| cache.contains((layer, id)))

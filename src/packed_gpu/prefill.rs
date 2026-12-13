@@ -1327,6 +1327,39 @@ mod tests {
         Ok(model)
     }
 
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP and direct I/O"]
+    fn direct_cache_keeps_disk_only_experts_over_old_host_hits() -> io::Result<()> {
+        use crate::packed_gpu::{RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT};
+        let model = q8_fixture("eviction")?;
+        let names = [["gate", "up", "down"]];
+        let counts = [vec![6, 5, 4, 3, 2, 1]];
+        let stride = 3 * (32usize * 34).next_multiple_of(ALIGNMENT);
+        for direct in [false, true] {
+            let mut gpu = PackedMatvec::new(4096, 32, 32)?;
+            gpu.routed =
+                RoutedWeights::new(&model, &names, RoutedCacheProfile::default(), 4 * stride)?;
+            if direct {
+                gpu.open_direct_shards(&model)?;
+            }
+            gpu.load_host_experts(&model, &names, &counts, stride, false)?;
+            assert_eq!(gpu.preloaded_host_experts(), 1);
+            let cache = gpu.routed.as_mut().unwrap();
+            // Oldest first: disk-only, host-backed, two recent disk-only.
+            for id in [1, 0, 2, 3, 4] {
+                let claim = cache.claim(0, id).unwrap();
+                cache.complete(claim, true);
+            }
+            assert_eq!(cache.is_resident(0, 1), direct);
+            assert_eq!(cache.is_resident(0, 0), !direct);
+            for id in 2..=4 {
+                assert!(cache.is_resident(0, id));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the configured GPU"]
     fn index_projection_matches_host_for_nonzero_residual_range() -> io::Result<()> {
