@@ -24,17 +24,44 @@ struct Selection {
     rows: Vec<u32>,
 }
 
-fn best(mut ids: Vec<u32>, scores: &[f32], limit: usize) -> Vec<u32> {
-    if ids.len() > limit {
-        ids.select_nth_unstable_by(limit, |&a, &b| {
-            scores[b as usize]
-                .total_cmp(&scores[a as usize])
-                .then(a.cmp(&b))
-        });
-        ids.truncate(limit);
+// Unsigned ascending order matches descending f32::total_cmp (including
+// signed zero and NaNs), then the earliest position for equal scores.
+fn rank(id: u32, score: f32) -> u64 {
+    let bits = score.to_bits();
+    let sign = ((bits as i32 >> 31) as u32) | 0x8000_0000;
+    (u64::from(!(bits ^ sign)) << 32) | u64::from(id)
+}
+
+fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) {
+    let keys = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &score)| rank(i as u32, score));
+    let mut ranked: Vec<_> = if candidates.is_empty() {
+        keys.collect()
+    } else {
+        keys.filter(|&key| candidates[key as u32 as usize / BLOCK])
+            .collect()
+    };
+    if ranked.len() > limit {
+        let cutoff = *ranked.select_nth_unstable(limit).1;
+        // For short unfiltered histories a linear scan beats sorting the
+        // winners. One spare slot absorbs rejected keys after the last hit.
+        if candidates.is_empty() && scores.len() <= 4096 {
+            rows.resize(limit + 1, 0);
+            let mut n = 0;
+            for (i, &score) in scores.iter().enumerate() {
+                rows[n] = i as u32;
+                n += usize::from(rank(i as u32, score) < cutoff);
+            }
+            rows.truncate(n);
+            return;
+        }
+        ranked.truncate(limit);
     }
-    ids.sort_unstable();
-    ids
+    rows.clear();
+    rows.extend(ranked.iter().map(|&key| key as u32));
+    rows.sort_unstable();
 }
 
 impl Selection {
@@ -48,19 +75,53 @@ impl Selection {
                     .collect();
                 *blocks.last_mut().unwrap() = f32::INFINITY;
                 self.candidates.resize(blocks.len(), false);
-                for i in best((0..blocks.len() as u32).collect(), &blocks, BLOCKS) {
+                best(&blocks, &[], BLOCKS, &mut self.rows);
+                for &i in &self.rows {
                     self.candidates[i as usize] = true;
                 }
             }
         }
-        let ids = (0..scores.len() as u32)
-            .filter(|&id| {
-                layer <= CANDIDATE
-                    || self.candidates.is_empty()
-                    || self.candidates[id as usize / BLOCK]
-            })
-            .collect();
-        self.rows = best(ids, scores, TOP);
+        let mask = if layer > CANDIDATE {
+            self.candidates.as_slice()
+        } else {
+            &[]
+        };
+        best(scores, mask, TOP, &mut self.rows);
+    }
+}
+
+fn update_batch(
+    slots: &mut [Selection],
+    layer: usize,
+    start: usize,
+    ratio: usize,
+    scores: &[f32],
+    count: usize,
+    pool: Option<&rayon::ThreadPool>,
+) {
+    use rayon::prelude::*;
+    let update = |i: usize, slot: &mut Selection, row: &[f32]| {
+        // Only rank keys committed through this query's position.
+        let visible = (start + i + 1) / ratio;
+        if visible > TOP {
+            slot.update(layer, &row[..visible]);
+        }
+    };
+    let n = scores.len() / count;
+    if let Some(pool) = pool.filter(|_| n >= 8 && n <= slots.len() && count >= 1024) {
+        let (left, right) = slots.split_at_mut(start % slots.len());
+        pool.install(|| {
+            right
+                .par_iter_mut()
+                .chain(left.par_iter_mut())
+                .zip(scores.par_chunks_exact(count))
+                .enumerate()
+                .for_each(|(i, (slot, row))| update(i, slot, row));
+        });
+    } else {
+        for (i, row) in scores.chunks_exact(count).enumerate() {
+            update(i, &mut slots[(start + i) % slots.len()], row);
+        }
     }
 }
 
@@ -191,6 +252,62 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranking_matches_total_order_and_earliest_ties() {
+        let mut state = 1u32;
+        for n in [512, 513, 1024, 4096, 4097, 16385, 65536] {
+            let mut rows = Vec::new();
+            let scores: Vec<_> = (0..n)
+                .map(|i| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match i % 8 {
+                        0 => -0.0,
+                        1 => 0.0,
+                        2 => f32::NAN,
+                        3 => -f32::NAN,
+                        4 => f32::INFINITY,
+                        5 => f32::NEG_INFINITY,
+                        _ => f32::from_bits(state),
+                    }
+                })
+                .collect();
+            let mask: Vec<_> = (0..scores.len().div_ceil(BLOCK))
+                .map(|i| i % 3 != 1)
+                .collect();
+            for candidates in [&[][..], &mask[..]] {
+                let mut ids: Vec<_> = (0..n as u32)
+                    .filter(|&i| candidates.is_empty() || candidates[i as usize / BLOCK])
+                    .collect();
+                ids.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+                ids.truncate(TOP);
+                ids.sort_unstable();
+                best(&scores, candidates, TOP, &mut rows);
+                assert_eq!(rows, ids);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_queries_wrap_and_ignore_future_keys() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut slots: Vec<_> = (0..13).map(|_| Selection::default()).collect();
+        let start = 4096;
+        let count = (start + 12) / 4;
+        let scores: Vec<_> = (0..12 * count).map(|x| x as f32).collect();
+        update_batch(&mut slots, 2, start, 4, &scores, count, Some(&pool));
+        for i in 0..12 {
+            let end = (start + i + 1) / 4;
+            assert_eq!(
+                slots[(start + i) % slots.len()].rows,
+                ((end - TOP) as u32..end as u32).collect::<Vec<_>>()
+            );
+        }
+        assert!(slots[(start + 12) % slots.len()].rows.is_empty());
+    }
+
     #[test]
     fn candidate_filter_pins_last_partial_block_and_preserves_time_order() {
         let mut selection = Selection::default();
@@ -338,15 +455,15 @@ impl DeepSeek41<'_> {
         let bank = self.bank(layer);
         let index = self.index.as_mut().unwrap();
         let scores = index.keys[bank].score_batch(&mut self.gpu, &q, &w, count)?;
-        let slots = index.slots.len();
-        for (i, row) in scores.chunks_exact(count).enumerate() {
-            // The shared key matrix includes the last query's history. Earlier
-            // queries may rank only keys committed through their own position.
-            let visible = (start + i + 1) / ratio;
-            if visible > TOP {
-                index.slots[(start + i) % slots].update(layer, &row[..visible]);
-            }
-        }
+        update_batch(
+            &mut index.slots,
+            layer,
+            start,
+            ratio,
+            &scores,
+            count,
+            self.gpu.cpu_workers(),
+        );
         Ok(())
     }
 
