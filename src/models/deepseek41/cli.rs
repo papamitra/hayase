@@ -166,6 +166,8 @@ pub(in crate::models) fn run(
     let mut wave32_matvec = None;
     let mut expert_read_ahead = false;
     let mut io_uring = false;
+    let mut prefetch_engram = false;
+    let mut populate_host_pages = false;
     let mut expert_mirror = None;
     let mut direct_expert_reads = false;
     let mut warm_expert_cache = false;
@@ -219,6 +221,8 @@ pub(in crate::models) fn run(
             || arg == "--gpu-router"
             || arg == "--wave32-matvec"
             || arg == "--no-wave32-matvec"
+            || arg == "--prefetch-engram"
+            || arg == "--populate-host-pages"
             || arg == "--io-uring"
             || arg == "--expert-mirror"
             || arg == "--expert-read-ahead"
@@ -288,6 +292,10 @@ pub(in crate::models) fn run(
             direct_expert_reads = true;
         } else if arg == "--warm-expert-cache" {
             warm_expert_cache = true;
+        } else if arg == "--prefetch-engram" {
+            prefetch_engram = true;
+        } else if arg == "--populate-host-pages" {
+            populate_host_pages = true;
         } else if arg == "--io-uring" {
             io_uring = true;
         } else if arg == "--expert-mirror" {
@@ -560,17 +568,22 @@ pub(in crate::models) fn run(
             "--warm-expert-cache requires --direct-expert-reads and --expert-profile".into(),
         );
     }
-    if expert_mirror.is_some() && !io_uring {
-        return Err("--expert-mirror requires --io-uring".into());
+    if prefetch_engram && !gpu_residual {
+        return Err("--prefetch-engram requires --gpu-residual".into());
+    }
+    if populate_host_pages && !host_expert_file_pages {
+        return Err("--populate-host-pages requires --host-expert-file-pages".into());
+    }
+    if expert_mirror.is_some() && (!io_uring || !cfg!(feature = "hip")) {
+        return Err("--expert-mirror requires HIP and --io-uring".into());
     }
     if io_uring
-        && (!cfg!(feature = "hip")
-            || direct_expert_reads
+        && (direct_expert_reads != cfg!(feature = "cuda")
             || expert_mode == ExpertMode::Fp32
             || cache_limit == Some(0))
     {
         return Err(
-            "--io-uring requires HIP and cached Q8 experts without --direct-expert-reads".into(),
+            "--io-uring requires cached Q8 experts and --direct-expert-reads on CUDA only".into(),
         );
     }
     if direct_expert_reads {
@@ -710,7 +723,16 @@ pub(in crate::models) fn run(
     if weight_copy_stream {
         engine.gpu.enable_weight_copy_stream()?;
     }
+    if prefetch_engram {
+        engine.engram.hints = Some(super::engram_prefetch::Hints::new(&model)?);
+    }
+    #[cfg(feature = "hip")]
+    {
+        engine.gpu.populate_host_pages = populate_host_pages;
+    }
     if io_uring {
+        #[cfg(feature = "cuda")]
+        engine.gpu.enable_fixed_reads()?;
         #[cfg(feature = "hip")]
         {
             engine = engine.with_io_uring(expert_mirror.as_deref())?;
@@ -885,6 +907,9 @@ pub(in crate::models) fn run(
             "parallel_weight_read_threads": engine.gpu.weight_read_threads(),
             "direct_expert_reads": direct_expert_reads,
             "io_uring": io_uring,
+            "prefetch_engram": prefetch_engram,
+            "populate_host_pages": populate_host_pages,
+            "populated_host_bytes": engine.gpu.populated_host_bytes(),
             "expert_mirror": expert_mirror.is_some(),
             "warm_expert_cache": warm_expert_cache,
             "parallel_attention": engine.parallel_attention,

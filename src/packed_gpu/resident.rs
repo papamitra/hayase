@@ -201,16 +201,9 @@ pub(super) fn host_available() -> usize {
                 .checked_mul(1024)
         })
         .unwrap_or(0);
-    let Ok(cgroup) = fs::read_to_string("/proc/self/cgroup") else {
-        return available;
-    };
     let root = Path::new("/sys/fs/cgroup");
-    if let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::/")) {
-        for dir in root
-            .join(path)
-            .ancestors()
-            .take_while(|d| d.starts_with(root))
-        {
+    if let Some(path) = super::pressure::group() {
+        for dir in path.ancestors().take_while(|d| d.starts_with(root)) {
             let number = |name| {
                 fs::read_to_string(dir.join(name))
                     .ok()?
@@ -218,8 +211,10 @@ pub(super) fn host_available() -> usize {
                     .parse::<usize>()
                     .ok()
             };
-            if let (Some(max), Some(used)) = (number("memory.max"), number("memory.current")) {
-                available = available.min(max.saturating_sub(used));
+            if let Some(used) = number("memory.current") {
+                for limit in ["memory.max", "memory.high"].into_iter().filter_map(number) {
+                    available = available.min(limit.saturating_sub(used));
+                }
             }
         }
     }

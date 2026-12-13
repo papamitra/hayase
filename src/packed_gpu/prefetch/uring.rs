@@ -17,6 +17,37 @@ use super::{ReadStats, Request, read_streaming};
 pub(in crate::packed_gpu) struct Reader {
     ring: IoUring,
     mirrors: Vec<Option<File>>,
+    streaming: Vec<Option<File>>,
+    disabled: bool,
+    fixed: bool,
+    sample: u8,
+}
+
+// Reopen the inode, not a duplicated fd. RANDOM affects the open file
+// description, so short reads must never share this setting.
+fn random_file(file: &File) -> Option<File> {
+    let other = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    // SAFETY: the fd is live, and length zero covers the file through EOF.
+    (unsafe { libc::posix_fadvise(other.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) } == 0)
+        .then_some(other)
+}
+
+// Linux UAPI cachestat_range and cachestat consist of 2 and 5 u64s.
+// Both supported ABIs (x86_64 and aarch64) use syscall 451.
+fn cache_sample(file: &File, part: &crate::gguf::RowRead) -> Option<[u64; 5]> {
+    let range = [part.offset, part.bytes as u64];
+    let mut info = [0u64; 5];
+    // SAFETY: both arrays remain alive and exclusively owned during the call.
+    let status = unsafe {
+        libc::syscall(
+            451,
+            file.as_raw_fd(),
+            range.as_ptr(),
+            info.as_mut_ptr(),
+            0u32,
+        )
+    };
+    (status == 0).then_some(info)
 }
 
 // Only accept byte-identical replicas. Check the descriptors we actually use,
@@ -53,8 +84,21 @@ fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> 
 
 impl Reader {
     pub(in crate::packed_gpu) fn new(files: &[File], directory: Option<&Path>) -> io::Result<Self> {
-        let ring = IoUring::new(4)
-            .map_err(|e| io::Error::new(e.kind(), format!("create expert io_uring: {e}")))?;
+        // Enable on the worker thread so it becomes the sole issuer.
+        let (ring, disabled) = match IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .setup_r_disabled()
+            .build(4)
+        {
+            Ok(ring) => (ring, true),
+            Err(_) => (
+                IoUring::new(4).map_err(|e| {
+                    io::Error::new(e.kind(), format!("create expert io_uring: {e}"))
+                })?,
+                false,
+            ),
+        };
         let mut mirrors = Vec::new();
         if let Some(dir) = directory {
             for file in files {
@@ -77,7 +121,41 @@ impl Reader {
                 ));
             }
         }
-        Ok(Self { ring, mirrors })
+        let streaming: Vec<_> = files
+            .iter()
+            .map(random_file)
+            .chain(mirrors.iter().map(|m| m.as_ref().and_then(random_file)))
+            .collect();
+        let fds: Vec<_> = files
+            .iter()
+            .map(AsRawFd::as_raw_fd)
+            .chain(
+                mirrors
+                    .iter()
+                    .chain(&streaming)
+                    .map(|f| f.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+            )
+            .collect();
+        let fixed = ring.submitter().register_files(&fds).is_ok();
+        Ok(Self {
+            ring,
+            mirrors,
+            streaming,
+            disabled,
+            fixed,
+            sample: 0,
+        })
+    }
+
+    fn activate(&mut self) -> io::Result<()> {
+        if self.disabled {
+            if self.ring.submitter().register_enable_rings().is_err() {
+                self.ring = IoUring::new(4)?;
+                self.fixed = false;
+            }
+            self.disabled = false;
+        }
+        Ok(())
     }
 
     // A transport error ends the worker. If we lose contact with the kernel
@@ -88,6 +166,7 @@ impl Reader {
         files: &[File],
         request: Request,
     ) -> io::Result<(Request, io::Result<()>, ReadStats)> {
+        self.activate()?;
         let mut space = request.memory.bytes();
         for part in &request.reads {
             if part.shard >= files.len()
@@ -109,6 +188,20 @@ impl Reader {
         // cache first so a hit never needs an extra disk read or a second copy.
         let down = request.reads[2].shard;
         let replica = self.mirrors.get(down).and_then(Option::as_ref);
+        if request.profile {
+            if self.sample == 0 {
+                let part = &request.reads[2];
+                if let Some(info) = cache_sample(&files[down], part) {
+                    stats.cache_samples += 1;
+                    stats.cached_pages += info[0];
+                    stats.recent_evictions += info[4];
+                }
+                if let Some(info) = replica.and_then(|f| cache_sample(f, part)) {
+                    stats.mirror_pages += info[0];
+                }
+            }
+            self.sample = (self.sample + 1) % 64;
+        }
         if replica.is_some() {
             self.batch(files, &request, &mut done, true, &mut stats)?;
         }
@@ -155,20 +248,34 @@ impl Reader {
             if remaining == 0 {
                 continue;
             }
+            let mut index = part.shard;
             let mut file = &files[part.shard];
             if !probe
                 && i == 2
                 && let Some(other) = self.mirrors.get(part.shard).and_then(Option::as_ref)
             {
+                index += files.len();
                 file = other;
                 from_mirror = true;
             }
+            if request.streaming
+                && !probe
+                && let Some(other) = &self.streaming[index]
+            {
+                file = other;
+                index += self.streaming.len();
+            }
             let ptr = request.memory.address.cast::<u8>().wrapping_add(start);
-            let entry = opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, remaining as u32)
-                .offset(part.offset + done[i] as u64)
-                .rw_flags(flags)
-                .build()
-                .user_data(i as u64);
+            let entry = if self.fixed {
+                stats.fixed_reads += 1;
+                opcode::Read::new(types::Fixed(index as u32), ptr, remaining as u32)
+            } else {
+                opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, remaining as u32)
+            }
+            .offset(part.offset + done[i] as u64)
+            .rw_flags(flags)
+            .build()
+            .user_data(i as u64);
             // SAFETY: start..start+remaining are disjoint subranges of the
             // checked slot. The worker retains the files and pinned allocation
             // until all CQEs arrive. No host slice or GPU copy overlaps them.
@@ -245,6 +352,8 @@ mod tests {
         let files = [file("source", &data)?];
         let mut reader = Reader::new(&files, None)?;
         // Force a partial replica read after one prefix has already arrived.
+        reader.activate()?;
+        reader.fixed = false; // inject a replacement outside the registered table
         reader.mirrors.push(Some(file("partial", &data[..9010])?));
         let req = ManuallyDrop::new(Request {
             slot: 0,

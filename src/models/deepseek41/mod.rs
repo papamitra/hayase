@@ -1,6 +1,5 @@
 //! Single-sequence text inference for the DeepSeek V4.1 Flash 1017 GGUF layout.
-use std::collections::{BTreeMap, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{
@@ -22,6 +21,7 @@ mod abl;
 mod attention;
 pub(super) mod cli;
 pub mod dspark;
+mod engram_prefetch;
 mod indexer;
 mod prefill;
 mod prefix;
@@ -241,6 +241,7 @@ struct EngramProjection {
 }
 
 struct Engram {
+    hints: Option<engram_prefetch::Hints>,
     layers: Vec<u64>,
     gate_weights: Vec<Vec<f32>>,
     token_map: Vec<u64>,
@@ -297,6 +298,7 @@ impl Engram {
             offsets,
             pad,
             projections: Vec::new(),
+            hints: None,
         })
     }
 
@@ -439,6 +441,7 @@ pub struct StepProfile {
     output_head_q8_1: u64,
     engram_q8_1: u64,
     engram_projection_cache_hits: u64,
+    engram_hint_pages: u64,
     gpu: GpuProfile,
 }
 
@@ -1071,9 +1074,8 @@ impl<'a> DeepSeek41<'a> {
         let mut uncached = None;
         let slot = match self.engram.projections.get_mut(module) {
             Some(slots) => {
-                let mut hasher = DefaultHasher::new();
-                rows.hash(&mut hasher);
-                &mut slots[hasher.finish() as usize % ENGRAM_PROJECTION_SLOTS]
+                let i = Engram::slot(&rows, slots.len());
+                &mut slots[i]
             }
             None => &mut uncached,
         };

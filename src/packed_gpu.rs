@@ -17,6 +17,7 @@ mod host_experts;
 mod pipeline;
 mod prefetch;
 mod prefill;
+mod pressure;
 mod resident;
 mod residual;
 mod routed;
@@ -476,6 +477,8 @@ pub struct PackedMatvec {
     // Drop the pipeline's copy stream before releasing its pinned sources.
     #[cfg(feature = "cuda")]
     direct: Option<direct::DirectReader>,
+    #[cfg(feature = "hip")]
+    pub(crate) populate_host_pages: bool,
     host_experts: Option<HostExperts>,
     staging: Vec<u8>,
     weights: Buffer,
@@ -521,6 +524,8 @@ impl PackedMatvec {
             pipeline: None,
             #[cfg(feature = "cuda")]
             direct: None,
+            #[cfg(feature = "hip")]
+            populate_host_pages: false,
             host_experts: None,
             staging: Vec::new(),
             weights: Buffer::new(weight_bytes)?,
@@ -845,7 +850,14 @@ impl PackedMatvec {
                 {
                     pipeline.extend_for_file_misses(resident::host_available() / 16);
                 }
-                match HostExperts::load_file(model, names, counts, vram, budget) {
+                match HostExperts::load_file(
+                    model,
+                    names,
+                    counts,
+                    vram,
+                    budget,
+                    self.populate_host_pages,
+                ) {
                     Ok(Some(cache)) => {
                         self.host_experts = Some(cache);
                         return Ok(());
@@ -870,6 +882,12 @@ impl PackedMatvec {
 
     pub(crate) fn host_expert_cache_backing(&self) -> Option<&'static str> {
         self.host_experts.as_ref().map(HostExperts::backing)
+    }
+
+    pub(crate) fn populated_host_bytes(&self) -> usize {
+        self.host_experts
+            .as_ref()
+            .map_or(0, HostExperts::populated_bytes)
     }
 
     pub(crate) fn preloaded_host_experts(&self) -> usize {
@@ -2734,6 +2752,9 @@ impl PackedMatvec {
         let (Some(reader), Some(cache)) = (&mut self.prefetch, &self.routed) else {
             return Ok(());
         };
+        if let Some(pressure) = &mut reader.pressure {
+            pressure.refresh(self.profile.as_mut().map(|p| &mut p.stats));
+        }
         // An expert previously resident in VRAM can be evicted by an earlier
         // miss. Leave that new miss on demand when it precedes the queued reads.
         let start = if let Some(last) = reader.last_route() {
@@ -2797,6 +2818,12 @@ impl PackedMatvec {
             let bytes = ready.sizes.iter().sum::<usize>();
             profile.stats.expert_read_ahead_bytes += bytes;
             profile.stats.io_uring_reads += ready.stats.reads;
+            profile.stats.io_uring_fixed_reads += ready.stats.fixed_reads;
+            profile.stats.io_uring_cache_samples += ready.stats.cache_samples;
+            profile.stats.io_uring_cached_pages += ready.stats.cached_pages;
+            profile.stats.io_uring_recent_evictions += ready.stats.recent_evictions;
+            profile.stats.io_uring_mirror_pages += ready.stats.mirror_pages;
+
             profile.stats.io_uring_nowait_bytes += ready.stats.nowait_bytes;
             profile.stats.io_uring_mirror_bytes += ready.stats.mirror_bytes;
             profile.stats.io_uring_fallback_bytes += ready.stats.fallback_bytes;

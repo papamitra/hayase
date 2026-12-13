@@ -212,6 +212,7 @@ impl HostExperts {
         counts: &[Vec<u32>],
         vram: &RoutedWeights,
         limit: usize,
+        populate: bool,
     ) -> io::Result<Option<Self>> {
         let page = page_size()?;
         let mut budget = host_cache_budget(limit);
@@ -241,7 +242,7 @@ impl HostExperts {
                     ])
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            let pages = match FilePages::register(&files, &reads, page) {
+            let pages = match FilePages::register(&files, &reads, page, populate) {
                 Ok(pages) => pages,
                 Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
                     budget = used / 2;
@@ -274,6 +275,14 @@ impl HostExperts {
             Backing::Copy(_) => "copy",
             #[cfg(feature = "hip")]
             Backing::File(_) => "file",
+        }
+    }
+
+    pub(super) fn populated_bytes(&self) -> usize {
+        match &self.backing {
+            Backing::Copy(_) => 0,
+            #[cfg(feature = "hip")]
+            Backing::File(pages) => pages.populated,
         }
     }
 

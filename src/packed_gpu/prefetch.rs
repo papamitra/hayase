@@ -30,6 +30,11 @@ pub(super) enum Backend {
 
 #[derive(Default)]
 pub(super) struct ReadStats {
+    pub(super) fixed_reads: u64,
+    pub(super) cache_samples: u64,
+    pub(super) cached_pages: u64,
+    pub(super) recent_evictions: u64,
+    pub(super) mirror_pages: u64,
     pub(super) reads: u64,
     pub(super) nowait_bytes: usize,
     pub(super) mirror_bytes: usize,
@@ -119,6 +124,7 @@ pub(super) struct Prefetcher {
     requests: Option<SyncSender<Request>>,
     responses: Receiver<io::Result<Response>>,
     pub(super) io_uring: bool,
+    pub(super) pressure: Option<super::pressure::Pressure>,
     worker: Option<JoinHandle<()>>,
     slots: [Slot; SLOT_COUNT],
     head: usize,
@@ -143,6 +149,11 @@ impl Prefetcher {
             requests: Some(send),
             responses,
             io_uring,
+            pressure: if io_uring {
+                super::pressure::Pressure::new()
+            } else {
+                None
+            },
             worker: Some(worker),
             slots,
             head: 0,
@@ -173,6 +184,7 @@ impl Prefetcher {
 
     pub(super) fn queue_full(&self) -> bool {
         self.pending.len() == MAX_PENDING
+            || (!self.pending.is_empty() && self.pressure.as_ref().is_some_and(|p| p.limited))
     }
 
     // Keep two reads queued while a third slot can still be feeding GPU DMA.

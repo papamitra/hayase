@@ -524,7 +524,7 @@ impl PackedMatvec {
         #[cfg(feature = "cuda")]
         let mut direct_plan = if n > 1
             && !verification
-            && self.direct.is_some()
+            && self.direct.as_ref().is_some_and(|d| d.can_prefetch())
             && self.parallel_weight_reads
             && self.host_experts.is_none()
         {

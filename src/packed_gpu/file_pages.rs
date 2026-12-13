@@ -64,6 +64,7 @@ pub(super) struct FilePages {
     registrations: Vec<Registration>,
     mappings: Vec<Mapping>,
     bytes: usize,
+    pub(super) populated: usize,
 }
 
 impl FilePages {
@@ -71,6 +72,7 @@ impl FilePages {
         files: &[File],
         reads: &[[RowRead; 3]],
         page: usize,
+        populate: bool,
     ) -> io::Result<Self> {
         let mappings = files
             .iter()
@@ -102,25 +104,69 @@ impl FilePages {
             registrations: Vec::with_capacity(merged.len()),
             mappings,
             bytes: 0,
+            populated: 0,
         };
-        for (shard, start, end) in merged {
-            let address = pages.mappings[shard]
-                .address
-                .as_ptr()
-                .wrapping_add(start)
-                .cast();
-            let bytes = end - start;
-            let status = unsafe { ds_gpu_host_register_file(address, bytes) };
-            if status == -1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "not enough memory to register GGUF file pages",
-                ));
+        // Only hint one bounded extent ahead. The scoped worker exits
+        // before the mappings can be dropped, including on registration errors.
+        std::thread::scope(|scope| -> io::Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize)>(0);
+            let worker = populate
+                .then(|| {
+                    std::thread::Builder::new()
+                        .name("hayase-populate".into())
+                        .spawn_scoped(scope, move || {
+                            let mut total = 0;
+                            while let Ok((addr, bytes)) = rx.recv() {
+                                // SAFETY: address and length were page-aligned and checked
+                                // against these read-only mappings during extent collection.
+                                if unsafe {
+                                    libc::madvise(
+                                        addr as *mut c_void,
+                                        bytes,
+                                        libc::MADV_POPULATE_READ,
+                                    )
+                                } != 0
+                                {
+                                    break;
+                                }
+                                total += bytes;
+                            }
+                            total
+                        })
+                })
+                .transpose()?;
+            for (index, &(shard, start, end)) in merged.iter().enumerate() {
+                if worker.is_some()
+                    && let Some(&(next, a, b)) = merged.get(index + 1)
+                {
+                    let ptr = pages.mappings[next].address.as_ptr().wrapping_add(a);
+                    let _ = tx.try_send((ptr as usize, (b - a).min(16 << 20)));
+                }
+                let address = pages.mappings[shard]
+                    .address
+                    .as_ptr()
+                    .wrapping_add(start)
+                    .cast();
+                let bytes = end - start;
+                let status = unsafe { ds_gpu_host_register_file(address, bytes) };
+                if status == -1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "not enough memory to register GGUF file pages",
+                    ));
+                }
+                check("register GGUF file pages", status)?;
+                pages.registrations.push(Registration(address));
+                pages.bytes += bytes;
             }
-            check("register GGUF file pages", status)?;
-            pages.registrations.push(Registration(address));
-            pages.bytes += bytes;
-        }
+            drop(tx);
+            if let Some(worker) = worker {
+                pages.populated = worker
+                    .join()
+                    .map_err(|_| io::Error::other("page population worker stopped"))?;
+            }
+            Ok(())
+        })?;
         Ok(pages)
     }
 

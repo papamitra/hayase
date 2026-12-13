@@ -7,7 +7,7 @@ license = "MIT"
 [features]
 default = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]
-cuda = ["dep:libc"]
+cuda = ["dep:libc", "dep:io-uring"]
 packed-gguf = ["dep:rayon", "dep:serde"]
 model-deepseek41 = ["packed-gguf", "dep:serde_json"]
 

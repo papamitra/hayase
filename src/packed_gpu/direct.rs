@@ -9,6 +9,7 @@ use crate::{
     gguf::{Gguf, RowRead},
     profile::elapsed_ns,
 };
+use io_uring::{IoUring, opcode, types};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -81,7 +82,87 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Alignment {
+    memory: usize,
+    offset: usize,
+}
+
+impl Alignment {
+    fn query(file: &File) -> Self {
+        // SAFETY: AT_EMPTY_PATH queries the open shard. On older kernels
+        // or filesystems keep the original 4 KiB layout.
+        let mut stat = unsafe { std::mem::zeroed::<libc::statx>() };
+        let result = unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_DIOALIGN,
+                &mut stat,
+            )
+        };
+        if result == 0
+            && stat.stx_mask & libc::STATX_DIOALIGN != 0
+            && stat.stx_dio_mem_align.is_power_of_two()
+            && stat.stx_dio_offset_align.is_power_of_two()
+        {
+            return Self {
+                memory: stat.stx_dio_mem_align as usize,
+                offset: stat.stx_dio_offset_align as usize,
+            };
+        }
+        Self {
+            memory: ALIGN,
+            offset: ALIGN,
+        }
+    }
+
+    fn range(self, part: &RowRead, buffer: &mut [u8]) -> io::Result<Range> {
+        let prefix = part.offset as usize % self.offset;
+        let start = buffer.as_ptr().align_offset(self.memory);
+        let payload = prefix
+            .checked_add(part.bytes)
+            .ok_or_else(|| io::Error::other("direct read overflow"))?;
+        let bytes = payload
+            .checked_next_multiple_of(self.offset)
+            .filter(|n| *n <= buffer.len().saturating_sub(start))
+            .ok_or_else(|| io::Error::other("direct read exceeds slot"))?;
+        Ok(Range {
+            start,
+            bytes,
+            offset: part.offset - prefix as u64,
+            payload,
+            skip: start + prefix,
+        })
+    }
+}
+
+struct Range {
+    start: usize,
+    bytes: usize,
+    offset: u64,
+    payload: usize,
+    skip: usize,
+}
+
+impl Range {
+    fn checked_offset(&self, n: usize) -> io::Result<usize> {
+        if n < self.payload {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short direct expert read",
+            ));
+        }
+        Ok(self.skip)
+    }
+}
+
 pub(super) struct DirectReader {
+    // Drop the ring before freeing any registered CUDA allocations.
+    ring: Option<IoUring>,
+    in_flight: bool,
+    alignment: Vec<Alignment>,
     files: Arc<[File]>,
     pending: VecDeque<Pending>,
     slots: Vec<[PinnedBuffer; 3]>,
@@ -89,7 +170,22 @@ pub(super) struct DirectReader {
     capacities: [usize; 3],
 }
 
+impl Drop for DirectReader {
+    fn drop(&mut self) {
+        if self.in_flight {
+            // A fatal ring transport failure prevents draining completions.
+            // Do not recycle any potentially active DMA destination.
+            std::mem::forget(std::mem::take(&mut self.slots));
+        }
+    }
+}
+
 impl DirectReader {
+    pub(super) fn can_prefetch(&self) -> bool {
+        // Registered slots stay owned by the ring, never by background jobs.
+        self.ring.is_none()
+    }
+
     pub(super) fn drain(&mut self) {
         for pending in self.pending.drain(..) {
             for (i, mem, _) in pending.parts {
@@ -107,28 +203,49 @@ impl DirectReader {
     }
 }
 
-fn read(files: &[File], part: &RowRead, buffer: &mut [u8]) -> io::Result<usize> {
-    let prefix = part.offset as usize % ALIGN;
-    let end = prefix + part.bytes;
-    let start = buffer.as_ptr().align_offset(ALIGN);
-    let target = &mut buffer[start..start + end.next_multiple_of(ALIGN)];
-    // A final unaligned tensor may end exactly at EOF. Only its payload is needed.
+fn read(
+    files: &[File],
+    part: &RowRead,
+    buffer: &mut [u8],
+    alignment: Alignment,
+) -> io::Result<usize> {
+    let range = alignment.range(part, buffer)?;
+    let target = &mut buffer[range.start..range.start + range.bytes];
     let count = loop {
-        match files[part.shard].read_at(target, part.offset - prefix as u64) {
+        match files[part.shard].read_at(target, range.offset) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => break result?,
         }
     };
-    if count < end {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "short direct expert read",
-        ));
-    }
-    Ok(start + prefix)
+    range.checked_offset(count)
 }
 
 impl PackedMatvec {
+    pub(crate) fn enable_fixed_reads(&mut self) -> io::Result<()> {
+        let reader = self
+            .direct
+            .as_mut()
+            .ok_or_else(|| io::Error::other("--io-uring on CUDA requires --direct-expert-reads"))?;
+        let ring = IoUring::new((reader.slots.len() * 3).next_power_of_two() as u32)?;
+        let mut buffers = Vec::new();
+        for slots in &mut reader.slots {
+            for (slot, cap) in slots.iter_mut().zip(reader.capacities) {
+                let bytes = slot.prepare(cap)?;
+                buffers.push(libc::iovec {
+                    iov_base: bytes.as_mut_ptr().cast(),
+                    iov_len: bytes.len(),
+                });
+            }
+        }
+        // SAFETY: the slots have stable addresses, are idle and owned by
+        // DirectReader until after this ring is destroyed.
+        unsafe { ring.submitter().register_buffers(&buffers) }.map_err(|e| {
+            io::Error::new(e.kind(), format!("register fixed CUDA read buffers: {e}"))
+        })?;
+        reader.ring = Some(ring);
+        Ok(())
+    }
+
     pub(super) fn enable_direct_expert_reads(
         &mut self,
         model: &Gguf,
@@ -146,8 +263,14 @@ impl PackedMatvec {
                     .custom_flags(libc::O_DIRECT)
                     .open(format!("/proc/self/fd/{}", f.as_raw_fd()))
             })
-            .collect::<io::Result<_>>()?;
-        let capacities = cache.matrix_capacities().map(|n| n + 3 * ALIGN);
+            .collect::<io::Result<Vec<_>>>()?;
+        let alignment: Vec<_> = files.iter().map(Alignment::query).collect();
+        let extra = alignment
+            .iter()
+            .map(|a| a.memory + 2 * a.offset)
+            .max()
+            .unwrap_or(3 * ALIGN);
+        let capacities = cache.matrix_capacities().map(|n| n + extra);
         let budget = host_available() / 16;
         let bytes = capacities.iter().sum::<usize>();
         let count = self
@@ -178,6 +301,9 @@ impl PackedMatvec {
             return Err(io::Error::other("insufficient RAM for direct expert reads"));
         }
         self.direct = Some(DirectReader {
+            ring: None,
+            in_flight: false,
+            alignment,
             files: files.into(),
             pending: VecDeque::with_capacity(slots.len()),
             batch_size: count.min(slots.len()),
@@ -225,8 +351,9 @@ impl PackedMatvec {
                 }
                 let tx = tx.clone();
                 let files = Arc::clone(&reader.files);
+                let alignment = reader.alignment[part.shard];
                 pool.spawn(move || {
-                    let result = read(&files, &part, mem.as_mut_slice());
+                    let result = read(&files, &part, mem.as_mut_slice(), alignment);
                     drop(files);
                     let _ = tx.send((i, mem, result));
                 });
@@ -254,6 +381,11 @@ impl PackedMatvec {
         batch: impl ExactSizeIterator<Item = (&'a Expert<'a>, Claim)>,
     ) -> io::Result<()> {
         let reader = self.direct.as_mut().expect("direct reads enabled");
+        if reader.in_flight {
+            return Err(io::Error::other(
+                "direct io_uring unavailable after failed submission",
+            ));
+        }
         if batch.len() > reader.capacity() {
             return Err(io::Error::other("too many direct expert reads"));
         }
@@ -309,6 +441,7 @@ impl PackedMatvec {
         }
         let started = self.profile.is_some().then(Instant::now);
         let files = &reader.files;
+        let alignment = &reader.alignment;
         let pool = self
             .cpu_worker_pool
             .as_ref()
@@ -322,7 +455,57 @@ impl PackedMatvec {
             }
             Ok::<_, io::Error>(())
         };
-        if let Some(pool) = pool {
+        if let Some(ring) = &mut reader.ring {
+            let mut prepared = Vec::with_capacity(count);
+            for (i, (part, target)) in reads.iter_mut().enumerate() {
+                let buffer = target.buffer();
+                let range = alignment[part.shard].range(part, buffer)?;
+                let entry = opcode::ReadFixed::new(
+                    types::Fd(files[part.shard].as_raw_fd()),
+                    buffer.as_mut_ptr().wrapping_add(range.start),
+                    u32::try_from(range.bytes).map_err(io::Error::other)?,
+                    i as u16,
+                )
+                .offset(range.offset)
+                .build()
+                .user_data(i as u64);
+                prepared.push((range, entry));
+            }
+            reader.in_flight = true;
+            for (_, entry) in &prepared {
+                // SAFETY: entries use distinct registered slots in registration
+                // order. All CQEs are drained before slots return to CUDA.
+                unsafe { ring.submission().push(entry) }
+                    .map_err(|_| io::Error::other("direct ring full"))?;
+            }
+            let mut results = vec![0; count];
+            let mut pending = count;
+            while pending > 0 {
+                match ring.submit_and_wait(1) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+                for c in ring.completion() {
+                    results[c.user_data() as usize] = c.result();
+                    pending -= 1;
+                }
+            }
+            reader.in_flight = false;
+            for (i, (_, target)) in reads.into_iter().enumerate() {
+                if results[i] < 0 {
+                    return Err(io::Error::from_raw_os_error(-results[i]));
+                }
+                submit(
+                    i,
+                    target,
+                    prepared[i].0.checked_offset(results[i] as usize)?,
+                )?;
+            }
+            if let Some(profile) = &mut self.profile {
+                profile.stats.io_uring_reads += count as u64;
+            }
+        } else if let Some(pool) = pool {
             // All destinations are distinct. Queue each matrix as soon as the
             // read finishes. The compute stream still waits for all matrices.
             pool.in_place_scope(|scope| {
@@ -330,7 +513,7 @@ impl PackedMatvec {
                 for (index, (part, mut target)) in reads.into_iter().enumerate() {
                     let tx = tx.clone();
                     scope.spawn(move |_| {
-                        let result = read(files, &part, target.buffer());
+                        let result = read(files, &part, target.buffer(), alignment[part.shard]);
                         let _ = tx.send((index, target, result));
                     });
                 }
@@ -342,7 +525,7 @@ impl PackedMatvec {
             })?;
         } else {
             for (index, (part, mut target)) in reads.into_iter().enumerate() {
-                let offset = read(files, &part, target.buffer())?;
+                let offset = read(files, &part, target.buffer(), alignment[part.shard])?;
                 submit(index, target, offset)?;
             }
         }
@@ -350,7 +533,7 @@ impl PackedMatvec {
             p.stats.weight_read_ns += elapsed_ns(t).saturating_sub(enqueue_ns);
             p.stats.weight_read_bytes += bytes;
             p.stats.weight_read_calls += count as u64;
-            if pool.is_some() {
+            if pool.is_some() || reader.ring.is_some() {
                 p.stats.parallel_weight_read_calls += count as u64;
             }
             p.stats.async_weight_enqueue_ns += enqueue_ns;
@@ -395,7 +578,7 @@ mod tests {
                 bytes,
             };
             let buf = &mut slot.prepare(cap)?[1..];
-            let start = read(&files, &part, buf)?;
+            let start = read(&files, &part, buf, Alignment::query(&files[0]))?;
             slot.upload_range(device.address, start + 1, bytes, None)?;
             let mut result = vec![0u8; bytes];
             check("read direct test result", unsafe {
@@ -409,7 +592,14 @@ mod tests {
             bytes: 11,
         };
         assert_eq!(
-            read(&files, &part, slot.prepare(cap)?).unwrap_err().kind(),
+            read(
+                &files,
+                &part,
+                slot.prepare(cap)?,
+                Alignment::query(&files[0])
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::UnexpectedEof
         );
         Ok(())
@@ -417,8 +607,18 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA and a filesystem supporting direct reads"]
     fn direct_expert_batch_matches_serial_misses_and_hits() -> io::Result<()> {
+        compare_direct(false)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA, O_DIRECT and registered io_uring buffers"]
+    fn fixed_reads_match_serial_and_recover_after_eof() -> io::Result<()> {
+        compare_direct(true)
+    }
+
+    fn compare_direct(fixed: bool) -> io::Result<()> {
         use crate::packed_gpu::{ExpertInputs, PrefillExpert, PrefillUse};
-        let path = std::env::temp_dir().join(format!("hayase-{}-gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("hayase-{fixed}-{}-gguf", std::process::id()));
         let mut file = File::create_new(&path)?;
         let names = ["gate", "up", "down"];
         let mut header = Vec::from(*b"GGUF");
@@ -467,6 +667,7 @@ mod tests {
         );
         use crate::packed_gpu::WarmPolicy;
         let run = |rows: usize, threads, preload, warm, warm_policy| -> io::Result<Vec<f32>> {
+            let ring = fixed && threads == 12;
             let uses = (0..7 * rows as u32)
                 .map(|i| PrefillUse {
                     token: i % rows as u32,
@@ -528,6 +729,9 @@ mod tests {
                 };
                 assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), available);
             }
+            if ring {
+                gpu.enable_fixed_reads()?;
+            }
             gpu.enable_weight_copy_stream()?;
             gpu.set_fused_expert_gate_up(true);
             gpu.enable_resident_expert_batch(32)?;
@@ -544,49 +748,50 @@ mod tests {
                 )
             };
             if rows == 2 && threads == 12 && !preload {
-                // Abandon a plan after dispatch, before any cache claims. A
-                // subsequent request must have all host buffers available.
-                gpu.start_direct_reads(&model, &mut groups.iter())?;
-                let reader = gpu.direct.as_mut().unwrap();
-                assert_eq!(reader.pending.len(), reader.slots.len().min(6));
-                assert!(reader.slots[0][0].prepare(1).is_err());
-                reader.drain();
-                for slot in reader.slots.iter_mut().flatten() {
-                    slot.prepare(1)?;
+                if !ring {
+                    // Abandon a plan after dispatch, before any cache claims. A
+                    // subsequent request must have all host buffers available.
+                    gpu.start_direct_reads(&model, &mut groups.iter())?;
+                    let reader = gpu.direct.as_mut().unwrap();
+                    assert_eq!(reader.pending.len(), reader.slots.len().min(6));
+                    assert!(reader.slots[0][0].prepare(1).is_err());
+                    reader.drain();
+                    for slot in reader.slots.iter_mut().flatten() {
+                        slot.prepare(1)?;
+                    }
+                    // Fail during setup, after only one of the three reads starts.
+                    let mut invalid = groups[1].expert.sources;
+                    invalid[1].0 = "unknown";
+                    let shared = PrefillExpert {
+                        expert: Expert {
+                            sources: groups[0].expert.sources,
+                            routed: None,
+                            scale: 1.0,
+                        },
+                        uses: 0..2,
+                    };
+                    let bad = PrefillExpert {
+                        expert: Expert {
+                            sources: invalid,
+                            routed: Some((0, 0)),
+                            scale: 1.0,
+                        },
+                        uses: 2..4,
+                    };
+                    assert!(
+                        gpu.sum_prefill_experts(
+                            &model,
+                            ExpertInputs::Host(&[0.125; 64]),
+                            &uses,
+                            &[shared, bad],
+                            None,
+                            None
+                        )
+                        .is_err()
+                    );
+                    assert!(gpu.direct.as_ref().unwrap().pending.is_empty());
+                    gpu.direct.as_mut().unwrap().slots[0][0].prepare(1)?;
                 }
-                // Fail during setup, after only one of the three reads starts.
-                let mut invalid = groups[1].expert.sources;
-                invalid[1].0 = "unknown";
-                let shared = PrefillExpert {
-                    expert: Expert {
-                        sources: groups[0].expert.sources,
-                        routed: None,
-                        scale: 1.0,
-                    },
-                    uses: 0..2,
-                };
-                let bad = PrefillExpert {
-                    expert: Expert {
-                        sources: invalid,
-                        routed: Some((0, 0)),
-                        scale: 1.0,
-                    },
-                    uses: 2..4,
-                };
-                assert!(
-                    gpu.sum_prefill_experts(
-                        &model,
-                        ExpertInputs::Host(&[0.125; 64]),
-                        &uses,
-                        &[shared, bad],
-                        None,
-                        None
-                    )
-                    .is_err()
-                );
-                assert!(gpu.direct.as_ref().unwrap().pending.is_empty());
-                gpu.direct.as_mut().unwrap().slots[0][0].prepare(1)?;
-
                 // Simulate a truncated shard. Gate and up reads may have
                 // queued DMA before down reaches EOF. Retry with real data
                 // to check that no partial slot was published or reused early.
@@ -619,10 +824,17 @@ mod tests {
             } else {
                 6
             };
-            let ahead = if rows > 1 && threads > 1 { misses } else { 0 };
+            let ahead = if !ring && rows > 1 && threads > 1 {
+                misses
+            } else {
+                0
+            };
             assert_eq!(stats.expert_read_ahead_hits, ahead as u64);
             assert_eq!(stats.expert_read_ahead_bytes, ahead * 3 * 32 * 34);
             assert_eq!(stats.weight_read_bytes, misses * 3 * 32 * 34 + 3 * 32 * 34);
+            if ring {
+                assert!(stats.io_uring_reads > 0);
+            }
             assert_eq!(
                 stats.uploaded_experts_batched,
                 if threads <= 3 || warm {
@@ -638,6 +850,14 @@ mod tests {
             Ok(first)
         };
         let reference = run(2, 1, false, false, WarmPolicy::Standard)?;
+        if fixed {
+            assert_eq!(reference, run(2, 12, false, false, WarmPolicy::Standard)?);
+            assert_eq!(
+                reference[..32],
+                run(1, 12, false, false, WarmPolicy::Standard)?
+            );
+            return Ok(());
+        }
         assert_eq!(reference, run(2, 3, false, false, WarmPolicy::Standard)?);
         // Three batches of two misses must wrap and reuse the first two slots.
         assert_eq!(reference, run(2, 6, false, false, WarmPolicy::Standard)?);
