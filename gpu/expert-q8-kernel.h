@@ -101,23 +101,26 @@ struct ExpertWeightGroup {
 };
 
 #if defined(__HIP__)
-// Seven stored signs and an even parity bit select eight signed bytes.
-// Expand the 128 masks at compile time instead of spreading bits per dot.
+// IQ2_S stores all eight signs. Other IQ formats reconstruct the last
+// sign from even parity. Keep each lookup table in its native index order.
+template <bool Full>
 struct IqSignMasks {
-    uint64_t bytes[128]{};
+    uint64_t bytes[Full ? 256 : 128]{};
 
     constexpr IqSignMasks() {
-        for (unsigned raw = 0; raw < 128; ++raw) {
-            unsigned signs = raw | ((__builtin_popcount(raw) & 1) << 7);
+        for (unsigned raw = 0; raw < (Full ? 256 : 128); ++raw) {
+            unsigned signs = Full ? raw : raw | ((__builtin_popcount(raw) & 1) << 7);
             for (unsigned i = 0; i < 8; ++i)
                 if (signs & (1u << i)) bytes[raw] |= uint64_t(255) << (8 * i);
         }
     }
 };
-static __device__ const IqSignMasks iq_sign_masks{};
+template <bool Full>
+static __device__ const IqSignMasks<Full> iq_sign_masks{};
 
+template <bool Full = false>
 __device__ __forceinline__ ExpertWeightGroup signed_iq_group(uint64_t grid, unsigned raw, float scale) {
-    const uint64_t mask = iq_sign_masks.bytes[raw];
+    const uint64_t mask = iq_sign_masks<Full>.bytes[raw];
     // All magnitudes are positive, so adding one cannot carry into another byte.
     const uint32_t lo = mask, hi = mask >> 32;
     return {(uint32_t(grid) ^ lo) + (lo & 0x01010101u),
@@ -125,7 +128,7 @@ __device__ __forceinline__ ExpertWeightGroup signed_iq_group(uint64_t grid, unsi
 }
 #endif
 
-template <unsigned Kind, bool WideGate = false>
+template <unsigned Kind, bool WideGate = false, bool ShortTile = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
     const unsigned slice = group % 4;
@@ -202,6 +205,9 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         grid = iq2s_grid[code];
         signs = block[34 + group];
         scale = base * (0.5f + ((block[74 + chunk] >> (4 * (slice / 2))) & 15)) * 0.25f;
+#if defined(__HIP__)
+        if constexpr (ShortTile) return signed_iq_group<true>(grid, signs, scale);
+#endif
     }
     return {
         apply_codebook_signs(static_cast<uint32_t>(grid), signs & 15),
@@ -455,7 +461,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             } else {
                 constexpr unsigned groups = Kind == 8 ? 4 : 32;
                 const auto offset = (uint64_t(r) * (columns / (groups * 8)) + group / groups) * Bytes;
-                codes[m] = expert_weight_group<Kind, FusedGate>(src + offset, group % groups);
+                codes[m] = expert_weight_group<Kind, FusedGate, (Tile <= 4)>(src + offset, group % groups);
             }
         }
 #if !defined(__HIP__)
