@@ -425,6 +425,28 @@ struct IqInputStage {
 };
 #endif
 
+// At each XOR step, the two halves keep different outputs and send the
+// partial their partner needs. Lane i * Stride finishes output i using
+// the same reduction tree as a full wave. Unused outputs are zero-padded.
+template <unsigned Stride, unsigned Count>
+__device__ __forceinline__ float scatter_sum(float (&v)[Count], unsigned lane) {
+    static_assert(Count * Stride <= Q8Width && Count * Stride >= Q8Width / 2);
+#pragma unroll
+    for (unsigned d = Q8Width / 2; d >= Stride; d /= 2) {
+#pragma unroll
+        for (unsigned i = 0; i < d / Stride; ++i) {
+            const unsigned other = i + d / Stride;
+            const float a = v[i], b = other < Count ? v[other] : 0.0f;
+            const float keep = lane & d ? b : a;
+            const float send = lane & d ? a : b;
+            v[i] = keep + q8_xor(send, d);
+        }
+    }
+#pragma unroll
+    for (unsigned d = Stride / 2; d; d /= 2) v[0] += q8_xor(v[0], d);
+    return v[0];
+}
+
 // Keep the lane assignment and FMA order identical with either layout.
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
@@ -482,32 +504,44 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
                 sums[m][i] = q8_partial(codes[m], x, Staged ? lane : group, sums[m][i]);
         }
     }
-#if !defined(__HIP__)
-    // Each subgroup finishes one position in the original XOR order.
-    // Pad non-power-of-two tiles only in the lanes that will be discarded.
+#if defined(__HIP__)
+    if constexpr (Expanded) {
+        // Eight rows times four gate positions fill a wave. Process the
+        // six down positions in pairs with two lanes per output.
+        constexpr unsigned Positions = Tile == 4 ? 4 : 2;
+        constexpr unsigned Stride = Q8Width / (Outputs * Positions);
+        static_assert(Outputs == 8 && (Tile == 4 || Tile == 6));
+#pragma unroll
+        for (unsigned base = 0; base < Tile; base += Positions) {
+            float result[Matrices / Outputs];
+#pragma unroll
+            for (unsigned p = 0; p < Matrices / Outputs; ++p) {
+                float v[Outputs * Positions];
+#pragma unroll
+                for (unsigned i = 0; i < Outputs * Positions; ++i)
+                    v[i] = sums[p * Outputs + i / Positions][base + i % Positions];
+                result[p] = scatter_sum<Stride>(v, lane);
+            }
+            const unsigned i = base + (lane / Stride) % Positions;
+            const unsigned r = row + lane / (Stride * Positions);
+            if (lane % Stride || r >= rows || i >= count) continue;
+            const auto at = uses[first + i];
+            float value = result[0];
+            if constexpr (FusedGate) value = expert_activation(value, result[1], at.scale);
+            output[uint64_t(down ? at.slot : first + i) * rows + r] = value;
+        }
+        return;
+    }
+#else
     constexpr bool scatter = !Expanded && Outputs == 2 &&
         (FusedGate ? ((Kind == 16 || Kind == 19 || Kind == 22) &&
                       (Tile <= 10 || (Tile == 12 && Kind != 16) || (Tile == 16 && Kind != 19)))
                    : ((Kind == 18 && Staged) || (Kind == 22 && Tile >= 6)));
     if constexpr (scatter) {
         constexpr unsigned Stride = Tile <= 8 ? 4 : Tile <= 16 ? 2 : 1;
-        static_assert(Tile * Stride <= Q8Width);
 #pragma unroll
-        for (unsigned m = 0; m < Matrices; ++m) {
-#pragma unroll
-            for (unsigned d = Q8Width / 2; d >= Stride; d /= 2) {
-#pragma unroll
-                for (unsigned t = 0; t < d / Stride; ++t) {
-                    const unsigned other = t + d / Stride;
-                    const float a = sums[m][t], b = other < Tile ? sums[m][other] : 0.0f;
-                    const float keep = lane & d ? b : a;
-                    const float send = lane & d ? a : b;
-                    sums[m][t] = keep + q8_xor(send, d);
-                }
-            }
-#pragma unroll
-            for (unsigned d = Stride / 2; d; d /= 2) sums[m][0] += q8_xor(sums[m][0], d);
-        }
+        for (unsigned m = 0; m < Matrices; ++m)
+            sums[m][0] = scatter_sum<Stride>(sums[m], lane);
         const unsigned i = lane / Stride;
         if (lane % Stride || i >= Tile || i >= count) return;
         const auto at = uses[first + i];
