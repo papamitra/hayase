@@ -19,7 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // ROCr can read its settings before main. Re-exec once with the default
         // in the initial environment, keeping the same PID and standard streams.
         let mut args = env::args_os();
-        let mut command = Command::new("/proc/self/exe");
+        // Linux derives the process name from the path passed to exec.
+        let mut command = Command::new(env::current_exe()?);
         if let Some(name) = args.next() {
             command.arg0(name);
         }
