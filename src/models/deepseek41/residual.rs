@@ -8,6 +8,27 @@ use super::{
 // Exact Q8 projections reuse weights across this many prompt positions.
 pub(super) const ORDERED_ROWS: usize = 32;
 
+// Each remaining local attention layer can extend a dependency by
+// at most 127 positions. Keep the DSpark capture plus a rollback window.
+fn upper_cut(rows: usize, layer: usize) -> usize {
+    let retain = (LAYERS - layer) * (super::SLIDING_WINDOW - 1) + 512;
+    rows.saturating_sub(retain) / ORDERED_ROWS * ORDERED_ROWS
+}
+
+#[test]
+fn shrinking_suffix_preserves_all_dependencies() {
+    for original in [32, 512, 640, 1024, 2048, 2925, 7000, 8192] {
+        let mut n = original;
+        for layer in 21..LAYERS {
+            let cut = upper_cut(n, layer);
+            assert!(cut.is_multiple_of(ORDERED_ROWS));
+            n -= cut;
+            assert!(n >= original.min(512 + (LAYERS - layer) * 127));
+            assert!(n < 512 + (LAYERS - layer) * 127 + ORDERED_ROWS);
+        }
+    }
+}
+
 impl DeepSeek41<'_> {
     pub(super) fn with_gpu_residual(mut self, rows: usize) -> io::Result<Self> {
         if !self.history.is_empty()
@@ -399,22 +420,23 @@ impl DeepSeek41<'_> {
                 rotations.push(state.phases);
             }
         }
+        // Layer 20 supplies all upper compressed KV and index keys.
+        // Upper queries still select from the complete bank at each layer.
+        const FIRST: usize = 21;
+        let trim = self.prompt_skip
+            && self.images.is_empty()
+            && self.index.is_some()
+            && (FIRST..LAYERS).all(|l| self.ratios[l] == 1 && self.sources[l] == FIRST - 1);
+        let mut cleared = false;
         for layer in 0..LAYERS {
-            // The last compressed KV and index key bank is produced at layer 20.
-            // Subsequent queries may select any of those keys, but depend on
-            // earlier upper-layer states only through 128-row local attention.
-            const FIRST: usize = 21;
-            const RETAIN: usize = (LAYERS - FIRST) * 127 + 512;
-            if layer == FIRST
-                && self.prompt_skip
-                && self.images.is_empty()
-                && self.index.is_some()
-                && (FIRST..LAYERS).all(|l| self.ratios[l] == 1 && self.sources[l] == FIRST - 1)
-            {
-                let cut = n.saturating_sub(RETAIN) / ORDERED_ROWS * ORDERED_ROWS;
-                if cut >= 1024 {
+            if trim && layer >= FIRST {
+                let cut = upper_cut(n, layer);
+                if cut > 0 {
                     self.gpu.retain_residual_suffix(cut, n)?;
-                    self.gpu.clear_local_suffix(FIRST)?;
+                    if !cleared {
+                        self.gpu.clear_local_suffix(layer)?;
+                        cleared = true;
+                    }
                     stats.drain(..cut);
                     rotations.drain(..cut);
                     start += cut;

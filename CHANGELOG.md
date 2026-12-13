@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- DeepSeek V4.1の `--prompt-skip` で、共有する圧縮KVと索引キーを残し、上層の計算に必要な行数を層ごとに減らすようにした。末尾512位置と残りの局所Attentionの依存範囲を保持する。
+
 - DeepSeek V4.1の順位省略に `--ssd-skip-coverage-pct`（`engine.ssd_skip_coverage_pct`）を追加した。各行で保持するVRAM・RAM上のexpertの重みが全ルートの指定割合以上なら、上位でもSSD上だけのexpertを省略する。共有expertは割合に含めない。既定の0は無効。出力が変わり得る速度優先の設定例 `configs/r9700-low-io.toml` は15%を指定する。
 
 - R9700で短い投機検証窓のQ8行列演算を2・4・6行用に分け、Attentionの圧縮時にGPU上の残差を直接参照するようにした。残差の正規化は窓ごとにまとめて実行する。
