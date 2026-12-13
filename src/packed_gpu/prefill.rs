@@ -1591,6 +1591,13 @@ mod tests {
                     .is_err()
             );
         }
+        // Keep the allocation intact, but report one float less capacity.
+        gpu.prefill.as_mut().unwrap().input.bytes -= size_of::<f32>();
+        let error = gpu
+            .index_projection(&model, "gate", IndexInput::Host(&input), 32, 32)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("index input needs 640 bytes"));
         Ok(())
     }
 
@@ -2312,7 +2319,7 @@ impl PackedMatvec {
         }
         let src = match &input {
             IndexInput::Host(values) => {
-                scratch.input.require("index input", size_of_val(values))?;
+                scratch.input.require("index input", size_of_val(*values))?;
                 scratch.input.address
             }
             IndexInput::Residual(range) => self.residual_hidden(range.start),
