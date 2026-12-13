@@ -1027,6 +1027,18 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 #define Q8_EXPERT_TYPES(M) \
     M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
 
+#if defined(__HIP__)
+template <unsigned Tile, typename Submit>
+static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit submit) {
+    const unsigned outputs = fused ? PackedRows<8, true, Tile> : PackedRows<8, false, Tile>;
+    const dim3 grid((blocks + outputs - 1) / outputs, (tokens + Tile - 1) / Tile);
+    if (fused)
+        submit(packed_iq_rows<8, 34, true, Tile>, grid);
+    else
+        submit(packed_iq_rows<8, 34, false, Tile>, grid);
+}
+#endif
+
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
@@ -1069,7 +1081,21 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
     }
 #endif
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
-#if !defined(__HIP__)
+#if defined(__HIP__)
+    // Short Q8_0 verification windows can share a weight across every
+    // position. Keep the pair kernel's column order and XOR reduction.
+    if constexpr (Kind == 8) {
+        if (tokens >= 3 && tokens < 16) {
+            if (tokens <= 4)
+                short_q8_expert<4>(blocks, tokens, up != nullptr, submit);
+            else if (tokens <= 6 || (tokens >= 9 && tokens <= 12))
+                short_q8_expert<6>(blocks, tokens, up != nullptr, submit);
+            else
+                short_q8_expert<8>(blocks, tokens, up != nullptr, submit);
+            return;
+        }
+    }
+#else
     if constexpr (Kind == 8) {
         if (tokens >= 16) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);

@@ -552,11 +552,15 @@ constexpr unsigned ShortIqRows =
 #endif
     1;
 
+template <unsigned Kind, bool Gate, unsigned Tile>
+constexpr unsigned PackedRows = Kind == 8 ? (!Gate && Tile <= 6 ? 4 : 2)
+                                           : (Tile >= 6 ? 2 : ShortIqRows<Kind, Gate>);
+
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false, bool Staged = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
-    constexpr unsigned Outputs = Expanded ? 8 : (Tile >= 6 ? 2 : ShortIqRows<Kind, FusedGate>);
+    constexpr unsigned Outputs = Expanded ? 8 : PackedRows<Kind, FusedGate, Tile>;
     const unsigned row = Outputs * ((Expanded ? blockIdx.y : blockIdx.x) * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
