@@ -335,13 +335,17 @@ struct IqInputStage {
     static constexpr unsigned Copies = (Tile * Chunks + Threads - 1) / Threads;
     using Buffer = ExpertQ8Block[2][Tile][8];
     const uint4* source[Copies];
+    unsigned source_bytes[Copies];
 
     __device__ void init(const ExpertQ8Block* input, const PrefillExpertUse* uses,
                          unsigned first, unsigned count, unsigned columns, bool down) {
 #pragma unroll
         for (unsigned j = 0; j < Copies; ++j) {
             const unsigned k = threadIdx.x + j * Threads;
-            const unsigned index = first + (k < Tile * Chunks && k / Chunks < count ? k / Chunks : 0);
+            // Zero-fill unused positions instead of repeatedly reading the first token.
+            const bool valid = k < Tile * Chunks && k / Chunks < count;
+            source_bytes[j] = valid ? sizeof(uint4) : 0;
+            const unsigned index = first + (valid ? k / Chunks : 0);
             const unsigned token = down ? index : uses[index].token;
             source[j] = reinterpret_cast<const uint4*>(input + uint64_t(token) * (columns / Q8Width))
                 + k % Chunks;
@@ -354,8 +358,8 @@ struct IqInputStage {
             const unsigned k = threadIdx.x + j * Threads;
             if (k < Tile * Chunks) {
                 const unsigned dst = __cvta_generic_to_shared(buffer[col % 2]) + k * sizeof(uint4);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                    :: "r"(dst), "l"(source[j] + col * Chunks) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                    :: "r"(dst), "l"(source[j] + col * Chunks), "r"(source_bytes[j]) : "memory");
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -428,7 +432,8 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
                       (Tile <= 10 || (Tile == 12 && Kind != 16) || (Tile == 16 && Kind != 19)))
                    : ((Kind == 18 && Staged) || (Kind == 22 && Tile >= 6)));
     if constexpr (scatter) {
-        constexpr unsigned Stride = Tile <= 8 ? 4 : 2;
+        constexpr unsigned Stride = Tile <= 8 ? 4 : Tile <= 16 ? 2 : 1;
+        static_assert(Tile * Stride <= Q8Width);
 #pragma unroll
         for (unsigned m = 0; m < Matrices; ++m) {
 #pragma unroll

@@ -1024,6 +1024,16 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     submit(packed_iq_rows<Kind, Bytes, false, 16, false, true>, x);
                     return;
                 }
+                if (down && !up && tokens > 16) {
+                    // Prefer 32 positions unless 24 covers the run with less padding.
+                    const unsigned small = (tokens - 1) / 24 + 1;
+                    const unsigned large = (tokens - 1) / 32 + 1;
+                    if (3 * small < 4 * large)
+                        submit(packed_iq_rows<Kind, Bytes, false, 24, false, true>, dim3(x, small));
+                    else
+                        submit(packed_iq_rows<Kind, Bytes, false, 32, false, true>, dim3(x, large));
+                    return;
+                }
             }
         }
         if constexpr (Kind == 16 || Kind == 19 || Kind == 22) {
