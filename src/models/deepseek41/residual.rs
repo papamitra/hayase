@@ -157,11 +157,10 @@ impl DeepSeek41<'_> {
     ) -> io::Result<Vec<[RotaryPhases; 2]>> {
         let n = tokens.len();
         let mut rotations = Vec::with_capacity(n);
-        if cfg!(feature = "hip") && self.images.is_empty() {
+        if self.images.is_empty() {
             if self.context > 512 && !self.gpu.has_fp16_kv() {
                 return Err(io::Error::other("long contexts require FP16 GPU attention"));
             }
-            #[cfg(feature = "hip")]
             self.measure(
                 |p| &mut p.embedding_ns,
                 |model| {

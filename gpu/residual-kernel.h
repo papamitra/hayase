@@ -239,7 +239,6 @@ __global__ void expand_residual(float* streams, const float* update,
 }
 } // namespace
 
-#if defined(__HIP__)
 // Expand token embeddings directly in device memory. The first residual
 // mix reads only the four coefficients in the second slot of each row.
 __global__ void start_embedding_streams(const float* hidden, float* streams,
@@ -254,6 +253,7 @@ __global__ void start_embedding_streams(const float* hidden, float* streams,
     if (i < ResidualStreams)
         coefficients[2 * row * ResidualCoefficients + i] = (i == 0) ? 1.f : 0.f;
 }
+#if defined(__HIP__)
 
 // A lane owns one position and keeps both RMS sums in host order.
 // Read consecutive features in groups so independent loads can overlap.

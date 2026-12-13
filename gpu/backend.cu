@@ -1840,16 +1840,14 @@ extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query
     return RUNTIME(GetLastError)();
 }
 
-#if defined(__HIP__)
 extern "C" int ds_gpu_start_embedding_streams(const float* hidden, float* streams,
     float* coefficients, unsigned width, unsigned rows) {
-    if (width < ResidualStreams || !rows || rows > 65535) return hipErrorInvalidValue;
+    if (width < ResidualStreams || !rows || rows > 65535) return RUNTIME(ErrorInvalidValue);
     const dim3 grid((width + ResidualThreads - 1) / ResidualThreads, rows);
     start_embedding_streams<<<grid, ResidualThreads>>>(hidden, streams, coefficients, width);
-    return hipGetLastError();
+    return RUNTIME(GetLastError)();
 }
 
-#endif
 extern "C" int ds_gpu_ordered_mix(const float* streams, const float* previous,
     const float* scores, float* hidden, float* stats, unsigned width, unsigned rows) {
     if (!rows || !width || width % 1024) return RUNTIME(ErrorInvalidValue);

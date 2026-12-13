@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- GB10 now expands text embeddings into residual streams on the GPU. Decoding and draft verification avoid a host round trip of 100 KiB per token.
+
 - On GB10, Hayase now counts reclaimable file cache when sizing the weight cache. This fixes startup failures with direct expert reads after large GGUF files have been read. Memory limits and configured headroom still apply.
 
 ## 0.2.3 (2026-12-14)

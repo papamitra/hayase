@@ -551,7 +551,6 @@ mod tests {
             Ok(bits)
         };
         {
-            #[cfg(feature = "hip")]
             {
                 let embeddings: Vec<_> = (0..ROWS * WIDTH).map(|i| i as f32 * -0.125).collect();
                 gpu.upload_activation(gpu.residual().hidden.address, &embeddings)?;
@@ -748,7 +747,6 @@ mod tests {
 }
 
 unsafe extern "C" {
-    #[cfg(feature = "hip")]
     fn ds_gpu_start_embedding_streams(
         hidden: *const c_void,
         streams: *mut c_void,
@@ -776,7 +774,6 @@ unsafe extern "C" {
 }
 
 impl PackedMatvec {
-    #[cfg(feature = "hip")]
     pub(crate) fn start_embedding_batch(
         &mut self,
         model: &Gguf,
@@ -812,7 +809,6 @@ impl PackedMatvec {
         self.expand_embeddings(tokens.len())
     }
 
-    #[cfg(feature = "hip")]
     fn expand_embeddings(&mut self, rows: usize) -> io::Result<()> {
         self.launch("start residual streams from embeddings", |gpu| unsafe {
             let s = gpu.residual();
