@@ -983,8 +983,18 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
         if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
             (Kind == 8 || (!fine && down) || tokens <= limit)) {
-            // Pair two tiles only when the last wave has useful work.
-            // Large IQ2_XXS and IQ3_XXS groups favor the occupancy of one tile.
+            // Two gate/up tiles need four accumulators. On gfx1201 this
+            // pays off later for IQ2_XXS, and an odd third tile can be costly.
+            const bool pair_gate = Kind == 16 ? tokens > 64 :
+                (tokens > 16 && (Kind == 19 || Kind == 22 || tokens > 48 ||
+                    (tokens <= 32 && (Kind != 8 || tokens >= 24))));
+            if (up && pair_gate && tokens <= 128) {
+                const dim3 grid(rows / 16, (tokens + 31) / 32);
+                matrix_expert<Kind, Bytes, true, 4, true><<<grid, 128>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+                return;
+            }
+            // Large IQ2_XXS and IQ3_XXS down groups favor one tile.
             constexpr bool reuse_down = Kind == 8 || Kind == 19 || fine;
             const bool pair = ((tokens - 1) / 16) % 2 && (tokens <= 32 || reuse_down);
             if (down && !up && pair) {

@@ -71,23 +71,23 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
-template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, bool PairDown = false>
+template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, bool PairTiles = false>
 __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
                               float* out, const PrefillExpertUse* uses, unsigned rows, unsigned columns,
                               unsigned tokens, bool down) {
     constexpr unsigned Step = Kind == 17 || Kind == 22 ? 16 : 32;
     constexpr unsigned Block = Kind == 8 ? 32 : 256;
-    // Two accumulators share either the input (gate/up) or the decoded
-    // weight (two contiguous tiles of down-projection activations).
-    static_assert(!Fused || !PairDown);
-    constexpr unsigned M = Fused || PairDown ? 2 : 1;
-    constexpr unsigned Span = PairDown ? 32 : 16;
+    // Adjacent gate/up accumulators share inputs. Two token tiles
+    // reuse each decoded weight without changing the K reduction.
+    constexpr unsigned Projections = Fused ? 2 : 1;
+    constexpr unsigned M = Projections * (PairTiles ? 2 : 1);
+    constexpr unsigned Span = PairTiles ? 32 : 16;
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, c = lane % 16, h = lane / 16;
     const unsigned row = blockIdx.x * 16 + c, token = blockIdx.y * Span + c;
     const ExpertQ8Block* inputs[M];
 #pragma unroll
     for (unsigned m = 0; m < M; ++m) {
-        unsigned src = min(token + (PairDown ? m * 16 : 0), tokens - 1);
+        unsigned src = min(token + (m / Projections) * 16, tokens - 1);
         inputs[m] = input + (down ? src : uses[src].token) * (columns / 32);
     }
     float sum[M][8]{};
@@ -101,7 +101,7 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
             for (unsigned m = 0; m < M; m++) {
                 auto x = inputs[m][col / 32].values + col % 32 / 4;
                 Packed8 a{int(x[0]), int(x[1])};
-                const uint8_t* w = (Fused && m ? up : weights)
+                const uint8_t* w = (Fused && m % 2 ? up : weights)
                     + (size_t(row) * (columns / Block) + col / Block) * Bytes;
                 auto codes = expert_weight_group<Kind>(w, col % Block / 8);
                 Packed8 b{int(codes.low), int(codes.high)};
@@ -135,14 +135,15 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
 #pragma unroll
             for (unsigned w = 0; w < Waves; w++)
                 v[m] += partial[m][w][p / 16 % 8][p % 16 + p / 128 * 16];
-        float value = v[0];
-        if constexpr (Fused)
-            value = expert_activation(value, v[1], uses[t].scale);
-        const unsigned dst = blockIdx.x * 16 + p % 16;
-        out[size_t(down ? uses[t].slot : t) * rows + dst] = value;
-        if constexpr (PairDown) {
-            if (t + 16 < tokens)
-                out[size_t(uses[t + 16].slot) * rows + dst] = v[1];
+#pragma unroll
+        for (unsigned tile = 0; tile < Span / 16; ++tile) {
+            const unsigned pos = t + tile * 16;
+            if (pos >= tokens) continue;
+            float value = v[tile * Projections];
+            if constexpr (Fused)
+                value = expert_activation(value, v[tile * Projections + 1], uses[pos].scale);
+            const unsigned dst = blockIdx.x * 16 + p % 16;
+            out[size_t(down ? uses[pos].slot : pos) * rows + dst] = value;
         }
     }
 }
