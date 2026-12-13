@@ -518,7 +518,6 @@ mod tests {
             }
             Ok(bits)
         };
-        #[cfg(feature = "hip")]
         {
             // Non-power-of-two inputs distinguish a sequential sum of squares
             // from the tree reduction in the normal decode kernel.
@@ -687,7 +686,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "hip")]
 unsafe extern "C" {
     fn ds_gpu_ordered_mix(
         streams: *const c_void,
@@ -708,7 +706,6 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[cfg(feature = "hip")]
 impl PackedMatvec {
     // The previous sublayer has consumed the MoE output by the time
     // the next ordered sum is enqueued on the same stream.

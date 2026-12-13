@@ -264,13 +264,61 @@ __global__ void ordered_mix_input(const float* streams, const float* previous,
     stats[25] = collapsed;
 }
 
+#else
+// Load each position cooperatively, but sum its squares in host order.
+__global__ void ordered_mix_input(const float* streams, const float* previous,
+                                 const float* scores, float* hidden, float* stats,
+                                 unsigned width, unsigned rows) {
+    const unsigned row = blockIdx.x, lane = threadIdx.x;
+    streams += row * 4 * width;
+    previous += row * 48;
+    hidden += row * width;
+    stats += row * 26;
+    constexpr unsigned Tile = 1024;
+    __shared__ float squares[4 * Tile];
+    float sum = -0.f, collapsed = -0.f;
+    for (unsigned base = 0; base < width; base += Tile) {
+        for (unsigned j = lane; j < Tile; j += blockDim.x) {
+            float x = 0.f;
+#pragma unroll
+            for (unsigned s = 0; s < 4; ++s) {
+                const float v = streams[s * width + base + j];
+                x = __fadd_rn(x, __fmul_rn(v, previous[s]));
+            }
+            hidden[base + j] = x;
+            squares[j] = __fmul_rn(x, x);
+        }
+        __syncthreads();
+        if (lane == 0) {
+#pragma unroll 32
+            for (unsigned j = 0; j < Tile; ++j)
+                collapsed = __fadd_rn(collapsed, squares[j]);
+        }
+        __syncthreads();
+    }
+    for (unsigned base = 0; base < 4 * width; base += 4 * Tile) {
+        for (unsigned j = lane; j < 4 * Tile; j += blockDim.x) {
+            const float v = streams[base + j];
+            squares[j] = __fmul_rn(v, v);
+        }
+        __syncthreads();
+        if (lane == 0) {
+#pragma unroll 32
+            for (unsigned j = 0; j < 4 * Tile; ++j)
+                sum = __fadd_rn(sum, squares[j]);
+        }
+        __syncthreads();
+    }
+    if (lane < 24) stats[lane] = scores[row * 24 + lane];
+    if (lane == 0) { stats[24] = sum; stats[25] = collapsed; }
+}
+#endif
+
 __global__ void apply_ordered_mix(float* hidden, const float* norm, const float* mix,
                                   float* coefficients, unsigned width) {
-#pragma clang fp contract(off)
     const unsigned row = blockIdx.y;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     mix += 26 * row;
     if (i < 24) coefficients[48 * row + i] = mix[i];
     if (i < width) hidden[row * width + i] *= norm[i] * mix[25];
 }
-#endif

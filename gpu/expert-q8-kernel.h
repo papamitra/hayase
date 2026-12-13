@@ -300,6 +300,8 @@ __global__ void expand_iq(const uint8_t* weights, const uint8_t* up,
     if constexpr (Gate) dst[groups + i] = expert_weight_group<Kind>(up + offset, i % 32);
 }
 
+#endif
+
 // Keep the lane assignment and FMA order identical with either layout.
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
@@ -350,7 +352,6 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
         }
     }
 }
-#endif
 
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
@@ -369,15 +370,12 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         if (down) use[i].token = index;
         else use[i].slot = index;
     }
-#if defined(__HIP__)
     if constexpr (Expanded || Tile == 8) {
         iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded>(weights, up, inputs, output, use,
             rows, columns, row, lane, tokens - first);
         return;
     }
-#else
-    static_assert(Tile == 4);
-#endif
+
     apply_iq_rows<Kind, Bytes, FusedGate>(weights, up, inputs, output, use,
         rows, columns, row, lane, tokens - first);
 }

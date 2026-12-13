@@ -268,7 +268,6 @@ __global__ void combine_attention_tiles(float* output, const float* partials, co
     merge_tiles(output, partials, sinks, heads, tiles, inverse);
 }
 
-#if defined(__HIP__)
 // Each query owns its causal window, rotary phases and range of partials.
 constexpr unsigned QueryBatch = 8;
 struct TileQueries {
@@ -284,7 +283,12 @@ struct TileResults {
 };
 
 __global__ void score_queries(float* partials, const float* query, const __half2* raw,
-                              const __half2* extra, unsigned heads, float scale, TileQueries batch) {
+                              const __half2* extra, unsigned heads, float scale,
+#if defined(__HIP__)
+                              TileQueries batch) {
+#else
+                              const __grid_constant__ TileQueries batch) {
+#endif
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
@@ -299,5 +303,4 @@ __global__ void merge_queries(float* output, const float* partials, const float*
     merge_tiles(output + i * heads * AttentionWidth, partials + i * stride * heads * PartialStride,
                 sinks, heads, batch.tiles[i], batch.inverse[i]);
 }
-#endif
 } // namespace

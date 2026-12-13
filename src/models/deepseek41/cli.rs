@@ -770,10 +770,7 @@ pub(in crate::models) fn run(
     let workspace = prefill_chunk.max(draft_width + 1);
     if gpu_residual {
         let rows = if gpu_residual_prefill
-            || (cfg!(feature = "hip")
-                && paired_gpu_attention
-                && prefill_chunk > CONTEXT
-                && bf16_residual_mix)
+            || (paired_gpu_attention && prefill_chunk > CONTEXT && bf16_residual_mix)
         {
             workspace
         } else {

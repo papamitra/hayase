@@ -37,8 +37,19 @@ template <unsigned Kind, unsigned Elements, unsigned Bytes>
 int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned rows,
                   unsigned columns, unsigned groups, unsigned tokens) {
     const dim3 grid((rows - 1) / Q8Waves + 1, groups);
+    // Reuse the short specializations for incomplete 32-position windows.
+    if (tokens > 16 && tokens < 32) {
+        window_projection<Kind, Elements, Bytes, 16><<<grid, Threads>>>(w, x, y, rows, columns);
+        const auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        x += 16 * groups * (columns / Q8Width);
+        y += 16 * groups * rows;
+        tokens -= 16;
+    }
 #define WINDOW(n) case n: window_projection<Kind, Elements, Bytes, n><<<grid, Threads>>>(w, x, y, rows, columns); break
     switch (tokens) {
+        WINDOW(1);
+        WINDOW(2);
         WINDOW(3);
         WINDOW(4);
         WINDOW(5);
@@ -53,6 +64,7 @@ int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned ro
         WINDOW(14);
         WINDOW(15);
         WINDOW(16);
+        WINDOW(32);
         default: return cudaErrorInvalidValue;
     }
 #undef WINDOW

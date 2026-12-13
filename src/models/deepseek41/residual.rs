@@ -5,6 +5,9 @@ use super::{
     TokenState, block, prefill::CompressionJournal,
 };
 
+// Exact Q8 projections reuse weights across this many prompt positions.
+pub(super) const ORDERED_ROWS: usize = 32;
+
 impl DeepSeek41<'_> {
     pub(super) fn with_gpu_residual(mut self, rows: usize) -> io::Result<Self> {
         if !self.history.is_empty()
@@ -215,7 +218,6 @@ impl DeepSeek41<'_> {
     }
 }
 
-#[cfg(feature = "hip")]
 impl DeepSeek41<'_> {
     fn ordered_coefficients(
         &mut self,
@@ -291,7 +293,10 @@ impl DeepSeek41<'_> {
                 // Pad only the final wave group. The extra results are never selected.
                 keys.resize(keys.len().next_multiple_of(8), keys[0]);
                 projections.resize(keys.len() * PROJECTED, 0.);
-                for (keys, dst) in keys.chunks(32).zip(projections.chunks_mut(32 * PROJECTED)) {
+                for (keys, dst) in keys
+                    .chunks(ORDERED_ROWS)
+                    .zip(projections.chunks_mut(ORDERED_ROWS * PROJECTED))
+                {
                     self.gpu.project_gathered_batch(
                         self.model,
                         "per_layer_token_embd.weight",
@@ -359,8 +364,8 @@ impl DeepSeek41<'_> {
                         .ablation
                         .as_ref()
                         .map_or(0., |e| e.strength(layer, Output::Attention));
-                    for (group, rows) in states.chunks(32).enumerate() {
-                        let first = group * 32;
+                    for (group, rows) in states.chunks(ORDERED_ROWS).enumerate() {
+                        let first = group * ORDERED_ROWS;
                         let phases = rows
                             .iter()
                             .map(|r| r.phases[compressed].device_pairs())

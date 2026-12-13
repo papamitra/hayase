@@ -1362,7 +1362,6 @@ mod tests {
                 .sum::<f32>();
             expected.push(score);
         }
-        #[cfg(feature = "hip")]
         {
             // No expert cache is needed to compare the strided score kernel.
             let qs: Vec<f32> = (0..5)
@@ -1846,7 +1845,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "hip")]
 impl IndexKeys {
     pub(crate) fn store_batch(
         &self,

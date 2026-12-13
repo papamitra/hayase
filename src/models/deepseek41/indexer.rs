@@ -205,7 +205,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "hip")]
 impl DeepSeek41<'_> {
     fn index_matrix(
         &mut self,

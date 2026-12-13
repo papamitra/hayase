@@ -286,12 +286,14 @@ impl DeepSeek41<'_> {
             .enumerate()
             .map(|(i, &id)| self.start_token(id, start + i))
             .collect::<io::Result<Vec<_>>>()?;
-        #[cfg(feature = "hip")]
         if pending.is_none()
             && tokens.len() >= 32
             && self.prefill_capacity() > CONTEXT
             && self.gpu.supports_ordered_mix(tokens.len())
-            && (0..LAYERS).all(|l| self.gpu.supports_projection_batch(l, 32))
+            && (0..LAYERS).all(|l| {
+                self.gpu
+                    .supports_projection_batch(l, super::residual::ORDERED_ROWS)
+            })
         {
             self.ordered_prefill(start, &mut states)?;
             return Ok(states);

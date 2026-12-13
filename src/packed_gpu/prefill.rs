@@ -130,7 +130,7 @@ pub(super) struct PrefillScratch {
     input: Buffer,
     gate: Buffer,
     pub(super) up: Buffer,
-    contributions: Buffer,
+    pub(super) contributions: Buffer,
     output: Buffer,
     tokens: usize,
     dim: usize,
@@ -185,7 +185,6 @@ struct WorkBuffers {
 }
 
 impl PrefillScratch {
-    #[cfg(feature = "hip")]
     pub(super) fn mix_scratch(&self) -> &Buffer {
         &self.output
     }
@@ -1465,9 +1464,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     #[test]
-    #[ignore = "requires HIP"]
+    #[ignore = "requires the configured GPU"]
     fn q5k_shared_projections_match_individual_rows() -> io::Result<()> {
         const N: usize = 48;
         const K: usize = 5120;
@@ -1713,7 +1711,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "hip")]
 unsafe extern "C" {
     fn ds_gpu_index_projection(
         kind: u32,
@@ -1734,7 +1731,6 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[cfg(feature = "hip")]
 impl PackedMatvec {
     // Before MoE starts, its input and contribution buffers are free for index queries.
     pub(crate) fn index_projection(

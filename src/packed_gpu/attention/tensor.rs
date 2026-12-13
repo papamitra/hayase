@@ -2,7 +2,6 @@
 //! Each query sees only its causal window, including when KV writes are grouped.
 use super::*;
 
-#[cfg(feature = "hip")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct QueryWindow {
@@ -15,7 +14,6 @@ struct QueryWindow {
 }
 
 unsafe extern "C" {
-    #[cfg(feature = "hip")]
     fn ds_gpu_attention_queries(
         output: *mut c_void,
         queries: *const c_void,
@@ -77,7 +75,7 @@ impl PairScratch {
     // Reserve the larger batches for Tensor Core prefill only when requested.
     // Verification can still reuse the ordinary six-position projection.
     fn exact_capacity(&self) -> usize {
-        self.capacity.min(if self.tensor_prefill { 6 } else { 16 })
+        self.capacity.min(if self.tensor_prefill { 6 } else { 32 })
     }
 }
 
@@ -124,7 +122,7 @@ impl PackedMatvec {
             })
             && o.grouped.rows.is_multiple_of(64 * o.groups);
         #[cfg(feature = "cuda")]
-        let supported = if (3..=pair.exact_capacity()).contains(&tokens) {
+        let supported = if (1..=pair.exact_capacity()).contains(&tokens) {
             matrices
                 .iter()
                 .all(|m| matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K))
@@ -148,7 +146,6 @@ impl PackedMatvec {
 
     // Before the attention projections start, reuse their scratch to
     // unpack groups of table rows and apply one shared projection.
-    #[cfg(feature = "hip")]
     pub(crate) fn project_gathered_batch<const N: usize>(
         &mut self,
         model: &Gguf,
@@ -301,7 +298,6 @@ impl PackedMatvec {
         self.download_bytes(output, outputs.as_mut_ptr().cast(), size_of_val(outputs))
     }
 
-    #[cfg(feature = "hip")]
     pub(crate) fn attend_ordered_batch(
         &mut self,
         first: usize,
@@ -356,7 +352,6 @@ impl PackedMatvec {
         self.download_bytes(output, inputs.as_mut_ptr().cast(), size_of_val(inputs))
     }
 
-    #[cfg(feature = "hip")]
     fn score_query_batch(
         &mut self,
         work: AttentionRun,
@@ -376,13 +371,17 @@ impl PackedMatvec {
             return Ok(false);
         }
         // The expert phase starts after attention on the same stream. Reuse
-        // its idle up buffer for independent partials without increasing VRAM.
+        // its idle scratch for independent partials without increasing VRAM.
         let Some(batch) = self.prefill.as_ref() else {
             return Ok(false);
         };
         let required =
             unsafe { ds_gpu_tiled_attention_bytes(shape.heads as u32, LOCAL_ROWS as u32) };
-        let (scratch, bytes) = (batch.up.address, batch.up.bytes);
+        #[cfg(feature = "hip")]
+        let buffer = &batch.up;
+        #[cfg(feature = "cuda")]
+        let buffer = &batch.contributions;
+        let (scratch, bytes) = (buffer.address, buffer.bytes);
         if required == 0 || bytes / steps.len() < required {
             return Ok(false);
         }
@@ -525,7 +524,6 @@ impl PackedMatvec {
                 row(kv, base, WIDTH),
                 epsilon,
             )?;
-            #[cfg(feature = "hip")]
             if self.score_query_batch(
                 work,
                 chunk,
@@ -569,7 +567,6 @@ mod tests {
     use super::*;
     use crate::packed_gpu::{check, ds_gpu_download, ds_gpu_upload};
 
-    #[cfg(feature = "hip")]
     #[test]
     #[ignore = "requires GPU"]
     fn batched_tiles_match_each_causal_window() -> io::Result<()> {
@@ -671,10 +668,10 @@ mod tests {
         const COLUMNS: usize = 1280;
         const INPUT: usize = COLUMNS * GROUPS;
         const OUTPUT: usize = ROWS * GROUPS;
-        let inputs: Vec<_> = (0..16 * INPUT)
+        let inputs: Vec<_> = (0..32 * INPUT)
             .map(|i| ((i * 29 % 127) as f32 - 63.0) * 0.012)
             .collect();
-        let mut gpu = PackedMatvec::new(4, inputs.len(), 16 * OUTPUT)?;
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 32 * OUTPUT)?;
         gpu.reserve_dense_q8_input(inputs.len())?;
         gpu.pack_dense_q8_rows(&inputs)?;
         let packed = gpu.dense_q8_input.as_ref().unwrap();
@@ -691,7 +688,7 @@ mod tests {
                 block[scale..scale + 2].copy_from_slice(&bits.to_le_bytes());
             }
             let weights = upload(&data)?;
-            for i in 0..16 {
+            for i in 0..32 {
                 check("project one position", unsafe {
                     ds_gpu_grouped_dense_q8(
                         kind as u32,
@@ -704,11 +701,11 @@ mod tests {
                     )
                 })?;
             }
-            let mut expected = [0u32; OUTPUT * 16];
+            let mut expected = [0u32; OUTPUT * 32];
             check("read reference projections", unsafe {
                 ds_gpu_download(expected.as_mut_ptr().cast(), out, size_of_val(&expected))
             })?;
-            for n in 3..=16 {
+            for n in 1..=32 {
                 let actual = upload(&vec![0; size_of_val(&expected)])?;
                 check("project window", unsafe {
                     ds_gpu_window_q8(
@@ -722,7 +719,7 @@ mod tests {
                         n as u32,
                     )
                 })?;
-                let mut bits = [0u32; OUTPUT * 16];
+                let mut bits = [0u32; OUTPUT * 32];
                 check("read projection window", unsafe {
                     ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, size_of_val(&bits))
                 })?;
@@ -816,9 +813,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     #[test]
-    #[ignore = "requires HIP"]
+    #[ignore = "requires the configured GPU"]
     fn gathered_projection_matches_individual_q6k_rows() -> io::Result<()> {
         use std::io::Write;
         const N: usize = 24;

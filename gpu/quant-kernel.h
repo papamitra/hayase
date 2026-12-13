@@ -25,19 +25,21 @@ struct ExpertBatch {
     ExpertBatchItem items[MaxExpertBatch];
 };
 
-#if defined(__HIP__)
 constexpr unsigned WaveLanes = 32;
 constexpr unsigned WavesPerBlock = Threads / WaveLanes;
 static_assert(WavesPerBlock == 4);
 
 __device__ float reduce_wave32(float sum, unsigned lane) {
     for (unsigned stride = WaveLanes / 2; stride; stride /= 2) {
+#if defined(__HIP__)
         const float other = __shfl_down(sum, stride, WaveLanes);
+#else
+        const float other = __shfl_down_sync(0xffffffffu, sum, stride, WaveLanes);
+#endif
         if (lane < stride) sum += other;
     }
     return sum;
 }
-#endif
 
 __device__ uint32_t le(const uint8_t* data, unsigned bytes) {
 #if !defined(__HIP__)
@@ -398,7 +400,6 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
         hidden + uint64_t(blockIdx.y) * gridDim.x, columns, item.scale);
 }
 
-#if defined(__HIP__)
 // The shared expert keeps float activations. Reuse each decoded Q5_K weight
 // across positions without changing the 128-lane reduction order. The down
 // projection can fit two output rows in the same block.
@@ -453,6 +454,7 @@ __global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
     }
 }
 
+#if defined(__HIP__)
 template <bool Pair>
 __device__ __forceinline__ void accumulate_q5k_wave32(const uint8_t* row,
     const float* input, const float* second_input, unsigned columns, unsigned lane,
