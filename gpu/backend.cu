@@ -762,6 +762,13 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     const bool shared = true;
 #endif
     if (down && shared && kind == 13 && columns % 256 == 0 && rows % 2 == 0 && tokens >= 16) {
+#if !defined(__HIP__)
+        if (rows % 4 == 0) {
+            shared_q5k<16, 4, false><<<dim3(rows / 4, (tokens + 15) / 16), Threads>>>(
+                weights, nullptr, input, output, uses, columns, tokens);
+            return RUNTIME(GetLastError)();
+        }
+#endif
         shared_q5k<16, 2, false><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
             weights, nullptr, input, output, uses, columns, tokens);
         return RUNTIME(GetLastError)();
@@ -1137,6 +1144,13 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     unsigned rows, unsigned columns, unsigned tokens) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
     if (kind == 13 && columns % 256 == 0 && tokens >= 8) {
+#if !defined(__HIP__)
+        if (tokens >= 20 && rows % 2 == 0) {
+            shared_q5k<20, 2, true><<<dim3(rows / 2, (tokens + 19) / 20), Threads>>>(
+                gate, up, input, hidden, uses, columns, tokens);
+            return RUNTIME(GetLastError)();
+        }
+#endif
         if (tokens >= 16)
             shared_q5k<16, 1, true><<<dim3(rows, (tokens + 15) / 16), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         else

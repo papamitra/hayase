@@ -1830,9 +1830,14 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn q5k_shared_projections_match_individual_rows() -> io::Result<()> {
+        #[cfg(feature = "cuda")]
+        check_shared_q5k::<20>()?;
+        check_shared_q5k::<18>()
+    }
+
+    fn check_shared_q5k<const ROWS: usize>() -> io::Result<()> {
         const N: usize = 48;
         const K: usize = 5120;
-        const ROWS: usize = 18;
         let bytes = ROWS * (K / 256) * 176;
         let mut w = vec![0u8; 2 * bytes];
         for (i, b) in w.chunks_exact_mut(176).enumerate() {
@@ -1896,6 +1901,8 @@ mod tests {
         assert!(expected.iter().any(|b| *b != 0));
         assert_eq!(expected, run(12)?);
         assert_eq!(expected, run(19)?);
+        assert_eq!(expected, run(20)?);
+        assert_eq!(expected, run(21)?);
         assert_eq!(expected, run(N)?);
         let down = |width: usize| -> io::Result<Vec<u32>> {
             let mut bits = vec![0u32; N * ROWS];
@@ -1928,6 +1935,7 @@ mod tests {
         let expected = down(2)?;
         assert!(expected.iter().any(|b| *b != 0));
         assert_eq!(expected, down(19)?);
+        assert_eq!(expected, down(16)?);
         assert_eq!(expected, down(N)?);
         Ok(())
     }
