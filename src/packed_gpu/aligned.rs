@@ -121,19 +121,46 @@ impl Range {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub(super) fn read(
     files: &[File],
     part: &RowRead,
     buffer: &mut [u8],
     alignment: Alignment,
 ) -> io::Result<usize> {
+    read_file(&files[part.shard], part, buffer, alignment)
+}
+
+#[cfg(feature = "hip")]
+impl Shards {
+    pub(super) fn preload(
+        &self,
+        part: &RowRead,
+        buffer: &mut [u8],
+        replica: Option<&File>,
+    ) -> io::Result<usize> {
+        let alignment = self.alignment[part.shard];
+        if let Some(file) = replica
+            && let Ok(start) = read_file(file, part, buffer, alignment)
+        {
+            return Ok(start);
+        }
+        read_file(&self.files[part.shard], part, buffer, alignment)
+    }
+}
+
+fn read_file(
+    file: &File,
+    part: &RowRead,
+    buffer: &mut [u8],
+    alignment: Alignment,
+) -> io::Result<usize> {
     let range = alignment.range(part, buffer)?;
     let target = &mut buffer[range.start..range.start + range.bytes];
-    let count = loop {
-        match files[part.shard].read_at(target, range.offset) {
+    loop {
+        match file.read_at(target, range.offset) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => break result?,
+            result => return range.checked_offset(result?),
         }
-    };
-    range.checked_offset(count)
+    }
 }

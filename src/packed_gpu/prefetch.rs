@@ -130,6 +130,8 @@ pub(super) struct Prefetcher {
     requests: Option<SyncSender<Request>>,
     responses: Receiver<io::Result<Response>>,
     pub(super) io_uring: bool,
+    #[cfg(feature = "hip")]
+    pub(super) preload_mirrors: Vec<Option<File>>,
     pub(super) pressure: Option<super::pressure::Pressure>,
     worker: Option<JoinHandle<()>>,
     slots: Vec<Slot>,
@@ -146,6 +148,11 @@ impl Prefetcher {
             .collect::<io::Result<Vec<_>>>()?;
         let (send, receive) = mpsc::sync_channel(MAX_PENDING);
         let (done, responses) = mpsc::channel();
+        #[cfg(feature = "hip")]
+        let preload_mirrors = match &backend {
+            Backend::Ring(reader) => reader.preload_mirrors(),
+            Backend::Threads => Vec::new(),
+        };
         let worker = thread::Builder::new()
             .name("hayase-expert-read".into())
             .spawn(move || run_reader(&files, receive, done, backend))?;
@@ -153,6 +160,8 @@ impl Prefetcher {
             requests: Some(send),
             responses,
             io_uring,
+            #[cfg(feature = "hip")]
+            preload_mirrors,
             pressure: if io_uring {
                 super::pressure::Pressure::new()
             } else {

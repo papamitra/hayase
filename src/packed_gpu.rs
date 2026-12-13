@@ -923,7 +923,13 @@ impl PackedMatvec {
                 budget,
                 pool,
                 #[cfg(feature = "hip")]
-                self.direct_shards.as_deref(),
+                self.direct_shards.as_deref().map(|shards| {
+                    let mirrors = self
+                        .prefetch
+                        .as_ref()
+                        .map_or(&[][..], |p| p.preload_mirrors.as_slice());
+                    (shards, mirrors)
+                }),
             )?;
             // With direct I/O there is no page cache behind a disk miss.
             // Prefer replacing older experts we can reload from pinned RAM.
@@ -936,6 +942,7 @@ impl PackedMatvec {
                     .expect("routed cache")
                     .set_host_cache(host);
                 if let Some(reader) = self.prefetch.as_mut().filter(|p| p.io_uring) {
+                    reader.preload_mirrors.clear();
                     reader.extend_for_dma(resident::host_available() / 16);
                 }
             }

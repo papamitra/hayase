@@ -168,6 +168,18 @@ fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> 
 }
 
 impl Reader {
+    // Duplicate only descriptors that passed both the content sample and
+    // direct-I/O alignment checks. A missing replica stays on the primary.
+    pub(super) fn preload_mirrors(&self) -> Vec<Option<File>> {
+        if self.direct.is_none() {
+            return Vec::new();
+        }
+        self.mirrors
+            .iter()
+            .map(|file| file.as_ref()?.try_clone().ok())
+            .collect()
+    }
+
     pub(in crate::packed_gpu) fn new(
         files: &[File],
         directory: Option<&Path>,
@@ -657,12 +669,14 @@ mod tests {
             alignment: vec![alignment],
             extra: 12288,
         });
-        let mut reader = Reader::new(&files, None, Some(d))?;
+        let mut reader = Reader::new(&files, None, Some(d.clone()))?;
         reader.activate()?;
         // Inject a descriptor without changing the registered table.
         reader.fixed = false;
         let other = file("mirror-direct", &data)?;
         reader.mirrors.push(Some(reopen_direct(&other)?));
+        let mirrors = reader.preload_mirrors();
+        let mut scratch = vec![0; 16384];
         let mut request = Request {
             slot: 0,
             memory: PinnedMemory::new(65536)?,
@@ -681,6 +695,11 @@ mod tests {
             if pass == 1 {
                 other.set_len(4096)?;
             }
+            // The copied host cache also uses these descriptors at startup.
+            // A short mirror read must not leave a partial row in scratch.
+            scratch.fill(0);
+            let start = d.preload(&request.reads[0], &mut scratch, mirrors[0].as_ref())?;
+            assert_eq!(&scratch[start..start + 4096], &data[15..4111]);
             request.memory.as_mut_slice().fill(0);
             let (next, result, stats) = reader.read(&files, request)?;
             result?;

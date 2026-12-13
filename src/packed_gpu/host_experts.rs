@@ -145,7 +145,7 @@ impl HostExperts {
         vram: &RoutedWeights,
         limit: usize,
         pool: Option<&rayon::ThreadPool>,
-        #[cfg(feature = "hip")] direct: Option<&super::aligned::Shards>,
+        #[cfg(feature = "hip")] direct: Option<(&super::aligned::Shards, &[Option<std::fs::File>])>,
     ) -> io::Result<Option<Self>> {
         let mut budget = host_cache_budget(limit);
         let (placements, mut memory) = loop {
@@ -202,15 +202,21 @@ impl HostExperts {
             jobs.sort_unstable_by_key(|(read, _)| (read.shard, read.offset));
             let files = model.clone_shards()?;
             move |scratch: &mut Vec<u8>, (read, part): (crate::gguf::RowRead, &mut [u8])| {
-                if let Some(d) = direct {
+                if let Some((d, mirrors)) = direct {
                     scratch.resize(
                         read.bytes
                             .checked_add(d.extra)
                             .ok_or_else(|| io::Error::other("direct preload overflow"))?,
                         0,
                     );
-                    let start =
-                        super::aligned::read(&d.files, &read, scratch, d.alignment[read.shard])?;
+                    // Workers pull new jobs as soon as their own SSD finishes.
+                    // Keep the single-threaded and unmirrored paths unchanged.
+                    let replica = pool
+                        .and_then(|p| p.current_thread_index())
+                        .filter(|thread| thread % 2 == 1)
+                        .and_then(|_| mirrors.get(read.shard))
+                        .and_then(Option::as_ref);
+                    let start = d.preload(&read, scratch, replica)?;
                     part.copy_from_slice(&scratch[start..start + read.bytes]);
                     return Ok(());
                 }
