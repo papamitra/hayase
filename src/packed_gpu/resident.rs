@@ -178,11 +178,15 @@ pub(super) fn cache_budget(headroom: Option<usize>) -> io::Result<usize> {
         ds_gpu_memory_info(&mut free, &mut total)
     })?;
     let headroom = headroom.unwrap_or(total / 20).max(256 << 20);
+    #[cfg(feature = "hip")]
     let free = free.saturating_sub(headroom);
-    // GB10 shares physical memory between CPU and GPU. Leave space for the OS and
-    // honor the cgroup limit even when CUDA reports a larger available budget.
+    // On GB10 cudaMemGetInfo excludes reclaimable pages of recently read
+    // GGUF files. Use Linux's available memory, capped by the cgroup and
+    // device capacity. A missing memory estimate disables caching.
     #[cfg(feature = "cuda")]
-    let free = free.min(host_available().saturating_sub(2 << 30));
+    let free = total
+        .min(host_available())
+        .saturating_sub(headroom.max(2 << 30));
     Ok(free)
 }
 

@@ -2,6 +2,10 @@
 
 [日本語](CHANGELOG_ja.md)
 
+## Unreleased
+
+- On GB10, Hayase now counts reclaimable file cache when sizing the weight cache. This fixes startup failures with direct expert reads after large GGUF files have been read. Memory limits and configured headroom still apply.
+
 ## 0.2.3 (2026-12-14)
 
 - **Long prompts** benefit from faster expert grouping and index selection on both platforms. On R9700, attention projections reuse weights across up to 128 tokens and MoE layers share weights across up to 64 tokens per expert. Distributing expert sums across GPU lanes increased combined prefill throughput for 7,000- and 7,001-token synthetic prompts from 658.0 to 675.5 tok/s with identical output.
