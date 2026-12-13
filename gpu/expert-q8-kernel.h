@@ -319,8 +319,9 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             if constexpr (Expanded) {
                 codes[m] = reinterpret_cast<const ExpertWeightGroup*>(src)[r * (columns / 8) + group];
             } else {
-                const auto offset = (uint64_t(r) * (columns / 256) + group / 32) * Bytes;
-                codes[m] = expert_weight_group<Kind>(src + offset, group % 32);
+                constexpr unsigned groups = Kind == 8 ? 4 : 32;
+                const auto offset = (uint64_t(r) * (columns / (groups * 8)) + group / groups) * Bytes;
+                codes[m] = expert_weight_group<Kind>(src + offset, group % groups);
             }
         }
 #pragma unroll

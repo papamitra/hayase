@@ -935,6 +935,20 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
     }
 #endif
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
+#if !defined(__HIP__)
+    if constexpr (Kind == 8) {
+        if (tokens >= 16) {
+            const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
+            if (up)
+                packed_iq_rows<Kind, Bytes, true, 10><<<grid, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+            else
+                packed_iq_rows<Kind, Bytes, false, 10><<<grid, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, down);
+            return;
+        }
+    }
+#endif
     if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
 #if defined(__HIP__)
         const uint64_t groups = uint64_t(rows) * (columns / 8);
