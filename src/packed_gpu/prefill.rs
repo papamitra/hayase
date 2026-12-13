@@ -558,7 +558,12 @@ impl PackedMatvec {
         // Queue only disk misses, in the same order as the GPU submissions.
         // Resident batches and file-backed host hits don't consume queue slots.
         let mut misses = Vec::new();
-        if cfg!(feature = "hip") && n >= 32 && self.prefetch.is_some() {
+        if cfg!(feature = "hip")
+            && self
+                .prefetch
+                .as_ref()
+                .is_some_and(|p| n >= 32 || p.io_uring)
+        {
             for i in 0..experts.len() {
                 let e = &experts[group_at(i)].expert;
                 if e.routed.is_some_and(|route| !self.has_cached_expert(route)) {
@@ -1272,9 +1277,22 @@ mod tests {
     #[test]
     #[ignore = "requires HIP"]
     fn prefill_ahead_matches_demand_with_resident_and_missing_experts() -> io::Result<()> {
+        check_ahead(false)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP and io_uring"]
+    fn uring_matches_demand_in_prefill_and_decode() -> io::Result<()> {
+        check_ahead(true)
+    }
+
+    #[cfg(feature = "hip")]
+    fn check_ahead(ring: bool) -> io::Result<()> {
         use crate::packed_gpu::{RoutedCacheProfile, WeightCacheBudget};
         use std::{fs::File, io::Write};
-        let path = std::env::temp_dir().join(format!("hayase-prefill-{}-gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hayase-prefill-{ring}-{}-gguf", std::process::id()));
         let mut file = File::create_new(&path)?;
         let names = ["gate", "up", "down"];
         let mut header = Vec::from(*b"GGUF");
@@ -1347,7 +1365,11 @@ mod tests {
             gpu.set_fused_expert_gate_up(true);
             gpu.reserve_prefill(TOKENS, 32, true)?;
             if ahead {
-                gpu.enable_expert_read_ahead(&model)?;
+                if ring {
+                    gpu.enable_io_uring(&model, None)?;
+                } else {
+                    gpu.enable_expert_read_ahead(&model)?;
+                }
                 gpu.set_weight_read_threads(3)?;
             }
             gpu.enable_profile()?;
@@ -1367,6 +1389,14 @@ mod tests {
             let first = pass(&mut gpu)?;
             let stats = gpu.take_profile();
             if ahead {
+                assert_eq!(
+                    stats.io_uring_reads,
+                    if ring {
+                        3 * stats.expert_read_ahead_hits
+                    } else {
+                        0
+                    }
+                );
                 // The first two reads are queued before compute. If every
                 // buffer is still in flight, later misses run on demand.
                 let misses = 6 - gpu.preloaded_experts() as u64;
@@ -1408,7 +1438,11 @@ mod tests {
             gpu.reserve_prefill(1, 32, true)?;
             if batch {
                 gpu.enable_resident_expert_batch(32)?;
-                gpu.enable_expert_read_ahead(&model)?;
+                if ring {
+                    gpu.enable_io_uring(&model, None)?;
+                } else {
+                    gpu.enable_expert_read_ahead(&model)?;
+                }
                 let page = super::super::file_pages::page_size()?;
                 gpu.load_host_experts(&model, &[names], &counts, host_count * 6 * page, true)?;
                 assert_eq!(gpu.preloaded_host_experts(), host_count);
@@ -1449,7 +1483,14 @@ mod tests {
             let stats = gpu.take_profile();
             if batch {
                 assert_eq!(stats.host_expert_cache_hits, host_count as u64);
-                assert_eq!(stats.expert_read_ahead_hits, 0);
+                if ring {
+                    let misses = 6 - host_count as u64;
+                    assert!((misses.min(2)..=misses).contains(&stats.expert_read_ahead_hits));
+                    assert_eq!(stats.io_uring_reads, 3 * stats.expert_read_ahead_hits);
+                    assert_eq!(stats.io_uring_fallback_bytes, 0);
+                } else {
+                    assert_eq!(stats.expert_read_ahead_hits, 0);
+                }
             }
             assert!(first.iter().any(|v| *v != 0.));
             assert_eq!(first, pass(&mut gpu)?);

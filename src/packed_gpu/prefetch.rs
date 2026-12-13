@@ -19,6 +19,23 @@ use super::{
     ds_gpu_wait_for_weight_copy, pipeline::PinnedMemory,
 };
 
+#[cfg(feature = "hip")]
+pub(super) mod uring;
+
+pub(super) enum Backend {
+    Threads,
+    #[cfg(feature = "hip")]
+    Ring(Box<uring::Reader>),
+}
+
+#[derive(Default)]
+pub(super) struct ReadStats {
+    pub(super) reads: u64,
+    pub(super) nowait_bytes: usize,
+    pub(super) mirror_bytes: usize,
+    pub(super) fallback_bytes: usize,
+}
+
 const MAX_PENDING: usize = 2;
 const SLOT_COUNT: usize = MAX_PENDING + 1;
 
@@ -36,6 +53,7 @@ struct Response {
     slot: usize,
     memory: PinnedMemory,
     read: io::Result<u64>,
+    stats: ReadStats,
     route: (usize, usize),
     sizes: [usize; 3],
 }
@@ -45,6 +63,7 @@ pub(super) struct ReadyExpert {
     pub(super) route: (usize, usize),
     pub(super) sizes: [usize; 3],
     pub(super) read_ns: u64,
+    pub(super) stats: ReadStats,
 }
 
 #[derive(Clone, Copy)]
@@ -98,7 +117,8 @@ impl Drop for Slot {
 
 pub(super) struct Prefetcher {
     requests: Option<SyncSender<Request>>,
-    responses: Receiver<Response>,
+    responses: Receiver<io::Result<Response>>,
+    pub(super) io_uring: bool,
     worker: Option<JoinHandle<()>>,
     slots: [Slot; SLOT_COUNT],
     head: usize,
@@ -107,7 +127,8 @@ pub(super) struct Prefetcher {
 }
 
 impl Prefetcher {
-    pub(super) fn new(files: Vec<File>, slot_bytes: usize) -> io::Result<Self> {
+    pub(super) fn new(files: Vec<File>, slot_bytes: usize, backend: Backend) -> io::Result<Self> {
+        let io_uring = !matches!(backend, Backend::Threads);
         let slots = [
             Slot::new(slot_bytes)?,
             Slot::new(slot_bytes)?,
@@ -117,10 +138,11 @@ impl Prefetcher {
         let (done, responses) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("hayase-expert-read".into())
-            .spawn(move || run_reader(&files, receive, done))?;
+            .spawn(move || run_reader(&files, receive, done, backend))?;
         Ok(Self {
             requests: Some(send),
             responses,
+            io_uring,
             worker: Some(worker),
             slots,
             head: 0,
@@ -205,7 +227,7 @@ impl Prefetcher {
         let response = self
             .responses
             .recv()
-            .map_err(|_| io::Error::other("expert read-ahead worker stopped"))?;
+            .map_err(|_| io::Error::other("expert read-ahead worker stopped"))??;
         self.slots[response.slot].memory = Some(response.memory);
         if expected != response.route {
             return Err(io::Error::other(
@@ -218,6 +240,7 @@ impl Prefetcher {
                 route: response.route,
                 sizes: response.sizes,
                 read_ns,
+                stats: response.stats,
             })
         })
     }
@@ -271,26 +294,45 @@ impl Drop for Prefetcher {
     }
 }
 
-fn run_reader(files: &[File], requests: Receiver<Request>, responses: mpsc::Sender<Response>) {
+fn run_reader(
+    files: &[File],
+    requests: Receiver<Request>,
+    responses: mpsc::Sender<io::Result<Response>>,
+    mut backend: Backend,
+) {
     while let Ok(mut request) = requests.recv() {
         let started = request.profile.then(Instant::now);
         let sizes = request.reads.each_ref().map(|part| part.bytes);
-        let read = read_expert(
-            files,
-            request.reads,
-            request.memory.as_mut_slice(),
-            request.parallel.as_deref(),
-            request.streaming,
-        )
-        .map(|()| started.map_or(0, elapsed_ns));
-        let response = Response {
-            slot: request.slot,
-            memory: request.memory,
-            read,
-            route: request.route,
-            sizes,
+        let (slot, route) = (request.slot, request.route);
+        let (memory, read, stats) = match &mut backend {
+            Backend::Threads => {
+                let read = read_expert(
+                    files,
+                    request.reads,
+                    request.memory.as_mut_slice(),
+                    request.parallel.as_deref(),
+                    request.streaming,
+                );
+                (request.memory, read, ReadStats::default())
+            }
+            #[cfg(feature = "hip")]
+            Backend::Ring(reader) => match reader.read(files, request) {
+                Ok((request, result, stats)) => (request.memory, result, stats),
+                Err(e) => {
+                    let _ = responses.send(Err(e));
+                    break;
+                }
+            },
         };
-        if responses.send(response).is_err() {
+        let response = Response {
+            slot,
+            memory,
+            read: read.map(|()| started.map_or(0, elapsed_ns)),
+            route,
+            sizes,
+            stats,
+        };
+        if responses.send(Ok(response)).is_err() {
             break;
         }
     }

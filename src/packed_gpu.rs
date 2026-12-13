@@ -895,8 +895,37 @@ impl PackedMatvec {
             .as_ref()
             .map_or(0, RoutedWeights::max_expert_bytes);
         if Prefetcher::memory_fits(bytes, resident::host_available() / 16) {
-            self.prefetch = Some(Prefetcher::new(model.clone_shards()?, bytes)?);
+            self.prefetch = Some(Prefetcher::new(
+                model.clone_shards()?,
+                bytes,
+                prefetch::Backend::Threads,
+            )?);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    pub(crate) fn enable_io_uring(
+        &mut self,
+        model: &Gguf,
+        mirror: Option<&std::path::Path>,
+    ) -> io::Result<()> {
+        let bytes = self
+            .routed
+            .as_ref()
+            .map_or(0, RoutedWeights::max_expert_bytes);
+        if !Prefetcher::memory_fits(bytes, resident::host_available() / 16) {
+            return Err(io::Error::other(
+                "--io-uring requires a routed cache and space for three expert buffers",
+            ));
+        }
+        let files = model.clone_shards()?;
+        let reader = prefetch::uring::Reader::new(&files, mirror)?;
+        self.prefetch = Some(Prefetcher::new(
+            files,
+            bytes,
+            prefetch::Backend::Ring(Box::new(reader)),
+        )?);
         Ok(())
     }
 
@@ -2699,10 +2728,9 @@ impl PackedMatvec {
         (remaining, early): (&[Expert<'_>], usize),
         streaming: bool,
     ) -> io::Result<()> {
-        let read_pool = self
-            .cpu_worker_pool
-            .as_ref()
-            .filter(|_| self.parallel_weight_reads);
+        let read_pool = self.cpu_worker_pool.as_ref().filter(|_| {
+            self.parallel_weight_reads && !self.prefetch.as_ref().is_some_and(|r| r.io_uring)
+        });
         let (Some(reader), Some(cache)) = (&mut self.prefetch, &self.routed) else {
             return Ok(());
         };
@@ -2768,6 +2796,10 @@ impl PackedMatvec {
         if let (Some(ready), Some(profile), Some(started)) = (&ready, &mut self.profile, started) {
             let bytes = ready.sizes.iter().sum::<usize>();
             profile.stats.expert_read_ahead_bytes += bytes;
+            profile.stats.io_uring_reads += ready.stats.reads;
+            profile.stats.io_uring_nowait_bytes += ready.stats.nowait_bytes;
+            profile.stats.io_uring_mirror_bytes += ready.stats.mirror_bytes;
+            profile.stats.io_uring_fallback_bytes += ready.stats.fallback_bytes;
             profile.stats.expert_read_ahead_wait_ns += elapsed_ns(started);
             profile.stats.weight_read_ns += ready.read_ns;
             profile.stats.weight_read_bytes += bytes;

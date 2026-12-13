@@ -1,0 +1,286 @@
+//! One ring per expert reader. Only the worker owns the submission queue.
+use std::{
+    fs::File,
+    io,
+    mem::ManuallyDrop,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
+    path::Path,
+};
+
+use io_uring::{IoUring, opcode, types};
+
+use super::{ReadStats, Request, read_streaming};
+
+pub(in crate::packed_gpu) struct Reader {
+    ring: IoUring,
+    mirrors: Vec<Option<File>>,
+}
+
+// Only accept byte-identical replicas. Check the descriptors we actually use,
+// before starting the worker. Neither copy may be modified during inference.
+fn verify(source: &File, replica: &File) -> io::Result<()> {
+    let a = source.metadata()?;
+    let b = replica.metadata()?;
+    if !b.is_file() || a.len() != b.len() || a.dev() == b.dev() {
+        return Err(io::Error::other(
+            "expected a same-size GGUF replica on another device",
+        ));
+    }
+    verify_contents(source, replica, a.len())
+}
+
+fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> {
+    let mut left = vec![0; 2 << 20];
+    let mut right = vec![0; left.len()];
+    let mut offset = 0;
+    while offset < bytes {
+        let n = left.len().min((bytes - offset) as usize);
+        read_streaming(source, &mut left[..n], offset)?;
+        read_streaming(replica, &mut right[..n], offset)?;
+        if left[..n] != right[..n] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GGUF mirror contents differ",
+            ));
+        }
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+impl Reader {
+    pub(in crate::packed_gpu) fn new(files: &[File], directory: Option<&Path>) -> io::Result<Self> {
+        let ring = IoUring::new(4)
+            .map_err(|e| io::Error::new(e.kind(), format!("create expert io_uring: {e}")))?;
+        let mut mirrors = Vec::new();
+        if let Some(dir) = directory {
+            for file in files {
+                let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing GGUF filename"))?;
+                match File::open(dir.join(name)) {
+                    Ok(replica) => {
+                        verify(file, &replica)?;
+                        mirrors.push(Some(replica));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => mirrors.push(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            if mirrors.iter().all(Option::is_none) {
+                return Err(io::Error::other(
+                    "no matching GGUF shards in --expert-mirror",
+                ));
+            }
+        }
+        Ok(Self { ring, mirrors })
+    }
+
+    // A transport error ends the worker. If we lose contact with the kernel
+    // we cannot prove DMA has stopped, so never free or reuse that one slot.
+    // Ordinary read errors arrive as CQEs and do not take this path.
+    pub(super) fn read(
+        &mut self,
+        files: &[File],
+        request: Request,
+    ) -> io::Result<(Request, io::Result<()>, ReadStats)> {
+        let mut space = request.memory.bytes();
+        for part in &request.reads {
+            if part.shard >= files.len()
+                || part.bytes > space
+                || part.bytes > u32::MAX as usize
+                || part.offset.checked_add(part.bytes as u64).is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid expert read range",
+                ));
+            }
+            space -= part.bytes;
+        }
+        let mut stats = ReadStats::default();
+        let mut done = [0usize; 3];
+        let request = ManuallyDrop::new(request);
+        // The down matrix has a stable second home. Probe the primary's page
+        // cache first so a hit never needs an extra disk read or a second copy.
+        let down = request.reads[2].shard;
+        let replica = self.mirrors.get(down).and_then(Option::as_ref);
+        if replica.is_some() {
+            self.batch(files, &request, &mut done, true, &mut stats)?;
+        }
+        self.batch(files, &request, &mut done, false, &mut stats)?;
+        let mut request = ManuallyDrop::into_inner(request);
+        let mut packed = request.memory.as_mut_slice();
+        let mut result = Ok(());
+        for (part, n) in request.reads.iter().zip(done) {
+            let (target, tail) = packed.split_at_mut(part.bytes);
+            packed = tail;
+            if n < part.bytes {
+                stats.fallback_bytes += part.bytes - n;
+                result = files[part.shard].read_exact_at(&mut target[n..], part.offset + n as u64);
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
+        Ok((request, result, stats))
+    }
+
+    fn batch(
+        &mut self,
+        files: &[File],
+        request: &ManuallyDrop<Request>,
+        done: &mut [usize; 3],
+        probe: bool,
+        stats: &mut ReadStats,
+    ) -> io::Result<()> {
+        let mut count = 0;
+        let mut offset = 0;
+        let mut from_mirror = false;
+        let flags = if probe {
+            libc::RWF_NOWAIT
+        } else if request.streaming {
+            libc::RWF_DONTCACHE
+        } else {
+            0
+        };
+        for (i, part) in request.reads.iter().enumerate() {
+            let remaining = part.bytes - done[i];
+            let start = offset + done[i];
+            offset += part.bytes;
+            if remaining == 0 {
+                continue;
+            }
+            let mut file = &files[part.shard];
+            if !probe
+                && i == 2
+                && let Some(other) = self.mirrors.get(part.shard).and_then(Option::as_ref)
+            {
+                file = other;
+                from_mirror = true;
+            }
+            let ptr = request.memory.address.cast::<u8>().wrapping_add(start);
+            let entry = opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, remaining as u32)
+                .offset(part.offset + done[i] as u64)
+                .rw_flags(flags)
+                .build()
+                .user_data(i as u64);
+            // SAFETY: start..start+remaining are disjoint subranges of the
+            // checked slot. The worker retains the files and pinned allocation
+            // until all CQEs arrive. No host slice or GPU copy overlaps them.
+            unsafe { self.ring.submission().push(&entry) }
+                .map_err(|_| io::Error::other("expert ring full"))?;
+            count += 1;
+        }
+        stats.reads += count as u64;
+        while count != 0 {
+            match self.ring.submit_and_wait(1) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) => return Err(e),
+                Ok(_) => (),
+            }
+            for cqe in self.ring.completion() {
+                count -= 1;
+                let i = cqe.user_data() as usize;
+                let n = cqe.result().max(0) as usize;
+                done[i] += n;
+                if probe {
+                    stats.nowait_bytes += n;
+                }
+                if from_mirror && i == 2 {
+                    stats.mirror_bytes += n;
+                    if done[i] < request.reads[i].bytes {
+                        self.mirrors[request.reads[i].shard] = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::RowRead;
+    use crate::packed_gpu::pipeline::PinnedMemory;
+    fn file(label: &str, data: &[u8]) -> io::Result<File> {
+        let path = std::env::temp_dir().join(format!("hayase-ring-{}-{label}", std::process::id()));
+        let f = File::options()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(&path)?;
+        std::fs::remove_file(path)?;
+        f.write_all_at(data, 0)?;
+        Ok(f)
+    }
+
+    #[test]
+    fn verify_rejects_different_bytes_and_truncation() -> io::Result<()> {
+        let a = file("a", b"abcdef")?;
+        let b = file("b", b"abcdef")?;
+        verify_contents(&a, &b, 6)?;
+        b.write_all_at(b"x", 5)?;
+        assert_eq!(
+            verify_contents(&a, &b, 6).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        b.set_len(4)?;
+        assert_eq!(
+            verify_contents(&a, &b, 6).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires HIP and io_uring"]
+    fn short_reads_recover_before_slot_reuse() -> io::Result<()> {
+        let data = (0..16384).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let files = [file("source", &data)?];
+        let mut reader = Reader::new(&files, None)?;
+        // Force a partial replica read after one prefix has already arrived.
+        reader.mirrors.push(Some(file("partial", &data[..9010])?));
+        let req = ManuallyDrop::new(Request {
+            slot: 0,
+            memory: PinnedMemory::new(3000)?,
+            reads: [3, 4099, 9001].map(|offset| RowRead {
+                shard: 0,
+                offset,
+                bytes: 1000,
+            }),
+            route: (0, 0),
+            profile: true,
+            parallel: None,
+            streaming: false,
+        });
+        let mut done = [0, 0, 3];
+        let mut stats = ReadStats::default();
+        reader.batch(&files, &req, &mut done, false, &mut stats)?;
+        assert_eq!(done, [1000, 1000, 9]);
+        assert_eq!(stats.mirror_bytes, 6);
+        assert!(reader.mirrors[0].is_none());
+        let mut req = ManuallyDrop::into_inner(req);
+        req.reads[2].offset = 16380;
+        let (mut req, result, stats) = reader.read(&files, req)?;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(stats.fallback_bytes, 996);
+        req.reads[2].offset = 9001;
+        req.streaming = true;
+        let (mut req, result, stats) = reader.read(&files, req)?;
+        result?;
+        assert_eq!(stats.reads, 3);
+        for (i, start) in [3, 4099, 9001].into_iter().enumerate() {
+            assert_eq!(
+                &req.memory.as_mut_slice()[i * 1000..][..1000],
+                &data[start..start + 1000]
+            );
+        }
+        Ok(())
+    }
+}

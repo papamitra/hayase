@@ -165,6 +165,8 @@ pub(in crate::models) fn run(
     let mut gpu_router = false;
     let mut wave32_matvec = None;
     let mut expert_read_ahead = false;
+    let mut io_uring = false;
+    let mut expert_mirror = None;
     let mut direct_expert_reads = false;
     let mut warm_expert_cache = false;
     let mut weight_read_threads = None;
@@ -217,6 +219,8 @@ pub(in crate::models) fn run(
             || arg == "--gpu-router"
             || arg == "--wave32-matvec"
             || arg == "--no-wave32-matvec"
+            || arg == "--io-uring"
+            || arg == "--expert-mirror"
             || arg == "--expert-read-ahead"
             || arg == "--direct-expert-reads"
             || arg == "--warm-expert-cache"
@@ -284,6 +288,12 @@ pub(in crate::models) fn run(
             direct_expert_reads = true;
         } else if arg == "--warm-expert-cache" {
             warm_expert_cache = true;
+        } else if arg == "--io-uring" {
+            io_uring = true;
+        } else if arg == "--expert-mirror" {
+            expert_mirror = Some(std::path::PathBuf::from(
+                args.next().ok_or("--expert-mirror requires a directory")?,
+            ));
         } else if arg == "--expert-read-ahead" {
             expert_read_ahead = true;
         } else if arg == "--host-expert-file-pages" {
@@ -550,6 +560,19 @@ pub(in crate::models) fn run(
             "--warm-expert-cache requires --direct-expert-reads and --expert-profile".into(),
         );
     }
+    if expert_mirror.is_some() && !io_uring {
+        return Err("--expert-mirror requires --io-uring".into());
+    }
+    if io_uring
+        && (!cfg!(feature = "hip")
+            || direct_expert_reads
+            || expert_mode == ExpertMode::Fp32
+            || cache_limit == Some(0))
+    {
+        return Err(
+            "--io-uring requires HIP and cached Q8 experts without --direct-expert-reads".into(),
+        );
+    }
     if direct_expert_reads {
         if !cfg!(feature = "cuda") || expert_mode == ExpertMode::Fp32 || cache_limit == Some(0) {
             return Err("--direct-expert-reads requires CUDA and Q8 experts".into());
@@ -687,7 +710,12 @@ pub(in crate::models) fn run(
     if weight_copy_stream {
         engine.gpu.enable_weight_copy_stream()?;
     }
-    if expert_read_ahead {
+    if io_uring {
+        #[cfg(feature = "hip")]
+        {
+            engine = engine.with_io_uring(expert_mirror.as_deref())?;
+        }
+    } else if expert_read_ahead {
         engine = engine.with_expert_read_ahead()?;
     }
     if let Some(threads) = weight_read_threads {
@@ -856,6 +884,8 @@ pub(in crate::models) fn run(
             "expert_read_ahead_buffer_bytes": engine.gpu.expert_read_ahead_bytes(),
             "parallel_weight_read_threads": engine.gpu.weight_read_threads(),
             "direct_expert_reads": direct_expert_reads,
+            "io_uring": io_uring,
+            "expert_mirror": expert_mirror.is_some(),
             "warm_expert_cache": warm_expert_cache,
             "parallel_attention": engine.parallel_attention,
             "grouped_attention_heads": engine.grouped_attention_heads,

@@ -6,12 +6,13 @@ license = "MIT"
 
 [features]
 default = ["model-deepseek41"]
-hip = ["dep:libc"]
+hip = ["dep:libc", "dep:io-uring"]
 cuda = ["dep:libc"]
 packed-gguf = ["dep:rayon", "dep:serde"]
 model-deepseek41 = ["packed-gguf", "dep:serde_json"]
 
 [dependencies]
+io-uring = { version = "0.7.17", optional = true }
 libc = { version = "0.2", optional = true }
 rayon = { version = "1.12", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

@@ -785,6 +785,14 @@ impl<'a> DeepSeek41<'a> {
         Ok(self)
     }
 
+    /// Use io_uring for routed expert misses. Optional mirror shards must stay
+    /// immutable and byte-identical to the originals throughout inference.
+    #[cfg(feature = "hip")]
+    pub fn with_io_uring(mut self, mirror: Option<&Path>) -> io::Result<Self> {
+        self.gpu.enable_io_uring(self.model, mirror)?;
+        Ok(self)
+    }
+
     pub fn with_parallel_weight_reads(self) -> io::Result<Self> {
         self.with_weight_read_threads(3)
     }
