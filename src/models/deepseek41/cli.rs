@@ -578,7 +578,7 @@ pub(in crate::models) fn run(
         return Err("--expert-mirror requires HIP and --io-uring".into());
     }
     if io_uring
-        && (direct_expert_reads != cfg!(feature = "cuda")
+        && ((cfg!(feature = "cuda") && !direct_expert_reads)
             || expert_mode == ExpertMode::Fp32
             || cache_limit == Some(0))
     {
@@ -587,8 +587,13 @@ pub(in crate::models) fn run(
         );
     }
     if direct_expert_reads {
-        if !cfg!(feature = "cuda") || expert_mode == ExpertMode::Fp32 || cache_limit == Some(0) {
-            return Err("--direct-expert-reads requires CUDA and Q8 experts".into());
+        if cfg!(feature = "hip")
+            && (!io_uring || host_expert_file_pages || expert_mirror.is_some() || warm_expert_cache)
+        {
+            return Err("HIP --direct-expert-reads requires --io-uring without file-backed host pages, mirror or warm preload".into());
+        }
+        if expert_mode == ExpertMode::Fp32 || cache_limit == Some(0) {
+            return Err("--direct-expert-reads requires cached Q8 experts".into());
         }
         weight_read_threads.get_or_insert(3);
     }
@@ -729,6 +734,9 @@ pub(in crate::models) fn run(
     #[cfg(feature = "hip")]
     {
         engine.gpu.populate_host_pages = populate_host_pages;
+        if direct_expert_reads {
+            engine.gpu.open_direct_shards(engine.model)?;
+        }
     }
     if io_uring {
         #[cfg(feature = "cuda")]

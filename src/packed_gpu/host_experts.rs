@@ -47,7 +47,7 @@ unsafe extern "C" {
         ready: *mut c_void,
         gate_ready: *mut c_void,
     ) -> i32;
-    fn ds_gpu_upload_file_expert(
+    pub(super) fn ds_gpu_upload_file_expert(
         sources: *const *const c_void,
         destinations: *const *mut c_void,
         sizes: *const usize,
@@ -134,7 +134,7 @@ pub(super) struct HostExperts {
     count: usize,
     upload_done: Event,
     #[cfg(feature = "hip")]
-    split: Option<[Event; 2]>,
+    split: [Event; 2],
 }
 
 impl HostExperts {
@@ -145,6 +145,7 @@ impl HostExperts {
         vram: &RoutedWeights,
         limit: usize,
         pool: Option<&rayon::ThreadPool>,
+        #[cfg(feature = "hip")] direct: Option<&super::aligned::Shards>,
     ) -> io::Result<Option<Self>> {
         let mut budget = host_cache_budget(limit);
         let (placements, mut memory) = loop {
@@ -167,7 +168,7 @@ impl HostExperts {
             .map(|layer| vec![None; layer.len()])
             .collect::<Vec<_>>();
         let mut remaining = memory.as_mut_slice();
-        let mut jobs = Vec::with_capacity(count);
+        let mut jobs = Vec::with_capacity(count * 3);
         // Split the arena before launching workers so every write has a disjoint range.
         for Placement {
             layer,
@@ -183,29 +184,67 @@ impl HostExperts {
                 source: Source::Copy(offset),
                 sizes,
             });
-            jobs.push((names[layer], expert as u64, sizes, buffer));
-        }
-        let load = |(names, expert, sizes, mut buffer): ([&str; 3], u64, [usize; 3], &mut [u8])| {
-            for (name, size) in names.into_iter().zip(sizes) {
+            let mut buffer = buffer;
+            for (name, size) in names[layer].into_iter().zip(sizes) {
                 let rows = model.tensor(name)?.dimensions[1];
                 let (part, rest) = buffer.split_at_mut(size);
-                model.read_rows(name, expert * rows, part)?;
+                #[cfg(feature = "hip")]
+                jobs.push((model.row_read(name, expert as u64 * rows, size)?, part));
+                #[cfg(feature = "cuda")]
+                jobs.push((name, expert as u64 * rows, part));
                 buffer = rest;
             }
-            Ok::<_, io::Error>(())
+        }
+        #[cfg(feature = "hip")]
+        let load = {
+            // The destination slots stay in profile order. Walk each shard in
+            // offset order so loading the arena does not bounce between layers.
+            jobs.sort_unstable_by_key(|(read, _)| (read.shard, read.offset));
+            let files = model.clone_shards()?;
+            move |scratch: &mut Vec<u8>, (read, part): (crate::gguf::RowRead, &mut [u8])| {
+                if let Some(d) = direct {
+                    scratch.resize(
+                        read.bytes
+                            .checked_add(d.extra)
+                            .ok_or_else(|| io::Error::other("direct preload overflow"))?,
+                        0,
+                    );
+                    let start =
+                        super::aligned::read(&d.files, &read, scratch, d.alignment[read.shard])?;
+                    part.copy_from_slice(&scratch[start..start + read.bytes]);
+                    return Ok(());
+                }
+                super::prefetch::read_streaming(&files[read.shard], part, read.offset)
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let load = |_: &mut Vec<u8>, (name, row, part): (&str, u64, &mut [u8])| {
+            model.read_rows(name, row, part)
         };
         if let Some(pool) = pool {
-            pool.install(|| jobs.into_par_iter().try_for_each(load))?;
+            pool.install(|| jobs.into_par_iter().try_for_each_init(Vec::new, load))?;
         } else {
-            jobs.into_iter().try_for_each(load)?;
+            let mut scratch = Vec::new();
+            jobs.into_iter()
+                .try_for_each(|job| load(&mut scratch, job))?;
+        }
+        let upload_done = Event::new()?;
+        #[cfg(feature = "hip")]
+        {
+            // Reclaim during preload can leave the compute queue evicted.
+            // Confirm it can execute before advertising readiness.
+            upload_done.record()?;
+            check("wait for GPU after host preload", unsafe {
+                super::ds_gpu_event_wait(upload_done.0)
+            })?;
         }
         Ok(Some(Self {
             backing: Backing::Copy(memory),
             slots,
             count,
-            upload_done: Event::new()?,
+            upload_done,
             #[cfg(feature = "hip")]
-            split: None,
+            split: [Event::new()?, Event::new()?],
         }))
     }
 
@@ -270,7 +309,7 @@ impl HostExperts {
                 slots,
                 count,
                 upload_done: Event::new()?,
-                split: Some([Event::new()?, Event::new()?]),
+                split: [Event::new()?, Event::new()?],
             }));
         }
     }
@@ -304,7 +343,7 @@ impl HostExperts {
     }
 
     #[cfg(feature = "hip")]
-    pub(super) fn upload_file_batch(
+    pub(super) fn upload_host_batch(
         &self,
         claims: &[Option<super::Claim>],
         stream: Option<*mut c_void>,
@@ -319,12 +358,21 @@ impl HostExperts {
         for (entry, claim) in transfers.iter_mut().zip(claims) {
             let claim = claim.expect("checked host expert batch");
             let (layer, expert) = claim.route();
-            let Some(Slot {
-                source: Source::File(sources),
-                sizes,
-            }) = self.slots[layer][expert]
-            else {
-                return Err(io::Error::other("missing GGUF pages for batched expert"));
+            let Some(Slot { source, sizes }) = self.slots[layer][expert] else {
+                return Err(io::Error::other("missing host weights for batched expert"));
+            };
+            let sources = match (&self.backing, source) {
+                (Backing::File(_), Source::File(addresses)) => addresses,
+                (Backing::Copy(memory), Source::Copy(offset)) => {
+                    // The copy arena packs gate, up and down without device padding.
+                    let start = memory.address.wrapping_byte_add(offset).cast_const();
+                    [
+                        start,
+                        start.wrapping_byte_add(sizes[0]),
+                        start.wrapping_byte_add(sizes[0] + sizes[1]),
+                    ]
+                }
+                _ => unreachable!("expert slot and backing must match"),
             };
             if sizes != claim.sizes {
                 return Err(io::Error::other("host and device expert sizes disagree"));
@@ -337,12 +385,12 @@ impl HostExperts {
             };
         }
         let (gate, done) = if defer_wait {
-            let [gate, down] = self.split.as_ref().expect("file events");
+            let [gate, down] = &self.split;
             (gate.0, down.0)
         } else {
             (std::ptr::null_mut(), self.upload_done.0)
         };
-        check("upload file-backed experts", unsafe {
+        check("upload host experts", unsafe {
             ds_gpu_upload_file_experts(
                 transfers.as_ptr(),
                 claims.len() as u32,
@@ -355,11 +403,11 @@ impl HostExperts {
 
     #[cfg(feature = "hip")]
     pub(super) fn batch_events(&self) -> &[Event; 2] {
-        self.split.as_ref().expect("file events")
+        &self.split
     }
 
     #[cfg(feature = "hip")]
-    pub(super) fn wait_file_batch(&self, index: usize) -> io::Result<()> {
+    pub(super) fn wait_host_batch(&self, index: usize) -> io::Result<()> {
         check("wait for decode expert transfers", unsafe {
             ds_gpu_wait_for_weight_copy(self.batch_events()[index].0)
         })
@@ -477,7 +525,7 @@ mod tests {
             count: 1,
             upload_done: Event::new()?,
             #[cfg(feature = "hip")]
-            split: None,
+            split: [Event::new()?, Event::new()?],
         };
         let gpu = Buffer::new(768)?;
         let mut pipeline = Pipeline::reserve(1024).expect("small pinned staging buffer");

@@ -8,6 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod aligned;
 mod attention;
 #[cfg(feature = "cuda")]
 mod direct;
@@ -481,6 +482,8 @@ pub struct PackedMatvec {
     direct: Option<direct::DirectReader>,
     #[cfg(feature = "hip")]
     pub(crate) populate_host_pages: bool,
+    #[cfg(feature = "hip")]
+    direct_shards: Option<Arc<aligned::Shards>>,
     host_experts: Option<HostExperts>,
     staging: Vec<u8>,
     weights: Buffer,
@@ -528,6 +531,8 @@ impl PackedMatvec {
             direct: None,
             #[cfg(feature = "hip")]
             populate_host_pages: false,
+            #[cfg(feature = "hip")]
+            direct_shards: None,
             host_experts: None,
             staging: Vec::new(),
             weights: Buffer::new(weight_bytes)?,
@@ -881,7 +886,16 @@ impl PackedMatvec {
                 }
             }
             let pool = self.cpu_workers().filter(|_| self.parallel_weight_reads);
-            self.host_experts = HostExperts::load(model, names, counts, vram, budget, pool)?;
+            self.host_experts = HostExperts::load(
+                model,
+                names,
+                counts,
+                vram,
+                budget,
+                pool,
+                #[cfg(feature = "hip")]
+                self.direct_shards.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -933,6 +947,12 @@ impl PackedMatvec {
     }
 
     #[cfg(feature = "hip")]
+    pub(crate) fn open_direct_shards(&mut self, model: &Gguf) -> io::Result<()> {
+        self.direct_shards = Some(Arc::new(aligned::Shards::open(model)?));
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
     pub(crate) fn enable_io_uring(
         &mut self,
         model: &Gguf,
@@ -942,13 +962,20 @@ impl PackedMatvec {
             .routed
             .as_ref()
             .map_or(0, RoutedWeights::max_expert_bytes);
+        let bytes = if let Some(shards) = self.direct_shards.as_ref().filter(|_| bytes != 0) {
+            bytes
+                .checked_add(3 * shards.extra)
+                .ok_or_else(|| io::Error::other("direct slot overflow"))?
+        } else {
+            bytes
+        };
         if !Prefetcher::memory_fits(bytes, resident::host_available() / 16) {
             return Err(io::Error::other(
                 "--io-uring requires a routed cache and space for three expert buffers",
             ));
         }
         let files = model.clone_shards()?;
-        let reader = prefetch::uring::Reader::new(&files, mirror)?;
+        let reader = prefetch::uring::Reader::new(&files, mirror, self.direct_shards.clone())?;
         self.prefetch = Some(Prefetcher::new(
             files,
             bytes,

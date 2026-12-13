@@ -375,6 +375,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_hip_preset_uses_a_copied_host_cache() {
+        let Action::Run(args) = run(&[
+            "--config",
+            "configs/r9700-direct.toml",
+            "--model",
+            "test.gguf",
+        ])
+        .unwrap() else {
+            panic!("expected model invocation")
+        };
+        for flag in [
+            "--io-uring",
+            "--direct-expert-reads",
+            "--host-expert-cache-mib",
+            "--batch-resident-experts",
+        ] {
+            assert!(args.iter().any(|a| a == flag));
+        }
+        assert!(!args.iter().any(|a| a == "--host-expert-file-pages"));
+    }
+
+    #[test]
     fn presets_inherit_and_cli_wins_even_before_config() {
         let r = printed(&[
             "--print-config",

@@ -507,10 +507,7 @@ impl PackedMatvec {
                 }
             )
             && self.pipeline.as_ref().is_some_and(|p| p.has_copy_stream())
-            && self
-                .host_experts
-                .as_ref()
-                .is_some_and(|h| h.backing() == "file");
+            && self.host_experts.is_some();
         let order = if overlap || recent || self.resident_experts_first_bytes() != 0 {
             self.prefill_resident_first(experts, verification || overlap)
         } else {
@@ -556,7 +553,7 @@ impl PackedMatvec {
         }
 
         // Queue only disk misses, in the same order as the GPU submissions.
-        // Resident batches and file-backed host hits don't consume queue slots.
+        // Resident batches and host hits don't consume queue slots.
         let mut misses = Vec::new();
         if cfg!(feature = "hip")
             && self
@@ -723,11 +720,7 @@ impl PackedMatvec {
         let loading = !cache.is_resident(layer, id);
         let group_limit = if loading && !mixed {
             #[cfg(feature = "hip")]
-            let slots = if self
-                .host_experts
-                .as_ref()
-                .is_some_and(|host| host.backing() == "file")
-            {
+            let slots = if self.host_experts.is_some() {
                 capacity
             } else {
                 0
@@ -765,7 +758,7 @@ impl PackedMatvec {
                                 .host_experts
                                 .as_ref()
                                 .is_some_and(|host| host.contains(route));
-                            // HIP batches transfers from registered host pages.
+                            // HIP batches transfers from pinned host memory.
                             // CUDA batches SSD reads only for host misses.
                             !resident && host_hit == cfg!(feature = "hip")
                         } else {
@@ -859,7 +852,7 @@ impl PackedMatvec {
             let split = mixed && outstanding[..uploads].iter().flatten().any(|c| c.copy_safe);
             #[cfg(feature = "hip")]
             if uploads != 0 {
-                self.upload_file_prefill_batch(&outstanding[..uploads], split)?;
+                self.upload_host_prefill_batch(&outstanding[..uploads], split)?;
             }
             #[cfg(feature = "cuda")]
             if loading {
@@ -881,8 +874,8 @@ impl PackedMatvec {
                     if split {
                         self.host_experts
                             .as_ref()
-                            .expect("file cache")
-                            .wait_file_batch(0)?;
+                            .expect("host cache")
+                            .wait_host_batch(0)?;
                         if let Some(p) = &mut self.profile {
                             p.split_gate = Some(p.pending);
                         }
@@ -908,8 +901,8 @@ impl PackedMatvec {
             if split {
                 self.host_experts
                     .as_ref()
-                    .expect("file cache")
-                    .wait_file_batch(1)?;
+                    .expect("host cache")
+                    .wait_host_batch(1)?;
                 if let Some(p) = &mut self.profile {
                     p.stats.split_down_batches += 1;
                     p.stats.split_down_bytes += outstanding[..uploads]
@@ -958,18 +951,18 @@ impl PackedMatvec {
     }
 
     #[cfg(feature = "hip")]
-    fn upload_file_prefill_batch(
+    fn upload_host_prefill_batch(
         &mut self,
         claims: &[Option<Claim>],
         defer_wait: bool,
     ) -> io::Result<()> {
-        let host = self.host_experts.as_ref().expect("checked file cache");
+        let host = self.host_experts.as_ref().expect("checked host cache");
         let stream = self
             .pipeline
             .as_ref()
             .and_then(super::pipeline::Pipeline::copy_stream);
         let started = self.profile.is_some().then(Instant::now);
-        host.upload_file_batch(claims, stream, defer_wait)?;
+        host.upload_host_batch(claims, stream, defer_wait)?;
         if let (Some(profile), Some(started)) = (&mut self.profile, started) {
             profile.stats.async_weight_enqueue_ns += elapsed_ns(started);
             for claim in claims.iter().flatten() {
@@ -989,12 +982,12 @@ impl PackedMatvec {
         verification: bool,
     ) -> Option<Vec<usize>> {
         let cache = self.routed.as_ref()?;
-        let file_batches = self.host_experts.as_ref().filter(|host| {
-            verification && self.resident_expert_batch_bytes() != 0 && host.backing() == "file"
+        let host_batches = self.host_experts.as_ref().filter(|_| {
+            cfg!(feature = "hip") && verification && self.resident_expert_batch_bytes() != 0
         });
         let mut order = (0..experts.len()).collect::<Vec<_>>();
         // Keep the shared expert first and each group's order stable. Grouping
-        // file-backed weights removes disk misses from a contiguous DMA batch.
+        // host weights removes disk misses from a contiguous DMA batch.
         order.sort_by_key(|&index| {
             let Some(route @ (layer, id)) = experts[index].expert.routed else {
                 return 0;
@@ -1002,7 +995,7 @@ impl PackedMatvec {
             if cache.is_resident(layer, id) {
                 return 0;
             }
-            1 + u8::from(file_batches.is_some_and(|host| !host.contains(route)))
+            1 + u8::from(host_batches.is_some_and(|host| !host.contains(route)))
         });
         if order.windows(2).any(|pair| pair[0] > pair[1])
             && let Some(profile) = &mut self.profile
@@ -1432,88 +1425,104 @@ mod tests {
 
         // Exercise the device-residual path with real registered pages,
         // a partial host cache, then all hits on the second token.
-        let single = |batch: bool, host_count: usize| -> io::Result<Vec<f32>> {
-            let mut gpu = PackedMatvec::new(4096, 32, 32)?
-                .with_expert_scratch(32, 4096, 7)?
-                .with_weight_cache_rounding(
-                    &model,
-                    vec![],
-                    &[names],
-                    RoutedCacheProfile::default(),
-                    WeightCacheBudget {
-                        limit: Some(1 << 20),
-                        headroom: Some(256 << 20),
-                    },
-                    |_| false,
-                )?;
-            gpu.enable_weight_copy_stream()?;
-            gpu.set_fused_expert_gate_up(true);
-            gpu.reserve_prefill(1, 32, true)?;
-            if batch {
-                gpu.enable_resident_expert_batch(32)?;
-                if ring {
-                    gpu.enable_io_uring(&model, None)?;
-                } else {
-                    gpu.enable_expert_read_ahead(&model)?;
+        let single =
+            |batch: bool, host_count: usize, file: bool, direct: bool| -> io::Result<Vec<f32>> {
+                let mut gpu = PackedMatvec::new(4096, 32, 32)?
+                    .with_expert_scratch(32, 4096, 7)?
+                    .with_weight_cache_rounding(
+                        &model,
+                        vec![],
+                        &[names],
+                        RoutedCacheProfile::default(),
+                        WeightCacheBudget {
+                            limit: Some(1 << 20),
+                            headroom: Some(256 << 20),
+                        },
+                        |_| false,
+                    )?;
+                gpu.enable_weight_copy_stream()?;
+                gpu.set_fused_expert_gate_up(true);
+                gpu.reserve_prefill(1, 32, true)?;
+                if batch {
+                    gpu.enable_resident_expert_batch(32)?;
+                    if ring {
+                        if direct {
+                            gpu.open_direct_shards(&model)?;
+                        }
+                        gpu.enable_io_uring(&model, None)?;
+                    } else {
+                        gpu.enable_expert_read_ahead(&model)?;
+                    }
+                    let page = super::super::file_pages::page_size()?;
+                    let stride = if file {
+                        6 * page
+                    } else {
+                        (3usize * 32 * 34).next_multiple_of(super::super::resident::ALIGNMENT)
+                    };
+                    gpu.load_host_experts(&model, &[names], &counts, host_count * stride, file)?;
+                    assert_eq!(gpu.preloaded_host_experts(), host_count);
+                    assert_eq!(
+                        gpu.host_experts.as_ref().unwrap().backing(),
+                        if file { "file" } else { "copy" }
+                    );
                 }
-                let page = super::super::file_pages::page_size()?;
-                gpu.load_host_experts(&model, &[names], &counts, host_count * 6 * page, true)?;
-                assert_eq!(gpu.preloaded_host_experts(), host_count);
-                assert_eq!(gpu.host_experts.as_ref().unwrap().backing(), "file");
-            }
-            gpu.test_residual_input(&[0.25; 32])?;
-            gpu.enable_profile()?;
-            let slots: Vec<_> = (0..7).map(|i| uses[i * TOKENS]).collect();
-            let plan: Vec<_> = groups
-                .iter()
-                .enumerate()
-                .map(|(i, g)| PrefillExpert {
-                    expert: Expert {
-                        sources: g.expert.sources,
-                        routed: g.expert.routed,
-                        scale: 1.0,
-                    },
-                    uses: i..i + 1,
-                })
-                .collect();
-            let pass = |gpu: &mut PackedMatvec| -> io::Result<Vec<f32>> {
-                let (out, len) = gpu.enqueue_prefill_experts(
-                    &model,
-                    ExpertInputs::Residual {
-                        rows: 1,
-                        verification: false,
-                    },
-                    &slots,
-                    &plan,
-                    Some(SharedExpertEdit::Device(0.)),
-                    None,
-                )?;
-                let mut result = vec![0f32; len];
-                gpu.download_bytes(out, result.as_mut_ptr().cast(), len * 4)?;
-                Ok(result)
+                gpu.test_residual_input(&[0.25; 32])?;
+                gpu.enable_profile()?;
+                let slots: Vec<_> = (0..7).map(|i| uses[i * TOKENS]).collect();
+                let plan: Vec<_> = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| PrefillExpert {
+                        expert: Expert {
+                            sources: g.expert.sources,
+                            routed: g.expert.routed,
+                            scale: 1.0,
+                        },
+                        uses: i..i + 1,
+                    })
+                    .collect();
+                let pass = |gpu: &mut PackedMatvec| -> io::Result<Vec<f32>> {
+                    let (out, len) = gpu.enqueue_prefill_experts(
+                        &model,
+                        ExpertInputs::Residual {
+                            rows: 1,
+                            verification: false,
+                        },
+                        &slots,
+                        &plan,
+                        Some(SharedExpertEdit::Device(0.)),
+                        None,
+                    )?;
+                    let mut result = vec![0f32; len];
+                    gpu.download_bytes(out, result.as_mut_ptr().cast(), len * 4)?;
+                    Ok(result)
+                };
+                let first = pass(&mut gpu)?;
+                let stats = gpu.take_profile();
+                if batch {
+                    assert_eq!(stats.host_expert_cache_hits, host_count as u64);
+                    assert!(stats.split_down_batches > 0 && stats.split_down_bytes > 0);
+                    if ring {
+                        let misses = 6 - host_count as u64;
+                        assert!((misses.min(2)..=misses).contains(&stats.expert_read_ahead_hits));
+                        assert_eq!(stats.io_uring_reads, 3 * stats.expert_read_ahead_hits);
+                        assert_eq!(stats.io_uring_fallback_bytes, 0);
+                    } else {
+                        assert_eq!(stats.expert_read_ahead_hits, 0);
+                    }
+                }
+                assert!(first.iter().any(|v| *v != 0.));
+                assert_eq!(first, pass(&mut gpu)?);
+                assert_eq!(gpu.take_profile().routed_expert_cache_hits, 6);
+                Ok(first)
             };
-            let first = pass(&mut gpu)?;
-            let stats = gpu.take_profile();
-            if batch {
-                assert_eq!(stats.host_expert_cache_hits, host_count as u64);
-                assert!(stats.split_down_batches > 0 && stats.split_down_bytes > 0);
-                if ring {
-                    let misses = 6 - host_count as u64;
-                    assert!((misses.min(2)..=misses).contains(&stats.expert_read_ahead_hits));
-                    assert_eq!(stats.io_uring_reads, 3 * stats.expert_read_ahead_hits);
-                    assert_eq!(stats.io_uring_fallback_bytes, 0);
-                } else {
-                    assert_eq!(stats.expert_read_ahead_hits, 0);
-                }
-            }
-            assert!(first.iter().any(|v| *v != 0.));
-            assert_eq!(first, pass(&mut gpu)?);
-            assert_eq!(gpu.take_profile().routed_expert_cache_hits, 6);
-            Ok(first)
-        };
-        let reference = single(false, 0)?;
+        let reference = single(false, 0, false, false)?;
         for count in [2, 5, 6] {
-            assert_eq!(reference, single(true, count)?);
+            assert_eq!(reference, single(true, count, true, false)?);
+            assert_eq!(reference, single(true, count, false, false)?);
+            if ring {
+                assert_eq!(reference, single(true, count, false, true)?);
+            }
         }
 
         // Single-token decode shares the reader. Mix host hits and disk

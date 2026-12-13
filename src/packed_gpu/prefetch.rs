@@ -30,6 +30,8 @@ pub(super) enum Backend {
 
 #[derive(Default)]
 pub(super) struct ReadStats {
+    #[cfg(feature = "hip")]
+    offsets: Option<[usize; 3]>,
     pub(super) fixed_reads: u64,
     pub(super) cache_samples: u64,
     pub(super) cached_pages: u64,
@@ -78,6 +80,8 @@ pub(super) struct PrefetchedUpload {
 }
 
 struct Slot {
+    #[cfg(feature = "hip")]
+    offsets: Option<[usize; 3]>,
     memory: Option<PinnedMemory>,
     done: [Event; 3],
     transferring: bool,
@@ -86,6 +90,8 @@ struct Slot {
 impl Slot {
     fn new(bytes: usize) -> io::Result<Self> {
         Ok(Self {
+            #[cfg(feature = "hip")]
+            offsets: None,
             memory: Some(PinnedMemory::new(bytes)?),
             done: [Event::new()?, Event::new()?, Event::new()?],
             transferring: false,
@@ -240,6 +246,10 @@ impl Prefetcher {
             .responses
             .recv()
             .map_err(|_| io::Error::other("expert read-ahead worker stopped"))??;
+        #[cfg(feature = "hip")]
+        {
+            self.slots[response.slot].offsets = response.stats.offsets;
+        }
         self.slots[response.slot].memory = Some(response.memory);
         if expected != response.route {
             return Err(io::Error::other(
@@ -270,6 +280,22 @@ impl Prefetcher {
             .as_ref()
             .ok_or_else(|| io::Error::other("missing prefetched expert data"))?;
         let events = slot.done.each_ref().map(|event| event.0);
+        #[cfg(feature = "hip")]
+        if let Some(offsets) = slot.offsets {
+            let sources =
+                offsets.map(|offset| memory.address.wrapping_byte_add(offset).cast_const());
+            check("upload direct expert", unsafe {
+                super::host_experts::ds_gpu_upload_file_expert(
+                    sources.as_ptr(),
+                    destinations.as_ptr(),
+                    sizes.as_ptr(),
+                    stream.unwrap_or(std::ptr::null_mut()),
+                    events.as_ptr(),
+                )
+            })?;
+            slot.transferring = true;
+            return Ok(());
+        }
         check("upload prefetched expert", unsafe {
             ds_gpu_upload_expert(
                 memory.address,
@@ -385,7 +411,7 @@ fn read_expert(
 // Hint that newly read pages can be dropped without evicting existing hits.
 // Older kernels and some filesystems reject the hint. Complete any short
 // read through the same portable path used when the hint is unavailable.
-fn read_streaming(file: &File, target: &mut [u8], offset: u64) -> io::Result<()> {
+pub(super) fn read_streaming(file: &File, target: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let position = libc::off_t::try_from(offset).map_err(io::Error::other)?;
     let buf = libc::iovec {

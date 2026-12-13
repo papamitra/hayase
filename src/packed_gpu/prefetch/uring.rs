@@ -13,9 +13,12 @@ use std::{
 use io_uring::{IoUring, opcode, types};
 
 use super::{ReadStats, Request, read_streaming};
+use crate::packed_gpu::aligned::Shards;
+use std::sync::Arc;
 
 pub(in crate::packed_gpu) struct Reader {
     ring: IoUring,
+    direct: Option<Arc<Shards>>,
     mirrors: Vec<Option<File>>,
     streaming: Vec<Option<File>>,
     disabled: bool,
@@ -83,7 +86,11 @@ fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> 
 }
 
 impl Reader {
-    pub(in crate::packed_gpu) fn new(files: &[File], directory: Option<&Path>) -> io::Result<Self> {
+    pub(in crate::packed_gpu) fn new(
+        files: &[File],
+        directory: Option<&Path>,
+        direct: Option<Arc<Shards>>,
+    ) -> io::Result<Self> {
         // Enable on the worker thread so it becomes the sole issuer.
         let (ring, disabled) = match IoUring::builder()
             .setup_single_issuer()
@@ -99,6 +106,22 @@ impl Reader {
                 false,
             ),
         };
+        if let Some(d) = &direct {
+            if directory.is_some() || d.files.len() != files.len() {
+                return Err(io::Error::other("invalid direct shard set"));
+            }
+            let fds: Vec<_> = d.files.iter().map(AsRawFd::as_raw_fd).collect();
+            let fixed = ring.submitter().register_files(&fds).is_ok();
+            return Ok(Self {
+                ring,
+                direct,
+                mirrors: vec![],
+                streaming: vec![],
+                disabled,
+                fixed,
+                sample: 0,
+            });
+        }
         let mut mirrors = Vec::new();
         if let Some(dir) = directory {
             for file in files {
@@ -138,6 +161,7 @@ impl Reader {
             .collect();
         let fixed = ring.submitter().register_files(&fds).is_ok();
         Ok(Self {
+            direct,
             ring,
             mirrors,
             streaming,
@@ -181,6 +205,9 @@ impl Reader {
             }
             space -= part.bytes;
         }
+        if self.direct.is_some() {
+            return self.read_direct(request);
+        }
         let mut stats = ReadStats::default();
         let mut done = [0usize; 3];
         let request = ManuallyDrop::new(request);
@@ -221,6 +248,60 @@ impl Reader {
             }
         }
         Ok((request, result, stats))
+    }
+
+    // Keep sector padding in the slot. DMA reads only the GGUF payload
+    // at each returned offset, without an extra host copy.
+    fn read_direct(
+        &mut self,
+        mut request: Request,
+    ) -> io::Result<(Request, io::Result<()>, ReadStats)> {
+        let d = self.direct.as_ref().expect("direct shard set");
+        let mut ranges = Vec::with_capacity(3);
+        let mut offsets = [0; 3];
+        let mut cursor = 0;
+        let memory = request.memory.as_mut_slice();
+        for (i, part) in request.reads.iter().enumerate() {
+            let range = d.alignment[part.shard].range(part, &mut memory[cursor..])?;
+            let bytes = u32::try_from(range.bytes).map_err(io::Error::other)?;
+            offsets[i] = cursor + range.skip;
+            let ptr = memory.as_mut_ptr().wrapping_add(cursor + range.start);
+            cursor += range.start + range.bytes;
+            let entry = if self.fixed {
+                opcode::Read::new(types::Fixed(part.shard as u32), ptr, bytes)
+            } else {
+                opcode::Read::new(types::Fd(d.files[part.shard].as_raw_fd()), ptr, bytes)
+            }
+            .offset(range.offset)
+            .build()
+            .user_data(i as u64);
+            ranges.push((range, entry));
+        }
+        let request = ManuallyDrop::new(request);
+        for (_, entry) in &ranges {
+            // SAFETY: ranges are disjoint, bounds checked and owned until
+            // all completions arrive. On transport failure retain the slot.
+            unsafe { self.ring.submission().push(entry) }
+                .map_err(|_| io::Error::other("direct ring full"))?;
+        }
+        let mut done = [0; 3];
+        self.drain(&mut done, 3)?;
+        let result = ranges.iter().zip(done).try_for_each(|((range, _), n)| {
+            if n < 0 {
+                return Err(io::Error::from_raw_os_error(-n));
+            }
+            range.checked_offset(n as usize).map(|_| ())
+        });
+        Ok((
+            ManuallyDrop::into_inner(request),
+            result,
+            ReadStats {
+                offsets: Some(offsets),
+                reads: 3,
+                fixed_reads: if self.fixed { 3 } else { 0 },
+                ..Default::default()
+            },
+        ))
     }
 
     fn batch(
@@ -284,6 +365,25 @@ impl Reader {
             count += 1;
         }
         stats.reads += count as u64;
+        let mut completed = [0; 3];
+        self.drain(&mut completed, count)?;
+        for (i, n) in completed.into_iter().enumerate() {
+            let n = n.max(0) as usize;
+            done[i] += n;
+            if probe {
+                stats.nowait_bytes += n;
+            }
+            if from_mirror && i == 2 {
+                stats.mirror_bytes += n;
+                if done[i] < request.reads[i].bytes {
+                    self.mirrors[request.reads[i].shard] = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, done: &mut [i32; 3], mut count: usize) -> io::Result<()> {
         while count != 0 {
             match self.ring.submit_and_wait(1) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
@@ -292,18 +392,7 @@ impl Reader {
             }
             for cqe in self.ring.completion() {
                 count -= 1;
-                let i = cqe.user_data() as usize;
-                let n = cqe.result().max(0) as usize;
-                done[i] += n;
-                if probe {
-                    stats.nowait_bytes += n;
-                }
-                if from_mirror && i == 2 {
-                    stats.mirror_bytes += n;
-                    if done[i] < request.reads[i].bytes {
-                        self.mirrors[request.reads[i].shard] = None;
-                    }
-                }
+                done[cqe.user_data() as usize] = cqe.result();
             }
         }
         Ok(())
@@ -350,7 +439,7 @@ mod tests {
     fn short_reads_recover_before_slot_reuse() -> io::Result<()> {
         let data = (0..16384).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let files = [file("source", &data)?];
-        let mut reader = Reader::new(&files, None)?;
+        let mut reader = Reader::new(&files, None, None)?;
         // Force a partial replica read after one prefix has already arrived.
         reader.activate()?;
         reader.fixed = false; // inject a replacement outside the registered table
