@@ -1060,14 +1060,15 @@ mod tests {
     #[test]
     #[ignore = "requires R9700"]
     fn hip_attention_batch_matches_paired_projections_bitwise() -> io::Result<()> {
-        check_hip_projection(16)?;
-        check_hip_projection(17)?;
-        check_hip_projection(5120)
+        check_hip_projection::<32>(16)?;
+        check_hip_projection::<32>(17)?;
+        check_hip_projection::<32>(5120)?;
+        check_hip_projection::<64>(1024)?;
+        check_hip_projection::<128>(1024)
     }
 
     #[cfg(feature = "hip")]
-    fn check_hip_projection(rows: usize) -> io::Result<()> {
-        const N: usize = 32;
+    fn check_hip_projection<const N: usize>(rows: usize) -> io::Result<()> {
         const K: usize = 1280;
         const GROUPS: usize = 3;
         let stride = GROUPS * rows * size_of::<f32>();
@@ -1110,7 +1111,7 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
-                if rows == 16 {
+                if rows == 16 || rows == 1024 {
                     check(
                         "matrix projection",
                         ds_gpu_hip_batch_q8(
@@ -1129,8 +1130,8 @@ mod tests {
                         "read matrix",
                         ds_gpu_download(wide.as_mut_ptr().cast(), y.address, wide.len()),
                     )?;
-                    // Both 16-token tiles must retain the single-tile order exactly.
-                    for first in [0, 16] {
+                    // Sharing a weight across tiles must preserve every FP32 bit.
+                    for first in (0..N).step_by(16) {
                         check(
                             "single WMMA tile",
                             ds_gpu_hip_batch_q8(

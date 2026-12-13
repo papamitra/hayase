@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Long prompts** benefit from faster attention on R9700. Both platforms also speed up index selection and reduce sorting time by counting how many tokens each expert receives. In a test of the R9700 attention change alone, combined prefill throughput for 7,000- and 7,001-token synthetic prompts rose from 606 to 614 tok/s with identical output.
+- **Long prompts** benefit from faster expert grouping and index selection on both platforms. On R9700, attention projections reuse weights across up to 128 tokens. In a test of this weight reuse alone, combined prefill throughput for 7,000- and 7,001-token synthetic prompts rose from 616.2 to 645.5 tok/s with identical output.
 - **R9700** reuses expert weights across prompt tokens and keeps text embeddings on the GPU during decoding and draft verification, avoiding 100 KiB of transfers per token. With dual SSDs, a test of weight sharing reduced total prefill time from 40.74 to 40.53 seconds across 15 synthetic prompts. All outputs matched. The baseline included a 51 ms GPU queue eviction.
 - **Dual SSDs** now recover more quickly when an outdated speed estimate sends most expert reads to one drive. On R9700 with the dynamic expert cache and drive speed estimates reset for each of 15 synthetic prompts, total prefill time fell from 41.30 to 40.80 seconds. Output was identical.
 - **Speculative decoding** on R9700 combines query and KV projections and reduces memory stalls when computing residual coefficients. For short verification batches, it also uses a lookup table to unpack IQ2_S signs. In 15 paired tests with synthetic prompts, the residual change alone raised decode throughput from 42.75 to 43.09 tok/s with identical output.

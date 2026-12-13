@@ -8,7 +8,7 @@ using Float8 = float __attribute__((ext_vector_type(8)));
 __device__ inline Float8 mma16(Half8 a, Half8 b, Float8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a,b,c);
 }
-// Reuse each weight fragment across one or two 16-token tiles. Split the K dimension across
+// Reuse each weight fragment across up to eight 16-token tiles. Split the K dimension across
 // waves and convert integer products to FP32 at each quantization scale.
 using Packed8 = int __attribute__((ext_vector_type(2)));
 using Dot8 = int __attribute__((ext_vector_type(8)));

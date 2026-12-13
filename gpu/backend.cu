@@ -528,12 +528,23 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
     if (wmma && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0 && (kind==8 || kind==14)) {
-        const bool pair = tokens % 32 == 0;
-        const dim3 tile(rows/16,groups,tokens/(pair ? 32 : 16));
-        if (pair && kind==8) matrix_dense_q8<8,8,2><<<tile,256>>>(weights,x,output,rows,columns);
-        else if (pair) matrix_dense_q8<14,8,2><<<tile,256>>>(weights,x,output,rows,columns);
-        else if (kind==8) matrix_dense_q8<8,8><<<tile,256>>>(weights,x,output,rows,columns);
-        else matrix_dense_q8<14,8><<<tile,256>>>(weights,x,output,rows,columns);
+        // Amortize Q6_K unpacking across up to eight tiles. Q8_0 peaks
+        // at four. Small matrices need more independent blocks instead.
+        const auto grid = [&](unsigned span) { return dim3(rows / 16, groups, tokens / span); };
+        if (rows >= 1024 && tokens % 128 == 0 && kind == 14)
+            matrix_dense_q8<14,8,8><<<grid(128),256>>>(weights,x,output,rows,columns);
+        else if (rows >= 1024 && tokens % 64 == 0 && kind == 8)
+            matrix_dense_q8<8,8,4><<<grid(64),256>>>(weights,x,output,rows,columns);
+        else if (rows >= 1024 && tokens % 64 == 0)
+            matrix_dense_q8<14,8,4><<<grid(64),256>>>(weights,x,output,rows,columns);
+        else if (tokens % 32 == 0 && kind == 8)
+            matrix_dense_q8<8,8,2><<<grid(32),256>>>(weights,x,output,rows,columns);
+        else if (tokens % 32 == 0)
+            matrix_dense_q8<14,8,2><<<grid(32),256>>>(weights,x,output,rows,columns);
+        else if (kind == 8)
+            matrix_dense_q8<8,8><<<grid(16),256>>>(weights,x,output,rows,columns);
+        else
+            matrix_dense_q8<14,8><<<grid(16),256>>>(weights,x,output,rows,columns);
         return hipGetLastError();
     }
     const auto grid = [&](unsigned outputs) {
