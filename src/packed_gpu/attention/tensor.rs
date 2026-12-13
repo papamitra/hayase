@@ -36,8 +36,7 @@ unsafe extern "C" {
         packed: *mut c_void,
         tokens: u32,
     ) -> i32;
-    #[cfg(feature = "hip")]
-    fn ds_gpu_hip_query_kv(
+    fn ds_gpu_query_kv(
         input: *const c_void,
         query_kind: u32,
         kv_kind: u32,
@@ -253,7 +252,9 @@ impl PackedMatvec {
             )
         })?;
         #[cfg(feature = "cuda")]
-        let window = tokens <= self.attention_pair_scratch()?.exact_capacity();
+        // DSpark can project output rows even without paired attention scratch.
+        let window = tokens <= crate::packed_gpu::MAX_OUTPUT_WINDOW
+            || tokens <= self.attention_pair_scratch()?.exact_capacity();
         #[cfg(feature = "cuda")]
         if window {
             self.launch("project attention window with shared weights", |_| unsafe {
@@ -449,10 +450,15 @@ impl PackedMatvec {
         input: usize,
         n: usize,
     ) -> io::Result<()> {
-        #[cfg(feature = "hip")]
-        if (2..=6).contains(&n) && (input, q.q_a.rows, q.kv.rows) == (5120, 1280, 512) {
+        // CUDA's separate 3- and 4-row kernels run faster on GB10.
+        let joint = if cfg!(feature = "hip") {
+            (2..=6).contains(&n)
+        } else {
+            matches!(n, 2 | 5 | 6)
+        };
+        if joint && (input, q.q_a.rows, q.kv.rows) == (5120, 1280, 512) {
             self.launch("project query and KV window", |_| unsafe {
-                ds_gpu_hip_query_kv(
+                ds_gpu_query_kv(
                     packed,
                     q.q_a.kind as u32,
                     q.kv.kind as u32,
@@ -724,6 +730,7 @@ mod tests {
     fn attention_windows_match_single_projections_bitwise() -> io::Result<()> {
         check_projection_window::<17, 3, 1280>()?;
         check_projection_window::<16, 1, 1280>()?;
+        check_projection_window::<16, 1, 5120>()?;
         check_projection_window::<16, 1, 8192>()?;
         check_projection_window::<16, 8, 4096>()?;
         check_projection_window::<16, 1, 2304>()
@@ -973,9 +980,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     #[test]
-    #[ignore = "requires R9700"]
+    #[ignore = "requires the configured GPU"]
     fn query_kv_windows_match_separate_projections() -> io::Result<()> {
         const K: usize = 5120;
         const Q: usize = 1280;
@@ -1011,7 +1017,19 @@ mod tests {
                     let mut result = vec![0; sentinel.len()];
                     for (kind, w, rows, offset) in [(a, &query, Q, 0), (b, &kv, KV, N * Q * 4)] {
                         check("separate projection", unsafe {
-                            ds_gpu_hip_batch_q8(
+                            #[cfg(feature = "cuda")]
+                            let status = ds_gpu_window_q8(
+                                kind,
+                                w.address,
+                                x.address,
+                                reference.address,
+                                rows as u32,
+                                K as u32,
+                                1,
+                                n as u32,
+                            );
+                            #[cfg(feature = "hip")]
+                            let status = ds_gpu_hip_batch_q8(
                                 kind,
                                 w.address,
                                 x.address,
@@ -1021,7 +1039,8 @@ mod tests {
                                 1,
                                 n as u32,
                                 true,
-                            )
+                            );
+                            status
                         })?;
                         check("read separate projection", unsafe {
                             ds_gpu_download(
@@ -1032,7 +1051,7 @@ mod tests {
                         })?;
                     }
                     check("joint projection", unsafe {
-                        ds_gpu_hip_query_kv(
+                        ds_gpu_query_kv(
                             x.address,
                             a,
                             b,

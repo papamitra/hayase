@@ -202,7 +202,6 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
 }
 } // namespace
 
-#if defined(__HIP__)
 // A short verification window uses the same packed activations for Q_A
 // and KV. Give each wave one row and select its matrix once per block.
 template <unsigned Tile>
@@ -238,6 +237,7 @@ __global__ void query_kv_window(const DenseQ8Block* input, unsigned query_kind, 
     }
 }
 
+#if defined(__HIP__)
 // Q8_0 fits four outputs per wave. Q6_K needs more registers to unpack,
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
 template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8>

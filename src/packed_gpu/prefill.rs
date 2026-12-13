@@ -2332,6 +2332,13 @@ mod tests {
                         Ok(bits)
                     };
                     let expected = run(2)?;
+                    if n == 3 {
+                        assert_eq!(
+                            expected,
+                            run(1)?,
+                            "pair kind={kind} down={down} fused={fused}"
+                        );
+                    }
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
                     if wmma {

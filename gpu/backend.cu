@@ -482,13 +482,13 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
     return RUNTIME(GetLastError)();
 }
 
-#if defined(__HIP__)
-extern "C" int ds_gpu_hip_query_kv(const DenseQ8Block* input, unsigned query_kind, unsigned kv_kind,
+extern "C" int ds_gpu_query_kv(const void* packed, unsigned query_kind, unsigned kv_kind,
     const uint8_t* query_weights, const uint8_t* kv_weights, float* query, float* kv,
     unsigned query_rows, unsigned kv_rows, unsigned columns, unsigned tokens) {
     if ((query_kind != 8 && query_kind != 14) || (kv_kind != 8 && kv_kind != 14) ||
         !query_rows || !kv_rows || !columns || columns % 256 ||
-        query_rows % Q8Waves || kv_rows % Q8Waves) return hipErrorInvalidValue;
+        query_rows % Q8Waves || kv_rows % Q8Waves) return RUNTIME(ErrorInvalidValue);
+    const auto* input = static_cast<const DenseQ8Block*>(packed);
     const unsigned blocks = (query_rows + kv_rows) / Q8Waves;
 #define QUERY_KV(n) query_kv_window<n><<<blocks, Threads>>>(input, query_kind, kv_kind, \
     query_weights, kv_weights, query, kv, query_rows, kv_rows, columns)
@@ -498,12 +498,13 @@ extern "C" int ds_gpu_hip_query_kv(const DenseQ8Block* input, unsigned query_kin
     case 4: QUERY_KV(4); break;
     case 5: QUERY_KV(5); break;
     case 6: QUERY_KV(6); break;
-    default: return hipErrorInvalidValue;
+    default: return RUNTIME(ErrorInvalidValue);
     }
 #undef QUERY_KV
-    return hipGetLastError();
+    return RUNTIME(GetLastError)();
 }
 
+#if defined(__HIP__)
 // Match short verification windows exactly. Large projections have enough
 // rows to keep the GPU occupied while sharing input loads across four rows.
 template <unsigned Kind, unsigned Outputs>
@@ -1027,7 +1028,6 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 #define Q8_EXPERT_TYPES(M) \
     M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
 
-#if defined(__HIP__)
 template <unsigned Tile, typename Submit>
 static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit submit) {
     const unsigned outputs = fused ? PackedRows<8, true, Tile> : PackedRows<8, false, Tile>;
@@ -1037,7 +1037,6 @@ static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit
     else
         submit(packed_iq_rows<8, 34, false, Tile>, grid);
 }
-#endif
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
@@ -1100,7 +1099,6 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
     }
 #endif
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
-#if defined(__HIP__)
     // Short Q8_0 verification windows can share a weight across every
     // position. Keep the pair kernel's column order and XOR reduction.
     if constexpr (Kind == 8) {
@@ -1113,9 +1111,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                 short_q8_expert<8>(blocks, tokens, up != nullptr, submit);
             return;
         }
-    }
-#else
-    if constexpr (Kind == 8) {
+#if !defined(__HIP__)
         if (tokens >= 16) {
             const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
             if (up)
@@ -1124,8 +1120,8 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                 submit(packed_iq_rows<Kind, Bytes, false, 10>, grid);
             return;
         }
-    }
 #endif
+    }
     if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
 #if defined(__HIP__)
         const uint64_t groups = uint64_t(rows) * (columns / 8);
@@ -1152,6 +1148,15 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         }
         const bool use_eight = tokens == 7 || tokens == 8 || tokens >= 13;
 #else
+        // Three positions fit in a single pass. For two positions only
+        // the down projection benefits from sharing two output rows.
+        if (tokens == 3 || (tokens == 2 && !up)) {
+            const dim3 grid((blocks + 1) / 2);
+            if (up) submit(packed_iq_rows<Kind, Bytes, true, 3>, grid);
+            else if (tokens == 2) submit(packed_iq_rows<Kind, Bytes, false, 2>, grid);
+            else submit(packed_iq_rows<Kind, Bytes, false, 3>, grid);
+            return;
+        }
         // For short runs, reducing each position in a subgroup also frees
         // registers for direct loads instead of shared-memory staging.
         if constexpr (Kind == 19 || Kind == 22) {

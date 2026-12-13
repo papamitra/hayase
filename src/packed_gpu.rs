@@ -2197,12 +2197,11 @@ impl PackedMatvec {
         {
             return Ok(0);
         }
-        let max_rows =
-            if cfg!(feature = "hip") && columns.is_multiple_of(256) && rows.is_multiple_of(4) {
-                MAX_OUTPUT_WINDOW
-            } else {
-                2
-            };
+        let max_rows = if columns.is_multiple_of(256) && rows.is_multiple_of(4) {
+            MAX_OUTPUT_WINDOW
+        } else {
+            2
+        };
         for count in (2..=max_rows).rev() {
             if self.input.bytes < count * columns * size_of::<f32>() {
                 continue;
@@ -2244,10 +2243,7 @@ impl PackedMatvec {
         self.pack_dense_q8_rows(input)?;
         let packed = self.dense_q8_input.as_ref().expect("packed input").address;
         if count > 2 {
-            #[cfg(feature = "hip")]
             return self.tensor_project(projection, packed, self.output.address, columns, 1, count);
-            #[cfg(feature = "cuda")]
-            return Err(io::Error::other("CUDA output window exceeds two rows"));
         }
         self.launch("project paired output", |gpu| unsafe {
             ds_gpu_two_input_dense_q8(

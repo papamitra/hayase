@@ -533,7 +533,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
         return;
     }
 #else
-    constexpr bool scatter = !Expanded && Outputs == 2 &&
+    constexpr bool scatter = Tile >= 4 && !Expanded && Outputs == 2 &&
         (FusedGate ? ((Kind == 16 || Kind == 19 || Kind == 22) &&
                       (Tile <= 10 || (Tile == 12 && Kind != 16) || (Tile == 16 && Kind != 19)))
                    : ((Kind == 18 && Staged) || (Kind == 22 && Tile >= 6)));
@@ -587,8 +587,13 @@ constexpr unsigned ShortIqRows =
     1;
 
 template <unsigned Kind, bool Gate, unsigned Tile>
-constexpr unsigned PackedRows = Kind == 8 ? (!Gate && Tile <= 6 ? 4 : 2)
-                                           : (Tile >= 6 ? 2 : ShortIqRows<Kind, Gate>);
+constexpr unsigned PackedRows = [] {
+    if constexpr (Kind == 8) return !Gate && Tile <= 6 ? 4u : 2u;
+#if !defined(__HIP__)
+    if constexpr (Tile == 3 || (!Gate && Tile == 2)) return 2u;
+#endif
+    return Tile >= 6 ? 2u : ShortIqRows<Kind, Gate>;
+}();
 
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false, bool Staged = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
