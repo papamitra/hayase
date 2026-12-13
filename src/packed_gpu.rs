@@ -861,6 +861,14 @@ impl PackedMatvec {
                     self.populate_host_pages,
                 ) {
                     Ok(Some(cache)) => {
+                        // The resident-first pass consumes VRAM hits before
+                        // refills. Favor retaining expensive hits for that pass.
+                        if self.resident_experts_first_bytes() != 0 {
+                            self.routed
+                                .as_mut()
+                                .expect("routed cache")
+                                .set_file_cache(&cache);
+                        }
                         self.host_experts = Some(cache);
                         return Ok(());
                     }

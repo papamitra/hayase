@@ -214,6 +214,8 @@ struct Layer {
     slots: usize,
     by_expert: Vec<Option<(usize, Option<u64>)>>,
     free: Vec<(usize, u64)>,
+    #[cfg(feature = "hip")]
+    host: Vec<bool>,
     oldest: BTreeSet<(u64, usize, usize)>,
 }
 
@@ -324,7 +326,30 @@ pub(super) struct RoutedWeights {
     profile_placement: bool,
 }
 
+#[cfg(feature = "hip")]
+fn host_victim(
+    oldest: &BTreeSet<(u64, usize, usize)>,
+    host: &[bool],
+) -> Option<(u64, usize, usize)> {
+    // Only search the older half. Even cheap host hits get a recent-use
+    // window, and disk-only weights cannot monopolize every slot.
+    oldest
+        .iter()
+        .take(oldest.len() / 2)
+        .find(|&&(_, _, id)| host[id])
+        .copied()
+}
+
 impl RoutedWeights {
+    #[cfg(feature = "hip")]
+    pub(super) fn set_file_cache(&mut self, cache: &super::host_experts::HostExperts) {
+        for (layer, bank) in self.layers.iter_mut().enumerate() {
+            bank.host = (0..bank.layout.experts)
+                .map(|id| cache.contains((layer, id)))
+                .collect();
+        }
+    }
+
     pub(super) fn new(
         model: &Gguf,
         names: &[[&str; 3]],
@@ -399,6 +424,8 @@ impl RoutedWeights {
                     layout,
                     slots,
                     free: (0..slots).rev().map(|slot| (slot, 0)).collect(),
+                    #[cfg(feature = "hip")]
+                    host: Vec::new(),
                     oldest: BTreeSet::new(),
                 }
             })
@@ -600,6 +627,10 @@ impl RoutedWeights {
                     windows[layer].warm_victim(&bank.oldest, &bank.prior)
                 }
                 Some(windows) => windows[layer].victim(&bank.oldest),
+                #[cfg(feature = "hip")]
+                None if !bank.host.is_empty() => {
+                    host_victim(&bank.oldest, &bank.host).or_else(|| bank.oldest.first().copied())
+                }
                 None => bank.oldest.first().copied(),
             }?;
             if pending.iter().flatten().any(|claim| claim.slot == slot) {
@@ -651,6 +682,19 @@ impl RoutedWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn prefer_host_victims_without_sacrificing_recent_slots() {
+        let slots = BTreeSet::from([(1, 3, 2), (2, 2, 0), (3, 1, 3), (4, 0, 1)]);
+        assert_eq!(
+            host_victim(&slots, &[true, true, false, false]),
+            Some((2, 2, 0))
+        );
+        assert_eq!(host_victim(&slots, &[false, true, false, true]), None);
+        assert_eq!(host_victim(&slots, &[true; 4]), Some((1, 3, 2)));
+        assert_eq!(host_victim(&BTreeSet::new(), &[]), None);
+    }
 
     #[cfg(feature = "cuda")]
     #[test]
@@ -754,6 +798,8 @@ mod tests {
                 slots: 2,
                 by_expert: vec![None; 3],
                 free: vec![(1, 0), (0, 0)],
+                #[cfg(feature = "hip")]
+                host: Vec::new(),
                 oldest: BTreeSet::new(),
             }],
             clock: 0,

@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- HIP版で `--resident-experts-first` と `--host-expert-file-pages` を併用すると、VRAMの古い候補のうちホストから再転送できるexpertを優先して入れ替える。最近使った枠は保護し、SSDからの再読み込みを抑える。
+
 - HIP版の単一トークン生成で、ファイル登録したexpertのgate・up行列が揃い次第、down行列の転送中に計算を始める。詳細トレースでは、対象バイト数と転送・計算の重複時間を確認できる。
 
 - DeepSeek V4.1で `--config configs/r9700.toml`、`--config configs/gb10.toml`、ビルドに合わせて選ぶ `--config auto` に対応した。共通設定は `extends` で継承し、コマンドラインの指定を優先する。`configs/local.toml.example` をコピーして端末ごとのパスを設定できる。`--print-config` でモデルを開かずに統合後の設定を確認できる。
