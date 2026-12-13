@@ -8,7 +8,8 @@ use crate::{
 };
 
 use super::{
-    Buffer, Claim, Expert, MAX_EXPERT_BATCH, PackedMatvec, check, ds_gpu_upload, matrix_bytes,
+    Buffer, Claim, Expert, MAX_EXPERT_BATCH, MAX_Q8_BATCH, PackedMatvec, check, ds_gpu_upload,
+    matrix_bytes,
 };
 
 #[derive(Clone, Copy)]
@@ -802,6 +803,12 @@ impl PackedMatvec {
         };
         let mixed = shared.is_some();
         let loading = !cache.is_resident(layer, id);
+        // Long prompt groups benefit from the dedicated multi-row kernels.
+        let capacity = if input_tokens <= 6 && !loading {
+            capacity
+        } else {
+            capacity.min(MAX_EXPERT_BATCH)
+        };
         let group_limit = if loading && !mixed {
             #[cfg(feature = "hip")]
             let slots = if self.host_experts.is_some() {
@@ -818,7 +825,7 @@ impl PackedMatvec {
         if group_limit < 2 {
             return Ok(0);
         }
-        let mut groups = [first; MAX_EXPERT_BATCH];
+        let mut groups = [first; MAX_Q8_BATCH];
         let (mut count, mut tokens) = (0, 0);
         for work in std::iter::once(first).chain(remaining.take(group_limit - 1)) {
             if work.uses.is_empty()
@@ -878,10 +885,10 @@ impl PackedMatvec {
             uses: [uses[0]; 2],
             hidden_slot: 0,
             count: 0,
-        }; MAX_EXPERT_BATCH];
+        }; MAX_Q8_BATCH];
         let (mut pair_count, mut hidden_slot) = (0, 0);
-        let mut outstanding = [None; MAX_EXPERT_BATCH];
-        let mut protected = [None; MAX_EXPERT_BATCH];
+        let mut outstanding = [None; MAX_Q8_BATCH];
+        let mut protected = [None; MAX_Q8_BATCH];
         let mut uploads = 0;
         let mut submitted = 0;
         let result = (|| {
@@ -2061,7 +2068,7 @@ mod tests {
     fn mixed_iq_batches_match_separate_pairs() -> io::Result<()> {
         const ROWS: usize = 17;
         const COLS: usize = 512;
-        let mut input = vec![0; 6 * (COLS / 32) * 36];
+        let mut input = vec![0; MAX_Q8_BATCH * (COLS / 32) * 36];
         for (i, block) in input.chunks_exact_mut(36).enumerate() {
             block[..4].copy_from_slice(&0.005f32.to_le_bytes());
             for (j, byte) in block[4..].iter_mut().enumerate() {
@@ -2069,7 +2076,7 @@ mod tests {
             }
         }
         let input = upload(&input)?;
-        let output = Buffer::new(6 * ROWS * 4)?;
+        let output = Buffer::new(MAX_Q8_BATCH * ROWS * 4)?;
         for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
             let stride = ROWS * (COLS / 256) * bytes;
             let mut data = vec![0; 4 * stride];
@@ -2080,18 +2087,26 @@ mod tests {
                 }
             }
             let matrices = upload(&data)?;
-            for groups in [&[3, 3][..], &[1, 4, 1], &[1, 1, 1, 3], &[4, 2], &[2, 2, 2]] {
+            for groups in [
+                &[3, 3][..],
+                &[1, 4, 1],
+                &[1, 1, 1, 3],
+                &[4, 2],
+                &[2, 2, 2],
+                &[1; MAX_Q8_BATCH],
+                &[3; MAX_Q8_BATCH / 3],
+            ] {
                 let mut pairs = Vec::new();
                 let mut first = 0;
                 for (expert, &count) in groups.iter().enumerate() {
-                    let weights = [expert, (expert + 1) % 4, (expert + 2) % 4]
+                    let weights = [expert % 4, (expert + 1) % 4, (expert + 2) % 4]
                         .map(|i| matrices.at(i * stride).cast_const());
                     for offset in (0..count).step_by(2) {
                         let len = (count - offset).min(2);
                         let start = first + offset;
                         let route = |i: u32| PrefillUse {
                             token: (i + 2) % 6,
-                            slot: 5 - i,
+                            slot: MAX_Q8_BATCH as u32 - 1 - i,
                             scale: 0.2 + i as f32 / 10.0,
                         };
                         pairs.push(Q8ExpertPair {
@@ -2105,7 +2120,7 @@ mod tests {
                 }
                 for down in [false, true] {
                     let run = |chunk| -> io::Result<Vec<u32>> {
-                        let mut bits = vec![0u32; 6 * ROWS];
+                        let mut bits = vec![0u32; MAX_Q8_BATCH * ROWS];
                         unsafe {
                             check("clear IQ batch", ds_gpu_zero(output.address, output.bytes))?;
                             for part in pairs.chunks(chunk) {

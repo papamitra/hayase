@@ -622,7 +622,11 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         rows, columns, row, lane, tokens - first);
 }
 
+#if defined(__HIP__)
 constexpr unsigned MaxQ8Pairs = 6;
+#else
+constexpr unsigned MaxQ8Pairs = 36;
+#endif
 struct Q8ExpertPair {
     const uint8_t* gate;
     const uint8_t* up;
@@ -646,7 +650,11 @@ struct Q8MergedBatch {
 };
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch>
-__global__ void batched_expert_q8(Batch batch, const ExpertQ8Block* inputs, float* output,
+__global__ void batched_expert_q8(
+#if !defined(__HIP__)
+    const __grid_constant__
+#endif
+    Batch batch, const ExpertQ8Block* inputs, float* output,
     unsigned rows, unsigned columns) {
     constexpr unsigned Outputs = ShortIqRows<Kind, FusedGate>;
     const unsigned row_id = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);

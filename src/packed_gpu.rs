@@ -385,6 +385,12 @@ struct ExpertScratch {
 
 // This count is also used for the by-value argument to the GPU kernels.
 const MAX_EXPERT_BATCH: usize = 6;
+// Match MaxQ8Pairs. A full draft window has six positions with six routes each.
+const MAX_Q8_BATCH: usize = if cfg!(feature = "cuda") {
+    36
+} else {
+    MAX_EXPERT_BATCH
+};
 // Matches the short HIP projection specializations and LogitReduction::tokens.
 pub(crate) const MAX_OUTPUT_WINDOW: usize = 6;
 
@@ -1147,6 +1153,8 @@ impl PackedMatvec {
         if capacity < 2 || rows == 0 {
             return Ok(());
         }
+        #[cfg(feature = "cuda")]
+        let capacity = MAX_Q8_BATCH;
         let buffer = |values: usize| {
             capacity
                 .checked_mul(values)
@@ -2740,7 +2748,7 @@ impl PackedMatvec {
         let pending = self.prefetch.as_ref().and_then(Prefetcher::next_route);
         let count = experts
             .iter()
-            .take(batch.capacity)
+            .take(batch.capacity.min(MAX_EXPERT_BATCH))
             .take_while(|expert| {
                 expert.sources.map(|item| item.0) == names
                     && expert.routed != pending
