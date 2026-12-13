@@ -161,6 +161,42 @@ fn prune_ranked_tail(
     });
 }
 
+pub(super) struct DiskTail {
+    keep: usize,
+    cutoff: f32,
+}
+
+impl DiskTail {
+    // A single high-priority use pays for the entire read. Keep every use
+    // in that case, including lower ranks in other rows of the same batch.
+    fn prune(
+        &self,
+        uses: &[PrefillUse],
+        experts: &mut Vec<PrefillExpert<'_>>,
+        cached: impl Fn((usize, usize)) -> bool,
+    ) -> u64 {
+        let mut skipped = 0;
+        experts.retain(|group| {
+            let Some(route) = group.expert.routed else {
+                return true;
+            };
+            let rows = &uses[group.uses.clone()];
+            if cached(route)
+                || rows.iter().any(|u| {
+                    // Slot zero in each row belongs to the shared expert.
+                    let rank = u.slot as usize % (TOP_EXPERTS + 1);
+                    rank <= self.keep || u.scale >= self.cutoff
+                })
+            {
+                return true;
+            }
+            skipped += rows.len() as u64;
+            false
+        });
+        skipped
+    }
+}
+
 // Each entry in the expert plan writes a distinct slot in the reduction buffer.
 // Never prune a weight read shared by multiple tokens, or a cached expert.
 fn prune_cold(
@@ -200,6 +236,29 @@ pub struct VerifiedDraft {
 }
 
 impl DeepSeek41<'_> {
+    pub(super) fn set_disk_tail(&mut self, keep: usize, share: f32) -> io::Result<()> {
+        if !(1..=TOP_EXPERTS).contains(&keep) || !(0.0..=1.0).contains(&share) {
+            return Err(io::Error::other("invalid disk expert rank or share"));
+        }
+        if keep == TOP_EXPERTS || share == 0.0 {
+            self.disk_tail = None;
+            return Ok(());
+        }
+        if self.expert_mode != ExpertMode::Q8
+            || self.max_cold_share > 0.0
+            || self.gpu.routed_cache_bytes() == 0
+        {
+            return Err(io::Error::other(
+                "disk tail pruning requires cached Q8 experts without --max-cold-share",
+            ));
+        }
+        self.disk_tail = Some(DiskTail {
+            keep,
+            cutoff: share * super::ROUTE_SCALE,
+        });
+        Ok(())
+    }
+
     /// Reserve work buffers for up to `chunk` prompt tokens at a time.
     pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
         if (!(1..=CONTEXT).contains(&chunk)
@@ -869,6 +928,18 @@ impl DeepSeek41<'_> {
                 profile.skipped_cold_experts += omitted as u64;
             }
         }
+        // Explicit decode and verification ranks take precedence over the prompt policy.
+        if let Some(tail) = &self.disk_tail
+            && !(self.ssd_tail_keep > 0 && (tokens == 1 || verification))
+        {
+            let before = experts.len();
+            self.skipped_disk_routes += tail.prune(&uses, &mut experts, |route| {
+                self.gpu.has_cached_expert(route)
+            });
+            if let Some(profile) = &mut self.profile {
+                profile.skipped_cold_experts += (before - experts.len()) as u64;
+            }
+        }
         if self.max_cold_share > 0.0 {
             let skipped = prune_cold(&uses, &mut experts, tokens, self.max_cold_share, |route| {
                 self.gpu.has_cached_expert(route)
@@ -994,6 +1065,42 @@ mod pruning_tests {
         assert_eq!(effective_tail_skip(0.02, 0), 0.);
         assert_eq!(effective_tail_skip(0.02, boundary - 1), 0.02);
         assert_eq!(effective_tail_skip(0.02, boundary), 0.);
+    }
+
+    #[test]
+    fn disk_tail_protects_shared_cached_and_high_priority_reads() {
+        let names = LayerExperts::new(5);
+        let mut entries = vec![];
+        // Expert key 1 is ranked first in one row and last in the other.
+        // Key 3 stays at the threshold. Key 4 is cached. Key 5 is always weak.
+        for (token, keys) in [[0, 1, 2, 3, 4, 5, 6], [0, 7, 8, 3, 4, 5, 1]]
+            .into_iter()
+            .enumerate()
+        {
+            for (rank, key) in keys.into_iter().enumerate() {
+                entries.push((
+                    key,
+                    PrefillUse {
+                        token: token as u32,
+                        slot: (token * (TOP_EXPERTS + 1) + rank) as u32,
+                        scale: if key == 3 && token == 1 { 0.15 } else { 0.01 },
+                    },
+                ));
+            }
+        }
+        let (uses, mut experts) = expert_plan(&names, entries);
+        let tail = DiskTail {
+            keep: 2,
+            cutoff: 0.15,
+        };
+        assert_eq!(tail.prune(&uses, &mut experts, |_| true), 0);
+        assert_eq!(tail.prune(&uses, &mut experts, |route| route == (5, 3)), 3);
+        let mut slots = experts
+            .iter()
+            .flat_map(|e| uses[e.uses.clone()].iter().map(|u| u.slot))
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        assert_eq!(slots, [0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 13]);
     }
 
     #[test]

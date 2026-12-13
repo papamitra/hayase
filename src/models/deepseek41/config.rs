@@ -48,6 +48,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ),
     ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
+    ("engine.disk_keep", "disk-keep", Number(1, 6)),
+    ("engine.disk_skip_below", "disk-skip-below", Fraction(1.0)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
     ("cache.vram_mib", "vram-cache-mib", MIB),
     ("cache.vram_headroom_mib", "vram-headroom-mib", MIB),
@@ -664,6 +666,9 @@ mod tests {
             "[gpu]\nrotuer=true",
             "[io]\nio_uring=1",
             "[engine]\nprefill_chunk=130",
+            "[engine]\ndisk_keep=0",
+            "[engine]\ndisk_keep=7",
+            "[engine]\ndisk_skip_below=1.01",
             &cycle,
         ] {
             fs::write(&file, doc).unwrap();

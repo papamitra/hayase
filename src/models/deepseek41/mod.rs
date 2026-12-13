@@ -36,6 +36,7 @@ const DIM: usize = 5120;
 const WIDTH: usize = 2304;
 const EXPERTS: usize = 384;
 const TOP_EXPERTS: usize = 6;
+const ROUTE_SCALE: f32 = 1.5;
 const STREAMS: usize = 4;
 const MIX_SIZE: usize = STREAMS * (2 + STREAMS);
 const NORM_EPS: f32 = 1e-20;
@@ -503,6 +504,7 @@ pub struct DeepSeek41<'a> {
     host_tail_keep: usize,
     ssd_skip_coverage_pct: u32,
     tail_skip_w: f32,
+    disk_tail: Option<prefill::DiskTail>,
     skipped_disk_routes: u64,
     context: usize,
     gpu_residual_prefill: bool,
@@ -694,6 +696,7 @@ impl<'a> DeepSeek41<'a> {
             host_tail_keep: 0,
             ssd_skip_coverage_pct: 0,
             tail_skip_w: effective_tail_skip(tail_skip_w, gpu_slots),
+            disk_tail: None,
             skipped_disk_routes: 0,
             context,
             gpu_residual_prefill: false,
@@ -776,6 +779,7 @@ impl<'a> DeepSeek41<'a> {
     /// A zero share preserves the full router result.
     pub fn with_max_cold_share(mut self, share: f32) -> io::Result<Self> {
         if !(0.0..=0.15).contains(&share)
+            || self.disk_tail.is_some()
             || self.expert_mode != ExpertMode::Q8
             || !self.history.is_empty()
             || self.gpu.routed_cache_bytes() == 0
@@ -1252,7 +1256,9 @@ impl<'a> DeepSeek41<'a> {
         }
         let scores = choices.map(|choice| router_score(choice.logit));
         let total = scores.iter().sum::<f32>() + NORM_EPS;
-        Ok(std::array::from_fn(|i| (ids[i], 1.5 * scores[i] / total)))
+        Ok(std::array::from_fn(|i| {
+            (ids[i], ROUTE_SCALE * scores[i] / total)
+        }))
     }
 
     fn record_routed_experts(&mut self, layer: usize, experts: &[(usize, f32)]) {

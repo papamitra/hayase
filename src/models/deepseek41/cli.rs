@@ -220,6 +220,8 @@ pub(in crate::models) fn run(
     let mut host_tail_keep = 0usize;
     let mut ssd_skip_coverage_pct = 0u32;
     let mut tail_skip_w = None;
+    let mut disk_keep = super::TOP_EXPERTS;
+    let mut disk_skip_below = None;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
         arg == "--trace"
@@ -301,6 +303,8 @@ pub(in crate::models) fn run(
             || arg == "--expert-mode"
             || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
+            || arg == "--disk-keep"
+            || arg == "--disk-skip-below"
             || arg == "--q8-experts"
             || arg == "--legacy-expert-q8"
     }) {
@@ -413,6 +417,19 @@ pub(in crate::models) fn run(
                         .into(),
                 );
             }
+        } else if arg == "--disk-keep" {
+            disk_keep = args
+                .next()
+                .and_then(|s| s.to_str()?.parse().ok())
+                .filter(|n| (1..=super::TOP_EXPERTS).contains(n))
+                .ok_or("--disk-keep requires a rank from 1 to 6")?;
+        } else if arg == "--disk-skip-below" {
+            disk_skip_below = Some(
+                args.next()
+                    .and_then(|s| s.to_str()?.parse::<f32>().ok())
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or("--disk-skip-below requires a fraction from 0 to 1")?,
+            );
         } else if arg == "--max-cold-share" || arg == "--tail-skip-w" {
             let share = args
                 .next()
@@ -681,10 +698,20 @@ pub(in crate::models) fn run(
     {
         return Err("--tail-skip-w requires cached Q8 without --max-cold-share".into());
     }
+    if disk_keep < super::TOP_EXPERTS && disk_skip_below != Some(0.0) {
+        if tail_skip_w.is_some_and(|v| v > 0.0) || max_cold_share.is_some_and(|v| v > 0.0) {
+            return Err("--disk-keep conflicts with --tail-skip-w and --max-cold-share".into());
+        }
+        tail_skip_w = Some(0.0);
+    }
     if max_cold_share.is_some() {
         tail_skip_w = Some(0.0);
     }
     let max_cold_share = max_cold_share.unwrap_or(0.0);
+    if disk_keep == super::TOP_EXPERTS && disk_skip_below.is_some_and(|v| v > 0.0) {
+        return Err("--disk-skip-below requires --disk-keep from 1 to 5".into());
+    }
+    let disk_skip_below = disk_skip_below.unwrap_or(1.0);
     if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
         return Err("--max-cold-share requires Q8 with all six routes".into());
     }
@@ -885,6 +912,7 @@ pub(in crate::models) fn run(
     if max_cold_share > 0.0 {
         engine = engine.with_max_cold_share(max_cold_share)?;
     }
+    engine.set_disk_tail(disk_keep, disk_skip_below)?;
     if legacy_expert_q8 {
         engine.gpu.use_legacy_expert_q8();
     }
@@ -1145,6 +1173,8 @@ pub(in crate::models) fn run(
             "host_tail_keep": host_tail_keep,
             "ssd_skip_coverage_pct":ssd_skip_coverage_pct,
             "tail_skip_w": engine.tail_skip_w,
+            "disk_keep": disk_keep,
+            "disk_skip_below": disk_skip_below,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),
             "host_vector_bytes": engine.vectors.values().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
