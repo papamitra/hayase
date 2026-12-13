@@ -1580,7 +1580,7 @@ mod tests {
             }
             let mut expected = vec![0.0f32; ROWS * N];
             gpu.download(&mut expected)?;
-            for batch in [2, 4, 5, N] {
+            for batch in [2, 4, 5, 8, 15, 16, N] {
                 let mut actual = vec![f32::NAN; ROWS * N];
                 gpu.upload_activation(gpu.output.address, &actual)?;
                 check("project index test rows", unsafe {

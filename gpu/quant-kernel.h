@@ -218,14 +218,14 @@ __global__ void half_matvec_256(const uint16_t* weights, const float* input, flo
 
 // Reuse dense weights across positions and inputs across output rows.
 // Keep the scalar kernel's 128 FMA chains and reduction order per result.
-template <unsigned Tile, unsigned Kind = 0, class Weight>
+template <unsigned Tile, unsigned Kind = 0, unsigned Rows = Tile, class Weight>
 __global__ void dense_projection_tile(const Weight* weights, const float* input, float* output,
                                      unsigned columns, unsigned batch) {
     static_assert(Tile % WavesPerBlock == 0);
     const unsigned first = blockIdx.y * Tile;
-    const unsigned row = blockIdx.x * Tile;
+    const unsigned row = blockIdx.x * Rows;
     const unsigned t = threadIdx.x;
-    float sums[Tile][Tile]{};
+    float sums[Rows][Tile]{};
 #pragma unroll 2
     for (unsigned col = t; col < columns; col += Threads) {
         float x[Tile];
@@ -235,7 +235,7 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
             x[i] = input[uint64_t(p) * columns + col];
         }
 #pragma unroll
-        for (unsigned j = 0; j < Tile; ++j) {
+        for (unsigned j = 0; j < Rows; ++j) {
             const uint64_t index = uint64_t(row + j) * columns + col;
             float w;
             if constexpr (Kind == 8) {
@@ -251,9 +251,9 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
             for (unsigned i = 0; i < Tile; ++i) sums[j][i] = fmaf(w, x[i], sums[j][i]);
         }
     }
-    __shared__ float partial[Tile][Tile][Threads];
+    __shared__ float partial[Rows][Tile][Threads];
 #pragma unroll
-    for (unsigned j = 0; j < Tile; ++j) {
+    for (unsigned j = 0; j < Rows; ++j) {
 #pragma unroll
         for (unsigned i = 0; i < Tile; ++i) partial[j][i][t] = sums[j][i];
     }
@@ -263,10 +263,10 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
     for (unsigned i = t / WaveLanes; i < Tile; i += WavesPerBlock) {
         if (first + i >= batch) return;
 #pragma unroll
-        for (unsigned j = 0; j < Tile; ++j) {
+        for (unsigned j = 0; j < Rows; ++j) {
             const auto* v = partial[j][i] + lane;
             const float sum = reduce_wave32((v[0] + v[64]) + (v[32] + v[96]), lane);
-            if (lane == 0) output[uint64_t(first + i) * (gridDim.x * Tile) + row + j] = sum;
+            if (lane == 0) output[uint64_t(first + i) * (gridDim.x * Rows) + row + j] = sum;
         }
     }
 }

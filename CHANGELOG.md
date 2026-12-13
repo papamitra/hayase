@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Long prompts** keep attention index queries on the GPU and share projection weights across four tokens. In a test of both changes on R9700, combined prefill throughput for 7,000- and 7,001-token synthetic prompts rose from 545 to 590 tok/s with identical output. On both R9700 and GB10, the CPU also spends less time ordering the top 512 matches for long prompts.
+- **Long prompts** on R9700 share projection weights across up to eight tokens. The CPU on both platforms also orders the top 512 attention matches more efficiently. In a combined test of these two changes on R9700, prefill throughput for 7,000- and 7,001-token synthetic prompts rose from 590 to 593 tok/s with identical output.
 - **R9700** reuses expert weights across prompt tokens and keeps text embeddings on the GPU during decoding and draft verification, avoiding 100 KiB of transfers per token. With dual SSDs, a test of weight sharing reduced total prefill time from 40.74 to 40.53 seconds across 15 synthetic prompts. All outputs matched. The baseline included a 51 ms GPU queue eviction.
 - **Dual SSDs** now recover more quickly when an outdated speed estimate sends most expert reads to one drive. On R9700 with the dynamic expert cache and drive speed estimates reset for each of 15 synthetic prompts, total prefill time fell from 41.30 to 40.80 seconds. Output was identical.
 - **Speculative decoding** batches attention index lookups during draft verification, including pairs split across decoding steps. In a test of paired compression on R9700, decode throughput rose from 41.72 to 42.00 tok/s across 13 synthetic prompts with identical output. Two comparisons affected by GPU queue evictions were excluded.

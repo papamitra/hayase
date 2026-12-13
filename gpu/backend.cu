@@ -334,12 +334,18 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
         return RUNTIME(ErrorInvalidValue);
     const dim3 grid(rows, batch);
 #if defined(__HIP__)
-    // Reuse weights across four queries without changing the per-column
+    // Reuse weights across queries without changing the per-column
     // FMA chains. Small head projections need more queries to fill a tile.
     const bool aligned = reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0;
     const bool index_tile = (rows == 4096 && columns == 1280 && batch >= 4)
                          || (rows == 512 && columns == 5120 && batch >= 4)
                          || (rows == 32 && columns == 5120 && batch >= 16);
+    if (aligned && rows == 512 && columns == 5120 && batch >= 32) {
+        const dim3 tiles(rows / 4, (batch + 7) / 8);
+        dense_projection_tile<8, 0, 4><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
+            input, output, columns, batch);
+        return hipGetLastError();
+    }
     if (aligned && (index_tile || (rows == 24 && batch >= 32 && columns % (4 * Threads) == 0))) {
         const dim3 tiles(rows / 4, (batch + 3) / 4);
         dense_projection_tile<4><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
@@ -1787,9 +1793,17 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
     if (kind == 30)
         return ds_gpu_batched_bf16_matvec(weights, input, output, rows, columns, batch);
 #if defined(__HIP__)
-    // Share each decoded weight across four low-rank queries. Preserve
+    // Share each decoded weight across up to eight low-rank queries. Preserve
     // the original FP32 activations and each output's reduction order.
     if (rows == 1280 && columns == 5120 && batch >= 2 && (kind == 8 || kind == 14)) {
+        if (batch >= 16 || batch == 8) {
+            const dim3 tiles(rows / 4, (batch + 7) / 8);
+            if (kind == 8)
+                dense_projection_tile<8, 8, 4><<<tiles, Threads>>>(weights, input, output, columns, batch);
+            else
+                dense_projection_tile<8, 14, 4><<<tiles, Threads>>>(weights, input, output, columns, batch);
+            return hipGetLastError();
+        }
         const dim3 tiles(rows / 4, (batch + 3) / 4);
         if (kind == 8)
             dense_projection_tile<4, 8><<<tiles, Threads>>>(weights, input, output, columns, batch);
