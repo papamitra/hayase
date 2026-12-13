@@ -25,8 +25,7 @@ template <unsigned HeadsPerWave = 1, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
-    // Pair heads on long sequences to share each KV conversion. Dispatch
-    // pairs only for complete blocks, so neither head can be out of bounds.
+    // Multiple heads share each KV conversion only for complete blocks.
     // All waves cooperate on the KV load, including those in a partial block.
     constexpr unsigned Waves = AttentionThreads / Q8Width;
     constexpr unsigned Pairs = AttentionPairs / Q8Width;

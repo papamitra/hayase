@@ -572,9 +572,10 @@ mod tests {
     #[ignore = "requires GPU"]
     fn batched_tiles_match_each_causal_window() -> io::Result<()> {
         #[cfg(feature = "cuda")]
-        for heads in [4, 8, 12, 20, 64] {
+        for heads in [4, 8, 12, 20] {
             check_batched_tiles(heads)?;
         }
+        check_batched_tiles(64)?;
         check_batched_tiles(16)
     }
 

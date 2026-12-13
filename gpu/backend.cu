@@ -641,6 +641,16 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
         return RUNTIME(ErrorInvalidValue);
     const auto* raw = static_cast<const __half2*>(values);
     const auto* compressed = static_cast<const __half2*>(extra);
+#if defined(__HIP__)
+    // Four heads reuse each KV load and conversion. Small batches need
+    // the extra independent blocks of the two-head kernel instead.
+    unsigned active_tiles = 0;
+    for (unsigned i = 0; i < count; ++i) active_tiles += results.tiles[i];
+    if (heads == 64 && active_tiles >= 64) {
+        score_queries<4><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
+            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+    } else
+#endif
     if (heads % (2 * waves) == 0) {
         score_queries<2><<<dim3(heads / (2 * waves), tiles, count), AttentionThreads>>>(
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
