@@ -790,6 +790,7 @@ impl<'a> DeepSeek41<'a> {
 
     /// Use io_uring for routed expert misses. Optional mirror shards must stay
     /// immutable and byte-identical to the originals throughout inference.
+    /// Startup checks file sizes and samples up to 10 MiB per shard.
     #[cfg(feature = "hip")]
     pub fn with_io_uring(mut self, mirror: Option<&Path>) -> io::Result<Self> {
         self.gpu.enable_io_uring(self.model, mirror)?;

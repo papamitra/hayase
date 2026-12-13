@@ -115,8 +115,8 @@ fn cache_sample(file: &File, part: &crate::gguf::RowRead) -> Option<[u64; 5]> {
     (status == 0).then_some(info)
 }
 
-// Only accept byte-identical replicas. Check the descriptors we actually use,
-// before starting the worker. Neither copy may be modified during inference.
+// Sample the open descriptors before starting the worker. This detects
+// common copy errors, but cannot establish byte identity outside the samples.
 fn verify(source: &File, replica: &File) -> io::Result<()> {
     let a = source.metadata()?;
     let b = replica.metadata()?;
@@ -129,11 +129,13 @@ fn verify(source: &File, replica: &File) -> io::Result<()> {
 }
 
 fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> {
-    let mut left = vec![0; 2 << 20];
+    const EDGE: u64 = 1 << 20;
+    const BLOCK: u64 = 256 << 10;
+    const SAMPLES: u64 = 32;
+    let mut left = vec![0; EDGE as usize];
     let mut right = vec![0; left.len()];
-    let mut offset = 0;
-    while offset < bytes {
-        let n = left.len().min((bytes - offset) as usize);
+    let mut compare = |offset: u64, len: u64| -> io::Result<()> {
+        let n = len as usize;
         read_streaming(source, &mut left[..n], offset)?;
         read_streaming(replica, &mut right[..n], offset)?;
         if left[..n] != right[..n] {
@@ -142,7 +144,25 @@ fn verify_contents(source: &File, replica: &File, bytes: u64) -> io::Result<()> 
                 "GGUF mirror contents differ",
             ));
         }
-        offset += n as u64;
+        Ok(())
+    };
+
+    // Avoid overlapping samples for small shards.
+    if bytes <= 2 * EDGE + SAMPLES * BLOCK {
+        for offset in (0..bytes).step_by(EDGE as usize) {
+            compare(offset, EDGE.min(bytes - offset))?;
+        }
+        return Ok(());
+    }
+
+    compare(0, EDGE)?;
+    compare(bytes - EDGE, EDGE)?;
+    // Include both ends of the interior. Widen before multiplying for
+    // large sparse files, then round down to the exact byte offset.
+    let span = bytes - 2 * EDGE - BLOCK;
+    for i in 0..SAMPLES {
+        let delta = (u128::from(span) * u128::from(i) / u128::from(SAMPLES - 1)) as u64;
+        compare(EDGE + delta, BLOCK)?;
     }
     Ok(())
 }
@@ -530,6 +550,34 @@ mod tests {
         std::fs::remove_file(path)?;
         f.write_all_at(data, 0)?;
         Ok(f)
+    }
+
+    #[test]
+    fn mirror_samples_cover_edges_and_spaced_blocks() -> io::Result<()> {
+        let a = file("sample-a", &[])?;
+        let b = file("sample-b", &[])?;
+        let mib = 1 << 20;
+        let block = mib / 4;
+        // Exactly one MiB between consecutive sample starts.
+        let len = 33 * mib + block;
+        a.set_len(len)?;
+        b.set_len(len)?;
+        for offset in [0, mib, 17 * mib + block - 1, 32 * mib, len - 1] {
+            b.write_all_at(b"x", offset)?;
+            assert_eq!(
+                verify_contents(&a, &b, len).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            b.write_all_at(&[0], offset)?;
+        }
+        // The same byte is skipped in a large shard but checked in a small one.
+        b.write_all_at(b"x", mib + block)?;
+        verify_contents(&a, &b, len)?;
+        assert_eq!(
+            verify_contents(&a, &b, 2 * mib + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
     }
 
     #[test]
