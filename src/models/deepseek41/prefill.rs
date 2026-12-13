@@ -47,6 +47,11 @@ pub(super) fn expert_plan(
     names: &LayerExperts,
     mut entries: Vec<(usize, PrefillUse)>,
 ) -> (Vec<PrefillUse>, Vec<PrefillExpert<'_>>) {
+    // Routes arrive in token order. Count long batches by expert so a
+    // stable scatter preserves the original ordering within each group.
+    if entries.len() >= 128 {
+        return group_prompt_routes(names, entries);
+    }
     entries.sort_unstable_by_key(|(key, usage)| (*key, usage.token));
     let mut uses = Vec::with_capacity(entries.len());
     let mut experts = Vec::new();
@@ -57,6 +62,37 @@ pub(super) fn expert_plan(
             expert: names.expert(group[0].0.checked_sub(1), 1.0),
             uses: start..uses.len(),
         });
+    }
+    (uses, experts)
+}
+
+fn group_prompt_routes(
+    names: &LayerExperts,
+    entries: Vec<(usize, PrefillUse)>,
+) -> (Vec<PrefillUse>, Vec<PrefillExpert<'_>>) {
+    debug_assert!(entries.is_sorted_by_key(|(_, usage)| usage.token));
+    let mut offsets = [0usize; EXPERTS + 1];
+    for &(key, _) in &entries {
+        offsets[key] += 1;
+    }
+    let mut experts = Vec::with_capacity(EXPERTS + 1);
+    let mut start = 0;
+    for (key, count) in offsets.iter_mut().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        let end = start + *count;
+        experts.push(PrefillExpert {
+            expert: names.expert(key.checked_sub(1), 1.0),
+            uses: start..end,
+        });
+        *count = start;
+        start = end;
+    }
+    let mut uses = vec![entries[0].1; entries.len()];
+    for (key, usage) in entries {
+        uses[offsets[key]] = usage;
+        offsets[key] += 1;
     }
     (uses, experts)
 }
@@ -987,6 +1023,50 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[test]
+    fn prompt_groups_preserve_expert_token_and_slot_order() {
+        let names = LayerExperts::new(3);
+        for n in [127, 128, 129, 35000] {
+            let mut entries = Vec::new();
+            for i in 0..n {
+                let token = i / 5;
+                let key = match i % 5 {
+                    0 => 0,
+                    1 => EXPERTS,
+                    _ => 1 + (token * 17 + i) % (EXPERTS - 1),
+                };
+                entries.push((
+                    key,
+                    PrefillUse {
+                        token: token as u32,
+                        slot: (token * 7 + i % 5) as u32,
+                        scale: (i + 1) as f32 / 13.,
+                    },
+                ));
+            }
+            let (uses, groups) = expert_plan(&names, entries.clone());
+            entries.sort_unstable_by_key(|(key, u)| (*key, u.token));
+            let mut cursor = 0;
+            for group in groups {
+                let key = group.expert.routed.map_or(0, |(layer, id)| {
+                    assert_eq!(layer, 3);
+                    id + 1
+                });
+                assert_eq!(group.uses.start, cursor);
+                for u in &uses[group.uses] {
+                    let (expected, v) = entries[cursor];
+                    assert_eq!(
+                        (key, u.token, u.slot, u.scale.to_bits()),
+                        (expected, v.token, v.slot, v.scale.to_bits())
+                    );
+                    cursor += 1;
+                }
+            }
+            assert_eq!(cursor, n);
+            assert_eq!(uses.len(), n);
+        }
+    }
 
     #[test]
     fn strongest_keeps_earlier_ties_and_router_order() {
