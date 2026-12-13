@@ -1944,12 +1944,13 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn iq_tiled_rows_match_pairs_bitwise() -> io::Result<()> {
         check_expert_rows::<13>(false)?;
+        check_expert_rows::<16>(false)?;
         #[cfg(feature = "hip")]
         check_expert_rows::<32>(true)?;
         Ok(())
     }
     fn check_expert_rows<const ROWS: usize>(wmma: bool) -> io::Result<()> {
-        const COLS: usize = 512;
+        const COLS: usize = 768;
         const STRIDE: usize = COLS / 32 * 36;
         let mut codes = vec![0u8; STRIDE * 97];
         for (i, block) in codes.chunks_exact_mut(36).enumerate() {

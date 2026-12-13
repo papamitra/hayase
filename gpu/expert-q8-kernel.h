@@ -326,14 +326,68 @@ __global__ void expand_iq(const uint8_t* weights, const uint8_t* up,
 
 #endif
 
+#if !defined(__HIP__)
+// Four warps share a tile. Each position contributes eight 36-byte blocks
+// per 256 columns, copied in aligned 16-byte chunks.
+template <unsigned Tile>
+struct IqInputStage {
+    static constexpr unsigned Chunks = 8 * sizeof(ExpertQ8Block) / sizeof(uint4);
+    static constexpr unsigned Copies = (Tile * Chunks + Threads - 1) / Threads;
+    using Buffer = ExpertQ8Block[2][Tile][8];
+    const uint4* source[Copies];
+
+    __device__ void init(const ExpertQ8Block* input, const PrefillExpertUse* uses,
+                         unsigned first, unsigned count, unsigned columns, bool down) {
+#pragma unroll
+        for (unsigned j = 0; j < Copies; ++j) {
+            const unsigned k = threadIdx.x + j * Threads;
+            const unsigned index = first + (k < Tile * Chunks && k / Chunks < count ? k / Chunks : 0);
+            const unsigned token = down ? index : uses[index].token;
+            source[j] = reinterpret_cast<const uint4*>(input + uint64_t(token) * (columns / Q8Width))
+                + k % Chunks;
+        }
+    }
+
+    __device__ void copy(Buffer& buffer, unsigned col) const {
+#pragma unroll
+        for (unsigned j = 0; j < Copies; ++j) {
+            const unsigned k = threadIdx.x + j * Threads;
+            if (k < Tile * Chunks) {
+                const unsigned dst = __cvta_generic_to_shared(buffer[col % 2]) + k * sizeof(uint4);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                    :: "r"(dst), "l"(source[j] + col * Chunks) : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+};
+#endif
+
 // Keep the lane assignment and FMA order identical with either layout.
-template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded>
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[Tile],
-    unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count) {
+    unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count,
+    const PrefillExpertUse* uses, unsigned first, bool down) {
+#if !defined(__HIP__)
+    IqInputStage<Tile> stage;
+    __shared__ __align__(16) typename IqInputStage<Tile>::Buffer buffer;
+    if constexpr (Staged) {
+        stage.init(inputs, uses, first, count, columns, down);
+        stage.copy(buffer, 0);
+    }
+#endif
     constexpr unsigned Matrices = FusedGate ? 2 * Outputs : Outputs;
     float sums[Matrices][Tile]{};
     for (unsigned group = lane; group < columns / 8; group += Q8Width) {
+#if !defined(__HIP__)
+        const unsigned col = group / Q8Width;
+        if constexpr (Staged) {
+            // All warps must finish reading before the next copy reuses the buffer.
+            if (col) __syncthreads();
+            if (col + 1 < columns / 256) stage.copy(buffer, col + 1);
+        }
+#endif
         ExpertWeightGroup codes[Matrices];
 #pragma unroll
         for (unsigned m = 0; m < Matrices; ++m) {
@@ -348,12 +402,22 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
                 codes[m] = expert_weight_group<Kind, FusedGate>(src + offset, group % groups);
             }
         }
+#if !defined(__HIP__)
+        if constexpr (Staged) {
+            if (col + 1 < columns / 256) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
+#endif
 #pragma unroll
         for (unsigned i = 0; i < Tile; ++i) {
             const auto* x = inputs + uint64_t(use[i].token) * (columns / Q8Width);
+#if !defined(__HIP__)
+            if constexpr (Staged) x = buffer[col % 2][i];
+#endif
 #pragma unroll
             for (unsigned m = 0; m < Matrices; ++m)
-                sums[m][i] = q8_partial(codes[m], x, group, sums[m][i]);
+                sums[m][i] = q8_partial(codes[m], x, Staged ? lane : group, sums[m][i]);
         }
     }
 #pragma unroll
@@ -378,7 +442,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
     }
 }
 
-template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false>
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false, bool Staged = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
@@ -396,8 +460,8 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         else use[i].slot = index;
     }
     if constexpr (Expanded || Tile >= 6) {
-        iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded>(weights, up, inputs, output, use,
-            rows, columns, row, lane, tokens - first);
+        iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded, Staged>(weights, up, inputs, output, use,
+            rows, columns, row, lane, tokens - first, uses, first, down);
         return;
     }
 
