@@ -19,13 +19,13 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 ## プリセット別の速度とKL
 
-2026-12-13に上記の実機で各設定を1回ずつ計測しました。表のリビジョンはHayase本体とTOMLの両方を指します。リンク先の設定は計測後に変わっている場合があります。
+R9700は2026-12-14、GB10は2026-12-13に、各設定を1回ずつ計測しました。表のリビジョンはHayase本体とTOMLの両方を指します。リンク先の設定は計測後に変わっている場合があります。
 
 | GPU | 設定 | リビジョン | Prefill (tok/s) | Decode (tok/s) | Decode対象トークン数 | 平均KL (nat/token) ↓ |
 |---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `f1c55e453b74` | 200.82 | 29.47 | 412 | 0.3761 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `f1c55e453b74` | 190.65 | 30.74 | 412 | 0.3315 |
-| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `f1c55e453b74` | 146.82 | 14.88 | 412 | 0.2271 |
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
 
@@ -37,7 +37,7 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 <details>
 <summary>計測手順とデータの出典</summary>
 
-計測時のコミットは `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
+計測時のコミットはR9700が `541cee65beca6df58b402600f6077c7b53ae2530`、GB10が `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target

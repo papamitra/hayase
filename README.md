@@ -19,13 +19,13 @@ We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts a
 
 ## Preset benchmarks
 
-Measured once per preset on the systems above on 2026-12-13. Each revision identifies both the engine and its TOML configuration. Linked presets may have changed since measurement.
+Each preset was measured once on its respective system. R9700 results are from 2026-12-14 and GB10 results are from 2026-12-13. Each revision identifies both the engine and its TOML configuration. Linked presets may have changed since measurement.
 
 | GPU | Preset | Revision | Prefill (tok/s) | Decode (tok/s) | Tokens in decode | Mean KL (nats/token) ↓ |
 |---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `f1c55e453b74` | 200.82 | 29.47 | 412 | 0.3761 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `f1c55e453b74` | 190.65 | 30.74 | 412 | 0.3315 |
-| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `f1c55e453b74` | 146.82 | 14.88 | 412 | 0.2271 |
+| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml) (default) | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
 
@@ -37,7 +37,7 @@ Measured once per preset on the systems above on 2026-12-13. Each revision ident
 <details>
 <summary>Reproduction and data sources</summary>
 
-Measured commit `f1c55e453b741447437b7c365addf512bf518eae`. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
+Measured commits were `541cee65beca6df58b402600f6077c7b53ae2530` for R9700 and `f1c55e453b741447437b7c365addf512bf518eae` for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
