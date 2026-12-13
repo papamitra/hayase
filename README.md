@@ -31,13 +31,6 @@ Measured once per preset on the systems above on 2026-12-13. Each revision ident
 
 **Hayase baseline** — `gb10.toml` uses all six routes with DSpark and disk expert pruning disabled. Its mean KL of **0.2341** includes effects from quantization, Hayase arithmetic and caching. On R9700, `r9700-direct.toml` enables pruning of disk-only experts below 2% routing weight.
 
-**External measurements** use different references and inputs, so their values cannot be compared directly with the Hayase results.
-
-| Source | Mean KL for `UD-IQ2_XXS` | Conditions |
-|---|---:|---|
-| [Unsloth (v3.1)](https://unsloth.ai/docs/models/deepseek-v4.1-flash#kld-is-a-reasonable-metric) | ≈0.075 | Estimated from the chart against `UD-Q8_K_XL` across seven text sets. The per-domain chart notes IQ4_NL Engram tables, whereas the distributed model uses Q5_K. |
-| [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/precision/deepseek41.md#against-the-bf16-reference) | 0.2408 | Basalt with FP16 caches on 100 × 512-token WikiText-2 chunks against a llama.cpp BF16 reference. |
-
 - **Speed** uses four public 1,920-token prefixes and greedy generation capped at 128 tokens each. Rates divide total tokens by total time per phase. Model loading is excluded. Prefill includes computation of the first token. Early EOS changes the number of tokens in decode.
 - **KL** uses [brandonmusic's teacher logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362) from the [official DeepSeek weights](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170). A separate pass feeds the published continuation tokens and averages full-vocabulary KL(teacher ‖ Hayase) over 128 positions per input, 512 in total. Lower values indicate closer distributions. This measures neither task accuracy nor DSpark verification quality.
 
