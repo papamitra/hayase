@@ -101,12 +101,13 @@ fn append_routes(
 }
 
 // Router output is ordered by the bias-adjusted score, not by scale.
-// In a verification window the best rank across all rows protects every
-// use of that expert. Keep original slots and weights, including gaps.
+// In a verification window use the best rank across all rows, then apply
+// the optional SSD cutoff per row. Keep original slots and weights, including gaps.
 fn prune_ranked_tail(
     entries: &mut Vec<(usize, PrefillUse)>,
     disk_keep: usize,
     host_keep: usize,
+    coverage_pct: u32,
     resident: impl Fn(usize) -> bool,
     cached: impl Fn(usize) -> bool,
 ) {
@@ -114,15 +115,37 @@ fn prune_ranked_tail(
     for &(key, usage) in entries.iter() {
         best[key] = best[key].min(usage.slot as usize % (TOP_EXPERTS + 1));
     }
-    entries.retain(|&(key, _)| {
-        if key == 0 || best[key] <= disk_keep {
-            return true;
-        }
+    let local = |key: usize| {
         if host_keep > 0 && best[key] > host_keep {
             resident(key - 1)
         } else {
             cached(key - 1)
         }
+    };
+    if coverage_pct == 0 {
+        entries.retain(|&(key, _)| key == 0 || best[key] <= disk_keep || local(key));
+        return;
+    }
+    // Called only on complete Q8 routes before grouping. The shared
+    // expert contributes to neither side of the routed weight ratio.
+    let mut mass = vec![(0f32, 0f32); entries.len() / (TOP_EXPERTS + 1)];
+    for &(key, u) in entries.iter() {
+        if key == 0 {
+            continue;
+        }
+        let (total, available) = &mut mass[u.token as usize];
+        *total += u.scale;
+        if local(key) {
+            *available += u.scale;
+        }
+    }
+    entries.retain(|&(key, u)| {
+        if key == 0 || local(key) {
+            return true;
+        }
+        let (total, available) = mass[u.token as usize];
+        best[key] <= disk_keep
+            && (available <= 0. || available < total * coverage_pct as f32 / 100.)
     });
 }
 
@@ -810,6 +833,7 @@ impl DeepSeek41<'_> {
                 &mut entries,
                 self.ssd_tail_keep,
                 self.host_tail_keep,
+                self.ssd_skip_coverage_pct,
                 |id| self.gpu.cached_route(layer, id),
                 |id| self.gpu.has_cached_expert((layer, id)),
             );
@@ -875,6 +899,28 @@ mod pruning_tests {
     }
 
     #[test]
+    fn coverage_excludes_shared_and_pruned_host_routes_per_row() {
+        let mut entries = Vec::new();
+        for (i, local) in [9., 10., 0.].into_iter().enumerate() {
+            let routes = [
+                (0, 40. - local),
+                (1, local),
+                (2, 30.),
+                (3, 10.),
+                (4, 10.),
+                (5, 10.),
+            ];
+            append_routes(&mut entries, i, &routes, 0., |_| false);
+        }
+        prune_ranked_tail(&mut entries, 1, 2, 10, |_| false, |id| id == 1 || id == 2);
+        assert_eq!(
+            entries.iter().map(|(_, u)| u.slot).collect::<Vec<_>>(),
+            [0, 1, 2, 7, 9, 14, 15, 16]
+        );
+        assert_eq!(entries[4].1.scale, 10.);
+    }
+
+    #[test]
     fn rank_is_window_wide_without_reweighting() {
         let mut entries = Vec::new();
         let mut routes = [
@@ -893,6 +939,7 @@ mod pruning_tests {
             &mut tiered,
             1,
             3,
+            0,
             |id| id == 4,
             |id| matches!(id, 1 | 3 | 4),
         );
@@ -902,7 +949,7 @@ mod pruning_tests {
         );
         for keep in 1..=5 {
             let mut plan = entries.clone();
-            prune_ranked_tail(&mut plan, keep, 0, |_| false, |id| id == 4);
+            prune_ranked_tail(&mut plan, keep, 0, 0, |_| false, |id| id == 4);
             let slots = plan.iter().map(|(_, u)| u.slot).collect::<Vec<_>>();
             let expected = (0..14)
                 .filter(|s| s % 7 <= keep as u32 || s % 7 >= 5)

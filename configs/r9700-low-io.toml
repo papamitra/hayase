@@ -1,0 +1,6 @@
+# More aggressive approximate decode. Even the first-ranked disk expert
+# can be omitted when the retained cached routes carry 15% of the weight.
+extends = "r9700-fast.toml"
+
+[engine]
+ssd_skip_coverage_pct = 15

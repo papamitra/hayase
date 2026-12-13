@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- DeepSeek V4.1の順位省略に `--ssd-skip-coverage-pct`（`engine.ssd_skip_coverage_pct`）を追加した。各行で保持するVRAM・RAM上のexpertの重みが全ルートの指定割合以上なら、上位でもSSD上だけのexpertを省略する。共有expertは割合に含めない。既定の0は無効。出力が変わり得る速度優先の設定例 `configs/r9700-low-io.toml` は15%を指定する。
+
 - R9700で短い投機検証窓のQ8行列演算を2・4・6行用に分け、Attentionの圧縮時にGPU上の残差を直接参照するようにした。残差の正規化は窓ごとにまとめて実行する。
 - `--host-tail-keep`（`engine.host_tail_keep`）で、VRAMにはなくRAMにあるexpertにも順位による省略を指定できるようにした。1〜5でSSDの保持順位以上の値を指定する。VRAM常駐分と共有expertはすべて使う。出力が変わり得るため既定は0（無効）。R9700の2台のSSDとDSparkを使う速度優先の設定例を `configs/r9700-fast.toml` に追加した。
 

@@ -215,6 +215,7 @@ pub(in crate::models) fn run(
     let mut max_cold_share = None;
     let mut ssd_tail_keep = 0usize;
     let mut host_tail_keep = 0usize;
+    let mut ssd_skip_coverage_pct = 0u32;
     let mut tail_skip_w = None;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
@@ -290,6 +291,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-backoff"
             || arg == "--ssd-tail-keep"
             || arg == "--host-tail-keep"
+            || arg == "--ssd-skip-coverage-pct"
             || arg == "--expert-mode"
             || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
@@ -421,6 +423,12 @@ pub(in crate::models) fn run(
             } else {
                 max_cold_share = Some(share);
             }
+        } else if arg == "--ssd-skip-coverage-pct" {
+            ssd_skip_coverage_pct = args
+                .next()
+                .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                .filter(|&n| n <= 100)
+                .ok_or("--ssd-skip-coverage-pct requires 0 to 100")?;
         } else if arg == "--ssd-tail-keep" || arg == "--host-tail-keep" {
             let count = args
                 .next()
@@ -628,6 +636,9 @@ pub(in crate::models) fn run(
             "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
                 .into(),
         );
+    }
+    if ssd_skip_coverage_pct != 0 && ssd_tail_keep == 0 {
+        return Err("--ssd-skip-coverage-pct requires --ssd-tail-keep".into());
     }
     if host_tail_keep > 0 && !(1..=host_tail_keep).contains(&ssd_tail_keep) {
         return Err("--host-tail-keep requires 1 <= --ssd-tail-keep <= --host-tail-keep".into());
@@ -843,6 +854,7 @@ pub(in crate::models) fn run(
     }
     engine.ssd_tail_keep = ssd_tail_keep;
     engine.host_tail_keep = host_tail_keep;
+    engine.ssd_skip_coverage_pct = ssd_skip_coverage_pct;
     if let Some(share) = tail_skip_w {
         engine = engine.with_tail_skip_w(share)?;
     }
@@ -1099,6 +1111,7 @@ pub(in crate::models) fn run(
             "max_cold_share": max_cold_share,
             "ssd_tail_keep": ssd_tail_keep,
             "host_tail_keep": host_tail_keep,
+            "ssd_skip_coverage_pct":ssd_skip_coverage_pct,
             "tail_skip_w": engine.tail_skip_w,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),

@@ -40,6 +40,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.expert_mode", "expert-mode", Text),
     ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
     ("engine.host_tail_keep", "host-tail-keep", Number(0, 5)),
+    (
+        "engine.ssd_skip_coverage_pct",
+        "ssd-skip-coverage-pct",
+        Number(0, 100),
+    ),
     ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
@@ -328,6 +333,15 @@ fn defaults(values: &mut Settings) -> Result<()> {
     if host > 0 && !(1..=host).contains(&disk) {
         return Err("host_tail_keep requires 1 <= ssd_tail_keep <= host_tail_keep".into());
     }
+    if disk == 0
+        && values
+            .get("engine.ssd_skip_coverage_pct")
+            .and_then(Value::as_integer)
+            .unwrap_or(0)
+            > 0
+    {
+        return Err("ssd_skip_coverage_pct requires ssd_tail_keep".into());
+    }
     let ranked = disk > 0;
     if ranked
         && (!q8
@@ -463,6 +477,25 @@ mod tests {
 
     #[test]
     fn rank_skip_replaces_implicit_weight_threshold() {
+        for (disk, coverage, ok) in [
+            ("0", "10", false),
+            ("1", "101", false),
+            ("1", "10", true),
+            ("0", "0", true),
+        ] {
+            assert_eq!(
+                run(&[
+                    "--print-config",
+                    "--gpu-residual",
+                    "--ssd-tail-keep",
+                    disk,
+                    "--ssd-skip-coverage-pct",
+                    coverage
+                ])
+                .is_ok(),
+                ok
+            );
+        }
         for (ssd, host, ok) in [
             ("0", "2", false),
             ("3", "2", false),
