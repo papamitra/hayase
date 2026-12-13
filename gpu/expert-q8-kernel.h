@@ -29,7 +29,7 @@ __device__ __forceinline__ int8_t q8_1_value(float value, float scale) {
 }
 
 template <bool Q8_1>
-__global__ void quantize_expert_q8(const float* input, ExpertQ8Block* output, unsigned blocks) {
+__device__ __forceinline__ void pack_expert_block(const float* input, ExpertQ8Block* output, unsigned blocks) {
     const unsigned group = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
     if (group >= blocks) return;
     const unsigned lane = threadIdx.x % Q8Width;
@@ -53,6 +53,25 @@ __global__ void quantize_expert_q8(const float* input, ExpertQ8Block* output, un
         if (lane == 0) packed.scale = scale;
     }
 }
+
+template <bool Q8_1>
+__global__ void quantize_expert_q8(const float* input, ExpertQ8Block* output, unsigned blocks) {
+    pack_expert_block<Q8_1>(input, output, blocks);
+}
+
+#if defined(__HIP__)
+struct ShortRoutes {
+    PrefillExpertUse rows[42];
+};
+
+__global__ void quantize_routed_q8_1(const float* input, ExpertQ8Block* output, unsigned blocks,
+                                     PrefillExpertUse* dst, ShortRoutes routes, unsigned count) {
+    // Later kernels on this stream consume both arrays.
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < count)
+        dst[threadIdx.x] = routes.rows[threadIdx.x];
+    pack_expert_block<true>(input, output, blocks);
+}
+#endif
 
 __device__ __forceinline__ int dot_four_bytes(uint32_t a, uint32_t b, int sum) {
 #if defined(__HIP__) && defined(__gfx1201__) && __has_builtin(__builtin_amdgcn_sudot4)

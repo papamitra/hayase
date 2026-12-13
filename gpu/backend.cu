@@ -825,6 +825,21 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     return RUNTIME(GetLastError)();
 }
 
+#if defined(__HIP__)
+extern "C" int ds_gpu_quantize_routed_q8_1(
+    const float* input, void* packed, unsigned columns, unsigned tokens,
+    PrefillExpertUse* dst, const PrefillExpertUse* uses, unsigned count) {
+    ShortRoutes routes{};
+    if (!columns || columns % Q8Width || !tokens || !count || count > sizeof(routes.rows)/sizeof(*uses))
+        return RUNTIME(ErrorInvalidValue);
+    std::memcpy(routes.rows, uses, count * sizeof(*uses));
+    const unsigned blocks = columns / Q8Width;
+    const dim3 grid((blocks - 1) / Q8Waves + 1, tokens);
+    quantize_routed_q8_1<<<grid, Threads>>>(input, static_cast<ExpertQ8Block*>(packed), blocks, dst, routes, count);
+    return RUNTIME(GetLastError)();
+}
+#endif
+
 static int launch_quantize_expert_q8(
     const float* input, void* packed, unsigned columns, unsigned tokens, bool q8_1) {
     if (columns == 0 || columns % Q8Width != 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);

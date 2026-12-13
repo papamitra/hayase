@@ -50,6 +50,16 @@ struct Q8ExpertPair {
 const _: () = assert!(size_of::<Q8ExpertPair>() == 56);
 
 unsafe extern "C" {
+    #[cfg(feature = "hip")]
+    fn ds_gpu_quantize_routed_q8_1(
+        input: *const c_void,
+        output: *mut c_void,
+        columns: u32,
+        tokens: u32,
+        dst: *mut c_void,
+        uses: *const PrefillUse,
+        count: u32,
+    ) -> i32;
     fn ds_gpu_quantize_expert_q8(
         input: *const c_void,
         output: *mut c_void,
@@ -632,23 +642,7 @@ impl PackedMatvec {
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
         }
-        let started = self.profile.is_some().then(Instant::now);
-        check("upload prefill routing", unsafe {
-            ds_gpu_upload(
-                buffers.uses.cast_mut(),
-                uses.as_ptr().cast(),
-                size_of_val(uses),
-            )
-        })?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
-            profile.stats.activation_upload_bytes += size_of_val(uses);
-            profile.stats.activation_upload_ns += elapsed_ns(started);
-        }
-        if let Some([input, _]) = buffers.q8 {
-            // Send the routing table before scheduling quantization so its
-            // synchronous upload does not stall the compute stream.
-            self.pack_expert_q8(buffers.input, input, dim, n as u32)?;
-        }
+        self.upload_expert_routes(&buffers, uses, n)?;
 
         let mut next = 0;
         while next < experts.len() {
@@ -1343,6 +1337,58 @@ impl PackedMatvec {
         Ok(true)
     }
 
+    fn upload_expert_routes(
+        &mut self,
+        buffers: &WorkBuffers,
+        uses: &[PrefillUse],
+        n: usize,
+    ) -> io::Result<()> {
+        let dim = buffers.dim;
+        // Pass small routing tables by value with the Q8 launch to avoid a
+        // blocking copy between the router and the expert kernels.
+        #[cfg(feature = "hip")]
+        if let Some([packed, _]) = buffers
+            .q8
+            .filter(|_| !self.legacy_expert_q8 && uses.len() <= 42)
+        {
+            self.launch("quantize routed expert activations", |_| unsafe {
+                ds_gpu_quantize_routed_q8_1(
+                    buffers.input,
+                    packed,
+                    dim as u32,
+                    n as u32,
+                    buffers.uses.cast_mut(),
+                    uses.as_ptr(),
+                    uses.len() as u32,
+                )
+            })?;
+            if let Some(profile) = &mut self.profile {
+                profile.stats.expert_q8_1_blocks += (dim / 32 * n) as u64;
+                profile.stats.activation_upload_bytes += size_of_val(uses);
+            }
+            return Ok(());
+        }
+        let started = self.profile.is_some().then(Instant::now);
+        check("upload prefill routing", unsafe {
+            ds_gpu_upload(
+                buffers.uses.cast_mut(),
+                uses.as_ptr().cast(),
+                size_of_val(uses),
+            )
+        })?;
+        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+            profile.stats.activation_upload_bytes += size_of_val(uses);
+            profile.stats.activation_upload_ns += elapsed_ns(started);
+        }
+        if let Some([input, _]) = buffers.q8 {
+            // Send the routing table before scheduling quantization so its
+            // synchronous upload does not stall the compute stream.
+            self.pack_expert_q8(buffers.input, input, dim, n as u32)?;
+        }
+
+        Ok(())
+    }
+
     fn pack_expert_q8(
         &mut self,
         input: *const c_void,
@@ -1382,6 +1428,63 @@ impl PackedMatvec {
 mod tests {
     use super::*;
     use crate::packed_gpu::{ds_gpu_download, ds_gpu_upload};
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn inline_routes_preserve_q8_blocks_and_slots() -> io::Result<()> {
+        let read = |b: &Buffer| -> io::Result<Vec<u32>> {
+            let mut dst = vec![0u32; b.bytes / 4];
+            check("read packed batch", unsafe {
+                ds_gpu_download(dst.as_mut_ptr().cast(), b.address, b.bytes)
+            })?;
+            Ok(dst)
+        };
+        for n in [1, 2, 5, 6] {
+            let values: Vec<f32> = (0..n * 512).map(|i| (i % 101) as f32 - 50.).collect();
+            let input = Buffer::new(values.len() * 4)?;
+            let blocks = Buffer::new(values.len() / 32 * 36)?;
+            let reference = Buffer::new(blocks.bytes)?;
+            let uses: Vec<_> = (0..n * 7)
+                .map(|i| PrefillUse {
+                    token: (i % n) as u32,
+                    slot: (7 * n - 1 - i) as u32,
+                    scale: (i as f32 + 1.) / 43.,
+                })
+                .collect();
+            let routes = Buffer::new(size_of_val(uses.as_slice()))?;
+            unsafe {
+                check(
+                    "upload input",
+                    ds_gpu_upload(input.address, values.as_ptr().cast(), input.bytes),
+                )?;
+                check(
+                    "pack reference",
+                    ds_gpu_quantize_expert_q8_1(input.address, reference.address, 512, n as u32),
+                )?;
+                check(
+                    "pack with routing",
+                    ds_gpu_quantize_routed_q8_1(
+                        input.address,
+                        blocks.address,
+                        512,
+                        n as u32,
+                        routes.address,
+                        uses.as_ptr(),
+                        uses.len() as u32,
+                    ),
+                )?;
+            }
+            assert_eq!(read(&blocks)?, read(&reference)?);
+            for (row, expected) in read(&routes)?.chunks_exact(3).zip(uses) {
+                assert_eq!(
+                    row,
+                    [expected.token, expected.slot, expected.scale.to_bits()]
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "hip")]
     #[test]
