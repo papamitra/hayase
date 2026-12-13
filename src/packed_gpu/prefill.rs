@@ -2240,7 +2240,8 @@ mod tests {
     fn check_expert_rows<const ROWS: usize>(wmma: bool) -> io::Result<()> {
         const COLS: usize = 768;
         const STRIDE: usize = COLS / 32 * 36;
-        let mut codes = vec![0u8; STRIDE * 97];
+        const MAX: usize = 1025;
+        let mut codes = vec![0u8; STRIDE * MAX];
         for (i, block) in codes.chunks_exact_mut(36).enumerate() {
             block[..4].copy_from_slice(&0.002f32.to_le_bytes());
             for (j, b) in block[4..].iter_mut().enumerate() {
@@ -2248,8 +2249,8 @@ mod tests {
             }
         }
         let input = upload(&codes)?;
-        let output = Buffer::new(ROWS * 97 * 4)?;
-        let routes = Buffer::new(97 * size_of::<PrefillUse>())?;
+        let output = Buffer::new(ROWS * MAX * 4)?;
+        let routes = Buffer::new(MAX * size_of::<PrefillUse>())?;
         let scratch = Buffer::new(ROWS * COLS * 3)?;
         for (kind, bytes) in [(8, 34), (16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
             let elements = if kind == 8 { 32 } else { 256 };
@@ -2263,8 +2264,11 @@ mod tests {
             let matrices = upload(&weights)?;
             for n in [
                 3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20, 21, 24, 25, 32, 33, 40,
-                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97,
+                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 1024, MAX,
             ] {
+                if n > 97 && (!wmma || n > 128 && matches!(kind, 17 | 22) || n > 193 && kind != 8) {
+                    continue;
+                }
                 let uses = (0..n)
                     .map(|i| PrefillUse {
                         token: ((i + 1) % n) as u32,
@@ -2276,6 +2280,9 @@ mod tests {
                     ds_gpu_upload(routes.address, uses.as_ptr().cast(), size_of_val(&uses[..]))
                 })?;
                 for (down, fused) in [(false, true), (false, false), (true, false)] {
+                    if n > 128 && !down && (kind != 8 || !fused) {
+                        continue;
+                    }
                     let run = |width| -> io::Result<Vec<u32>> {
                         let mut bits = vec![0u32; n * ROWS];
                         unsafe {
@@ -2284,8 +2291,8 @@ mod tests {
                                 ds_gpu_zero(output.address, output.bytes),
                             )?;
                             for start in (0..n).step_by(width) {
-                                // Overlap the last fused reference tile so its tail also uses WMMA.
-                                let i = if wmma && fused && width == 16 && n >= 16 {
+                                // Overlap the last reference tile so its tail also uses WMMA.
+                                let i = if wmma && width == 16 && n >= 16 {
                                     start.min(n - 16)
                                 } else {
                                     start
@@ -2328,11 +2335,11 @@ mod tests {
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
                     if wmma {
-                        if down && n >= 32 && n % 16 == 0 {
-                            assert_eq!(got, run(16)?, "paired down kind={kind} n={n}");
+                        if down && n >= 32 {
+                            assert_eq!(got, run(16)?, "tiled down kind={kind} n={n}");
                         }
                         if fused && n > 16 && (n <= 48 || !matches!(kind, 17 | 22)) {
-                            assert_eq!(got, run(16)?, "paired gate/up kind={kind} n={n}");
+                            assert_eq!(got, run(16)?, "tiled gate/up kind={kind} n={n}");
                         }
                         let mut diff = 0f64;
                         let mut norm = 0f64;

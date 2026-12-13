@@ -1051,23 +1051,42 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
         if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
             (Kind == 8 || (!fine && down) || tokens <= limit)) {
-            // Two gate/up tiles need four accumulators. On gfx1201 this
-            // pays off later for IQ2_XXS, and an odd third tile can be costly.
-            const bool pair_gate = Kind == 16 ? tokens > 64 :
-                (tokens > 16 && (Kind == 19 || Kind == 22 || tokens > 48 ||
-                    (tokens <= 32 && (Kind != 8 || tokens >= 24))));
-            if (up && pair_gate && tokens <= 128) {
+            // Keep the four-wave reduction intact. A fused gate has twice
+            // as many accumulators as down, so use smaller IQ tiles there.
+            if constexpr (Kind == 16 || fine) {
+                if (up && tokens > (fine ? 16 : 32)) {
+                    matrix_expert<Kind, Bytes, true, 4, 3><<<dim3(rows / 16, (tokens + 47) / 48), 128>>>(
+                        weights, up, input, output, uses, rows, columns, tokens, false);
+                    return;
+                }
+            }
+            if constexpr (Kind == 8) {
+                if (up && tokens >= 1024) {
+                    matrix_expert<Kind, Bytes, true, 4, 4><<<dim3(rows / 16, (tokens + 63) / 64), 128>>>(
+                        weights, up, input, output, uses, rows, columns, tokens, false);
+                    return;
+                }
+            }
+            const bool pair_gate = Kind != 16 && !fine && tokens > 16 &&
+                (Kind == 19 || tokens > 48 || (tokens <= 32 && (Kind != 8 || tokens >= 24)));
+            if (up && pair_gate) {
                 const dim3 grid(rows / 16, (tokens + 31) / 32);
-                matrix_expert<Kind, Bytes, true, 4, true><<<grid, 128>>>(
+                matrix_expert<Kind, Bytes, true, 4, 2><<<grid, 128>>>(
                     weights, up, input, output, uses, rows, columns, tokens, false);
                 return;
             }
-            // Large IQ2_XXS and IQ3_XXS down groups favor one tile.
+            if constexpr (!fine) {
+                if (down && tokens >= (Kind == 8 ? 96 : 160)) {
+                    matrix_expert<Kind, Bytes, false, 4, 4><<<dim3(rows / 16, (tokens + 63) / 64), 128>>>(
+                        weights, nullptr, input, output, uses, rows, columns, tokens, true);
+                    return;
+                }
+            }
             constexpr bool reuse_down = Kind == 8 || Kind == 19 || fine;
             const bool pair = ((tokens - 1) / 16) % 2 && (tokens <= 32 || reuse_down);
             if (down && !up && pair) {
                 const dim3 pair(rows / 16, (tokens + 31) / 32);
-                matrix_expert<Kind, Bytes, false, 4, true><<<pair, 128>>>(
+                matrix_expert<Kind, Bytes, false, 4, 2><<<pair, 128>>>(
                     weights, nullptr, input, output, uses, rows, columns, tokens, true);
                 return;
             }

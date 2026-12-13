@@ -71,17 +71,17 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
-template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, bool PairTiles = false>
+template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, unsigned Tiles = 1>
 __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
                               float* out, const PrefillExpertUse* uses, unsigned rows, unsigned columns,
                               unsigned tokens, bool down) {
     constexpr unsigned Step = Kind == 17 || Kind == 22 ? 16 : 32;
     constexpr unsigned Block = Kind == 8 ? 32 : 256;
-    // Adjacent gate/up accumulators share inputs. Two token tiles
+    // Adjacent gate/up accumulators share inputs. All token tiles
     // reuse each decoded weight without changing the K reduction.
     constexpr unsigned Projections = Fused ? 2 : 1;
-    constexpr unsigned M = Projections * (PairTiles ? 2 : 1);
-    constexpr unsigned Span = PairTiles ? 32 : 16;
+    constexpr unsigned M = Projections * Tiles;
+    constexpr unsigned Span = Tiles * 16;
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, c = lane % 16, h = lane / 16;
     const unsigned row = blockIdx.x * 16 + c, token = blockIdx.y * Span + c;
     const ExpertQ8Block* inputs[M];
