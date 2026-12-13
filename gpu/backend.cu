@@ -337,6 +337,13 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
     // Reuse weights across queries without changing the per-column
     // FMA chains. Small head projections need more queries to fill a tile.
     const bool aligned = reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0;
+    if (aligned && rows == 24 && columns == 20480 && batch <= 48) {
+        if (batch <= 12)
+            residual_scores<20><<<grid, Threads>>>(weights, input, output);
+        else
+            residual_scores<8><<<grid, Threads>>>(weights, input, output);
+        return hipGetLastError();
+    }
     const bool index_tile = (rows == 4096 && columns == 1280 && batch >= 4)
                          || (rows == 512 && columns == 5120 && batch >= 4)
                          || (rows == 32 && columns == 5120 && batch >= 16);

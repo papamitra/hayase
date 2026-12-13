@@ -150,7 +150,7 @@ __device__ float unpack(const uint8_t* b, unsigned i) {
     return 0;
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool UnrollDense = false>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool UnrollDense = false, unsigned Unroll = 4>
 __device__ __forceinline__ void matvec_row(const uint8_t* row, const float* input, float* output,
                                           unsigned columns, bool accumulate) {
     __shared__ float partial[Threads];
@@ -158,7 +158,7 @@ __device__ __forceinline__ void matvec_row(const uint8_t* row, const float* inpu
     if constexpr (UnrollDense) {
         static_assert(Elements == 1 && ((Kind == 0 && Bytes == 4) || (Kind == 30 && Bytes == 2)));
         // Issue more loads per loop while keeping the original FMA chain per thread.
-#pragma unroll 4
+#pragma unroll Unroll
         for (unsigned col = threadIdx.x; col < columns; col += Threads) {
             float value;
             if constexpr (Kind == 0) value = reinterpret_cast<const float*>(row)[col];
@@ -196,6 +196,15 @@ __device__ __forceinline__ void matvec_row(const uint8_t* row, const float* inpu
 }
 
 #if defined(__HIP__)
+// Short residual batches have too few rows to hide load latency.
+// Issue more loads per iteration without changing the per-lane FMA order.
+template <unsigned Unroll>
+__global__ void residual_scores(const uint8_t* weights, const float* input, float* output) {
+    constexpr unsigned columns = 20480;
+    matvec_row<30, 1, 2, true, Unroll>(weights + blockIdx.x * columns * 2,
+        input + blockIdx.y * columns, output + blockIdx.y * gridDim.x + blockIdx.x, columns, false);
+}
+
 // A single wave owns a 256-column F16 row. Four independent partials per
 // lane reproduce the 128-thread kernel's FMA chains and reduction tree.
 __global__ void half_matvec_256(const uint16_t* weights, const float* input, float* output) {
