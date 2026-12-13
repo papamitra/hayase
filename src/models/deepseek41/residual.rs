@@ -20,8 +20,42 @@ fn projection_ranges(rows: usize, window: usize) -> impl Iterator<Item = std::op
         .chain((full < rows).then_some(full..rows))
 }
 
+// Limit the temporary FP32 score matrix of a widened tile to 8 MiB.
+// Longer histories retain the original 32-query limit.
+fn index_tile(rows: usize, end: usize, capacity: usize) -> usize {
+    if rows <= capacity && rows * end <= 2 * 1024 * 1024 {
+        rows
+    } else {
+        ORDERED_ROWS
+    }
+}
+
 #[test]
-fn wider_projections_keep_the_same_compression_tiles() {
+fn index_tiles_keep_partial_groups_and_bound_score_storage() {
+    assert_eq!(index_tile(128, 16384, 128), 128);
+    assert_eq!(index_tile(128, 16385, 128), 32);
+    assert_eq!(index_tile(128, 7000, 64), 32);
+    assert_eq!(index_tile(64, 32768, 64), 64);
+    assert_eq!(index_tile(32, 262144, 128), 32);
+    for start in [0, 1, 512, 1023, 16384, 65536] {
+        for n in [1, 31, 32, 33, 127, 128, 129, 7001, 8192] {
+            let mut next = 0;
+            for range in projection_ranges(n, 128) {
+                let tile = index_tile(range.len(), start + range.end, 128);
+                for base in range.clone().step_by(tile) {
+                    let end = range.end.min(base + tile);
+                    assert_eq!(next, base);
+                    assert!(end == n || (end - base).is_multiple_of(ORDERED_ROWS));
+                    next = end;
+                }
+            }
+            assert_eq!(next, n);
+        }
+    }
+}
+
+#[test]
+fn wider_projections_keep_the_same_fallback_tiles() {
     for n in [1, 16, 31, 32, 33, 63, 96, 127, 128, 129, 7000, 7001, 8192] {
         let original = projection_ranges(n, ORDERED_ROWS).collect::<Vec<_>>();
         let mut tiles = Vec::new();
@@ -504,13 +538,16 @@ impl DeepSeek41<'_> {
                             .iter()
                             .map(|r| r[compressed].device_pairs())
                             .collect::<Vec<_>>();
-                        // Index selection and compression retain their original boundaries.
+                        let tile =
+                            index_tile(rows.len(), start + end, model.gpu.prefill_capacity());
                         let mut compression = Vec::with_capacity(rows.len());
-                        for base in (first..end).step_by(ORDERED_ROWS) {
+                        for base in (first..end).step_by(tile) {
+                            let limit = end.min(base + tile);
                             compression.extend(model.wide_compression(
                                 layer,
                                 start + base,
-                                base..end.min(base + ORDERED_ROWS),
+                                base..limit,
+                                &rotations[base..limit],
                             )?);
                         }
                         let steps = compression
