@@ -1712,7 +1712,7 @@ mod tests {
             if direct {
                 gpu.open_direct_shards(&model)?;
             }
-            gpu.load_host_experts(&model, &names, &counts, stride, false)?;
+            gpu.load_host_experts_with_budget(&model, &names, &counts, || stride, false)?;
             assert_eq!(gpu.preloaded_host_experts(), 1);
             let cache = gpu.routed.as_mut().unwrap();
             // Oldest first: disk-only, host-backed, two recent disk-only.
@@ -1901,7 +1901,13 @@ mod tests {
                     } else {
                         (3usize * 32 * 34).next_multiple_of(super::super::resident::ALIGNMENT)
                     };
-                    gpu.load_host_experts(&model, &[names], &counts, host_count * stride, file)?;
+                    gpu.load_host_experts_with_budget(
+                        &model,
+                        &[names],
+                        &counts,
+                        || host_count * stride,
+                        file,
+                    )?;
                     assert_eq!(gpu.preloaded_host_experts(), host_count);
                     assert_eq!(
                         gpu.host_experts.as_ref().unwrap().backing(),
@@ -1987,7 +1993,7 @@ mod tests {
             gpu.enable_weight_copy_stream()?;
             gpu.set_fused_expert_gate_up(true);
             if host {
-                gpu.load_host_experts(&model, &[names], &counts, 2 * 3328, false)?;
+                gpu.load_host_experts_with_budget(&model, &[names], &counts, || 2 * 3328, false)?;
                 assert_eq!(gpu.preloaded_host_experts(), 2);
             }
             if ahead {

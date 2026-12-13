@@ -880,6 +880,25 @@ impl PackedMatvec {
         budget: usize,
         file_pages: bool,
     ) -> io::Result<()> {
+        self.load_host_experts_with_budget(
+            model,
+            names,
+            counts,
+            || host_experts::host_cache_budget(budget),
+            file_pages,
+        )
+    }
+
+    // Recheck available memory on fallback. Tiny test fixtures can supply a
+    // fixed budget without depending on the production model's RAM reserve.
+    fn load_host_experts_with_budget(
+        &mut self,
+        model: &Gguf,
+        names: &[[&str; 3]],
+        counts: &[Vec<u32>],
+        budget: impl Fn() -> usize,
+        file_pages: bool,
+    ) -> io::Result<()> {
         #[cfg(not(feature = "hip"))]
         debug_assert!(!file_pages);
         if let Some(vram) = &self.routed {
@@ -895,7 +914,7 @@ impl PackedMatvec {
                     names,
                     counts,
                     vram,
-                    budget,
+                    budget(),
                     self.populate_host_pages,
                 ) {
                     Ok(Some(cache)) => {
@@ -924,7 +943,7 @@ impl PackedMatvec {
                 names,
                 counts,
                 vram,
-                budget,
+                budget(),
                 pool,
                 #[cfg(feature = "hip")]
                 self.direct_shards.as_deref().map(|shards| {

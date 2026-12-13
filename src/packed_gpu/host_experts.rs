@@ -14,7 +14,7 @@ use super::{
     routed::{RoutedWeights, ranked_experts},
 };
 
-fn host_cache_budget(limit: usize) -> usize {
+pub(super) fn host_cache_budget(limit: usize) -> usize {
     let headroom = if cfg!(feature = "hip") { 16 } else { 32 } << 30;
     let available = host_available().saturating_sub(headroom);
     let limit = if cfg!(feature = "hip") {
@@ -143,11 +143,10 @@ impl HostExperts {
         names: &[[&str; 3]],
         counts: &[Vec<u32>],
         vram: &RoutedWeights,
-        limit: usize,
+        mut budget: usize,
         pool: Option<&rayon::ThreadPool>,
         #[cfg(feature = "hip")] direct: Option<(&super::aligned::Shards, &[Option<std::fs::File>])>,
     ) -> io::Result<Option<Self>> {
-        let mut budget = host_cache_budget(limit);
         let (placements, mut memory) = loop {
             let (placements, used) = place(vram, counts, budget, |sizes| {
                 sizes.iter().sum::<usize>().next_multiple_of(ALIGNMENT)
@@ -260,11 +259,10 @@ impl HostExperts {
         names: &[[&str; 3]],
         counts: &[Vec<u32>],
         vram: &RoutedWeights,
-        limit: usize,
+        mut budget: usize,
         populate: bool,
     ) -> io::Result<Option<Self>> {
         let page = page_size()?;
-        let mut budget = host_cache_budget(limit);
         let files = model.clone_shards()?;
         loop {
             // Charge each tensor for the worst possible page alignment. Adjacent
