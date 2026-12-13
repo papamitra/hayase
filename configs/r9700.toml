@@ -1,6 +1,8 @@
 extends = "common.toml"
 
 [engine]
+# HIP Q8 skips disk-only routes below this share. Set to 0 to disable.
+# tail_skip_w = 0.02
 prefill_chunk = 8192
 
 [cache]

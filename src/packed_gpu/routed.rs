@@ -579,6 +579,10 @@ impl RoutedWeights {
             .unwrap_or(0)
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        self.layers.iter().map(|layer| layer.slots).sum()
+    }
+
     pub(super) fn is_resident(&self, layer: usize, expert: usize) -> bool {
         self.layers
             .get(layer)

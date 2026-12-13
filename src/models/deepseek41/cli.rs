@@ -202,7 +202,8 @@ pub(in crate::models) fn run(
     let mut max_draft_width = None;
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
-    let mut max_cold_share = 0.0f32;
+    let mut max_cold_share = None;
+    let mut tail_skip_w = None;
     let mut legacy_expert_q8 = false;
     while let Some(arg) = args.next_if(|arg| {
         arg == "--trace"
@@ -266,6 +267,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-width"
             || arg == "--dspark-backoff"
             || arg == "--expert-mode"
+            || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
             || arg == "--q8-experts"
             || arg == "--legacy-expert-q8"
@@ -379,12 +381,22 @@ pub(in crate::models) fn run(
                         .into(),
                 );
             }
-        } else if arg == "--max-cold-share" {
-            max_cold_share = args
+        } else if arg == "--max-cold-share" || arg == "--tail-skip-w" {
+            let share = args
                 .next()
                 .and_then(|s| s.to_str()?.parse::<f32>().ok())
                 .filter(|share| (0.0..=0.15).contains(share))
-                .ok_or("--max-cold-share requires a fraction from 0 to 0.15")?;
+                .ok_or_else(|| {
+                    format!(
+                        "{} requires a fraction from 0 to 0.15",
+                        arg.to_string_lossy()
+                    )
+                })?;
+            if arg == "--tail-skip-w" {
+                tail_skip_w = Some(share);
+            } else {
+                max_cold_share = Some(share);
+            }
         } else if arg == "--expert-mode" {
             expert_mode = Some(
                 match args.next().as_deref().and_then(|mode| mode.to_str()) {
@@ -560,6 +572,15 @@ pub(in crate::models) fn run(
                 .into(),
         );
     }
+    if tail_skip_w.is_some_and(|v| v > 0.0)
+        && (expert_mode != ExpertMode::Q8 || max_cold_share.is_some())
+    {
+        return Err("--tail-skip-w requires cached Q8 without --max-cold-share".into());
+    }
+    if max_cold_share.is_some() {
+        tail_skip_w = Some(0.0);
+    }
+    let max_cold_share = max_cold_share.unwrap_or(0.0);
     if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
         return Err("--max-cold-share requires Q8 with all six routes".into());
     }
@@ -716,6 +737,9 @@ pub(in crate::models) fn run(
     )?;
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
+    }
+    if let Some(share) = tail_skip_w {
+        engine = engine.with_tail_skip_w(share)?;
     }
     if max_cold_share > 0.0 {
         engine = engine.with_max_cold_share(max_cold_share)?;
@@ -958,6 +982,7 @@ pub(in crate::models) fn run(
             })),
             "expert_mode": expert_mode.name(),
             "max_cold_share": max_cold_share,
+            "tail_skip_w": engine.tail_skip_w,
             "expert_q8_rounding": expert_q8_rounding,
             "q8_expert_buffer_bytes": engine.gpu.expert_q8_bytes(),
             "host_vector_bytes": engine.vectors.values().map(|value| size_of_val(value.as_slice())).sum::<usize>(),
@@ -1242,6 +1267,7 @@ fn generate(
         )
         .into());
     }
+    let skipped_before = engine.skipped_disk_routes;
     let reused = engine.history.len();
     engine.validate_tokens(&prompt[reused..])?;
     let prompt_tokens = prompt.len();
@@ -1435,6 +1461,7 @@ fn generate(
             "prefill_ns": prefill_ns,
             "decode_ns": decode_ns,
             "generated_tokens": generated.len(),
+            "skipped_disk_routes": engine.skipped_disk_routes - skipped_before,
             "drafted_tokens": drafted,
             "accepted_draft_tokens": accepted,
             "ngram_drafted_tokens": ngram_drafted,

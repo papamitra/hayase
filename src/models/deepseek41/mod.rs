@@ -454,6 +454,15 @@ pub enum ExpertMode {
     Q8SkipWeakest,
 }
 
+// A nearly resident model has little to gain from approximate routing.
+fn effective_tail_skip(share: f32, slots: usize) -> f32 {
+    if slots == 0 || slots * 10 >= LAYERS * EXPERTS * 9 {
+        0.0
+    } else {
+        share
+    }
+}
+
 impl ExpertMode {
     fn name(self) -> &'static str {
         match self {
@@ -483,6 +492,8 @@ pub struct DeepSeek41<'a> {
     q8_engram: bool,
     expert_mode: ExpertMode,
     max_cold_share: f32,
+    tail_skip_w: f32,
+    skipped_disk_routes: u64,
     context: usize,
     gpu_residual_prefill: bool,
     history: Vec<u32>,
@@ -635,6 +646,12 @@ impl<'a> DeepSeek41<'a> {
                         matches!(role, "hc_attn_fn.weight" | "hc_ffn_fn.weight")
                     })
             })?;
+        let tail_skip_w = if expert_mode == ExpertMode::Q8 {
+            super::config::DEFAULT_TAIL_SKIP_W as f32
+        } else {
+            0.0
+        };
+        let gpu_slots = gpu.routed_cache_slots();
         let engine = Self {
             model,
             gpu,
@@ -654,6 +671,8 @@ impl<'a> DeepSeek41<'a> {
             q8_engram: false,
             expert_mode,
             max_cold_share: 0.0,
+            tail_skip_w: effective_tail_skip(tail_skip_w, gpu_slots),
+            skipped_disk_routes: 0,
             context,
             gpu_residual_prefill: false,
             history: Vec::with_capacity(context),
@@ -716,6 +735,21 @@ impl<'a> DeepSeek41<'a> {
         Ok(self)
     }
 
+    /// Skip disk-only routes below this fraction during single-token execution
+    /// and verification. Zero disables the approximation. Kept weights are unchanged.
+    pub fn with_tail_skip_w(mut self, share: f32) -> io::Result<Self> {
+        if !(0.0..=0.15).contains(&share)
+            || !self.history.is_empty()
+            || (share > 0.0 && (self.expert_mode != ExpertMode::Q8 || self.max_cold_share > 0.0))
+        {
+            return Err(invalid(
+                "select a disk tail share from 0 to 0.15 with Q8 before generation",
+            ));
+        }
+        self.tail_skip_w = effective_tail_skip(share, self.gpu.routed_cache_slots());
+        Ok(self)
+    }
+
     /// Allow omitting at most one uncached, single-use expert per token and layer.
     /// A zero share preserves the full router result.
     pub fn with_max_cold_share(mut self, share: f32) -> io::Result<Self> {
@@ -728,6 +762,7 @@ impl<'a> DeepSeek41<'a> {
                 "select a cold expert share from 0 to 0.15 with Q8 and a routed cache before generation",
             ));
         }
+        self.tail_skip_w = 0.0;
         self.max_cold_share = share;
         Ok(self)
     }
@@ -1529,7 +1564,7 @@ impl<'a> DeepSeek41<'a> {
                 |p| &mut p.moe_ns,
                 |model| {
                     if model.expert_mode != ExpertMode::Fp32 {
-                        model.prefill_moe(layer, &input)
+                        model.prefill_moe(layer, &input, false)
                     } else {
                         model.moe(layer, &input)
                     }

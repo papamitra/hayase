@@ -828,6 +828,10 @@ impl PackedMatvec {
         self.routed.as_ref().map_or(0, RoutedWeights::bytes)
     }
 
+    pub(crate) fn routed_cache_slots(&self) -> usize {
+        self.routed.as_ref().map_or(0, RoutedWeights::capacity)
+    }
+
     pub fn preloaded_experts(&self) -> usize {
         self.routed.as_ref().map_or(0, RoutedWeights::preloaded)
     }

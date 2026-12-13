@@ -16,6 +16,7 @@ enum Kind {
 }
 use Kind::*;
 const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
+pub(super) const DEFAULT_TAIL_SKIP_W: f64 = if cfg!(feature = "hip") { 0.02 } else { 0.0 };
 const OFF: Kind = Switch(false);
 const ON: Kind = Switch(true);
 
@@ -37,6 +38,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.trace", "trace", OFF),
     ("engine.trace_content", "trace-content", OFF),
     ("engine.expert_mode", "expert-mode", Text),
+    ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
     ("cache.vram_mib", "vram-cache-mib", MIB),
@@ -289,6 +291,28 @@ fn defaults(values: &mut Settings) -> Result<()> {
     ] {
         values.entry(key).or_insert(Value::Integer(n));
     }
+    let q8 = values
+        .get("engine.expert_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("q8")
+        == "q8"
+        && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
+    let legacy = values.contains_key("engine.max_cold_share");
+    let tail = values
+        .entry("engine.tail_skip_w")
+        .or_insert(Value::Float(if q8 && !legacy {
+            DEFAULT_TAIL_SKIP_W
+        } else {
+            0.0
+        }));
+    if tail
+        .as_float()
+        .unwrap_or_else(|| tail.as_integer().unwrap() as f64)
+        > 0.0
+        && (!q8 || legacy)
+    {
+        return Err("tail_skip_w requires cached Q8 without max_cold_share".into());
+    }
     if values["gpu.tensor_core_prefill"].as_bool() == Some(true) {
         values.insert("gpu.residual_prefill", Value::Boolean(true));
         values.insert("gpu.paired_attention", Value::Boolean(true));
@@ -394,6 +418,37 @@ mod tests {
             assert!(args.iter().any(|a| a == flag));
         }
         assert!(!args.iter().any(|a| a == "--host-expert-file-pages"));
+    }
+
+    #[test]
+    fn disk_tail_defaults_and_overrides() {
+        assert_eq!(
+            printed(&["--print-config"])["engine"]["tail_skip_w"].as_float(),
+            Some(DEFAULT_TAIL_SKIP_W)
+        );
+        for args in [
+            ["--max-cold-share", "0.03"],
+            ["--expert-mode", "fp32"],
+            ["--tail-skip-w", "0"],
+        ] {
+            assert_eq!(
+                printed(&["--print-config", args[0], args[1]])["engine"]["tail_skip_w"].as_float(),
+                Some(0.0)
+            );
+        }
+        assert!(
+            run(&[
+                "--print-config",
+                "--tail-skip-w",
+                "0.02",
+                "--max-cold-share",
+                "0.01"
+            ])
+            .is_err()
+        );
+        for bad in ["-0.1", "0.16", "NaN"] {
+            assert!(run(&["--print-config", "--tail-skip-w", bad]).is_err());
+        }
     }
 
     #[test]

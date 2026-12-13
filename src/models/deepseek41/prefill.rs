@@ -28,6 +28,45 @@ pub(super) fn expert_plan(
     (uses, experts)
 }
 
+// Decide per token, before grouping: an expert shared by two verification
+// rows may have very different weights in each. Preserve the original slots
+// and scales so no probability mass is redistributed to surviving experts.
+fn append_routes(
+    entries: &mut Vec<(usize, PrefillUse)>,
+    token: usize,
+    selected: &[(usize, f32)],
+    share: f32,
+    cached: impl Fn(usize) -> bool,
+) {
+    let first_slot = token * (selected.len() + 1);
+    entries.push((
+        0,
+        PrefillUse {
+            token: token as u32,
+            slot: first_slot as u32,
+            scale: 1.0,
+        },
+    ));
+    let cutoff = if share > 0.0 {
+        selected.iter().map(|&(_, scale)| scale).sum::<f32>() * share
+    } else {
+        0.0
+    };
+    for (rank, &(id, scale)) in selected.iter().enumerate() {
+        if scale < cutoff && !cached(id) {
+            continue;
+        }
+        entries.push((
+            id + 1,
+            PrefillUse {
+                token: token as u32,
+                slot: (first_slot + rank + 1) as u32,
+                scale,
+            },
+        ));
+    }
+}
+
 // Each entry in the expert plan writes a distinct slot in the reduction buffer.
 // Never prune a weight read shared by multiple tokens, or a cached expert.
 fn prune_cold(
@@ -367,8 +406,10 @@ impl DeepSeek41<'_> {
                 mixes.push(mix);
                 inputs.extend(input);
             }
-            let updates =
-                self.measure(|p| &mut p.moe_ns, |model| model.prefill_moe(layer, &inputs))?;
+            let updates = self.measure(
+                |p| &mut p.moe_ns,
+                |model| model.prefill_moe(layer, &inputs, pending.is_some()),
+            )?;
             for (row, ((state, mix), update)) in states
                 .iter_mut()
                 .zip(&mixes)
@@ -521,7 +562,12 @@ impl DeepSeek41<'_> {
         ])
     }
 
-    pub(super) fn prefill_moe(&mut self, layer: usize, inputs: &[f32]) -> io::Result<Vec<f32>> {
+    pub(super) fn prefill_moe(
+        &mut self,
+        layer: usize,
+        inputs: &[f32],
+        verification: bool,
+    ) -> io::Result<Vec<f32>> {
         let rows = inputs.len() / DIM;
         let prepared = if rows >= 8
             && (cfg!(feature = "cuda") || self.prefill_capacity() > CONTEXT)
@@ -541,7 +587,7 @@ impl DeepSeek41<'_> {
                 ActivationRow::Host(&inputs[token * DIM..(token + 1) * DIM]),
             ),
         };
-        self.run_prefill_moe(layer, rows, route, |engine, uses, experts| {
+        self.run_prefill_moe(layer, rows, verification, route, |engine, uses, experts| {
             // Even with host residuals, the shared contributions are still
             // on the device. Reuse the ordered residual projection if loaded.
             let host_edit;
@@ -594,7 +640,7 @@ impl DeepSeek41<'_> {
             Some(routes) => Ok(routes[row]),
             None => engine.route(layer, ActivationRow::Residual(row)),
         };
-        self.run_prefill_moe(layer, rows, route, |engine, uses, experts| {
+        self.run_prefill_moe(layer, rows, verification, route, |engine, uses, experts| {
             let strength = engine
                 .ablation
                 .as_ref()
@@ -653,6 +699,7 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         tokens: usize,
+        verification: bool,
         route: impl Fn(&mut Self, usize) -> io::Result<[(usize, f32); TOP_EXPERTS]>,
         execute: impl FnOnce(&mut Self, &[PrefillUse], &[PrefillExpert<'_>]) -> io::Result<T>,
     ) -> io::Result<T> {
@@ -660,16 +707,13 @@ impl DeepSeek41<'_> {
         let names = LayerExperts::new(layer);
         let routes = routed + 1;
         let mut entries = Vec::with_capacity(tokens * routes);
+        // V4.1 uses scored routes here. Draft experts have a separate plan.
+        let share = if tokens == 1 || verification {
+            self.tail_skip_w
+        } else {
+            0.0
+        };
         for token in 0..tokens {
-            let first_slot = token * routes;
-            entries.push((
-                0,
-                PrefillUse {
-                    token: token as u32,
-                    slot: first_slot as u32,
-                    scale: 1.0,
-                },
-            ));
             let mut selected = route(self, token)?;
             if routed < TOP_EXPERTS {
                 let (weakest, _) = selected
@@ -681,18 +725,21 @@ impl DeepSeek41<'_> {
             }
             let selected = &selected[..routed];
             self.record_routed_experts(layer, selected);
-            for (rank, &(id, scale)) in selected.iter().enumerate() {
-                entries.push((
-                    id + 1,
-                    PrefillUse {
-                        token: token as u32,
-                        slot: (first_slot + rank + 1) as u32,
-                        scale,
-                    },
-                ));
+            append_routes(&mut entries, token, selected, share, |id| {
+                self.gpu.has_cached_expert((layer, id))
+            });
+        }
+        let (mut uses, mut experts) = expert_plan(&names, entries);
+        let omitted = tokens * routes - uses.len();
+        if omitted != 0 {
+            // GPU reduction requires the full stride. No expert references
+            // the padding, and sum_prefill_experts clears the missing slots.
+            uses.resize(tokens * routes, uses[0]);
+            self.skipped_disk_routes += omitted as u64;
+            if let Some(profile) = &mut self.profile {
+                profile.skipped_cold_experts += omitted as u64;
             }
         }
-        let (uses, mut experts) = expert_plan(&names, entries);
         if self.max_cold_share > 0.0 {
             let skipped = prune_cold(&uses, &mut experts, tokens, self.max_cold_share, |route| {
                 self.gpu.has_cached_expert(route)
@@ -708,6 +755,48 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[test]
+    fn disk_tail_is_per_row_and_preserves_cached_and_boundary_weights() {
+        let mut entries = Vec::new();
+        let mut routes = [(0, 1.), (1, 1.), (2, 1.), (3, 2.), (4, 45.), (5, 50.)];
+        append_routes(&mut entries, 0, &routes, 0.02, |id| id == 2);
+        routes.swap(0, 4);
+        // Keep the expert id fixed while swapping its share.
+        routes[0].0 = 0;
+        routes[4].0 = 4;
+        append_routes(&mut entries, 1, &routes, 0.02, |id| id == 2);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(id, u)| (*id, u.slot, u.scale))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0, 1.),
+                (3, 3, 1.),
+                (4, 4, 2.),
+                (5, 5, 45.),
+                (6, 6, 50.),
+                (0, 7, 1.),
+                (1, 8, 45.),
+                (3, 10, 1.),
+                (4, 11, 2.),
+                (6, 13, 50.)
+            ]
+        );
+        entries.clear();
+        append_routes(&mut entries, 0, &routes, 0.0, |_| panic!("disabled"));
+        assert_eq!(entries.len(), 7);
+    }
+
+    #[test]
+    fn nearly_resident_models_disable_tail_skip() {
+        use super::super::effective_tail_skip;
+        let boundary = LAYERS * EXPERTS * 9 / 10;
+        assert_eq!(effective_tail_skip(0.02, 0), 0.);
+        assert_eq!(effective_tail_skip(0.02, boundary - 1), 0.02);
+        assert_eq!(effective_tail_skip(0.02, boundary), 0.);
+    }
 
     #[test]
     fn skip_only_one_weak_miss_per_token_and_keep_shared_reads() {
