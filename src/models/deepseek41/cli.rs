@@ -596,6 +596,9 @@ pub(in crate::models) fn run(
             );
         }
     }
+    if (wmma_experts || wmma_dense || wmma_attention || wmma_index) && !cfg!(feature = "hip") {
+        return Err("WMMA requires gfx1201".into());
+    }
     if wave32_matvec == Some(true) && !cfg!(feature = "hip") {
         return Err("--wave32-matvec requires a HIP build for gfx1201".into());
     }
@@ -698,9 +701,14 @@ pub(in crate::models) fn run(
     {
         return Err("--tail-skip-w requires cached Q8 without --max-cold-share".into());
     }
-    if disk_keep < super::TOP_EXPERTS && disk_skip_below != Some(0.0) {
-        if tail_skip_w.is_some_and(|v| v > 0.0) || max_cold_share.is_some_and(|v| v > 0.0) {
-            return Err("--disk-keep conflicts with --tail-skip-w and --max-cold-share".into());
+    if super::super::config::disk_policy_active(
+        disk_keep,
+        disk_skip_below,
+        expert_mode == ExpertMode::Q8 && cache_limit != Some(0),
+        max_cold_share.is_some_and(|v| v > 0.),
+    )? {
+        if tail_skip_w.is_some_and(|v| v > 0.0) {
+            return Err("--disk-keep conflicts with --tail-skip-w".into());
         }
         tail_skip_w = Some(0.0);
     }
@@ -708,9 +716,6 @@ pub(in crate::models) fn run(
         tail_skip_w = Some(0.0);
     }
     let max_cold_share = max_cold_share.unwrap_or(0.0);
-    if disk_keep == super::TOP_EXPERTS && disk_skip_below.is_some_and(|v| v > 0.0) {
-        return Err("--disk-skip-below requires --disk-keep from 1 to 5".into());
-    }
     let disk_skip_below = disk_skip_below.unwrap_or(1.0);
     if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
         return Err("--max-cold-share requires Q8 with all six routes".into());
@@ -858,9 +863,6 @@ pub(in crate::models) fn run(
         } else {
             WarmPolicy::Independent
         };
-    }
-    if (wmma_experts || wmma_dense || wmma_attention || wmma_index) && !cfg!(feature = "hip") {
-        return Err("WMMA requires gfx1201".into());
     }
     if wmma_attention {
         tiled_attention = true;

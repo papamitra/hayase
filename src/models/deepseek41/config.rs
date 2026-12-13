@@ -297,14 +297,38 @@ pub(super) fn resolve(args: Vec<OsString>) -> Result<Action> {
         }
     }
     values.extend(overrides);
-    defaults(&mut values)?;
+    let disk = defaults(&mut values)?;
     if print {
-        return display(values);
+        return display(values, disk);
     }
     invocation(values, command, tail)
 }
 
-fn defaults(values: &mut Settings) -> Result<()> {
+// Both TOML and the positional model CLI must reject invalid combinations
+// before opening the model. A zero threshold explicitly disables this policy.
+pub(super) fn disk_policy_active(
+    keep: usize,
+    share: Option<f32>,
+    cached_q8: bool,
+    legacy: bool,
+) -> Result<bool> {
+    if keep == 6 && share.is_some_and(|s| s > 0.) {
+        return Err("disk_skip_below requires disk_keep from 1 to 5".into());
+    }
+    let active = keep < 6 && share != Some(0.);
+    if active && (!cached_q8 || legacy) {
+        return Err("disk_keep requires cached Q8 without max_cold_share".into());
+    }
+    Ok(active)
+}
+
+fn fraction(value: &Value) -> f64 {
+    value
+        .as_float()
+        .unwrap_or_else(|| value.as_integer().unwrap() as f64)
+}
+
+fn defaults(values: &mut Settings) -> Result<bool> {
     for &(key, _, kind) in OPTIONS {
         if let Switch(default) = kind {
             values.entry(key).or_insert(Value::Boolean(default));
@@ -313,6 +337,8 @@ fn defaults(values: &mut Settings) -> Result<()> {
     for (key, n) in [
         ("engine.context", 128),
         ("engine.prefill_experts", 6),
+        ("engine.disk_keep", 6),
+        ("engine.ssd_skip_coverage_pct", 0),
         ("engine.ssd_tail_keep", 0),
         ("engine.host_tail_keep", 0),
         ("engine.prefill_chunk", 1),
@@ -344,27 +370,20 @@ fn defaults(values: &mut Settings) -> Result<()> {
     if host > 0 && !(1..=host).contains(&disk) {
         return Err("host_tail_keep requires 1 <= ssd_tail_keep <= host_tail_keep".into());
     }
-    if disk == 0
-        && values
-            .get("engine.ssd_skip_coverage_pct")
-            .and_then(Value::as_integer)
-            .unwrap_or(0)
-            > 0
-    {
+    if disk == 0 && values["engine.ssd_skip_coverage_pct"].as_integer().unwrap() > 0 {
         return Err("ssd_skip_coverage_pct requires ssd_tail_keep".into());
     }
-    let keep = values
-        .get("engine.disk_keep")
-        .and_then(Value::as_integer)
-        .unwrap_or(6);
-    let share = values.get("engine.disk_skip_below").map(|v| {
-        v.as_float()
-            .unwrap_or_else(|| v.as_integer().unwrap() as f64)
-    });
-    if keep == 6 && share.is_some_and(|s| s > 0.) {
-        return Err("disk_skip_below requires disk_keep from 1 to 5".into());
+    let keep = values["engine.disk_keep"].as_integer().unwrap() as usize;
+    let share = values
+        .get("engine.disk_skip_below")
+        .map(|v| fraction(v) as f32);
+    let cold = values
+        .get("engine.max_cold_share")
+        .is_some_and(|v| fraction(v) > 0.);
+    let prompt_ranked = disk_policy_active(keep, share, q8, cold)?;
+    if prompt_ranked && share.is_none() {
+        values.insert("engine.disk_skip_below", Value::Float(1.0));
     }
-    let prompt_ranked = keep < 6 && share != Some(0.);
     let ranked = disk > 0;
     if ranked
         && (!q8
@@ -382,13 +401,11 @@ fn defaults(values: &mut Settings) -> Result<()> {
             0.0
         },
     ));
-    if tail
-        .as_float()
-        .unwrap_or_else(|| tail.as_integer().unwrap() as f64)
-        > 0.0
-        && (!q8 || legacy || ranked || prompt_ranked)
-    {
+    if fraction(tail) > 0. && (!q8 || legacy || ranked || prompt_ranked) {
         return Err("tail_skip_w requires cached Q8 without max_cold_share or rank pruning".into());
+    }
+    if values["gpu.wmma_attention"].as_bool() == Some(true) {
+        values.insert("gpu.tiled_attention", Value::Boolean(true));
     }
     if values["gpu.tensor_core_prefill"].as_bool() == Some(true) {
         values.insert("gpu.residual_prefill", Value::Boolean(true));
@@ -409,10 +426,25 @@ fn defaults(values: &mut Settings) -> Result<()> {
     {
         return Err("max_tokens exceeds context".into());
     }
-    Ok(())
+    Ok(prompt_ranked)
 }
 
-fn display(values: Settings) -> Result<Action> {
+fn display(values: Settings, disk: bool) -> Result<Action> {
+    // Comments keep the printed TOML reusable without adding read-only keys.
+    let scope = if values["engine.ssd_tail_keep"].as_integer() != Some(0) {
+        "ssd_tail_keep"
+    } else if disk {
+        "disk_keep"
+    } else if values
+        .get("engine.max_cold_share")
+        .is_some_and(|v| fraction(v) > 0.)
+    {
+        "max_cold_share"
+    } else if fraction(&values["engine.tail_skip_w"]) > 0. {
+        "tail_skip_w"
+    } else {
+        "off"
+    };
     let mut table = Table::new();
     for (key, value) in values {
         let (group, name) = key.split_once('.').unwrap();
@@ -423,9 +455,11 @@ fn display(values: Settings) -> Result<Action> {
             .unwrap()
             .insert(name.into(), value);
     }
-    Ok(Action::Print(
-        toml::to_string_pretty(&table).map_err(|e| e.to_string())?,
-    ))
+    let settings = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let prompt = if disk { "original router rank" } else { "off" };
+    Ok(Action::Print(format!(
+        "# Multi-token prefill disk_keep: {prompt}\n# Single token and verification: {scope}\n{settings}"
+    )))
 }
 fn invocation(mut values: Settings, command: String, tail: Vec<OsString>) -> Result<Action> {
     let model = values
@@ -598,6 +632,65 @@ mod tests {
         assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
         assert_eq!(fast["engine"]["tail_skip_w"].as_float(), Some(0.));
         assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn combined_disk_policy_defaults_and_precedence() {
+        for keep in ["1", "2", "3", "4", "5"] {
+            let args = [
+                "--print-config",
+                "--prefill-experts",
+                "3",
+                "--disk-keep",
+                keep,
+            ];
+            let cfg = printed(&args);
+            assert_eq!(cfg["engine"]["disk_skip_below"].as_float(), Some(1.));
+            assert_eq!(cfg["engine"]["tail_skip_w"].as_float(), Some(0.));
+            let Action::Print(text) = run(&args).unwrap() else {
+                panic!()
+            };
+            assert!(text.contains("verification: disk_keep"));
+            for (flag, value) in [
+                ("--max-cold-share", "0.1"),
+                ("--vram-cache-mib", "0"),
+                ("--expert-mode", "fp32"),
+            ] {
+                assert!(run(&["--print-config", "--disk-keep", keep, flag, value]).is_err());
+            }
+        }
+        let Action::Print(text) = run(&[
+            "--print-config",
+            "--config",
+            "configs/gb10-fast.toml",
+            "--prefill-experts",
+            "3",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert!(text.contains("verification: ssd_tail_keep"));
+        assert!(
+            run(&[
+                "--print-config",
+                "--disk-keep",
+                "3",
+                "--max-cold-share",
+                "0"
+            ])
+            .is_ok()
+        );
+        let cfg = printed(&[
+            "--print-config",
+            "--disk-keep",
+            "3",
+            "--disk-skip-below",
+            "0",
+        ]);
+        assert_eq!(
+            cfg["engine"]["tail_skip_w"].as_float(),
+            Some(DEFAULT_TAIL_SKIP_W)
+        );
     }
 
     #[test]

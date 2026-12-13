@@ -161,17 +161,43 @@ fn prune_ranked_tail(
     });
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct DiskTail {
     keep: usize,
     cutoff: f32,
 }
 
-impl DiskTail {
-    // A single high-priority use pays for the entire read. Keep every use
-    // in that case, including lower ranks in other rows of the same batch.
+// Reduction slots are compacted after selection and no longer encode router
+// rank. Record the read decision per expert before grouping the selected rows.
+struct DiskBatch {
+    policy: DiskTail,
+    protected: [bool; EXPERTS],
+}
+
+impl DiskBatch {
+    fn new(policy: DiskTail) -> Self {
+        Self {
+            policy,
+            protected: [false; EXPERTS],
+        }
+    }
+
+    fn select(&mut self, routes: &mut [(usize, f32); TOP_EXPERTS], limit: usize) {
+        let original = *routes;
+        keep_strongest(routes, limit);
+        for (rank, &(id, scale)) in original.iter().enumerate() {
+            if (rank < self.policy.keep || scale >= self.policy.cutoff)
+                && (limit == TOP_EXPERTS || routes[..limit].iter().any(|r| r.0 == id))
+            {
+                self.protected[id] = true;
+            }
+        }
+    }
+
+    // A single protected use pays for the entire read, including lower
+    // ranks in other rows. A discarded route cannot protect another row.
     fn prune(
         &self,
-        uses: &[PrefillUse],
         experts: &mut Vec<PrefillExpert<'_>>,
         cached: impl Fn((usize, usize)) -> bool,
     ) -> u64 {
@@ -180,17 +206,10 @@ impl DiskTail {
             let Some(route) = group.expert.routed else {
                 return true;
             };
-            let rows = &uses[group.uses.clone()];
-            if cached(route)
-                || rows.iter().any(|u| {
-                    // Slot zero in each row belongs to the shared expert.
-                    let rank = u.slot as usize % (TOP_EXPERTS + 1);
-                    rank <= self.keep || u.scale >= self.cutoff
-                })
-            {
+            if self.protected[route.1] || cached(route) {
                 return true;
             }
-            skipped += rows.len() as u64;
+            skipped += group.uses.len() as u64;
             false
         });
         skipped
@@ -889,9 +908,16 @@ impl DeepSeek41<'_> {
         } else {
             0.0
         };
+        let decode_ranked = self.ssd_tail_keep > 0 && (tokens == 1 || verification);
+        let mut disk = self
+            .disk_tail
+            .filter(|_| !decode_ranked)
+            .map(DiskBatch::new);
         for token in 0..tokens {
             let mut selected = route(self, token)?;
-            if limit < TOP_EXPERTS {
+            if let Some(batch) = &mut disk {
+                batch.select(&mut selected, limit);
+            } else if limit < TOP_EXPERTS {
                 keep_strongest(&mut selected, limit);
             } else if routed < TOP_EXPERTS {
                 let (weakest, _) = selected
@@ -907,7 +933,7 @@ impl DeepSeek41<'_> {
                 self.gpu.has_cached_expert((layer, id))
             });
         }
-        if self.ssd_tail_keep > 0 && (tokens == 1 || verification) {
+        if decode_ranked {
             prune_ranked_tail(
                 &mut entries,
                 self.ssd_tail_keep,
@@ -928,14 +954,10 @@ impl DeepSeek41<'_> {
                 profile.skipped_cold_experts += omitted as u64;
             }
         }
-        // Explicit decode and verification ranks take precedence over the prompt policy.
-        if let Some(tail) = &self.disk_tail
-            && !(self.ssd_tail_keep > 0 && (tokens == 1 || verification))
-        {
+        if let Some(batch) = disk {
             let before = experts.len();
-            self.skipped_disk_routes += tail.prune(&uses, &mut experts, |route| {
-                self.gpu.has_cached_expert(route)
-            });
+            self.skipped_disk_routes +=
+                batch.prune(&mut experts, |route| self.gpu.has_cached_expert(route));
             if let Some(profile) = &mut self.profile {
                 profile.skipped_cold_experts += (before - experts.len()) as u64;
             }
@@ -1068,33 +1090,102 @@ mod pruning_tests {
     }
 
     #[test]
+    fn disk_rank_survives_every_prefill_width() {
+        let names = LayerExperts::new(5);
+        for limit in 1..=TOP_EXPERTS {
+            for keep in 1..TOP_EXPERTS {
+                let mut batch = DiskBatch::new(DiskTail { keep, cutoff: 1.5 });
+                let mut entries = vec![];
+                for token in 0..128 {
+                    let mut routes =
+                        std::array::from_fn(|i| ((token * 3 + i) % EXPERTS, 0.4 - 0.06 * i as f32));
+                    batch.select(&mut routes, limit);
+                    append_routes(&mut entries, token, &routes[..limit], 0., |_| false);
+                }
+                let (uses, mut experts) = expert_plan(&names, entries);
+                let skipped = batch.prune(&mut experts, |_| false);
+                // Ranks 4..6 repeat as ranks 1..3 in the next row.
+                let expected = limit.min(keep).min(3) * 128;
+                assert_eq!(experts.len(), 1 + expected, "limit={limit}, keep={keep}");
+                assert!(experts[0].expert.routed.is_none());
+                assert!(
+                    experts[1..]
+                        .iter()
+                        .all(|group| group.expert.routed.unwrap().1 % 3 < limit.min(keep))
+                );
+                assert_eq!(
+                    skipped as usize + experts.iter().map(|e| e.uses.len()).sum::<usize>(),
+                    uses.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_slots_do_not_promote_or_resurrect_routes() {
+        let names = LayerExperts::new(5);
+        let mut batch = DiskBatch::new(DiskTail {
+            keep: 1,
+            cutoff: 0.5,
+        });
+        let mut entries = vec![];
+        // ID 0 loses rank 1 to compaction in row 0. Its rank 2 use in row 1
+        // must not inherit that protection. ID 1 moves to slot 1 but stays rank 2.
+        for (token, mut routes) in [
+            [
+                (0, 0.01),
+                (1, 0.45),
+                (2, 0.5),
+                (3, 0.2),
+                (4, 0.18),
+                (5, 0.16),
+            ],
+            [
+                (6, 0.4),
+                (0, 0.35),
+                (7, 0.3),
+                (8, 0.2),
+                (9, 0.15),
+                (10, 0.1),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            batch.select(&mut routes, 3);
+            append_routes(&mut entries, token, &routes[..3], 0., |_| false);
+        }
+        let (uses, mut experts) = expert_plan(&names, entries);
+        assert_eq!(batch.prune(&mut experts, |route| route == (5, 7)), 3);
+        let kept = experts
+            .iter()
+            .flat_map(|e| uses[e.uses.clone()].iter().map(|u| (u.slot, u.scale)))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [(0, 1.), (4, 1.), (2, 0.5), (5, 0.4), (7, 0.3)]);
+    }
+
+    #[test]
     fn disk_tail_protects_shared_cached_and_high_priority_reads() {
         let names = LayerExperts::new(5);
         let mut entries = vec![];
+        let mut batch = DiskBatch::new(DiskTail {
+            keep: 2,
+            cutoff: 0.15,
+        });
         // Expert key 1 is ranked first in one row and last in the other.
         // Key 3 stays at the threshold. Key 4 is cached. Key 5 is always weak.
-        for (token, keys) in [[0, 1, 2, 3, 4, 5, 6], [0, 7, 8, 3, 4, 5, 1]]
+        for (token, keys) in [[1, 2, 3, 4, 5, 6], [7, 8, 3, 4, 5, 1]]
             .into_iter()
             .enumerate()
         {
-            for (rank, key) in keys.into_iter().enumerate() {
-                entries.push((
-                    key,
-                    PrefillUse {
-                        token: token as u32,
-                        slot: (token * (TOP_EXPERTS + 1) + rank) as u32,
-                        scale: if key == 3 && token == 1 { 0.15 } else { 0.01 },
-                    },
-                ));
-            }
+            let mut routes =
+                keys.map(|key| (key - 1, if key == 3 && token == 1 { 0.15 } else { 0.01 }));
+            batch.select(&mut routes, TOP_EXPERTS);
+            append_routes(&mut entries, token, &routes, 0., |_| false);
         }
         let (uses, mut experts) = expert_plan(&names, entries);
-        let tail = DiskTail {
-            keep: 2,
-            cutoff: 0.15,
-        };
-        assert_eq!(tail.prune(&uses, &mut experts, |_| true), 0);
-        assert_eq!(tail.prune(&uses, &mut experts, |route| route == (5, 3)), 3);
+        assert_eq!(batch.prune(&mut experts, |_| true), 0);
+        assert_eq!(batch.prune(&mut experts, |route| route == (5, 3)), 3);
         let mut slots = experts
             .iter()
             .flat_map(|e| uses[e.uses.clone()].iter().map(|u| u.slot))
