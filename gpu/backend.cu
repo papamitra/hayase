@@ -600,12 +600,13 @@ struct QueryWindow {
 extern "C" int ds_gpu_attention_queries(float* output, const float* queries, const void* values,
     const void* extra, const float* sinks, float* scratch, size_t bytes, unsigned heads,
     const QueryWindow* windows, unsigned count, float root_width) {
+    constexpr unsigned waves = AttentionThreads / Q8Width;
 #if defined(__HIP__)
-    constexpr unsigned heads_per_block = 2 * AttentionThreads / Q8Width;
+    constexpr unsigned alignment = 2 * waves;
 #else
-    constexpr unsigned heads_per_block = HeadsPerTile;
+    constexpr unsigned alignment = HeadsPerTile;
 #endif
-    if (!count || count > QueryBatch || !heads || heads % heads_per_block || !scratch || !values)
+    if (!count || count > QueryBatch || !heads || heads % alignment || !scratch || !values)
         return RUNTIME(ErrorInvalidValue);
     TileQueries batch{};
     TileResults results{};
@@ -628,9 +629,15 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     }
     if (size_t(tiles) * count * heads * PartialStride * sizeof(float) > bytes)
         return RUNTIME(ErrorInvalidValue);
-    score_queries<<<dim3(heads / heads_per_block, tiles, count), AttentionThreads>>>(
-        scratch, queries, static_cast<const __half2*>(values), static_cast<const __half2*>(extra),
-        heads, 1.0f / root_width, batch);
+    const auto* raw = static_cast<const __half2*>(values);
+    const auto* compressed = static_cast<const __half2*>(extra);
+    if (heads % (2 * waves) == 0) {
+        score_queries<2><<<dim3(heads / (2 * waves), tiles, count), AttentionThreads>>>(
+            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+    } else {
+        score_queries<1><<<dim3((heads + waves - 1) / waves, tiles, count), AttentionThreads>>>(
+            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+    }
     const auto status = RUNTIME(GetLastError)();
     if (status != RUNTIME(Success)) return status;
     merge_queries<<<dim3(heads, count), AttentionThreads>>>(output, scratch, sinks, heads, tiles, results);
@@ -652,7 +659,6 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     }
     const unsigned total = rows + compressed;
     const unsigned tiles = (total - 1) / KeysPerTile + 1;
-#if defined(__HIP__)
     constexpr unsigned waves = AttentionThreads / Q8Width;
     const unsigned blocks = (heads + waves - 1) / waves;
     const auto launch = [&](auto selection) {
@@ -670,14 +676,6 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
                 heads, rows, total, fwd, 1.0f / root_width, selection);
         }
     };
-#else
-    const unsigned blocks = heads / HeadsPerTile;
-    const auto launch = [&](auto selection) {
-        attention_tile<<<dim3(blocks, tiles), AttentionThreads>>>(scratch, query,
-            static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
-            heads, rows, total, fwd, 1.0f / root_width, selection);
-    };
-#endif
     if (selected) {
         if (compressed > 512) return RUNTIME(ErrorInvalidValue);
         AttentionSelection selection{};

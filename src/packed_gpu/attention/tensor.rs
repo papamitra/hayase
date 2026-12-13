@@ -571,10 +571,17 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn batched_tiles_match_each_causal_window() -> io::Result<()> {
-        const H: usize = 16;
+        #[cfg(feature = "cuda")]
+        for heads in [4, 8, 12, 20, 64] {
+            check_batched_tiles(heads)?;
+        }
+        check_batched_tiles(16)
+    }
+
+    fn check_batched_tiles(heads: usize) -> io::Result<()> {
         const B: usize = MAX_KV_STORE_ROWS;
-        const N: usize = H * WIDTH;
-        let mut gpu = PackedMatvec::new(4, B * N, B * N)?;
+        let n = heads * WIDTH;
+        let mut gpu = PackedMatvec::new(4, B * n, B * n)?;
         let kv = KvBanks::reserve(LOCAL_ROWS, 1, true, false)?;
         let values = kv.bank(0)[1];
         let data: Vec<u16> = (0..LOCAL_ROWS * WIDTH)
@@ -583,10 +590,11 @@ mod tests {
         check("upload KV test", unsafe {
             ds_gpu_upload(values, data.as_ptr().cast(), size_of_val(data.as_slice()))
         })?;
-        let query: Vec<f32> = (0..B * N).map(|i| (i % 157) as f32 * 0.007 - 0.5).collect();
+        let query: Vec<f32> = (0..B * n).map(|i| (i % 157) as f32 * 0.007 - 0.5).collect();
         gpu.upload_activation(gpu.input.address, &query)?;
-        let scratch =
-            Buffer::new(B * unsafe { ds_gpu_tiled_attention_bytes(H as u32, LOCAL_ROWS as u32) })?;
+        let scratch = Buffer::new(
+            B * unsafe { ds_gpu_tiled_attention_bytes(heads as u32, LOCAL_ROWS as u32) },
+        )?;
         let phases = std::array::from_fn::<_, B, _>(|i| [[i as f32 * 0.05, 1.0]; ROTARY_PAIRS]);
         let ids: Vec<u32> = (0..TOP + B).map(|i| ((i * 307 + 7) % TOP) as u32).collect();
         let mut windows = [QueryWindow::default(); B];
@@ -606,13 +614,13 @@ mod tests {
             };
             check("score single window", unsafe {
                 ds_gpu_attention_tiled(
-                    gpu.output.at(i * N * 4),
-                    gpu.input.at(i * N * 4),
+                    gpu.output.at(i * n * 4),
+                    gpu.input.at(i * n * 4),
                     values.wrapping_add(w.start as usize * WIDTH * 2),
                     values,
                     gpu.input.address,
                     scratch.address,
-                    H as u32,
+                    heads as u32,
                     w.rows,
                     w.compressed,
                     w.forward,
@@ -623,8 +631,8 @@ mod tests {
                 )
             })?;
         }
-        let mut expected = vec![0u32; B * N];
-        gpu.download_bytes(gpu.output.address, expected.as_mut_ptr().cast(), B * N * 4)?;
+        let mut expected = vec![0u32; B * n];
+        gpu.download_bytes(gpu.output.address, expected.as_mut_ptr().cast(), B * n * 4)?;
         for count in [2, 5, B] {
             gpu.upload_activation(gpu.output.address, &query)?;
             check("score query windows", unsafe {
@@ -636,16 +644,16 @@ mod tests {
                     gpu.input.address,
                     scratch.address,
                     scratch.bytes,
-                    H as u32,
+                    heads as u32,
                     windows.as_ptr(),
                     count as u32,
                     root,
                 )
             })?;
-            let mut got = vec![0u32; count * N];
-            gpu.download_bytes(gpu.output.address, got.as_mut_ptr().cast(), count * N * 4)?;
+            let mut got = vec![0u32; count * n];
+            gpu.download_bytes(gpu.output.address, got.as_mut_ptr().cast(), count * n * 4)?;
             assert!(
-                got == expected[..count * N],
+                got == expected[..count * n],
                 "different batch of {count} queries"
             );
         }

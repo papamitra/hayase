@@ -5,7 +5,7 @@ constexpr unsigned HeadsPerTile = 4;
 #if defined(__HIP__)
 constexpr unsigned KeysPerTile = 16;
 #else
-// GB10 can stage 32 rows and four queries in one block. This halves the
+// GB10 can stage 32 rows in one block. This halves the
 // number of partial value vectors written and reread for long sequences.
 constexpr unsigned KeysPerTile = 32;
 #endif
@@ -25,7 +25,6 @@ template <unsigned HeadsPerWave = 1, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
-#if defined(__HIP__)
     // Pair heads on long sequences to share each KV conversion. Dispatch
     // pairs only for complete blocks, so neither head can be out of bounds.
     // All waves cooperate on the KV load, including those in a partial block.
@@ -100,7 +99,13 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
     for (unsigned j = 0; j < rows; ++j) {
         float w[HeadsPerWave];
 #pragma unroll
-        for (unsigned h = 0; h < HeadsPerWave; ++h) w[h] = __shfl(weight[h], j, Q8Width);
+        for (unsigned h = 0; h < HeadsPerWave; ++h) {
+#if defined(__HIP__)
+            w[h] = __shfl(weight[h], j, Q8Width);
+#else
+            w[h] = __shfl_sync(0xffffffffu, weight[h], j, Q8Width);
+#endif
+        }
 #pragma unroll
         for (unsigned i = 0; i < Pairs; ++i) {
             const float2 v = __half22float2(keys[j][lane + i * Q8Width]);
@@ -118,81 +123,6 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
         for (unsigned i = 0; i < Pairs; ++i)
             reinterpret_cast<float2*>(tile + 2)[lane + i * Q8Width] = sums[h][i];
     }
-#else
-    __shared__ __half2 keys[KeysPerTile][AttentionPairs];
-    __shared__ float2 queries[HeadsPerTile][AttentionPairs];
-    __shared__ float logits[HeadsPerTile][KeysPerTile];
-    const unsigned thread = threadIdx.x;
-    const unsigned lane = thread % Q8Width;
-    const unsigned first_head = blockIdx.x * HeadsPerTile;
-    const unsigned first_row = blockIdx.y * KeysPerTile;
-    const unsigned rows = min(KeysPerTile, all_rows - first_row);
-    const auto* q = reinterpret_cast<const float2*>(query) + first_head * AttentionPairs;
-    for (unsigned j = 0; j < rows; ++j) {
-        const unsigned index = first_row + j;
-        const __half2* source;
-        if (index < raw_rows) {
-            source = raw + index * AttentionPairs;
-        } else {
-            const unsigned slot = selection(index - raw_rows);
-            source = extra + slot * AttentionPairs;
-        }
-        keys[j][thread] = source[thread];
-    }
-#pragma unroll
-    for (unsigned h = 0; h < HeadsPerTile; ++h) {
-        queries[h][thread] = rotate_attention_pair(q[h * AttentionPairs + thread], forward, thread * 2);
-    }
-    __syncthreads();
-    // A wave scores one query head against one row of the shared KV tile.
-    for (unsigned work = thread / Q8Width; work < HeadsPerTile * KeysPerTile; work += AttentionThreads / Q8Width) {
-        const unsigned h = work / KeysPerTile;
-        const unsigned j = work % KeysPerTile;
-        if (j >= rows) continue;
-        float dot = 0.0f;
-#pragma unroll
-        for (unsigned i = lane; i < AttentionPairs; i += Q8Width) {
-            const float2 k = __half22float2(keys[j][i]);
-            const float2 x = queries[h][i];
-            dot = fmaf(x.x, k.x, dot);
-            dot = fmaf(x.y, k.y, dot);
-        }
-        for (unsigned stride = Q8Width / 2; stride; stride /= 2) dot += q8_xor(dot, stride);
-        if (lane == 0) logits[h][j] = dot * scale;
-    }
-    __syncthreads();
-    auto* tile = partials + (blockIdx.y * heads + first_head) * PartialStride;
-    if (thread < HeadsPerTile * Q8Width) {
-        const unsigned h = thread / Q8Width;
-        const float logit = lane < rows ? logits[h][lane] : -INFINITY;
-        float maximum = logit;
-        for (unsigned stride = Q8Width / 2; stride; stride /= 2)
-            maximum = fmaxf(maximum, q8_xor(maximum, stride));
-        const float weight = lane < rows ? expf(logit - maximum) : 0.0f;
-        if (lane < rows) logits[h][lane] = weight;
-        float sum = weight;
-        for (unsigned stride = Q8Width / 2; stride; stride /= 2) sum += q8_xor(sum, stride);
-        if (lane == 0) {
-            tile[h * PartialStride] = maximum;
-            tile[h * PartialStride + 1] = sum;
-        }
-    }
-    __syncthreads();
-    float2 sums[HeadsPerTile]{};
-    for (unsigned j = 0; j < rows; ++j) {
-        const float2 v = __half22float2(keys[j][thread]);
-#pragma unroll
-        for (unsigned h = 0; h < HeadsPerTile; ++h) {
-            const float weight = logits[h][j];
-            sums[h].x = fmaf(weight, v.x, sums[h].x);
-            sums[h].y = fmaf(weight, v.y, sums[h].y);
-        }
-    }
-#pragma unroll
-    for (unsigned h = 0; h < HeadsPerTile; ++h) {
-        reinterpret_cast<float2*>(tile + h * PartialStride + 2)[thread] = sums[h];
-    }
-#endif
 }
 
 template <unsigned HeadsPerWave = 1, typename Selection>
@@ -282,6 +212,7 @@ struct TileResults {
     unsigned tiles[QueryBatch];
 };
 
+template <unsigned HeadsPerWave>
 __global__ void score_queries(float* partials, const float* query, const __half2* raw,
                               const __half2* extra, unsigned heads, float scale,
 #if defined(__HIP__)
@@ -292,7 +223,7 @@ __global__ void score_queries(float* partials, const float* query, const __half2
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
-    score_tile<2>(partials + i * gridDim.y * heads * PartialStride,
+    score_tile<HeadsPerWave>(partials + i * gridDim.y * heads * PartialStride,
                   query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
                   heads, p.rows, p.total, p.forward, scale, p.slots);
 }
