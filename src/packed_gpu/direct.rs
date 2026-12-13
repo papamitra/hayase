@@ -18,6 +18,10 @@ use std::{
     time::Instant,
 };
 
+// Three batches for reads, plus the same number of slots to absorb
+// outstanding uploads. Decode and preload still submit one batch.
+const READ_AHEAD_BATCHES: usize = 3;
+
 struct Pending {
     route: (usize, usize),
     slot: usize,
@@ -166,10 +170,8 @@ impl PackedMatvec {
             .div_ceil(3)
             .clamp(1, super::MAX_EXPERT_BATCH);
         let mut slots = Vec::new();
-        // Allow two batches to remain in CUDA transfers while two more
-        // are being read. Preload and decode still submit one at a time.
         let depth = if self.parallel_weight_reads {
-            4 * count
+            2 * READ_AHEAD_BATCHES * count
         } else {
             count
         };
@@ -215,7 +217,10 @@ impl PackedMatvec {
         };
         // Leave spare slots for refills so a new read need not wait on
         // the upload just submitted. Use all slots if memory is tight.
-        let limit = reader.slots.len().min(2 * reader.batch_size);
+        let limit = reader
+            .slots
+            .len()
+            .min(READ_AHEAD_BATCHES * reader.batch_size);
         while reader.pending.len() < limit
             && let Some(work) = experts.next()
         {
@@ -646,8 +651,14 @@ mod tests {
                     let mut plan = groups.iter().cycle().take(20);
                     gpu.start_direct_reads(&model, &mut plan)?;
                     let reader = gpu.direct.as_mut().unwrap();
-                    assert_eq!(reader.pending.len(), reader.slots.len().min(8));
+                    assert_eq!(reader.pending.len(), reader.slots.len().min(12));
                     assert!(reader.slots[0][0].prepare(1).is_err());
+                    // Extra capacity is for uploads, not speculative reads.
+                    for row in &mut reader.slots[reader.pending.len()..] {
+                        for slot in row {
+                            slot.prepare(1)?;
+                        }
+                    }
                     reader.drain();
                     for slot in reader.slots.iter_mut().flatten() {
                         slot.prepare(1)?;
