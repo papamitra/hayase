@@ -526,7 +526,11 @@ impl DeepSeek41<'_> {
         {
             // Only verification consumes intermediate states and it always
             // supplies a compression journal.
-            return self.ordered_prefill(start, tokens).map(|last| vec![last]);
+            #[cfg(feature = "hip")]
+            let last = self.warm_engram(start, |model| model.ordered_prefill(start, tokens))?;
+            #[cfg(not(feature = "hip"))]
+            let last = self.ordered_prefill(start, tokens)?;
+            return Ok(vec![last]);
         }
         let mut states = tokens
             .iter()

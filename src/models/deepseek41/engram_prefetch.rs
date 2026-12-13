@@ -157,3 +157,59 @@ impl DeepSeek41<'_> {
         }
     }
 }
+
+#[cfg(feature = "hip")]
+impl DeepSeek41<'_> {
+    // The two tables depend only on input history. Touch each unique row
+    // once while earlier layers run. The normal lookup remains authoritative.
+    pub(super) fn warm_engram<T>(&mut self, start: usize, run: impl FnOnce(&mut Self) -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let n = self.history.len() - start;
+        if !(512..=8192).contains(&n) || !self.q8_engram || self.gpu.row_reader().is_none() {
+            return run(self);
+        }
+        let model = self.model;
+        let Ok(bytes @ 1..=512) = model.tensor(TABLE).map(|tensor| tensor.row_bytes as usize)
+        else {
+            return run(self);
+        };
+        let mut rows = Vec::with_capacity(n * ENGRAM_ROWS * 2);
+        for module in 0..self.engram.layers.len() {
+            let mut seen = std::collections::HashSet::with_capacity(n * ENGRAM_ROWS);
+            for pos in start..self.history.len() {
+                for row in self.engram.rows(module, &self.history[..=pos]) {
+                    if seen.insert(row) {
+                        rows.push(row);
+                    }
+                }
+            }
+            if module == 0 && rows.len() < 1024 {
+                return run(self);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let cancel = self.cancelled.clone();
+        std::thread::scope(|scope| {
+            let _worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                let Ok(mut reader) = crate::gguf::gather::Gather::new() else {
+                    return;
+                };
+                let mut buf = vec![0; 256 * bytes];
+                for part in rows.chunks(256) {
+                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !matches!(
+                        reader.read(model, TABLE, part, &mut buf[..part.len() * bytes]),
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                }
+            });
+            let result = run(self);
+            stop.store(true, Ordering::Relaxed);
+            result
+        })
+    }
+}
