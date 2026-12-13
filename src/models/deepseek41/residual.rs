@@ -234,28 +234,50 @@ impl DeepSeek41<'_> {
                         )
                     },
                 )?;
-                for row in first..first + rows.len() {
-                    compression.push(self.measure(
+                // A 1:1 compressor has no pending pair to journal. Rejected
+                // rows are discarded by truncating the committed prefix.
+                if batch
+                    && rows.len() > 1
+                    && self.ratios[layer] == 1
+                    && super::indexer::source(layer)
+                    && self.prefill_capacity() > super::CONTEXT
+                    && self.index.is_some()
+                {
+                    compression = self.measure(
                         |p| &mut p.attention_ns,
                         |model| {
-                            if tokens.len() == 1 || verification {
-                                return model.prepare_compression_from(
-                                    layer,
-                                    start + row,
-                                    super::ActivationRow::Residual(row),
-                                );
-                            }
-                            if compressed != 0
-                                && (source == layer
-                                    || (start + row >= 512 && super::indexer::source(layer)))
-                            {
-                                model.gpu.read_residual_hidden(row, &mut input[..DIM])?;
-                            }
-                            model.prepare_device_compression(layer, start + row, &input[..DIM])
+                            model.wide_compression(
+                                layer,
+                                start + first,
+                                first..first + rows.len(),
+                                |i| &rows[i].phases[1].forward,
+                            )
                         },
-                    )?);
-                    if let Some(snapshots) = &mut snapshots {
-                        snapshots.push(self.attention[layer].pending.clone());
+                    )?;
+                } else {
+                    for row in first..first + rows.len() {
+                        compression.push(self.measure(
+                            |p| &mut p.attention_ns,
+                            |model| {
+                                if tokens.len() == 1 || verification {
+                                    return model.prepare_compression_from(
+                                        layer,
+                                        start + row,
+                                        super::ActivationRow::Residual(row),
+                                    );
+                                }
+                                if compressed != 0
+                                    && (source == layer
+                                        || (start + row >= 512 && super::indexer::source(layer)))
+                                {
+                                    model.gpu.read_residual_hidden(row, &mut input[..DIM])?;
+                                }
+                                model.prepare_device_compression(layer, start + row, &input[..DIM])
+                            },
+                        )?);
+                        if let Some(snapshots) = &mut snapshots {
+                            snapshots.push(self.attention[layer].pending.clone());
+                        }
                     }
                 }
                 self.measure(
@@ -547,7 +569,7 @@ impl DeepSeek41<'_> {
                                 layer,
                                 start + base,
                                 base..limit,
-                                &rotations[base..limit],
+                                |i| &rotations[base + i][1].forward,
                             )?);
                         }
                         let steps = compression

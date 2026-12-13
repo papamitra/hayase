@@ -341,12 +341,12 @@ impl DeepSeek41<'_> {
 
     // Combine complete compressor groups only. A group split across requests
     // continues through the scalar path with its original pending state.
-    fn compress_batch(
+    fn compress_batch<'a>(
         &mut self,
         layer: usize,
         start: usize,
         inputs: Range<usize>,
-        rotations: &[[super::RotaryPhases; 2]],
+        phase: impl Fn(usize) -> &'a super::RotarySinCos,
         ratio: usize,
     ) -> io::Result<Vec<Vec<f32>>> {
         use super::{DIM, HEAD_DIM, apply_rms, sigmoid};
@@ -394,7 +394,7 @@ impl DeepSeek41<'_> {
             let norm = self.vector(&block(layer, "indexer.k_norm.weight"), WIDTH)?;
             for (i, key) in keys.chunks_exact_mut(WIDTH).enumerate() {
                 apply_rms(&norm, key);
-                rotary(key, &rotations[i * ratio][1].forward);
+                rotary(key, phase(i * ratio));
             }
             self.index.as_ref().unwrap().keys[self.bank(layer)].store_batch(
                 &mut self.gpu,
@@ -404,7 +404,7 @@ impl DeepSeek41<'_> {
         }
         let mut result = Vec::with_capacity(values.len() / HEAD_DIM);
         for (i, v) in values.chunks_exact_mut(HEAD_DIM).enumerate() {
-            rotary(v, &rotations[i * ratio][1].forward);
+            rotary(v, phase(i * ratio));
             result.push(v.to_vec());
         }
         self.attention[layer]
@@ -413,12 +413,12 @@ impl DeepSeek41<'_> {
         Ok(result)
     }
 
-    fn select_batch(
+    fn select_batch<'a>(
         &mut self,
         layer: usize,
         start: usize,
         inputs: Range<usize>,
-        rotations: &[[super::RotaryPhases; 2]],
+        phase: impl Fn(usize) -> &'a super::RotarySinCos,
         ratio: usize,
     ) -> io::Result<()> {
         use super::{DIM, apply_rms};
@@ -442,7 +442,7 @@ impl DeepSeek41<'_> {
             HEADS * WIDTH,
         )?;
         for (i, query) in q.chunks_exact_mut(HEADS * WIDTH).enumerate() {
-            let phases = &rotations[i][1].forward;
+            let phases = phase(i);
             for head in query.chunks_exact_mut(WIDTH) {
                 rotary(head, phases);
             }
@@ -469,12 +469,12 @@ impl DeepSeek41<'_> {
         Ok(())
     }
 
-    pub(super) fn wide_compression(
+    pub(super) fn wide_compression<'a>(
         &mut self,
         layer: usize,
         start: usize,
         inputs: Range<usize>,
-        rotations: &[[super::RotaryPhases; 2]],
+        phase: impl Fn(usize) -> &'a super::RotarySinCos,
     ) -> io::Result<Vec<super::DeviceCompression>> {
         use super::{ActivationRow, DeviceCompression};
         let ratio = self.ratios[layer] as usize;
@@ -495,13 +495,13 @@ impl DeepSeek41<'_> {
                 .collect();
         }
         let mut latents = if src == layer {
-            self.compress_batch(layer, start, inputs.clone(), rotations, ratio)?
+            self.compress_batch(layer, start, inputs.clone(), &phase, ratio)?
         } else {
             Vec::new()
         }
         .into_iter();
         if (start + rows) / ratio > TOP {
-            self.select_batch(layer, start, inputs, rotations, ratio)?;
+            self.select_batch(layer, start, inputs, phase, ratio)?;
         }
         let index = self.index.as_ref().unwrap();
         let mut result = Vec::with_capacity(rows);

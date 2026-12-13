@@ -1347,6 +1347,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn verification_index_scores_match_scalar_prefixes() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4, 4096, 512)?.with_expert_scratch(4096, 128, 7)?;
+        gpu.reserve_prefill(5, 4096, false)?;
+        let mut state = 7331u32;
+        let mut data = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    state as i32 as f32 / 2147483648.
+                })
+                .collect::<Vec<_>>()
+        };
+        let keys = data(517 * 128);
+        let q = data(5 * 4096);
+        let w = data(5 * 32);
+        for half in [false, true] {
+            let bank = IndexKeys::reserve(517, half)?;
+            bank.store_batch(&mut gpu, 0, &keys)?;
+            for matrix in [false, true] {
+                if matrix && !cfg!(feature = "hip") {
+                    continue;
+                }
+                gpu.wmma_index = matrix;
+                let all = bank.score_batch(&mut gpu, &q, &w, 517)?;
+                for i in 0..5 {
+                    let mut single = vec![0.; 513 + i];
+                    bank.scores(
+                        &mut gpu,
+                        &q[i * 4096..(i + 1) * 4096],
+                        &w[i * 32..(i + 1) * 32],
+                        &mut single,
+                    )?;
+                    for (a, b) in single.iter().zip(&all[i * 517..]) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn gpu_index_preserves_head_order_and_masks_partial_batches() -> io::Result<()> {
         let mut gpu = PackedMatvec::new(4, 32 * 128, 32)?;
         // Exercise full tiles followed by a partial tile on both backends.
