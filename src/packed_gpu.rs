@@ -485,6 +485,8 @@ pub struct PackedMatvec {
     pub(crate) cpu_expert: bool,
     pub(crate) cpu_routes: usize,
     prefetch: Option<Prefetcher>,
+    #[cfg(feature = "hip")]
+    gather: Option<crate::gguf::gather::Gather>,
     cpu_worker_pool: Option<Arc<rayon::ThreadPool>>,
     parallel_weight_reads: bool,
     pipeline: Option<Pipeline>,
@@ -539,6 +541,8 @@ impl PackedMatvec {
         let output_bytes = float_bytes(output_values)?;
         Ok(Self {
             prefetch: None,
+            #[cfg(feature = "hip")]
+            gather: None,
             cpu_worker_pool: None,
             #[cfg(feature = "hip")]
             gemm: None,
@@ -1031,6 +1035,7 @@ impl PackedMatvec {
             bytes,
             prefetch::Backend::Ring(Box::new(reader)),
         )?);
+        self.gather = crate::gguf::gather::Gather::new().ok();
         Ok(())
     }
 
@@ -2482,12 +2487,22 @@ impl PackedMatvec {
         let pool = self.cpu_worker_pool.as_deref().filter(|_| {
             (cfg!(feature = "cuda") || rows > 32) && self.parallel_weight_reads && rows > 1
         });
-        model.gather_rows(table, indices, &mut self.staging[..packed_bytes], pool)?;
+        let packed = &mut self.staging[..packed_bytes];
+        #[cfg(feature = "hip")]
+        let queued = match &mut self.gather {
+            Some(reader) => reader.read(model, table, indices, packed)?,
+            None => false,
+        };
+        #[cfg(feature = "cuda")]
+        let queued = false;
+        if !queued {
+            model.gather_rows(table, indices, packed, pool)?;
+        }
         if let (Some(profile), Some(started)) = (&mut self.profile, read_started) {
             profile.stats.weight_read_ns += elapsed_ns(started);
             profile.stats.weight_read_bytes += packed_bytes;
             profile.stats.weight_read_calls += rows as u64;
-            if pool.is_some() {
+            if queued || pool.is_some() {
                 profile.stats.parallel_weight_read_calls += rows as u64;
             }
         }
