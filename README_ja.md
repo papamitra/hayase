@@ -6,6 +6,15 @@ HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験�
 
 Hayaseは、推論処理の設計と高速化で [Abyss](https://github.com/zephel01/Abyss) の実装を大いに参考にしています。
 
+## 実機テスト環境
+
+両機種で DeepSeek V4.1 Flash 1017（GGUF、`UD-IQ2_XXS`）を使い、合成入力で推論をテストしました。
+
+| ハードウェア | OS | メモリ | ストレージ | バックエンド |
+|---|---|---|---|---|
+| AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS（x86_64） | RAM 128 GB + VRAM 32 GB | NVMe SSD 2台 | HIP（`gfx1201`） |
+| NVIDIA GB10 | Ubuntu 24.04.5 LTS（aarch64） | 統合メモリ 128 GB | NVMe SSD 1台 | CUDA 13.0（`sm_121`） |
+
 ## ビルド
 
 Rust、Cargo、対象GPUの開発環境を用意し、リポジトリのルートで該当するコマンドを実行してください。

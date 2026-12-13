@@ -6,6 +6,15 @@ Hayase is an experimental LLM inference engine written in Rust for Linux on amd6
 
 Hayase draws heavily on the [Abyss](https://github.com/zephel01/Abyss) implementation for inference design and performance optimizations.
 
+## Test systems
+
+We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts on both systems.
+
+| Hardware | OS | Memory | Storage | Backend |
+|---|---|---|---|---|
+| AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS (x86_64) | 128 GB RAM + 32 GB VRAM | 2 NVMe SSDs | HIP (`gfx1201`) |
+| NVIDIA GB10 | Ubuntu 24.04.5 LTS (aarch64) | 128 GB unified memory | 1 NVMe SSD | CUDA 13.0 (`sm_121`) |
+
 ## Build
 
 With Rust, Cargo, and the GPU toolkit installed, run the command for your GPU from the repository root.
