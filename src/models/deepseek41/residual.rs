@@ -234,11 +234,12 @@ impl DeepSeek41<'_> {
                         )
                     },
                 )?;
-                // A 1:1 compressor has no pending pair to journal. Rejected
-                // rows are discarded by truncating the committed prefix.
                 if batch
                     && rows.len() > 1
-                    && self.ratios[layer] == 1
+                    && (self.ratios[layer] == 1
+                        || (snapshots.is_some()
+                            && self.attention[layer].pending.is_some()
+                                == ((start + first) % 2 == 1)))
                     && super::indexer::source(layer)
                     && self.prefill_capacity() > super::CONTEXT
                     && self.index.is_some()
@@ -251,6 +252,7 @@ impl DeepSeek41<'_> {
                                 start + first,
                                 first..first + rows.len(),
                                 |i| &rows[i].phases[1].forward,
+                                snapshots.as_deref_mut(),
                             )
                         },
                     )?;
@@ -570,6 +572,7 @@ impl DeepSeek41<'_> {
                                 start + base,
                                 base..limit,
                                 |i| &rotations[base + i][1].forward,
+                                None,
                             )?);
                         }
                         let steps = compression

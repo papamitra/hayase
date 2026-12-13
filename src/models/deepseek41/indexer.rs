@@ -1,5 +1,8 @@
 //! DeepSeek V4.1 two-level compressed attention index.
-use super::{CONTEXT, DeepSeek41, QUERY_RANK, block, invalid, meta_array, rotary, rotary_sin_cos};
+use super::{
+    CONTEXT, CompressionPending, DeepSeek41, QUERY_RANK, block, invalid, meta_array, rotary,
+    rotary_sin_cos,
+};
 use crate::{
     gguf::{Gguf, Value},
     packed_gpu::{IndexInput, IndexKeys},
@@ -326,6 +329,66 @@ mod tests {
     }
 }
 
+// Save the unpaired input at every possible draft rollback boundary.
+// A leading half-pair belongs to the previous invocation and is not a draft row.
+fn journal_pairs(
+    pending: &mut CompressionPending,
+    snapshots: &mut Vec<CompressionPending>,
+    values: &mut Vec<f32>,
+    gates: &mut Vec<f32>,
+) {
+    use super::HEAD_DIM;
+    let offset = usize::from(pending.is_some());
+    for (i, (v, g)) in values
+        .chunks_exact(HEAD_DIM)
+        .zip(gates.chunks_exact(HEAD_DIM))
+        .enumerate()
+    {
+        snapshots.push((i % 2 == offset).then(|| (v.to_vec(), g.to_vec())));
+    }
+    if let Some((v, g)) = pending.take() {
+        values.splice(..0, v);
+        gates.splice(..0, g);
+    }
+    *pending = snapshots.last().unwrap().clone();
+}
+
+#[test]
+fn paired_draft_can_roll_back_at_each_boundary() {
+    use super::HEAD_DIM;
+    let pair = |i: usize| (vec![i as f32; HEAD_DIM], vec![-(i as f32); HEAD_DIM]);
+    for start in [512, 513] {
+        for count in 2..=6 {
+            let mut pending = (start % 2 != 0).then(|| pair(start - 1));
+            let mut snapshots = vec![pending.clone()];
+            let (mut values, mut gates) = (Vec::new(), Vec::new());
+            for i in start..start + count {
+                let (v, g) = pair(i);
+                values.extend(v);
+                gates.extend(g);
+            }
+            journal_pairs(&mut pending, &mut snapshots, &mut values, &mut gates);
+            assert_eq!(values.len(), (count + start % 2) * HEAD_DIM);
+            assert_eq!(gates.len(), values.len());
+            assert_eq!(snapshots.len(), count + 1);
+            for (n, snapshot) in snapshots.iter().enumerate() {
+                assert_eq!(
+                    *snapshot,
+                    ((start + n) % 2 != 0).then(|| pair(start + n - 1))
+                );
+            }
+            assert_eq!(pending, snapshots[count]);
+            for (i, (v, g)) in values
+                .chunks_exact(HEAD_DIM)
+                .zip(gates.chunks_exact(HEAD_DIM))
+                .enumerate()
+            {
+                assert_eq!((v.to_vec(), g.to_vec()), pair(512 + i));
+            }
+        }
+    }
+}
+
 impl DeepSeek41<'_> {
     fn index_matrix(
         &mut self,
@@ -339,8 +402,6 @@ impl DeepSeek41<'_> {
             .index_projection(self.model, &block(layer, role), x, cols, rows)
     }
 
-    // Combine complete compressor groups only. A group split across requests
-    // continues through the scalar path with its original pending state.
     fn compress_batch<'a>(
         &mut self,
         layer: usize,
@@ -348,9 +409,10 @@ impl DeepSeek41<'_> {
         inputs: Range<usize>,
         phase: impl Fn(usize) -> &'a super::RotarySinCos,
         ratio: usize,
+        snapshots: Option<&mut Vec<CompressionPending>>,
     ) -> io::Result<Vec<Vec<f32>>> {
         use super::{DIM, HEAD_DIM, apply_rms, sigmoid};
-        let latent = self.index_matrix(
+        let mut latent = self.index_matrix(
             layer,
             "attn_compressor_kv.weight",
             IndexInput::Residual(inputs.clone()),
@@ -358,13 +420,21 @@ impl DeepSeek41<'_> {
             HEAD_DIM,
         )?;
         let mut values = if ratio == 2 {
-            let gates = self.index_matrix(
+            let mut gates = self.index_matrix(
                 layer,
                 "attn_compressor_gate.weight",
                 IndexInput::Residual(inputs.clone()),
                 DIM,
                 HEAD_DIM,
             )?;
+            if let Some(journal) = snapshots {
+                journal_pairs(
+                    &mut self.attention[layer].pending,
+                    journal,
+                    &mut latent,
+                    &mut gates,
+                );
+            }
             let mut combined = Vec::with_capacity(latent.len() / 2);
             for (v, g) in latent
                 .chunks_exact(2 * HEAD_DIM)
@@ -383,6 +453,13 @@ impl DeepSeek41<'_> {
         for v in values.chunks_exact_mut(HEAD_DIM) {
             apply_rms(&norm, v);
         }
+        // A pair spanning two windows rotates at its first position.
+        let offset = start % ratio;
+        let previous = (offset != 0).then(|| rotary_sin_cos(start - offset, true, false));
+        let key_phase = |i: usize| match (i, &previous) {
+            (0, Some(prev)) => prev,
+            _ => phase(i * ratio - offset),
+        };
         if self.context / ratio > TOP {
             let mut keys = self.index_matrix(
                 layer,
@@ -394,7 +471,7 @@ impl DeepSeek41<'_> {
             let norm = self.vector(&block(layer, "indexer.k_norm.weight"), WIDTH)?;
             for (i, key) in keys.chunks_exact_mut(WIDTH).enumerate() {
                 apply_rms(&norm, key);
-                rotary(key, phase(i * ratio));
+                rotary(key, key_phase(i));
             }
             self.index.as_ref().unwrap().keys[self.bank(layer)].store_batch(
                 &mut self.gpu,
@@ -404,7 +481,7 @@ impl DeepSeek41<'_> {
         }
         let mut result = Vec::with_capacity(values.len() / HEAD_DIM);
         for (i, v) in values.chunks_exact_mut(HEAD_DIM).enumerate() {
-            rotary(v, phase(i * ratio));
+            rotary(v, key_phase(i));
             result.push(v.to_vec());
         }
         self.attention[layer]
@@ -475,16 +552,18 @@ impl DeepSeek41<'_> {
         start: usize,
         inputs: Range<usize>,
         phase: impl Fn(usize) -> &'a super::RotarySinCos,
+        snapshots: Option<&mut Vec<CompressionPending>>,
     ) -> io::Result<Vec<super::DeviceCompression>> {
         use super::{ActivationRow, DeviceCompression};
         let ratio = self.ratios[layer] as usize;
         let rows = inputs.len();
         let src = self.sources[layer];
         if ratio == 0
-            || !start.is_multiple_of(ratio)
-            || !rows.is_multiple_of(ratio)
+            || (snapshots.is_none()
+                && (!start.is_multiple_of(ratio)
+                    || !rows.is_multiple_of(ratio)
+                    || self.attention[layer].pending.is_some()))
             || self.index.is_none()
-            || self.attention[layer].pending.is_some()
             || !source(layer)
         {
             return inputs
@@ -495,7 +574,7 @@ impl DeepSeek41<'_> {
                 .collect();
         }
         let mut latents = if src == layer {
-            self.compress_batch(layer, start, inputs.clone(), &phase, ratio)?
+            self.compress_batch(layer, start, inputs.clone(), &phase, ratio, snapshots)?
         } else {
             Vec::new()
         }
