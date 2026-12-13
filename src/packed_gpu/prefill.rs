@@ -1472,7 +1472,7 @@ mod tests {
                     },
                     &slots,
                     &plan,
-                    Some(SharedExpertEdit::<fn(&mut [f32])>::Device(0.)),
+                    Some(SharedExpertEdit::Device(0.)),
                     None,
                 )?;
                 let mut result = vec![0f32; len];

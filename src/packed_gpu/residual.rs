@@ -783,7 +783,7 @@ impl PackedMatvec {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "hip"))]
     pub(super) fn test_residual_input(&mut self, input: &[f32]) -> io::Result<()> {
         let width = input.len();
         self.residual = Some(DeviceResidual {
