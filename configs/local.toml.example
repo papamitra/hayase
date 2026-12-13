@@ -11,6 +11,9 @@ extends = "auto"
 [paths]
 model = "weights/first-shard.gguf"
 expert_profile = "weights/expert-profile.json" # required by the R9700 host cache
+# For the balanced R9700 preset, uncomment and set the DSpark path.
+# For R9700 without DSpark, set extends = "r9700-base.toml" above.
+# dspark = "weights/draft.gguf"
 # uncensor = "weights/direction.abl1"
 # stream_json = "weights/tokenizer.json"
 

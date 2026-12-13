@@ -742,7 +742,28 @@ mod tests {
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
         assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));
         assert!(!g["io"]["io_uring"].as_bool().unwrap());
-        assert!(!r["io"]["io_uring"].as_bool().unwrap());
+        assert!(r["io"]["io_uring"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn balanced_r9700_adds_only_prefill_to_fast() {
+        let balanced = printed(&["--config", "configs/r9700.toml", "--print-config"]);
+        let mut fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
+        assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
+        assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
+        assert_eq!(fast["engine"]["host_tail_keep"].as_integer(), Some(2));
+        assert_eq!(
+            fast["engine"]["ssd_skip_coverage_pct"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
+        fast["engine"]["prefill_experts"] = Value::Integer(4);
+        fast["gpu"]["wmma_dense"] = Value::Boolean(true);
+        fast["gpu"]["wmma_experts"] = Value::Boolean(true);
+        assert_eq!(balanced, fast);
+        let prefill = printed(&["--config", "configs/r9700-prefill.toml", "--print-config"]);
+        assert_eq!(prefill["engine"]["prefill_experts"].as_integer(), Some(3));
+        assert_eq!(prefill["engine"]["ssd_tail_keep"].as_integer(), Some(0));
     }
 
     #[cfg(any(feature = "cuda", feature = "hip"))]

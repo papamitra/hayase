@@ -1,7 +1,7 @@
 # Alternative for long stalls during memory reclaim on HIP.
 # Copies experts into dedicated host RAM. Requires O_DIRECT and io_uring.
 # May increase startup time and physical SSD reads.
-extends = "r9700.toml"
+extends = "r9700-base.toml"
 
 [cache]
 host_expert_file_pages = false

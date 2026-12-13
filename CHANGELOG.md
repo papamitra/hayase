@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- R9700の既定TOML（HIPの `--config auto`）を、長文入力で上位4件とINT8 WMMAを使い、デコードでFast設定を使うバランス型に変更した。生成結果は変わり得る。DSparkの重みを `paths.dspark` または `--dspark` で指定する。従来の設定は `configs/r9700-base.toml` に残し、個別のプリセットは従来の動作を維持した。
+
 - DeepSeek V4.1で `prefill_experts` と `disk_keep` を併用した際、SSDから読むべきexpertが入力位置によって誤って省かれる問題を修正した。寄与の大きいexpertに絞った後も、SSD読み出しの要否はルーターが返した元の順位と重みで判定する。演算対象から外れた経路は保護の対象に含めない。
 - `--print-config` のTOMLコメントに、複数トークンの入力と単一トークン・投機検証で使うSSD省略規則を表示する。キャッシュなしのQ8やFP32、有効な `max_cold_share` と `disk_keep` による省略の併用は、モデルを開く前にエラーにする。
 
