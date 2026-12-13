@@ -21,7 +21,26 @@ struct AttentionSelection {
 struct LinearSelection {
     __device__ unsigned operator()(unsigned i) const { return i; }
 };
-template <unsigned HeadsPerWave = 1, typename Selection>
+// Each complete wave follows the same XOR tree. On gfx1201, exchange
+// halves directly and use quad permutations for the two shortest steps.
+template <bool Batched>
+__device__ __forceinline__ float attention_xor(float x, unsigned distance) {
+#if defined(__HIP__) && defined(__gfx1201__)
+    if constexpr (Batched) {
+        const int bits = __float_as_int(x);
+        if (distance == 16)
+            return __int_as_float(__builtin_amdgcn_permlanex16(
+                0, bits, 0x76543210, 0xfedcba98, false, false));
+        if (distance == 2)
+            return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0x4e, 15, 15, false));
+        if (distance == 1)
+            return __int_as_float(__builtin_amdgcn_mov_dpp(bits, 0xb1, 15, 15, false));
+    }
+#endif
+    return q8_xor(x, distance);
+}
+
+template <unsigned HeadsPerWave = 1, bool Batched = false, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
@@ -75,7 +94,8 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
         }
 #pragma unroll
         for (unsigned h = 0; h < HeadsPerWave; ++h) {
-            for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += q8_xor(dot[h], d);
+#pragma unroll
+            for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += attention_xor<Batched>(dot[h], d);
             if (lane == j) logit[h] = dot[h] * scale;
         }
     }
@@ -83,10 +103,12 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
 #pragma unroll
     for (unsigned h = 0; h < HeadsPerWave; ++h) {
         float maximum = logit[h];
-        for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, q8_xor(maximum, d));
+#pragma unroll
+        for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, attention_xor<Batched>(maximum, d));
         weight[h] = lane < rows ? expf(logit[h] - maximum) : 0.0f;
         float denominator = weight[h];
-        for (unsigned d = Q8Width / 2; d; d /= 2) denominator += q8_xor(denominator, d);
+#pragma unroll
+        for (unsigned d = Q8Width / 2; d; d /= 2) denominator += attention_xor<Batched>(denominator, d);
         auto* tile = partials + (blockIdx.y * heads + head + h * Waves) * PartialStride;
         if (lane == 0) {
             tile[0] = maximum;
@@ -222,7 +244,7 @@ __global__ void score_queries(float* partials, const float* query, const __half2
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
-    score_tile<HeadsPerWave>(partials + i * gridDim.y * heads * PartialStride,
+    score_tile<HeadsPerWave, true>(partials + i * gridDim.y * heads * PartialStride,
                   query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
                   heads, p.rows, p.total, p.forward, scale, p.slots);
 }
