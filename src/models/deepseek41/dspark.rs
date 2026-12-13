@@ -944,7 +944,7 @@ impl Drafter<'_> {
             ExpertInputs::Routed(BLOCK),
             &uses,
             &experts,
-            None::<fn(&mut [f32])>,
+            None,
             Some(&output_scales),
         )
     }

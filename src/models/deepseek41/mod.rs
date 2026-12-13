@@ -741,6 +741,9 @@ impl<'a> DeepSeek41<'a> {
                 bias.extend(self.vector(&block(layer, "exp_probs_b.bias"), EXPERTS)?);
             }
             self.gpu.reserve_router(&bias, TOP_EXPERTS)?;
+            // Host prefill can span more rows than GPU residual verification.
+            #[cfg(feature = "cuda")]
+            self.gpu.reserve_router_window(CONTEXT)?;
         }
         Ok(self)
     }

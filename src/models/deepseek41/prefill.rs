@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::packed_gpu::{ActivationRow, ExpertInputs, PrefillExpert, PrefillUse};
+use crate::packed_gpu::{ActivationRow, ExpertInputs, PrefillExpert, PrefillUse, SharedExpertEdit};
 
 use super::{
     CONTEXT, CompressionPending, DIM, DeepSeek41, EXPERTS, ExpertMode, LAYERS, LayerExperts, Mix,
@@ -520,15 +520,17 @@ impl DeepSeek41<'_> {
 
     pub(super) fn prefill_moe(&mut self, layer: usize, inputs: &[f32]) -> io::Result<Vec<f32>> {
         let rows = inputs.len() / DIM;
-        let prepared =
-            if rows >= 8 && self.prefill_capacity() > CONTEXT && self.gpu.has_gpu_router() {
-                self.measure(
-                    |p| &mut p.router_ns,
-                    |engine| engine.route_batch(layer, rows, Some(inputs)),
-                )?
-            } else {
-                None
-            };
+        let prepared = if rows >= 8
+            && (cfg!(feature = "cuda") || self.prefill_capacity() > CONTEXT)
+            && self.gpu.has_gpu_router()
+        {
+            self.measure(
+                |p| &mut p.router_ns,
+                |engine| engine.route_batch(layer, rows, Some(inputs)),
+            )?
+        } else {
+            None
+        };
         let route = |engine: &mut Self, token| match &prepared {
             Some(routes) => Ok(routes[token]),
             None => engine.route(
@@ -537,9 +539,26 @@ impl DeepSeek41<'_> {
             ),
         };
         self.run_prefill_moe(layer, rows, route, |engine, uses, experts| {
-            let edit_shared = engine.ablation.as_ref().map(|edit| {
-                move |output: &mut [f32]| edit.project(layer, Output::SharedExpert, output)
-            });
+            // Even with host residuals, the shared contributions are still
+            // on the device. Reuse the ordered residual projection if loaded.
+            let host_edit;
+            let edit_shared = match &engine.ablation {
+                Some(edit)
+                    if cfg!(feature = "cuda")
+                        && rows > 1
+                        && engine.gpu.residual_directions_bytes() != 0 =>
+                {
+                    Some(SharedExpertEdit::Device(
+                        edit.strength(layer, Output::SharedExpert),
+                    ))
+                }
+                Some(edit) => {
+                    host_edit =
+                        |output: &mut [f32]| edit.project(layer, Output::SharedExpert, output);
+                    Some(SharedExpertEdit::Host(&host_edit))
+                }
+                None => None,
+            };
             let inputs = if prepared.is_some() {
                 ExpertInputs::PrefillRouted(rows)
             } else if inputs.len() == DIM {

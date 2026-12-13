@@ -85,6 +85,7 @@ pub(super) struct DirectReader {
     files: Arc<[File]>,
     pending: VecDeque<Pending>,
     slots: Vec<[PinnedBuffer; 3]>,
+    batch_size: usize,
     capacities: [usize; 3],
 }
 
@@ -102,7 +103,7 @@ impl DirectReader {
     }
 
     pub(super) fn capacity(&self) -> usize {
-        self.slots.len()
+        self.batch_size
     }
 }
 
@@ -154,7 +155,14 @@ impl PackedMatvec {
             .div_ceil(3)
             .clamp(1, super::MAX_EXPERT_BATCH);
         let mut slots = Vec::new();
-        for _ in 0..count.min(budget / bytes) {
+        // Keep one more batch reading while the previous batch uploads.
+        // Preload and decode still submit at most one batch at a time.
+        let depth = if self.parallel_weight_reads {
+            2 * count
+        } else {
+            count
+        };
+        for _ in 0..depth.min(budget / bytes) {
             let [gate, up, down] = capacities.map(PinnedBuffer::new);
             match (gate, up, down) {
                 (Ok(g), Ok(u), Ok(d)) => slots.push([g, u, d]),
@@ -172,6 +180,7 @@ impl PackedMatvec {
         self.direct = Some(DirectReader {
             files: files.into(),
             pending: VecDeque::with_capacity(slots.len()),
+            batch_size: count.min(slots.len()),
             slots,
             capacities,
         });
@@ -180,28 +189,31 @@ impl PackedMatvec {
 
     // Routing is final. Read into the existing host slots while the shared
     // and resident experts run. Do not evict anything until the ordinary claim.
-    pub(super) fn start_direct_reads(
+    pub(super) fn start_direct_reads<'a>(
         &mut self,
         model: &Gguf,
-        experts: &[PrefillExpert<'_>],
+        experts: &mut impl Iterator<Item = &'a PrefillExpert<'a>>,
     ) -> io::Result<()> {
         let (Some(reader), Some(cache), Some(pool)) =
             (&mut self.direct, &self.routed, &self.cpu_worker_pool)
         else {
             return Ok(());
         };
-        debug_assert!(reader.pending.is_empty());
-        for work in experts {
-            if reader.pending.len() == reader.capacity() {
-                break;
-            }
+        while reader.pending.len() < reader.slots.len()
+            && let Some(work) = experts.next()
+        {
             let Some(route @ (layer, id)) = work.expert.routed else {
                 continue;
             };
             let Some(sizes) = cache.missing_sizes(layer, id) else {
                 continue;
             };
-            let slot = reader.pending.len();
+            // Pending reads occupy consecutive slots in issue order, including
+            // when a GPU batch consumes only part of the queue.
+            let slot = reader
+                .pending
+                .back()
+                .map_or(0, |p| (p.slot + 1) % reader.slots.len());
             let (tx, parts) = mpsc::channel();
             reader.pending.push_back(Pending { route, slot, parts });
             for (i, (name, row)) in work.expert.sources.iter().enumerate() {
@@ -527,16 +539,16 @@ mod tests {
                     ExpertInputs::Host(&[0.125f32; 64][..rows * 32]),
                     &uses,
                     &groups,
-                    None::<fn(&mut [f32])>,
+                    None,
                     None,
                 )
             };
             if rows == 2 && threads == 12 && !preload {
                 // Abandon a plan after dispatch, before any cache claims. A
                 // subsequent request must have all host buffers available.
-                gpu.start_direct_reads(&model, &groups)?;
+                gpu.start_direct_reads(&model, &mut groups.iter())?;
                 let reader = gpu.direct.as_mut().unwrap();
-                assert_eq!(reader.pending.len(), reader.capacity());
+                assert_eq!(reader.pending.len(), reader.slots.len().min(6));
                 assert!(reader.slots[0][0].prepare(1).is_err());
                 reader.drain();
                 for slot in reader.slots.iter_mut().flatten() {
@@ -567,7 +579,7 @@ mod tests {
                         ExpertInputs::Host(&[0.125; 64]),
                         &uses,
                         &[shared, bad],
-                        None::<fn(&mut [f32])>,
+                        None,
                         None
                     )
                     .is_err()
@@ -607,11 +619,7 @@ mod tests {
             } else {
                 6
             };
-            let ahead = if rows > 1 && threads > 1 {
-                misses.min(threads.div_ceil(3))
-            } else {
-                0
-            };
+            let ahead = if rows > 1 && threads > 1 { misses } else { 0 };
             assert_eq!(stats.expert_read_ahead_hits, ahead as u64);
             assert_eq!(stats.expert_read_ahead_bytes, ahead * 3 * 32 * 34);
             assert_eq!(stats.weight_read_bytes, misses * 3 * 32 * 34 + 3 * 32 * 34);
@@ -631,6 +639,8 @@ mod tests {
         };
         let reference = run(2, 1, false, false, WarmPolicy::Standard)?;
         assert_eq!(reference, run(2, 3, false, false, WarmPolicy::Standard)?);
+        // Three batches of two misses must wrap and reuse the first two slots.
+        assert_eq!(reference, run(2, 6, false, false, WarmPolicy::Standard)?);
         assert_eq!(reference, run(2, 12, false, false, WarmPolicy::Standard)?);
         assert_eq!(reference, run(2, 12, true, false, WarmPolicy::Standard)?);
         // Single-token decode stays on demand, even with parallel readers.

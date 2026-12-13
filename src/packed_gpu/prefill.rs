@@ -196,8 +196,8 @@ impl PrefillScratch {
     }
 }
 
-enum SharedExpertEdit<F> {
-    Host(F),
+pub(crate) enum SharedExpertEdit<'a> {
+    Host(&'a dyn Fn(&mut [f32])),
     Device(f32),
 }
 
@@ -338,17 +338,11 @@ impl PackedMatvec {
         inputs: ExpertInputs<'_>,
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
-        edit_shared: Option<impl Fn(&mut [f32])>,
+        edit_shared: Option<SharedExpertEdit<'_>>,
         output_scales: Option<&[f32]>,
     ) -> io::Result<Vec<f32>> {
-        let (out, count) = self.enqueue_prefill_experts(
-            model,
-            inputs,
-            uses,
-            experts,
-            edit_shared.map(SharedExpertEdit::Host),
-            output_scales,
-        )?;
+        let (out, count) =
+            self.enqueue_prefill_experts(model, inputs, uses, experts, edit_shared, output_scales)?;
         let mut result = vec![0.0f32; count];
         self.download_bytes(
             out,
@@ -372,7 +366,7 @@ impl PackedMatvec {
             ExpertInputs::Residual { rows, verification },
             uses,
             experts,
-            Some(SharedExpertEdit::<fn(&mut [f32])>::Device(shared_strength)),
+            Some(SharedExpertEdit::Device(shared_strength)),
             None,
         )?;
         self.expand_residual(0, rows, part, out)
@@ -384,7 +378,7 @@ impl PackedMatvec {
         inputs: ExpertInputs<'_>,
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
-        edit_shared: Option<SharedExpertEdit<impl Fn(&mut [f32])>>,
+        edit_shared: Option<SharedExpertEdit<'_>>,
         output_scales: Option<&[f32]>,
     ) -> io::Result<(*mut c_void, usize)> {
         let result =
@@ -411,7 +405,7 @@ impl PackedMatvec {
         inputs: ExpertInputs<'_>,
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
-        edit_shared: Option<SharedExpertEdit<impl Fn(&mut [f32])>>,
+        edit_shared: Option<SharedExpertEdit<'_>>,
         output_scales: Option<&[f32]>,
     ) -> io::Result<(*mut c_void, usize)> {
         let batch = self
@@ -496,17 +490,34 @@ impl PackedMatvec {
                 ..
             }
         );
+        // Each expert writes its own slots. Execution order can change while
+        // the final sum still follows each token's router order.
+        let recent = self.routed.as_mut().is_some_and(|cache| {
+            cache.record_window(experts.iter().filter_map(|work| work.expert.routed))
+        });
+        let order = if recent || self.resident_experts_first_bytes() != 0 {
+            self.prefill_resident_first(experts, verification)
+        } else {
+            None
+        };
+        let group_at = |i| order.as_ref().map_or(i, |order| order[i]);
+        // Walk the same order for refills. By the time a slot frees up, an
+        // already processed resident expert may have been evicted.
         // Only prefill exposed enough shared work to hide I/O reliably.
         // Keep single-token decode and residual verification on demand.
         #[cfg(feature = "cuda")]
-        if n > 1
+        let mut direct_plan = if n > 1
             && !verification
             && self.direct.is_some()
             && self.parallel_weight_reads
             && self.host_experts.is_none()
         {
-            self.start_direct_reads(model, experts)?;
-        }
+            let mut plan = (0..experts.len()).map(|i| &experts[group_at(i)]);
+            self.start_direct_reads(model, &mut plan)?;
+            Some(plan)
+        } else {
+            None
+        };
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
         }
@@ -528,17 +539,6 @@ impl PackedMatvec {
             self.pack_expert_q8(buffers.input, input, dim, n as u32)?;
         }
 
-        // Each expert writes its own slots. Execution order can change while
-        // the final sum still follows each token's router order.
-        let recent = self.routed.as_mut().is_some_and(|cache| {
-            cache.record_window(experts.iter().filter_map(|work| work.expert.routed))
-        });
-        let order = if recent || self.resident_experts_first_bytes() != 0 {
-            self.prefill_resident_first(experts, verification)
-        } else {
-            None
-        };
-        let group_at = |i| order.as_ref().map_or(i, |order| order[i]);
         let batch_q8 = buffers.q8.is_some() && self.resident_expert_batch_bytes() != 0;
         // Queue only disk misses, in the same order as the GPU submissions.
         // Resident batches and file-backed host hits don't consume queue slots.
@@ -558,6 +558,12 @@ impl PackedMatvec {
         let mut remaining_misses = misses.as_slice();
         let mut next = 0;
         while next < experts.len() {
+            #[cfg(feature = "cuda")]
+            if let Some(plan) = &mut direct_plan
+                && plan.len() != 0
+            {
+                self.start_direct_reads(model, plan)?;
+            }
             if !remaining_misses.is_empty()
                 && self.prefetch.as_ref().is_some_and(|p| !p.queue_full())
             {
@@ -1284,7 +1290,7 @@ mod tests {
                     ExpertInputs::Host(&input),
                     &uses,
                     &groups,
-                    None::<fn(&mut [f32])>,
+                    None,
                     None,
                 )
             };
