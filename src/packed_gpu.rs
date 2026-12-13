@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod aligned;
 mod attention;
+mod cpu_expert;
 #[cfg(feature = "cuda")]
 mod direct;
 #[cfg(feature = "hip")]
@@ -466,6 +467,7 @@ pub(crate) enum ActivationRow<'a> {
     Residual(usize),
 }
 
+#[derive(Clone)]
 pub struct Expert<'a> {
     pub sources: [(&'a str, u64); 3],
     pub routed: Option<(usize, usize)>,
@@ -473,6 +475,12 @@ pub struct Expert<'a> {
 }
 
 pub struct PackedMatvec {
+    #[cfg(feature = "hip")]
+    gemm: Option<prefill::gemm::Tuning>,
+    pub(crate) gemm_calls: usize,
+    pub(crate) gemm_trials: usize,
+    pub(crate) cpu_expert: bool,
+    pub(crate) cpu_routes: usize,
     prefetch: Option<Prefetcher>,
     cpu_worker_pool: Option<Arc<rayon::ThreadPool>>,
     parallel_weight_reads: bool,
@@ -527,6 +535,12 @@ impl PackedMatvec {
         Ok(Self {
             prefetch: None,
             cpu_worker_pool: None,
+            #[cfg(feature = "hip")]
+            gemm: None,
+            gemm_calls: 0,
+            gemm_trials: 0,
+            cpu_expert: false,
+            cpu_routes: 0,
             parallel_weight_reads: false,
             pipeline: None,
             #[cfg(feature = "cuda")]

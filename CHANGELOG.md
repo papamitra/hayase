@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- GPU残差を使う通常デコードで、ホストキャッシュにあるVRAM未常駐のIQ系expertを各層最大1件CPUで並行計算する `--cpu-expert`（`engine.cpu_expert`）を追加した。CPU側はFP32で積和する。
+- R9700の一括処理で、16行以上のキャッシュ済みIQ系expertに対してQ8のMMQとFP16展開GEMMを実測して選ぶ `--auto-expert-gemm`（`gpu.auto_expert_gemm`）を追加した。初回は両方式を同じ入力で実行し、形式と行数帯ごとに選択を保存する。どちらの機能も既定で無効。
+
 - 索引キーの半精度保存 `--fp16-index` と、R9700の索引・タイルAttentionでFP16の上位値と残差を使う `--wmma-index`、`--wmma-attention` を追加した。TOMLは `gpu.fp16_index`、`gpu.wmma_index`、`gpu.wmma_attention`。丸めで順位や出力が変わり得るため既定で無効。
 - TOMLを介さない直接起動でも `--adaptive-ngram` の幅を未指定時5にした。
 

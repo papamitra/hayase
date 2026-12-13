@@ -202,6 +202,8 @@ pub(in crate::models) fn run(
     let mut wmma_index = false;
     let mut wmma_attention = false;
     let mut fp16_index = false;
+    let mut cpu_expert = false;
+    let mut auto_expert_gemm = false;
     let mut ngram_draft = None;
     let mut draft_path = None;
     let mut draft_cache = None;
@@ -275,6 +277,8 @@ pub(in crate::models) fn run(
             || arg == "--wmma-index"
             || arg == "--wmma-attention"
             || arg == "--fp16-index"
+            || arg == "--cpu-expert"
+            || arg == "--auto-expert-gemm"
             || arg == "--ngram-draft"
             || arg == "--dspark"
             || arg == "--dspark-cache-mib"
@@ -442,6 +446,10 @@ pub(in crate::models) fn run(
             wmma_attention = true;
         } else if arg == "--fp16-index" {
             fp16_index = true;
+        } else if arg == "--cpu-expert" {
+            cpu_expert = true;
+        } else if arg == "--auto-expert-gemm" {
+            auto_expert_gemm = true;
         } else if arg == "--ngram-draft" {
             let width: usize = args
                 .next()
@@ -782,6 +790,16 @@ pub(in crate::models) fn run(
         context,
         fp16_index,
     )?;
+    if cpu_expert && !gpu_residual {
+        return Err("--cpu-expert requires --gpu-residual".into());
+    }
+    if auto_expert_gemm {
+        #[cfg(feature = "hip")]
+        engine.gpu.enable_auto_gemm(super::DIM, super::WIDTH)?;
+        #[cfg(feature = "cuda")]
+        return Err("auto expert GEMM requires gfx1201".into());
+    }
+    engine.gpu.cpu_expert = cpu_expert;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
     engine.fast_verify = fast_verify;
@@ -1029,6 +1047,8 @@ pub(in crate::models) fn run(
             "wmma_index": wmma_index,
             "wmma_attention": wmma_attention,
             "fp16_index": fp16_index,
+            "cpu_expert": cpu_expert,
+            "auto_expert_gemm": auto_expert_gemm,
             "ngram_draft": ngram_draft,
             "dspark": drafter.as_ref().map(|draft| json!({
                 "width": dspark_width,
@@ -1323,6 +1343,9 @@ fn generate(
         draft_confidence,
         max_draft_backoff,
     } = *settings;
+    engine.gpu.gemm_calls = 0;
+    engine.gpu.gemm_trials = 0;
+    engine.gpu.cpu_routes = 0;
     engine.upper_rows_skipped = 0;
     if prompt.len() > engine.context {
         return Err(format!(
@@ -1549,7 +1572,7 @@ fn generate(
             "dspark_commit_ns": dspark_commit_ns,
             "dspark_context_rows_skipped": drafter.as_ref().map_or(0, |draft| draft.skipped_context_rows),
             "verification_ns": verification_ns,
-            "verification_rounds": verification_rounds, "batch_verifications":engine.batch_verifications,"upper_rows_skipped":engine.upper_rows_skipped,
+            "gemm_calls":engine.gpu.gemm_calls,"gemm_trials":engine.gpu.gemm_trials,"cpu_routes":engine.gpu.cpu_routes, "verification_rounds": verification_rounds, "batch_verifications":engine.batch_verifications,"upper_rows_skipped":engine.upper_rows_skipped,
             "verification_output_pairs": engine.verification_output_pairs,
             "decode_storage_read_bytes": decode_storage_bytes,
             "finish_reason": if token == eos { "eos" } else { "limit" },

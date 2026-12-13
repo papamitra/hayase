@@ -413,6 +413,35 @@ impl HostExperts {
         })
     }
 
+    pub(super) fn copy_matrices(
+        &self,
+        (layer, id): (usize, usize),
+        sizes: [usize; 3],
+    ) -> Option<[Vec<u8>; 3]> {
+        let slot = self.slots.get(layer)?.get(id)?.as_ref()?;
+        if slot.sizes != sizes {
+            return None;
+        }
+        let sources = match (&self.backing, slot.source) {
+            (Backing::Copy(mem), Source::Copy(offset)) => {
+                let p = mem.address.wrapping_byte_add(offset).cast_const();
+                [
+                    p,
+                    p.wrapping_byte_add(sizes[0]),
+                    p.wrapping_byte_add(sizes[0] + sizes[1]),
+                ]
+            }
+            #[cfg(feature = "hip")]
+            (Backing::File(_), Source::File(p)) => p,
+            #[cfg(feature = "hip")]
+            _ => return None,
+        };
+        // Slots point to immutable, initialized matrix spans owned by self.
+        // Give the worker its own copy in case GPU submission fails early.
+        Some(std::array::from_fn(|i| {
+            unsafe { std::slice::from_raw_parts(sources[i].cast::<u8>(), sizes[i]) }.to_vec()
+        }))
+    }
     pub(super) fn contains(&self, (layer, expert): (usize, usize)) -> bool {
         self.slots
             .get(layer)

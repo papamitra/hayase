@@ -32,6 +32,20 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Share the GGML lookup tables with the host worker.
+    let header = std::fs::read_to_string("gpu/ggml-codebooks.h").unwrap();
+    let mut tables = String::new();
+    for entry in header.split("static __device__ const uint").skip(1) {
+        let (bits, rest) = entry.split_once("_t ").unwrap();
+        let (name, rest) = rest.split_once('[').unwrap();
+        let (size, rest) = rest.split_once("] = {").unwrap();
+        let (items, _) = rest.split_once("};").unwrap();
+        tables.push_str(&format!(
+            "static {}:[u{bits};{size}]=[{items}];\n",
+            name.to_uppercase()
+        ));
+    }
+    std::fs::write(out.join("codebooks.rs"), tables).unwrap();
     let status = Command::new("sh")
         .arg("gpu/build.sh")
         .arg(backend)

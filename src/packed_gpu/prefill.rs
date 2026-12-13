@@ -1,3 +1,5 @@
+#[cfg(feature = "hip")]
+pub(super) mod gemm;
 use std::{ffi::c_void, io, ops::Range, time::Instant};
 
 use crate::{
@@ -17,6 +19,7 @@ pub(crate) struct PrefillUse {
     pub(crate) scale: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct PrefillExpert<'a> {
     pub(crate) expert: Expert<'a>,
     pub(crate) uses: Range<usize>,
@@ -489,6 +492,67 @@ impl PackedMatvec {
                 ..
             }
         );
+        let mut cpu = None;
+        let mut filtered;
+        let mut experts = experts;
+        if self.cpu_expert
+            && matches!(
+                inputs,
+                ExpertInputs::Residual {
+                    rows: 1,
+                    verification: false
+                }
+            )
+            && dim.is_multiple_of(256)
+            && buffers.width.is_multiple_of(256)
+            && let Some(host) = &self.host_experts
+        {
+            for (i, work) in experts.iter().enumerate().skip(1) {
+                let Some(route) = work.expert.routed else {
+                    continue;
+                };
+                if self.cached_route(route.0, route.1)
+                    || !host.contains(route)
+                    || work.uses.len() != 1
+                {
+                    continue;
+                }
+                let mut kinds = [TensorType::F32; 3];
+                let mut sizes = [0; 3];
+                for (j, (name, _)) in work.expert.sources.iter().enumerate() {
+                    let t = model.tensor(name)?;
+                    kinds[j] = t.kind;
+                    sizes[j] = if j == 2 {
+                        matrix_bytes(t, buffers.width, dim)?
+                    } else {
+                        matrix_bytes(t, dim, buffers.width)?
+                    };
+                }
+                if !kinds.iter().copied().all(super::cpu_expert::supported) {
+                    continue;
+                }
+                let Some(matrices) = host.copy_matrices(route, sizes) else {
+                    continue;
+                };
+                let usage = *uses
+                    .get(work.uses.start)
+                    .ok_or_else(|| io::Error::other("invalid CPU expert use"))?;
+                if usage.slot as usize >= routes || usage.token != 0 {
+                    return Err(io::Error::other("invalid CPU slot"));
+                }
+                let mut x = vec![0.; dim];
+                self.download_bytes(input, x.as_mut_ptr().cast(), dim * 4)?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                rayon::spawn(move || {
+                    let _ = tx.send(super::cpu_expert::compute(kinds, matrices, x, usage.scale));
+                });
+                cpu = Some((usage.slot as usize, rx));
+                filtered = experts.to_vec();
+                filtered.remove(i);
+                experts = &filtered;
+                break;
+            }
+        }
         // Each expert writes its own slots. Execution order can change while
         // the final sum still follows each token's router order.
         let recent = self.routed.as_mut().is_some_and(|cache| {
@@ -662,6 +726,19 @@ impl PackedMatvec {
                     None => {}
                 }
             }
+        }
+        if let Some((slot, rx)) = cpu {
+            let values = rx
+                .recv()
+                .map_err(|_| io::Error::other("CPU expert failed"))?;
+            if values.len() != dim {
+                return Err(io::Error::other("invalid CPU output"));
+            }
+            self.upload_activation(
+                buffers.contributions.wrapping_byte_add(slot * dim * 4),
+                &values,
+            )?;
+            self.cpu_routes += 1;
         }
         self.launch("sum prefill expert contributions", |_| unsafe {
             ds_gpu_sum_prefill_experts(
@@ -1061,6 +1138,14 @@ impl PackedMatvec {
             {
                 self.upload_direct_experts(model, std::iter::once((expert, *slot)))?;
                 slot.hit = true;
+            }
+            #[cfg(feature = "hip")]
+            if count >= 16
+                && self.gemm.is_some()
+                && buffers.q8.is_some()
+                && let Some(slot) = available.filter(|s| s.hit)
+            {
+                return self.tuned_expert(model, expert, slot, buffers, count);
             }
             self.run_prefill_matrices(model, expert.sources, available, buffers, count)
         })();

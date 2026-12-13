@@ -95,3 +95,37 @@ __global__ void matrix_attention(float* partials, const float* query, const __ha
 }
 }
 #endif
+
+#if defined(__HIP__)
+namespace {
+template<unsigned Kind, unsigned Elements, unsigned Bytes>
+__global__ void expand_half_matrix(const uint8_t* src, _Float16* dst, unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = unpack<Kind>(src + (i / Elements) * Bytes, i % Elements);
+}
+
+// A is indexed by token for gate/up and contiguous for down.
+// B is the row-major, transposed right operand. Scatter down to router slots.
+__global__ void expert_half_gemm(const float* x, const _Float16* matrix, float* out,
+    const PrefillExpertUse* uses, unsigned rows, unsigned cols, unsigned tokens, bool down) {
+    const unsigned lane = threadIdx.x % 32, col = lane % 16;
+    const unsigned row = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + col;
+    const unsigned first = blockIdx.y * 16;
+    const unsigned token = min(first + col,tokens - 1);
+    x += (down ? token : uses[token].token) * cols;
+    matrix += row * cols;
+    Float8 acc{};
+    for (unsigned k=lane/16*8; k<cols; k+=16) {
+        Half8 a,b;
+#pragma unroll
+        for(unsigned i=0;i<8;i++) {a[i]=x[k+i]; b[i]=matrix[k+i];}
+        acc=mma16(a,b,acc);
+    }
+#pragma unroll
+    for(unsigned i=0;i<8;i++){
+        unsigned t=first+lane/16*8+i;
+        if(t<tokens) out[(down?uses[t].slot:t)*rows+row]=acc[i];
+    }
+}
+}
+#endif

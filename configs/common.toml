@@ -15,4 +15,4 @@ io_uring = false
 prefetch_engram = false
 
 [speculative]
-ngram_draft = 0
+# ngram_draft = 0  # Defaults to 5 with adaptive_ngram, otherwise 0.

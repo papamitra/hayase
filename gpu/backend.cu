@@ -1512,3 +1512,24 @@ extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const floa
     else launch(keys);
     return RUNTIME(GetLastError)();
 }
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_expert_half(unsigned kind, const uint8_t* weights, _Float16* temp,
+    const float* x, float* out, const PrefillExpertUse* uses,
+    unsigned rows, unsigned cols, unsigned tokens, bool down) {
+    if(!rows || rows%64 || !cols || cols%256 || !tokens) return hipErrorInvalidValue;
+    unsigned n=rows*cols;
+#define EXPAND(id, elements, bytes) \
+    case id: expand_half_matrix<id,elements,bytes><<<n/256,256>>>(weights,temp,n); break
+    switch(kind){
+        EXPAND(16,256,66); EXPAND(17,256,74); EXPAND(18,256,98);
+        EXPAND(19,256,50); EXPAND(22,256,82);
+        default: return hipErrorInvalidValue;
+    }
+#undef EXPAND
+    auto status=hipGetLastError();
+    if(status!=hipSuccess) return status;
+    expert_half_gemm<<<dim3(rows/64,(tokens+15)/16),128>>>(x,temp,out,uses,rows,cols,tokens,down);
+    return hipGetLastError();
+}
+#endif

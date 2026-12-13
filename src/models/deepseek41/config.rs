@@ -100,6 +100,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.wmma_index", "wmma-index", OFF),
     ("gpu.wmma_attention", "wmma-attention", OFF),
     ("gpu.fp16_index", "fp16-index", OFF),
+    ("engine.cpu_expert", "cpu-expert", OFF),
+    ("gpu.auto_expert_gemm", "auto-expert-gemm", OFF),
     ("speculative.ngram_draft", "ngram-draft", Number(0, 8)),
     ("speculative.dspark_cache_mib", "dspark-cache-mib", MIB),
     (
