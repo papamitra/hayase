@@ -6,7 +6,7 @@ HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験�
 
 **現在のHayaseは、ほぼ DeepSeek V4.1 Flash 1017 の `UD-IQ2_XXS`（GGUF）専用です。** 開発と実機検証はこの構成を中心に行っており、他のモデルや量子化形式での動作は保証していません。
 
-Hayaseは、推論処理の設計と高速化で [Abyss](https://github.com/zephel01/Abyss) の実装を大いに参考にしています。
+Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://github.com/zephel01/Abyss) と [Strata-DS](https://github.com/Jackwwg83/Strata-DS) の実装を参考にしています。
 
 ## 実機テスト環境
 

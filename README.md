@@ -6,7 +6,7 @@ Hayase is an experimental LLM inference engine written in Rust for Linux on amd6
 
 **Model support is currently narrow.** Hayase is built and tested almost exclusively for DeepSeek V4.1 Flash 1017 in the `UD-IQ2_XXS` GGUF format. Other models and quantizations may not work.
 
-Hayase draws heavily on the [Abyss](https://github.com/zephel01/Abyss) implementation for inference design and performance optimizations.
+Hayase draws on [Abyss](https://github.com/zephel01/Abyss) and [Strata-DS](https://github.com/Jackwwg83/Strata-DS) for inference design and performance optimizations.
 
 ## Test systems
 
