@@ -1,0 +1,18 @@
+# Copy to configs/local.toml (ignored by Git), edit paths, then run:
+#   hayase --config configs/local.toml --print-config
+#   hayase --config configs/local.toml
+# Default input is one JSON token array per line (--ds41-batch).
+# CLI overrides win, e.g. --max-tokens 64 --no-expert-read-ahead.
+# "auto" selects r9700.toml for HIP and gb10.toml for CUDA beside this file.
+# Use an explicit parent filename to inspect a preset without a GPU build.
+extends = "auto"
+
+# Data paths are relative to the working directory.
+[paths]
+model = "weights/first-shard.gguf"
+expert_profile = "weights/expert-profile.json" # required by the R9700 host cache
+# uncensor = "weights/direction.abl1"
+# stream_json = "weights/tokenizer.json"
+
+# [engine]
+# reuse_prefix = true  # requires stream_json

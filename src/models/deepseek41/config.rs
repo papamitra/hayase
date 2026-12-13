@@ -1,0 +1,481 @@
+//! Resolve DS4.1 presets before loading the tokenizer, model or GPU.
+//! Feed the canonical options through the same runtime checks as legacy invocations.
+use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
+use toml::{Table, Value};
+
+type Result<T> = std::result::Result<T, String>;
+type Settings = BTreeMap<&'static str, Value>;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Switch(bool), // one-sided flag and its default
+    Toggle,       // both spellings, backend default if omitted
+    Number(i64, i64),
+    Fraction(f64),
+    Text,
+}
+use Kind::*;
+const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
+const OFF: Kind = Switch(false);
+const ON: Kind = Switch(true);
+
+// TOML key, CLI spelling without -- or no-, type. Paths and output size
+// become positional arguments in the legacy interface.
+const OPTIONS: &[(&str, &str, Kind)] = &[
+    ("paths.model", "model", Text),
+    ("paths.stream_json", "stream-json", Text),
+    ("paths.uncensor", "uncensor", Text),
+    ("paths.expert_profile", "expert-profile", Text),
+    ("paths.expert_profile_out", "expert-profile-out", Text),
+    ("paths.expert_mirror", "expert-mirror", Text),
+    ("paths.dspark", "dspark", Text),
+    ("engine.max_tokens", "max-tokens", Number(1, 262144)),
+    ("engine.context", "context", Number(128, 262144)),
+    ("engine.prefill_chunk", "prefill-chunk", Number(1, 8192)),
+    ("engine.reuse_prefix", "reuse-prefix", OFF),
+    ("engine.timing", "timing", OFF),
+    ("engine.trace", "trace", OFF),
+    ("engine.trace_content", "trace-content", OFF),
+    ("engine.expert_mode", "expert-mode", Text),
+    ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
+    ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
+    ("cache.vram_mib", "vram-cache-mib", MIB),
+    ("cache.vram_headroom_mib", "vram-headroom-mib", MIB),
+    ("cache.host_expert_mib", "host-expert-cache-mib", MIB),
+    (
+        "cache.host_expert_file_pages",
+        "host-expert-file-pages",
+        OFF,
+    ),
+    ("cache.warm_expert_cache", "warm-expert-cache", OFF),
+    (
+        "io.weight_read_threads",
+        "weight-read-threads",
+        Number(1, 32),
+    ),
+    ("io.expert_read_ahead", "expert-read-ahead", OFF),
+    ("io.direct_expert_reads", "direct-expert-reads", OFF),
+    ("io.io_uring", "io-uring", OFF),
+    ("io.populate_host_pages", "populate-host-pages", OFF),
+    ("io.prefetch_engram", "prefetch-engram", OFF),
+    ("gpu.weight_copy_stream", "weight-copy-stream", OFF),
+    ("gpu.router", "gpu-router", OFF),
+    ("gpu.wave32_matvec", "wave32-matvec", Toggle),
+    ("gpu.parallel_attention", "parallel-attention", OFF),
+    ("gpu.group_attention_heads", "group-attention-heads", ON),
+    ("gpu.resident_experts_first", "resident-experts-first", OFF),
+    ("gpu.batch_resident_experts", "batch-resident-experts", OFF),
+    ("gpu.fuse_expert_gate_up", "fuse-expert-gate-up", Toggle),
+    (
+        "gpu.grouped_attention_output",
+        "grouped-attention-output",
+        ON,
+    ),
+    ("gpu.q8_attention_output", "q8-attention-output", Toggle),
+    ("gpu.q8_attention_input", "q8-attention-input", Toggle),
+    ("gpu.bf16_residual_mix", "bf16-residual-mix", ON),
+    ("gpu.q8_output_head", "q8-output-head", ON),
+    ("gpu.q8_engram", "q8-engram", ON),
+    ("gpu.paired_attention_input", "paired-attention-input", ON),
+    ("gpu.fused_attention_input", "fused-attention-input", ON),
+    ("gpu.chain_attention_input", "chain-attention-input", OFF),
+    ("gpu.attention", "gpu-attention", Toggle),
+    ("gpu.fp16_kv", "fp16-kv", Toggle),
+    ("gpu.paired_attention", "paired-gpu-attention", OFF),
+    ("gpu.tensor_core_prefill", "tensor-core-prefill", OFF),
+    ("gpu.tiled_attention", "tiled-gpu-attention", OFF),
+    ("gpu.residual", "gpu-residual", OFF),
+    ("gpu.residual_prefill", "gpu-residual-prefill", OFF),
+    ("speculative.ngram_draft", "ngram-draft", Number(0, 8)),
+    ("speculative.dspark_cache_mib", "dspark-cache-mib", MIB),
+    (
+        "speculative.dspark_host_cache_mib",
+        "dspark-host-cache-mib",
+        MIB,
+    ),
+    (
+        "speculative.dspark_confidence",
+        "dspark-confidence",
+        Fraction(1.0),
+    ),
+    ("speculative.dspark_width", "dspark-width", Number(1, 5)),
+    (
+        "speculative.dspark_backoff",
+        "dspark-backoff",
+        Number(0, 128),
+    ),
+];
+
+fn set(values: &mut Settings, key: &'static str, kind: Kind, value: Value) -> Result<()> {
+    let valid = match kind {
+        Switch(_) | Toggle => value.is_bool(),
+        Number(lo, hi) => value.as_integer().is_some_and(|v| {
+            (lo..=hi).contains(&v)
+                && match key {
+                    "engine.prefill_chunk" => v <= 128 || (v as u64).is_power_of_two(),
+                    "cache.vram_headroom_mib" => v >= 256,
+                    _ => true,
+                }
+        }),
+        Fraction(max) => value
+            .as_float()
+            .or_else(|| value.as_integer().map(|v| v as f64))
+            .is_some_and(|v| (0.0..=max).contains(&v)),
+        Text => value.as_str().is_some_and(|s| {
+            !s.is_empty()
+                && !s.contains('\0')
+                && (key != "engine.expert_mode" || matches!(s, "q8" | "fp32" | "q8-skip-weakest"))
+        }),
+    };
+    if !valid {
+        return Err(format!("invalid type or value for {key}"));
+    }
+    values.insert(key, value);
+    Ok(())
+}
+
+fn load(path: &Path, depth: usize, values: &mut Settings) -> Result<()> {
+    if depth >= 8 {
+        return Err("configuration inheritance cycle or more than 8 levels".into());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc = toml::from_str::<Table>(&text)
+        .map_err(|e| format!("{}: {}", path.display(), e.message()))?;
+    if let Some(parent) = doc.remove("extends") {
+        let name = parent.as_str().ok_or("extends must be a TOML file name")?;
+        let parent = if name == "auto" {
+            machine_file()?
+        } else {
+            name
+        };
+        load(&path.with_file_name(parent), depth + 1, values)?;
+    }
+    for (group, section) in doc {
+        if !OPTIONS
+            .iter()
+            .any(|(key, _, _)| key.split_once('.').unwrap().0 == group)
+        {
+            return Err(format!("unknown configuration section {group}"));
+        }
+        let Value::Table(fields) = section else {
+            return Err(format!("expected [{group}]"));
+        };
+        for (field, value) in fields {
+            let name = format!("{group}.{field}");
+            let &(key, _, kind) = OPTIONS
+                .iter()
+                .find(|(k, _, _)| *k == name)
+                .ok_or_else(|| format!("unknown configuration key {name}"))?;
+            set(values, key, kind, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn machine_file() -> Result<&'static str> {
+    if cfg!(feature = "hip") {
+        Ok("r9700.toml")
+    } else if cfg!(feature = "cuda") {
+        Ok("gb10.toml")
+    } else {
+        Err("auto requires a HIP or CUDA build, or specify a TOML path".into())
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Action {
+    Print(String),
+    Run(Vec<OsString>),
+}
+
+pub(super) fn resolve(args: Vec<OsString>) -> Result<Action> {
+    let mut values = Settings::new();
+    let mut overrides = Settings::new();
+    let mut print = false;
+    let mut command = "--ds41-batch".to_string();
+    let mut tail = Vec::new();
+    let mut args = args.into_iter();
+    let next = |args: &mut std::vec::IntoIter<OsString>, flag: &str| {
+        args.next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| format!("{flag} requires a UTF-8 value"))
+    };
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.to_str().filter(|s| s.starts_with("--")) else {
+            tail.push(arg);
+            tail.extend(args);
+            break;
+        };
+        match flag {
+            "--" => {
+                tail.extend(args);
+                break;
+            }
+            "--print-config" => print = true,
+            "--config" => {
+                let name = next(&mut args, flag)?;
+                let path = if name == "auto" {
+                    Path::new("configs").join(machine_file()?)
+                } else {
+                    name.into()
+                };
+                load(&path, 0, &mut values)?;
+            }
+            "--ds41" | "--ds41-text" | "--ds41-batch" => {
+                command = flag.to_owned();
+                set(
+                    &mut overrides,
+                    "paths.model",
+                    Text,
+                    Value::String(next(&mut args, flag)?),
+                )?;
+                let n = next(&mut args, flag)?
+                    .parse()
+                    .map_err(|_| "invalid output limit")?;
+                set(
+                    &mut overrides,
+                    "engine.max_tokens",
+                    Number(1, 262144),
+                    Value::Integer(n),
+                )?;
+            }
+            "--parallel-weight-reads" => {
+                overrides
+                    .entry("io.weight_read_threads")
+                    .or_insert(Value::Integer(3));
+            }
+            "--q8-experts" => {
+                overrides.insert("engine.expert_mode", Value::String("q8".into()));
+            }
+            _ => {
+                let spelling = &flag[2..];
+                let name = spelling.strip_prefix("no-").unwrap_or(spelling);
+                let &(key, _, kind) = OPTIONS
+                    .iter()
+                    .find(|(_, f, _)| *f == name)
+                    .ok_or_else(|| format!("unknown option {flag}"))?;
+                let bad = || format!("invalid value for {flag}");
+                let value = match kind {
+                    Switch(_) | Toggle => Value::Boolean(name == spelling),
+                    _ if name != spelling => return Err(format!("unknown option {flag}")),
+                    Text => Value::String(next(&mut args, flag)?),
+                    Number(..) => {
+                        Value::Integer(next(&mut args, flag)?.parse().map_err(|_| bad())?)
+                    }
+                    Fraction(_) => Value::Float(next(&mut args, flag)?.parse().map_err(|_| bad())?),
+                };
+                set(&mut overrides, key, kind, value)?;
+            }
+        }
+    }
+    values.extend(overrides);
+    defaults(&mut values)?;
+    if print {
+        return display(values);
+    }
+    invocation(values, command, tail)
+}
+
+fn defaults(values: &mut Settings) -> Result<()> {
+    for &(key, _, kind) in OPTIONS {
+        if let Switch(default) = kind {
+            values.entry(key).or_insert(Value::Boolean(default));
+        }
+    }
+    for (key, n) in [
+        ("engine.context", 128),
+        ("engine.prefill_chunk", 1),
+        ("speculative.ngram_draft", 0),
+    ] {
+        values.entry(key).or_insert(Value::Integer(n));
+    }
+    if values["gpu.tensor_core_prefill"].as_bool() == Some(true) {
+        values.insert("gpu.residual_prefill", Value::Boolean(true));
+        values.insert("gpu.paired_attention", Value::Boolean(true));
+    }
+    if values["gpu.residual_prefill"].as_bool() == Some(true) {
+        values.insert("gpu.residual", Value::Boolean(true));
+    }
+    if values["engine.trace_content"].as_bool() == Some(true) {
+        values.insert("engine.trace", Value::Boolean(true));
+    }
+    if values["io.direct_expert_reads"].as_bool() == Some(true) {
+        values
+            .entry("io.weight_read_threads")
+            .or_insert(Value::Integer(3));
+    }
+    if matches!(values.get("engine.max_tokens"), Some(Value::Integer(n)) if *n > values["engine.context"].as_integer().unwrap())
+    {
+        return Err("max_tokens exceeds context".into());
+    }
+    Ok(())
+}
+
+fn display(values: Settings) -> Result<Action> {
+    let mut table = Table::new();
+    for (key, value) in values {
+        let (group, name) = key.split_once('.').unwrap();
+        table
+            .entry(group)
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .unwrap()
+            .insert(name.into(), value);
+    }
+    Ok(Action::Print(
+        toml::to_string_pretty(&table).map_err(|e| e.to_string())?,
+    ))
+}
+fn invocation(mut values: Settings, command: String, tail: Vec<OsString>) -> Result<Action> {
+    let model = values
+        .remove("paths.model")
+        .ok_or("set paths.model or pass --model PATH")?;
+    let limit = values
+        .remove("engine.max_tokens")
+        .ok_or("set engine.max_tokens or pass --max-tokens")?;
+    let mut argv = vec![
+        command.into(),
+        model.as_str().unwrap().into(),
+        limit.to_string().into(),
+    ];
+    for &(key, flag, kind) in OPTIONS {
+        let Some(v) = values.get(key) else { continue };
+        match v {
+            Value::Boolean(b) if matches!(kind,Switch(default) if default==*b) => {}
+            Value::Boolean(true) => argv.push(format!("--{flag}").into()),
+            Value::Boolean(false) => argv.push(format!("--no-{flag}").into()),
+            _ => {
+                argv.push(format!("--{flag}").into());
+                argv.push(
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                        .into(),
+                );
+            }
+        }
+    }
+    argv.extend(tail);
+    Ok(Action::Run(argv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Action> {
+        resolve(args.iter().map(OsString::from).collect())
+    }
+
+    fn printed(args: &[&str]) -> Table {
+        let Action::Print(text) = run(args).unwrap() else {
+            panic!("expected a dry run")
+        };
+        toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn presets_inherit_and_cli_wins_even_before_config() {
+        let r = printed(&[
+            "--print-config",
+            "--prefill-chunk",
+            "1024",
+            "--config",
+            "configs/r9700.toml",
+            "--no-gpu-router",
+        ]);
+        assert_eq!(r["engine"]["prefill_chunk"].as_integer(), Some(1024));
+        assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
+        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(24640));
+        let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
+        assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(512));
+        assert_eq!(g["engine"]["context"], r["engine"]["context"]);
+        assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));
+        assert!(!g["io"]["io_uring"].as_bool().unwrap());
+        assert!(!r["io"]["io_uring"].as_bool().unwrap());
+    }
+
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    #[test]
+    fn auto_selects_compiled_backend() {
+        let auto = printed(&["--config", "auto", "--print-config"]);
+        let expected = if cfg!(feature = "cuda") { 512 } else { 8192 };
+        assert_eq!(auto["engine"]["prefill_chunk"].as_integer(), Some(expected));
+    }
+
+    #[test]
+    fn legacy_arguments_override_paths_without_repeating_flags() {
+        let Action::Run(v) = run(&[
+            "--config",
+            "configs/r9700.toml",
+            "--model",
+            "old",
+            "--ds41-text",
+            "model a",
+            "8",
+            "--expert-profile",
+            "p",
+            "--no-weight-copy-stream",
+            "--no-q8-attention-output",
+            "tokenizer",
+            "--config",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(&v[..3], ["--ds41-text", "model a", "8"]);
+        assert_eq!(&v[v.len() - 2..], ["tokenizer", "--config"]);
+        assert!(!v.iter().any(|x| x == "old" || x == "--weight-copy-stream"));
+        assert!(v.iter().any(|x| x == "--no-q8-attention-output"));
+        assert_eq!(v.iter().filter(|x| *x == "--expert-profile").count(), 1);
+    }
+
+    #[test]
+    fn reject_typos_invalid_values_and_cycles() {
+        let file =
+            std::env::temp_dir().join(format!("hayase-settings-{}.toml", std::process::id()));
+        let name = file.to_str().unwrap();
+        let cycle = format!("extends = {:?}", file.file_name().unwrap());
+        fs::File::create_new(&file).unwrap();
+        for doc in [
+            "[unknown]",
+            "[gpu]\nrotuer=true",
+            "[io]\nio_uring=1",
+            "[engine]\nprefill_chunk=130",
+            &cycle,
+        ] {
+            fs::write(&file, doc).unwrap();
+            assert!(run(&["--print-config", "--config", name]).is_err());
+        }
+        fs::remove_file(file).unwrap();
+        assert!(run(&["--print-config", "--no-context"]).is_err());
+        assert!(run(&["--print-config", "--weight-read-threads", "33"]).is_err());
+        assert!(run(&["--config", "configs/gb10.toml"]).is_err());
+    }
+
+    #[test]
+    fn config_round_trip_keeps_explicit_switches_and_omits_prompt() {
+        let Action::Print(text) = run(&[
+            "--config",
+            "configs/gb10.toml",
+            "--print-config",
+            "--ds41-text",
+            "synthetic",
+            "42",
+            "--io-uring",
+            "tokenizer",
+            "PRIVATE_SENTINEL",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert!(!text.contains("PRIVATE_SENTINEL"));
+        let file =
+            std::env::temp_dir().join(format!("hayase-round-trip-{}.toml", std::process::id()));
+        fs::File::create_new(&file).unwrap();
+        fs::write(&file, &text).unwrap();
+        let parsed = printed(&["--print-config", "--config", file.to_str().unwrap()]);
+        fs::remove_file(file).unwrap();
+        assert_eq!(parsed, toml::from_str::<Table>(&text).unwrap());
+    }
+}

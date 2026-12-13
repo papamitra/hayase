@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- DeepSeek V4.1で `--config configs/r9700.toml`、`--config configs/gb10.toml`、ビルドに合わせて選ぶ `--config auto` に対応した。共通設定は `extends` で継承し、コマンドラインの指定を優先する。`configs/local.toml.example` をコピーして端末ごとのパスを設定できる。`--print-config` でモデルを開かずに統合後の設定を確認できる。
+
 - HIP版の `--io-uring` で固定ファイル登録と長文専用の読み出し設定を使い、メモリ逼迫時は先読みを減らす。詳細トレースにページキャッシュの標本と待ち時間を追加した。`--host-expert-file-pages` と `--populate-host-pages` を併用すると、起動時に次の登録範囲を先読みする。
 
 - CUDA版は `--direct-expert-reads` でファイルごとのアライメントを取得し、`--io-uring` 併用時は固定バッファへ読み込む。両GPUでホストキャッシュの容量見積もりにcgroupの `memory.high` を反映し、`--gpu-residual` と `--prefetch-engram` の併用でEngramの参照ページを非同期に先読みできるようにした。

@@ -3,3 +3,6 @@
 /AGENTS.md
 /OPTIMIZATION.md
 /PROFILING.md
+
+/configs/*.local.toml
+/configs/local.toml

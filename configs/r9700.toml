@@ -1,0 +1,19 @@
+extends = "common.toml"
+
+[engine]
+prefill_chunk = 8192
+
+[cache]
+vram_mib = 24640
+vram_headroom_mib = 1024
+# Requires paths.expert_profile (or --expert-profile).
+host_expert_mib = 100352
+host_expert_file_pages = true
+
+[gpu]
+batch_resident_experts = true
+
+[io]
+weight_read_threads = 3
+expert_read_ahead = true
+populate_host_pages = false

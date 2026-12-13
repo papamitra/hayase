@@ -1,0 +1,12 @@
+extends = "common.toml"
+
+[engine]
+prefill_chunk = 512
+
+[cache]
+vram_mib = 88000
+vram_headroom_mib = 8192
+
+[io]
+direct_expert_reads = true
+weight_read_threads = 12

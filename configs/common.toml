@@ -1,0 +1,18 @@
+# Shared DS4.1 batch settings. Put machine-specific paths in a separate *.local.toml.
+[engine]
+context = 262144
+max_tokens = 16384
+
+[gpu]
+residual = true
+router = true
+paired_attention = true
+tiled_attention = true
+weight_copy_stream = true
+
+[io]
+io_uring = false
+prefetch_engram = false
+
+[speculative]
+ngram_draft = 0

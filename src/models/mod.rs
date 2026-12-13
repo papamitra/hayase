@@ -6,8 +6,40 @@ use std::{
 #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
 pub mod deepseek41;
 
+#[cfg(feature = "model-deepseek41")]
+#[path = "deepseek41/config.rs"]
+mod config;
+
 /// Dispatch a model command, leaving the remaining arguments untouched for shared commands.
 pub fn dispatch(
+    command: Option<&OsStr>,
+    args: &mut impl Iterator<Item = OsString>,
+    output: &mut impl Write,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "model-deepseek41")]
+    if matches!(
+        command.and_then(OsStr::to_str),
+        Some("--config" | "--print-config")
+    ) {
+        let input = command
+            .into_iter()
+            .map(OsStr::to_owned)
+            .chain(args)
+            .collect();
+        match config::resolve(input)? {
+            config::Action::Print(text) => write!(output, "{text}")?,
+            config::Action::Run(argv) => {
+                let mut flags = argv.into_iter();
+                let first = flags.next();
+                return dispatch_legacy(first.as_deref(), &mut flags, output);
+            }
+        }
+        return Ok(true);
+    }
+    dispatch_legacy(command, args, output)
+}
+
+fn dispatch_legacy(
     command: Option<&OsStr>,
     args: &mut impl Iterator<Item = OsString>,
     output: &mut impl Write,

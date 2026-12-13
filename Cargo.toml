@@ -9,7 +9,7 @@ default = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]
 cuda = ["dep:libc", "dep:io-uring"]
 packed-gguf = ["dep:rayon", "dep:serde"]
-model-deepseek41 = ["packed-gguf", "dep:serde_json"]
+model-deepseek41 = ["packed-gguf", "dep:serde_json", "dep:toml"]
 
 [dependencies]
 io-uring = { version = "0.7.17", optional = true }
@@ -18,3 +18,4 @@ rayon = { version = "1.12", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "std", "serde"], optional = true }
