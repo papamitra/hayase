@@ -2,7 +2,7 @@ use std::io;
 
 use super::{
     DIM, DeepSeek41, ExpertMode, LAYERS, MIX_EPS, MIX_SIZE, NORM_EPS, Output, OutputHeadInput,
-    TokenState, block, prefill::CompressionJournal,
+    RotaryPhases, TokenState, block, prefill::CompressionJournal,
 };
 
 // Keep compression, upper-layer cuts and the final partial tile aligned.
@@ -148,22 +148,59 @@ impl DeepSeek41<'_> {
             && self.gpu.supports_projection_batch(layer, rows)
     }
 
+    // The GPU retains residuals through the output head. Only the rotary
+    // phases need to remain on the host during verification.
+    fn start_residual_rows(
+        &mut self,
+        start: usize,
+        tokens: &[u32],
+    ) -> io::Result<Vec<[RotaryPhases; 2]>> {
+        let n = tokens.len();
+        let mut rotations = Vec::with_capacity(n);
+        if cfg!(feature = "hip") && self.images.is_empty() {
+            if self.context > 512 && !self.gpu.has_fp16_kv() {
+                return Err(io::Error::other("long contexts require FP16 GPU attention"));
+            }
+            #[cfg(feature = "hip")]
+            self.measure(
+                |p| &mut p.embedding_ns,
+                |model| {
+                    model
+                        .gpu
+                        .start_embedding_batch(model.model, "token_embd.weight", tokens)
+                },
+            )?;
+            self.measure(
+                |p| &mut p.attention_ns,
+                |_| {
+                    rotations.extend(
+                        (start..start + n).map(|pos| {
+                            [RotaryPhases::new(pos, false), RotaryPhases::new(pos, true)]
+                        }),
+                    );
+                },
+            );
+        } else {
+            for (row, &token) in tokens.iter().enumerate() {
+                let state = self.start_token(token, start + row)?;
+                self.gpu.start_residual(row, &state.streams, &state.pre)?;
+                rotations.push(state.phases);
+            }
+        }
+        Ok(rotations)
+    }
+
     pub(super) fn run_residual_window(
         &mut self,
         tokens: &[u32],
         mut pending: Option<&mut CompressionJournal>,
-    ) -> io::Result<Vec<TokenState>> {
+    ) -> io::Result<()> {
         self.validate_tokens(tokens)?;
         if tokens.is_empty() || tokens.len() > self.gpu.residual_rows() {
             return Err(io::Error::other("invalid GPU residual window"));
         }
         let start = self.history.len();
-        let mut states = Vec::with_capacity(tokens.len());
-        for (row, &token) in tokens.iter().enumerate() {
-            let state = self.start_token(token, start + row)?;
-            self.gpu.start_residual(row, &state.streams, &state.pre)?;
-            states.push(state);
-        }
+        let rotations = self.start_residual_rows(start, tokens)?;
         self.history.extend_from_slice(tokens);
         let scratch_rows = tokens
             .len()
@@ -172,7 +209,7 @@ impl DeepSeek41<'_> {
         let mut input = vec![0.0; DIM * scratch_rows];
         let pair_width = 1 + usize::from(self.gpu.attention_pair_bytes() != 0);
         let verification = pending.is_some();
-        let mut compression = Vec::with_capacity(states.len());
+        let mut compression = Vec::with_capacity(tokens.len());
         for layer in 0..LAYERS {
             self.check_cancelled()?;
             if layer == 0 {
@@ -199,17 +236,17 @@ impl DeepSeek41<'_> {
             // Prepare independent residuals together, then write attention rows in causal order.
             let batch = verification
                 && self.fast_verify
-                && self.supports_verification_batch(layer, states.len());
+                && self.supports_verification_batch(layer, tokens.len());
             if layer == 0 && batch {
                 self.batch_verifications += 1;
             }
-            let window = if batch { states.len() } else { pair_width };
+            let window = if batch { tokens.len() } else { pair_width };
             #[cfg(feature = "cuda")]
             let window = if verification {
                 window
             } else {
                 self.gpu
-                    .projection_window(layer, states.len(), !verification)
+                    .projection_window(layer, tokens.len(), !verification)
                     .unwrap_or(window)
             };
             if let Some(module) = module {
@@ -220,7 +257,7 @@ impl DeepSeek41<'_> {
                     },
                 )?;
             }
-            for (group, rows) in states.chunks(window).enumerate() {
+            for (group, rows) in rotations.chunks(window).enumerate() {
                 let first = group * window;
                 compression.clear();
                 self.measure(
@@ -251,7 +288,7 @@ impl DeepSeek41<'_> {
                                 layer,
                                 start + first,
                                 first..first + rows.len(),
-                                |i| &rows[i].phases[1].forward,
+                                |i| &rows[i][1].forward,
                                 snapshots.as_deref_mut(),
                             )
                         },
@@ -288,7 +325,7 @@ impl DeepSeek41<'_> {
                         if batch || rows.len() > 2 {
                             let phases = rows
                                 .iter()
-                                .map(|row| row.phases[compressed].device_pairs())
+                                .map(|row| row[compressed].device_pairs())
                                 .collect::<Vec<_>>();
                             let steps = compression
                                 .iter()
@@ -302,13 +339,11 @@ impl DeepSeek41<'_> {
                                 .gpu
                                 .attend_residual_batch(&steps, first, part, NORM_EPS, strength);
                         }
-                        let (left_forward, left_inverse) =
-                            rows[0].phases[compressed].device_pairs();
+                        let (left_forward, left_inverse) = rows[0][compressed].device_pairs();
                         let left =
                             compression[0].step(layer, start + first, &left_forward, &left_inverse);
                         if let Some(state) = rows.get(1) {
-                            let (right_forward, right_inverse) =
-                                state.phases[compressed].device_pairs();
+                            let (right_forward, right_inverse) = state[compressed].device_pairs();
                             let right = compression[1].step(
                                 layer,
                                 start + first + 1,
@@ -335,18 +370,18 @@ impl DeepSeek41<'_> {
                 |model| {
                     model
                         .gpu
-                        .prepare_residuals(0..states.len(), part + 1, NORM_EPS, MIX_EPS)
+                        .prepare_residuals(0..tokens.len(), part + 1, NORM_EPS, MIX_EPS)
                 },
             )?;
             self.measure(
                 |p| &mut p.moe_ns,
-                |model| model.residual_moe(layer, states.len(), part + 1, verification),
+                |model| model.residual_moe(layer, tokens.len(), part + 1, verification),
             )?;
             if let Some(capture) = &mut self.dspark_capture {
-                capture.capture_batch(&mut self.gpu, layer, start, states.len(), &mut input)?;
+                capture.capture_batch(&mut self.gpu, layer, start, tokens.len(), &mut input)?;
             }
         }
-        Ok(states)
+        Ok(())
     }
 }
 
@@ -466,42 +501,12 @@ impl DeepSeek41<'_> {
         mut start: usize,
         tokens: &[u32],
     ) -> io::Result<TokenState> {
-        use super::{RotaryPhases, STREAMS};
+        use super::STREAMS;
         let mut n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
         // Only Engram needs host scratch, for at most 256 four-stream rows.
         let mut engram = vec![0.; DIM * n.min(STREAMS * 256)];
-        let mut rotations = Vec::with_capacity(n);
-        if cfg!(feature = "hip") && self.images.is_empty() {
-            if self.context > 512 && !self.gpu.has_fp16_kv() {
-                return Err(io::Error::other("long contexts require FP16 GPU attention"));
-            }
-            #[cfg(feature = "hip")]
-            self.measure(
-                |p| &mut p.embedding_ns,
-                |model| {
-                    model
-                        .gpu
-                        .start_embedding_batch(model.model, "token_embd.weight", tokens)
-                },
-            )?;
-            self.measure(
-                |p| &mut p.attention_ns,
-                |_| {
-                    rotations.extend(
-                        (start..start + n).map(|pos| {
-                            [RotaryPhases::new(pos, false), RotaryPhases::new(pos, true)]
-                        }),
-                    );
-                },
-            );
-        } else {
-            for (row, &token) in tokens.iter().enumerate() {
-                let state = self.start_token(token, start + row)?;
-                self.gpu.start_residual(row, &state.streams, &state.pre)?;
-                rotations.push(state.phases);
-            }
-        }
+        let mut rotations = self.start_residual_rows(start, tokens)?;
         // Layer 20 supplies all upper compressed KV and index keys.
         // Upper queries still select from the complete bank at each layer.
         const FIRST: usize = 21;

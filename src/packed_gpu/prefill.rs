@@ -1536,6 +1536,29 @@ mod tests {
 
     #[cfg(feature = "hip")]
     #[test]
+    #[ignore = "requires HIP"]
+    fn draft_embedding_streams_match_individual_lookups() -> io::Result<()> {
+        let model = q8_fixture("embedding")?;
+        let mut gpu = PackedMatvec::new(4096, 32, 32)?;
+        let ids = [31, 0, 31, 7, 5];
+        gpu.test_residual_input(&[0.; 5 * 32], 32)?;
+        for n in 1..=ids.len() {
+            gpu.start_embedding_batch(&model, "gate", &ids[..n])?;
+            for (row, &id) in ids[..n].iter().enumerate() {
+                let mut expected = [0.; 32];
+                gpu.unpack_row(&model, "gate", u64::from(id), &mut expected)?;
+                let mut actual = [0.; 128];
+                gpu.read_residual_streams(row, &mut actual)?;
+                for stream in actual.as_chunks::<32>().0 {
+                    assert_eq!(stream.map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
     #[ignore = "requires HIP and direct I/O"]
     fn direct_cache_keeps_disk_only_experts_over_old_host_hits() -> io::Result<()> {
         use crate::packed_gpu::{RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT};

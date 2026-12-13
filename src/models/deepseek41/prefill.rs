@@ -414,9 +414,10 @@ impl DeepSeek41<'_> {
         };
         let result = (|| {
             let states = if residual {
-                self.run_residual_window(&input, Some(&mut pending))?
+                self.run_residual_window(&input, Some(&mut pending))?;
+                None
             } else {
-                self.run_prefill_chunk(&input, Some(&mut pending))?
+                Some(self.run_prefill_chunk(&input, Some(&mut pending))?)
             };
             let mut tokens = Vec::with_capacity(input.len());
             let window = if residual && self.q8_output_head {
@@ -426,8 +427,8 @@ impl DeepSeek41<'_> {
             };
             let mut projected = 0..0;
             let mut picks = [0; crate::packed_gpu::MAX_OUTPUT_WINDOW];
-            for (i, state) in states.iter().enumerate() {
-                let n = window.min(states.len() - i);
+            for i in 0..input.len() {
+                let n = window.min(input.len() - i);
                 if i >= projected.end && n >= 2 {
                     projected = i..i + n;
                     self.measure(
@@ -461,10 +462,9 @@ impl DeepSeek41<'_> {
                     }
                     token
                 } else {
-                    self.token_greedy(if residual {
-                        OutputHeadInput::Residual(i)
-                    } else {
-                        OutputHeadInput::Streams(state)
+                    self.token_greedy(match &states {
+                        Some(host) => OutputHeadInput::Streams(&host[i]),
+                        None => OutputHeadInput::Residual(i),
                     })?
                 };
                 tokens.push(target);
