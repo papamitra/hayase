@@ -88,10 +88,57 @@ impl Engram {
 }
 
 impl DeepSeek41<'_> {
-    pub(super) fn hint_engram(&mut self, module: usize) {
-        if self.engram.hints.is_none() {
-            return;
+    pub(super) fn prepare_engram(
+        &mut self,
+        module: usize,
+        start: usize,
+        count: usize,
+    ) -> io::Result<()> {
+        if self.engram.hints.is_some() {
+            if count == 1 {
+                self.hint_engram(module);
+            }
+            return Ok(());
         }
+        #[cfg(feature = "cuda")]
+        let _ = start;
+        #[cfg(feature = "hip")]
+        self.start_engram_reads(module, start, count)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    fn start_engram_reads(&mut self, module: usize, start: usize, count: usize) -> io::Result<()> {
+        const WINDOW: usize = crate::packed_gpu::MAX_OUTPUT_WINDOW;
+        if count > WINDOW {
+            return Ok(());
+        }
+        let Some(reader) = self.gpu.row_reader() else {
+            return Ok(());
+        };
+        let mut keys = [[0; ENGRAM_ROWS]; WINDOW];
+        let mut n = 0;
+        for position in start..start + count {
+            let rows = self.engram.rows(module, &self.history[..=position]);
+            if let Some(slots) = self.engram.projections.get(module)
+                && slots[Engram::slot(&rows, slots.len())]
+                    .as_ref()
+                    .is_some_and(|e| e.rows == rows && e.round_input == self.q8_engram)
+            {
+                continue;
+            }
+            if !keys[..n].contains(&rows) {
+                keys[n] = rows;
+                n += 1;
+            }
+        }
+        if n != 0 {
+            reader.start(self.model, TABLE, keys[..n].as_flattened())?;
+        }
+        Ok(())
+    }
+
+    fn hint_engram(&mut self, module: usize) {
         let rows = self.engram.rows(module, &self.history);
         if let Some(slots) = self.engram.projections.get(module)
             && slots[Engram::slot(&rows, slots.len())]

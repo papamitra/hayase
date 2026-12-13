@@ -2,14 +2,19 @@
 //! use a separate ring and may already be in flight on a worker.
 use super::Gguf;
 use io_uring::{IoUring, opcode, types};
-use std::{io, mem::ManuallyDrop, os::fd::AsRawFd};
+use std::{fs::File, io, os::fd::AsRawFd, sync::Arc};
 
-const DEPTH: usize = 64;
+const DEPTH: usize = 256;
 const MAX_ROW: usize = 512;
 
 pub(crate) struct Gather {
     ring: IoUring,
     scratch: Vec<u8>,
+    offsets: Vec<u64>,
+    source: Option<Arc<File>>,
+    stride: usize,
+    pending: usize,
+    valid: bool,
 }
 
 impl Gather {
@@ -17,7 +22,75 @@ impl Gather {
         Ok(Self {
             ring: IoUring::new(DEPTH as u32)?,
             scratch: vec![0; DEPTH * MAX_ROW],
+            offsets: Vec::with_capacity(DEPTH),
+            source: None,
+            stride: 0,
+            pending: 0,
+            valid: false,
         })
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        while self.pending > 0 {
+            for cqe in self.ring.completion() {
+                if cqe.result() != self.stride as i32 {
+                    self.valid = false;
+                }
+                self.pending -= 1;
+            }
+            if self.pending != 0 {
+                match self.ring.submit_and_wait(1) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+            }
+        }
+
+        Ok(())
+    }
+
+    // Every position in a speculative window has a known table key. Submit
+    // the rows together, but don't wait until the first projection needs them.
+    pub(crate) fn start(&mut self, model: &Gguf, table: &str, indices: &[u64]) -> io::Result<()> {
+        self.queue(model, table, indices)?;
+        if self.pending > 0 {
+            self.ring.submit()?;
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, model: &Gguf, table: &str, indices: &[u64]) -> io::Result<()> {
+        self.finish()?;
+        self.valid = false;
+        let tensor = model.tensor(table)?;
+        self.stride = tensor.row_bytes as usize;
+        if !(1..=MAX_ROW).contains(&self.stride) || !(1..=DEPTH).contains(&indices.len()) {
+            return Ok(());
+        }
+        self.offsets.clear();
+        for &row in indices {
+            self.offsets
+                .push(model.row_location(table, row, self.stride)?.1);
+        }
+        let file = model.files[tensor.shard].clone();
+        let fd = types::Fd(file.as_raw_fd());
+        self.source = Some(file);
+        for (part, &offset) in self
+            .scratch
+            .chunks_exact_mut(self.stride)
+            .zip(&self.offsets)
+        {
+            let entry = opcode::Read::new(fd, part.as_mut_ptr(), self.stride as u32)
+                .offset(offset)
+                .build();
+            // SAFETY: each request owns a disjoint row until its CQE. The file
+            // and scratch stay alive even when a verification is abandoned.
+            unsafe { self.ring.submission().push(&entry) }
+                .map_err(|_| io::Error::other("row read queue full"))?;
+            self.pending += 1;
+        }
+        self.valid = true;
+        Ok(())
     }
 
     /// A false result means the caller must reread the entire batch.
@@ -30,51 +103,56 @@ impl Gather {
     ) -> io::Result<bool> {
         let tensor = model.tensor(table)?;
         let stride = tensor.row_bytes as usize;
-        if self.scratch.is_empty()
-            || indices.len() < 8
+        if indices.len() < 8
             || !(1..=MAX_ROW).contains(&stride)
             || indices.len().checked_mul(stride) != Some(output.len())
         {
             return Ok(false);
         }
-        let fd = types::Fd(model.files[tensor.shard].as_raw_fd());
-        let mut offsets = [0; DEPTH];
-        for (rows, dst) in indices.chunks(DEPTH).zip(output.chunks_mut(stride * DEPTH)) {
-            for (&row, offset) in rows.iter().zip(&mut offsets) {
-                *offset = model.row_location(table, row, stride)?.1;
-            }
-            // Take ownership before exposing any pointers. On transport failure
-            // the kernel may still write to this one allocation. Leave it alive
-            // and disable this ring for subsequent calls.
-            let mut block = ManuallyDrop::new(std::mem::take(&mut self.scratch));
-            for (part, &offset) in block[..dst.len()].chunks_exact_mut(stride).zip(&offsets) {
-                let entry = opcode::Read::new(fd, part.as_mut_ptr(), stride as u32)
-                    .offset(offset)
-                    .build();
-                // SAFETY: each request owns a distinct row through completion.
-                // The borrowed model keeps the buffered file open during submission.
-                unsafe { self.ring.submission().push(&entry) }
-                    .map_err(|_| io::Error::other("row read queue full"))?;
-            }
-            let mut pending = rows.len();
-            let mut complete = true;
-            while pending > 0 {
-                match self.ring.submit_and_wait(1) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => result?,
-                };
-                for cqe in self.ring.completion() {
-                    complete &= cqe.result() == stride as i32;
-                    pending -= 1;
+        self.finish()?;
+        // Match by immutable shard and exact byte offsets, never by a token
+        // position that could have been reused after rejecting a draft.
+        if self.valid
+            && self.stride == stride
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, &model.files[tensor.shard]))
+            && indices.len() <= self.offsets.len()
+        {
+            let first = model.row_location(table, indices[0], stride)?.1;
+            for (i, window) in self.offsets.windows(indices.len()).enumerate() {
+                if window[0] == first
+                    && window.iter().zip(indices).all(|(&offset, &row)| {
+                        model
+                            .row_location(table, row, stride)
+                            .is_ok_and(|(_, at)| at == offset)
+                    })
+                {
+                    output.copy_from_slice(&self.scratch[i * stride..][..output.len()]);
+                    return Ok(true);
                 }
             }
-            self.scratch = ManuallyDrop::into_inner(block);
-            if !complete {
+        }
+        for (rows, dst) in indices.chunks(64).zip(output.chunks_mut(stride * 64)) {
+            self.queue(model, table, rows)?;
+            self.finish()?;
+            if !self.valid {
                 return Ok(false);
             }
             dst.copy_from_slice(&self.scratch[..dst.len()]);
         }
+        self.valid = false;
         Ok(true)
+    }
+}
+
+impl Drop for Gather {
+    fn drop(&mut self) {
+        // If the transport fails we cannot prove writes have stopped.
+        if self.pending != 0 && self.finish().is_err() {
+            std::mem::forget(std::mem::take(&mut self.scratch));
+        }
     }
 }
 
@@ -106,7 +184,7 @@ mod tests {
         let model = Gguf {
             metadata: Default::default(),
             tensors: [("t".to_owned(), tensor)].into(),
-            files: vec![file],
+            files: vec![file.into()],
         };
         let mut reader = Gather::new()?;
         let mut rows: Vec<_> = (0..129).map(|i| (i * 37) % 100).collect();
@@ -117,6 +195,16 @@ mod tests {
             assert!(reader.read(&model, "t", &rows[..n], &mut dst[..n * 176])?);
             assert_eq!(&dst[..n * 176], expected);
         }
+        reader.start(&model, "t", &rows[..96])?;
+        let mut expected = vec![0; 24 * 176];
+        model.gather_rows("t", &rows[48..72], &mut expected, None)?;
+        assert!(reader.read(&model, "t", &rows[48..72], &mut dst[..24 * 176])?);
+        assert_eq!(&dst[..24 * 176], expected);
+        // Replace an unfinished window, then consume a different sequence.
+        reader.start(&model, "t", &rows[..24])?;
+        reader.start(&model, "t", &rows[24..48])?;
+        assert!(reader.read(&model, "t", &rows[48..72], &mut dst[..24 * 176])?);
+        assert_eq!(&dst[..24 * 176], expected);
         rows[23] = 100;
         assert!(reader.read(&model, "t", &rows, &mut dst).is_err());
         rows[23] = 99;

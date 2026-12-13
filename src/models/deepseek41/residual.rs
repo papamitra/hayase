@@ -141,12 +141,10 @@ impl DeepSeek41<'_> {
         let mut compression = Vec::with_capacity(states.len());
         for layer in 0..LAYERS {
             self.check_cancelled()?;
-            if tokens.len() == 1 && self.engram.hints.is_some() {
-                if layer == 0 {
-                    self.hint_engram(0);
-                } else if layer == self.engram.layers[0] as usize + 1 {
-                    self.hint_engram(1);
-                }
+            if layer == 0 {
+                self.prepare_engram(0, start, tokens.len())?;
+            } else if layer == self.engram.layers[0] as usize + 1 {
+                self.prepare_engram(1, start, tokens.len())?;
             }
             let part = 2 * layer;
             let strength = self

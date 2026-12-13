@@ -107,7 +107,7 @@ pub struct Tensor {
 pub struct Gguf {
     pub metadata: BTreeMap<String, Value>,
     pub tensors: BTreeMap<String, Tensor>,
-    files: Vec<File>,
+    files: Vec<std::sync::Arc<File>>,
 }
 
 #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
@@ -316,7 +316,7 @@ impl Gguf {
         let mut model = Self {
             metadata: first.metadata,
             tensors: first.tensors,
-            files: vec![first.file],
+            files: vec![first.file.into()],
         };
         if count > 1 {
             let suffix = format!("-00001-of-{count:05}.gguf");
@@ -345,7 +345,7 @@ impl Gguf {
                         return Err(invalid("duplicate tensor across GGUF shards"));
                     }
                 }
-                model.files.push(header.file);
+                model.files.push(header.file.into());
             }
         }
         if total.is_some_and(|total| model.tensors.len() as u64 != total) {
@@ -437,7 +437,7 @@ impl Gguf {
 
     #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
     pub(crate) fn clone_shards(&self) -> io::Result<Vec<File>> {
-        self.files.iter().map(File::try_clone).collect()
+        self.files.iter().map(|file| file.try_clone()).collect()
     }
 
     fn row_location(&self, name: &str, first_row: u64, bytes: usize) -> io::Result<(usize, u64)> {

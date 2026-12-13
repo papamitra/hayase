@@ -1047,6 +1047,11 @@ impl PackedMatvec {
         Ok(())
     }
 
+    #[cfg(feature = "hip")]
+    pub(crate) fn row_reader(&mut self) -> Option<&mut crate::gguf::gather::Gather> {
+        self.gather.as_mut()
+    }
+
     pub(crate) fn reserve_cpu_workers(&mut self) -> io::Result<()> {
         if self.cpu_worker_pool.is_none() {
             self.set_cpu_workers(3)?;
