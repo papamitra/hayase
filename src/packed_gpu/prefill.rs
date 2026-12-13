@@ -807,93 +807,86 @@ impl PackedMatvec {
         let mut protected = [None; MAX_EXPERT_BATCH];
         let mut uploads = 0;
         let mut submitted = 0;
-        let result =
-            (|| {
-                for (index, work) in groups[..count].iter().enumerate() {
-                    let (layer, expert) = work.expert.routed.expect("checked expert route");
-                    let Some(claim) = self.routed.as_mut().and_then(|cache| {
-                        cache.claim_excluding(layer, expert, &protected[..index])
-                    }) else {
-                        if mixed || loading {
-                            break;
-                        }
-                        return Err(io::Error::other("Q8 expert has no cache slot"));
+        let result = (|| {
+            for (index, work) in groups[..count].iter().enumerate() {
+                let (layer, expert) = work.expert.routed.expect("checked expert route");
+                let Some(claim) = self
+                    .routed
+                    .as_mut()
+                    .and_then(|cache| cache.claim_excluding(layer, expert, &protected[..index]))
+                else {
+                    if mixed || loading {
+                        break;
+                    }
+                    return Err(io::Error::other("Q8 expert has no cache slot"));
+                };
+                protected[index] = Some(claim);
+                if !claim.hit {
+                    outstanding[uploads] = Some(claim);
+                    uploads += 1;
+                }
+                if (!mixed && claim.hit == loading) || claim.sizes != expected {
+                    return Err(io::Error::other(
+                        "Q8 expert no longer matches its cache slot",
+                    ));
+                }
+                self.record_expert_claim(claim);
+                if !claim.hit {
+                    // Keep the usual cache order. If the next claim would reuse one of
+                    // these slots, enqueue this batch before another upload can use it.
+                    self.routed
+                        .as_mut()
+                        .expect("checked expert cache")
+                        .complete(claim, true);
+                }
+                submitted += 1;
+                let weights = claim.addresses.map(|address| address.cast_const());
+                for pair in uses[work.uses.clone()].chunks(2) {
+                    pairs[pair_count] = Q8ExpertPair {
+                        weights,
+                        uses: [pair[0], *pair.last().expect("nonempty token pair")],
+                        hidden_slot,
+                        count: pair.len() as u32,
                     };
-                    protected[index] = Some(claim);
-                    if !claim.hit {
-                        outstanding[uploads] = Some(claim);
-                        uploads += 1;
-                    }
-                    if (!mixed && claim.hit == loading) || claim.sizes != expected {
-                        return Err(io::Error::other(
-                            "Q8 expert no longer matches its cache slot",
-                        ));
-                    }
-                    self.record_expert_claim(claim);
-                    if !claim.hit {
-                        // Keep the usual cache order. If the next claim would reuse one of
-                        // these slots, enqueue this batch before another upload can use it.
-                        self.routed
-                            .as_mut()
-                            .expect("checked expert cache")
-                            .complete(claim, true);
-                    }
-                    submitted += 1;
-                    let weights = claim.addresses.map(|address| address.cast_const());
-                    for pair in uses[work.uses.clone()].chunks(2) {
-                        pairs[pair_count] = Q8ExpertPair {
-                            weights,
-                            uses: [pair[0], *pair.last().expect("nonempty token pair")],
-                            hidden_slot,
-                            count: pair.len() as u32,
-                        };
-                        pair_count += 1;
-                        hidden_slot += pair.len() as u32;
-                    }
+                    pair_count += 1;
+                    hidden_slot += pair.len() as u32;
                 }
-                if submitted == 0 {
-                    return Ok(());
-                }
+            }
+            if submitted == 0 {
+                return Ok(());
+            }
+            #[cfg(feature = "hip")]
+            let split = mixed && outstanding[..uploads].iter().flatten().any(|c| c.copy_safe);
+            #[cfg(feature = "hip")]
+            if uploads != 0 {
+                self.upload_file_prefill_batch(&outstanding[..uploads], split)?;
+            }
+            #[cfg(feature = "cuda")]
+            if loading {
+                self.upload_direct_experts(
+                    model,
+                    (0..submitted).map(|i| {
+                        (
+                            &groups[i].expert,
+                            outstanding[i].expect("claimed direct upload"),
+                        )
+                    }),
+                )?;
+            }
+            let gate_result = (|| {
                 #[cfg(feature = "hip")]
-                {
-                    let copies = &outstanding[..uploads];
-                    let deferred = mixed && copies.iter().flatten().any(|c| c.copy_safe);
-                    if uploads != 0 {
-                        self.upload_file_prefill_batch(copies, deferred)?;
-                    }
-                    if let Some((expert, strength)) = shared {
-                        let result =
-                            self.run_prefill_expert(model, expert, buffers, 1)
-                                .and_then(|()| {
-                                    self.remove_residual_directions(
-                                        contributions,
-                                        1,
-                                        dim * uses.len(),
-                                        strength,
-                                    )
-                                });
-                        // Even if the shared kernel fails, fence the submitted
-                        // transfers before allowing any slot to be recycled.
-                        if deferred {
-                            self.host_experts
-                                .as_ref()
-                                .expect("file cache")
-                                .wait_file_batch()?;
+                if let Some((expert, strength)) = shared {
+                    self.run_prefill_expert(model, expert, buffers, 1)?;
+                    self.remove_residual_directions(contributions, 1, dim * uses.len(), strength)?;
+                    if split {
+                        self.host_experts
+                            .as_ref()
+                            .expect("file cache")
+                            .wait_file_batch(0)?;
+                        if let Some(p) = &mut self.profile {
+                            p.split_gate = Some(p.pending);
                         }
-                        result?;
                     }
-                }
-                #[cfg(feature = "cuda")]
-                if loading {
-                    self.upload_direct_experts(
-                        model,
-                        (0..submitted).map(|i| {
-                            (
-                                &groups[i].expert,
-                                outstanding[i].expect("claimed direct upload"),
-                            )
-                        }),
-                    )?;
                 }
                 self.launch("apply batched resident Q8 gate and up", |_| unsafe {
                     ds_gpu_batched_expert_q8(
@@ -907,20 +900,40 @@ impl PackedMatvec {
                         false,
                     )
                 })?;
-                self.pack_expert_q8(hidden, hidden_q8, width, hidden_slot)?;
-                self.launch("apply batched resident Q8 down", |_| unsafe {
-                    ds_gpu_batched_expert_q8(
-                        down.kind as u32,
-                        pairs.as_ptr(),
-                        pair_count as u32,
-                        hidden_q8,
-                        contributions,
-                        dim as u32,
-                        width as u32,
-                        true,
-                    )
-                })
+                self.pack_expert_q8(hidden, hidden_q8, width, hidden_slot)
             })();
+            // Fence the down matrices even on shared/gate failures before
+            // any claim can be invalidated or its slot reused.
+            #[cfg(feature = "hip")]
+            if split {
+                self.host_experts
+                    .as_ref()
+                    .expect("file cache")
+                    .wait_file_batch(1)?;
+                if let Some(p) = &mut self.profile {
+                    p.stats.split_down_batches += 1;
+                    p.stats.split_down_bytes += outstanding[..uploads]
+                        .iter()
+                        .flatten()
+                        .filter(|c| c.copy_safe)
+                        .map(|c| c.sizes[2])
+                        .sum::<usize>();
+                }
+            }
+            gate_result?;
+            self.launch("apply batched resident Q8 down", |_| unsafe {
+                ds_gpu_batched_expert_q8(
+                    down.kind as u32,
+                    pairs.as_ptr(),
+                    pair_count as u32,
+                    hidden_q8,
+                    contributions,
+                    dim as u32,
+                    width as u32,
+                    true,
+                )
+            })
+        })();
         if result.is_err()
             && let Some(cache) = &mut self.routed
         {
@@ -1483,6 +1496,7 @@ mod tests {
             let stats = gpu.take_profile();
             if batch {
                 assert_eq!(stats.host_expert_cache_hits, host_count as u64);
+                assert!(stats.split_down_batches > 0 && stats.split_down_bytes > 0);
                 if ring {
                     let misses = 6 - host_count as u64;
                     assert!((misses.min(2)..=misses).contains(&stats.expert_read_ahead_hits));

@@ -45,7 +45,7 @@ unsafe extern "C" {
         count: u32,
         copy_stream: *mut c_void,
         ready: *mut c_void,
-        defer_wait: bool,
+        gate_ready: *mut c_void,
     ) -> i32;
     fn ds_gpu_upload_file_expert(
         sources: *const *const c_void,
@@ -133,6 +133,8 @@ pub(super) struct HostExperts {
     slots: Vec<Vec<Option<Slot>>>,
     count: usize,
     upload_done: Event,
+    #[cfg(feature = "hip")]
+    split: Option<[Event; 2]>,
 }
 
 impl HostExperts {
@@ -202,6 +204,8 @@ impl HostExperts {
             slots,
             count,
             upload_done: Event::new()?,
+            #[cfg(feature = "hip")]
+            split: None,
         }))
     }
 
@@ -266,6 +270,7 @@ impl HostExperts {
                 slots,
                 count,
                 upload_done: Event::new()?,
+                split: Some([Event::new()?, Event::new()?]),
             }));
         }
     }
@@ -331,21 +336,32 @@ impl HostExperts {
                 copy_safe: u8::from(claim.copy_safe),
             };
         }
-        check("upload file-backed experts with one dependency", unsafe {
+        let (gate, done) = if defer_wait {
+            let [gate, down] = self.split.as_ref().expect("file events");
+            (gate.0, down.0)
+        } else {
+            (std::ptr::null_mut(), self.upload_done.0)
+        };
+        check("upload file-backed experts", unsafe {
             ds_gpu_upload_file_experts(
                 transfers.as_ptr(),
                 claims.len() as u32,
                 stream.unwrap_or(std::ptr::null_mut()),
-                self.upload_done.0,
-                defer_wait,
+                done,
+                gate,
             )
         })
     }
 
     #[cfg(feature = "hip")]
-    pub(super) fn wait_file_batch(&self) -> io::Result<()> {
+    pub(super) fn batch_events(&self) -> &[Event; 2] {
+        self.split.as_ref().expect("file events")
+    }
+
+    #[cfg(feature = "hip")]
+    pub(super) fn wait_file_batch(&self, index: usize) -> io::Result<()> {
         check("wait for decode expert transfers", unsafe {
-            ds_gpu_wait_for_weight_copy(self.upload_done.0)
+            ds_gpu_wait_for_weight_copy(self.batch_events()[index].0)
         })
     }
 
@@ -460,6 +476,8 @@ mod tests {
             })]],
             count: 1,
             upload_done: Event::new()?,
+            #[cfg(feature = "hip")]
+            split: None,
         };
         let gpu = Buffer::new(768)?;
         let mut pipeline = Pipeline::reserve(1024).expect("small pinned staging buffer");

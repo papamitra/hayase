@@ -366,6 +366,8 @@ struct Profiling {
     stats: GpuProfile,
     // Keep this across steps and requests, just like the weight cache.
     cold_routes: HashSet<(usize, usize)>,
+    #[cfg(feature = "hip")]
+    split_gate: Option<usize>,
     pending: usize,
 }
 
@@ -1076,6 +1078,8 @@ impl PackedMatvec {
                 .collect::<io::Result<_>>()?,
             stats: GpuProfile::default(),
             cold_routes: HashSet::new(),
+            #[cfg(feature = "hip")]
+            split_gate: None,
             pending: 0,
         });
         Ok(())
@@ -3266,6 +3270,24 @@ impl PackedMatvec {
         if let (Some(profile), Some(started)) = (&mut self.profile, started) {
             profile.stats.launch_and_download_ns += elapsed_ns(started);
             let kernels = std::mem::take(&mut profile.pending);
+            // The router download completes both streams. Measure the intersection
+            // of the gate kernel and down-copy interval without another sync.
+            #[cfg(feature = "hip")]
+            if let Some(index) = profile.split_gate.take().filter(|&i| i < kernels)
+                && let Some(host) = &self.host_experts
+            {
+                let [gate, down] = host.batch_events();
+                let (start, stop, _) = &profile.kernels[index];
+                let elapsed = |end: &Event| {
+                    let mut ms = 0.;
+                    let status = unsafe { ds_gpu_event_elapsed(&mut ms, gate.0, end.0) };
+                    (status == 0).then_some(f64::from(ms))
+                };
+                if let (Some(a), Some(b), Some(c)) = (elapsed(start), elapsed(stop), elapsed(down))
+                {
+                    profile.stats.gate_copy_overlap_ms += (b.min(c) - a).max(0.);
+                }
+            }
             for (start, stop, operation) in &profile.kernels[..kernels] {
                 let mut ms = 0.0;
                 check("measure GPU profiling event", unsafe {

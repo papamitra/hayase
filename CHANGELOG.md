@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- HIP版の単一トークン生成で、ファイル登録したexpertのgate・up行列が揃い次第、down行列の転送中に計算を始める。詳細トレースでは、対象バイト数と転送・計算の重複時間を確認できる。
+
 - DeepSeek V4.1で `--config configs/r9700.toml`、`--config configs/gb10.toml`、ビルドに合わせて選ぶ `--config auto` に対応した。共通設定は `extends` で継承し、コマンドラインの指定を優先する。`configs/local.toml.example` をコピーして端末ごとのパスを設定できる。`--print-config` でモデルを開かずに統合後の設定を確認できる。
 
 - HIP版の `--io-uring` で固定ファイル登録と長文専用の読み出し設定を使い、メモリ逼迫時は先読みを減らす。詳細トレースにページキャッシュの標本と待ち時間を追加した。`--host-expert-file-pages` と `--populate-host-pages` を併用すると、起動時に次の登録範囲を先読みする。

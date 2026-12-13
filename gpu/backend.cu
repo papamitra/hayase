@@ -182,23 +182,32 @@ struct FileExpertTransfer {
 static_assert(sizeof(FileExpertTransfer) == 80);
 
 extern "C" int ds_gpu_upload_file_experts(const FileExpertTransfer* transfers, unsigned count,
-                                         void* copy, void* ready_ptr, bool defer_wait) {
+                                         void* copy, void* ready_ptr, void* gate_ready_ptr) {
     const auto copy_stream = static_cast<RUNTIME(Stream_t)>(copy);
     const auto ready = static_cast<RUNTIME(Event_t)>(ready_ptr);
     auto status = RUNTIME(Success);
+    // Only split mixed decode batches. All gate/up copies precede the first
+    // event. Slots still in use always stay on the compute stream.
+    const bool split = gate_ready_ptr && copy_stream;
     bool used_copy_stream = false;
-    for (unsigned expert = 0; expert < count && status == RUNTIME(Success); ++expert) {
-        const auto& transfer = transfers[expert];
-        const auto stream = transfer.copy_safe ? copy_stream : nullptr;
-        used_copy_stream |= stream != nullptr;
-        for (unsigned part = 0; part < 3 && status == RUNTIME(Success); ++part) {
-            status = RUNTIME(MemcpyAsync)(transfer.destinations[part], transfer.sources[part],
-                                         transfer.sizes[part], RUNTIME(MemcpyHostToDevice), stream);
+    for (unsigned pass = 0; pass < (split ? 2u : 1u) && status == RUNTIME(Success); ++pass) {
+        for (unsigned expert = 0; expert < count && status == RUNTIME(Success); ++expert) {
+            const auto& transfer = transfers[expert];
+            const auto stream = transfer.copy_safe ? copy_stream : nullptr;
+            used_copy_stream |= stream != nullptr;
+            const unsigned end = split && pass == 0 ? 2 : 3;
+            for (unsigned part = pass * 2; part < end && status == RUNTIME(Success); ++part) {
+                status = RUNTIME(MemcpyAsync)(transfer.destinations[part], transfer.sources[part],
+                                             transfer.sizes[part], RUNTIME(MemcpyHostToDevice), stream);
+            }
+        }
+        if (split && pass == 0 && status == RUNTIME(Success)) {
+            status = RUNTIME(EventRecord)(static_cast<RUNTIME(Event_t)>(gate_ready_ptr), copy_stream);
         }
     }
     if (status == RUNTIME(Success) && used_copy_stream) {
         status = RUNTIME(EventRecord)(ready, copy_stream);
-        if (!defer_wait && status == RUNTIME(Success)) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
+        if (!split && status == RUNTIME(Success)) status = RUNTIME(StreamWaitEvent)(0, ready, 0);
     }
     if (status != RUNTIME(Success)) {
         if (used_copy_stream) (void)RUNTIME(StreamSynchronize)(copy_stream);
