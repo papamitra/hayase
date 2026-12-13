@@ -36,8 +36,11 @@ impl Balance {
     fn pick(&mut self, pending: [usize; 2]) -> usize {
         let cost = |d: usize| (pending[d] + 1) as f64 / self.speed[d];
         self.reads = self.reads.wrapping_add(1);
-        // Occasionally probe the slower drive so it can recover after contention.
-        usize::from(cost(1) < cost(0)) ^ usize::from(self.reads.is_multiple_of(32))
+        // Above 3:1 even the third read can land on the same drive. Probe
+        // more often until both drives can participate in a normal batch.
+        let [a, b] = self.speed;
+        let interval = if a > 3.0 * b || b > 3.0 * a { 4 } else { 32 };
+        usize::from(cost(1) < cost(0)) ^ usize::from(self.reads.is_multiple_of(interval))
     }
 
     fn observe(&mut self, drive: usize, pending: usize, bytes: i32, elapsed: std::time::Duration) {
@@ -692,6 +695,7 @@ mod tests {
         };
         for pass in 0..3 {
             reader.balance.speed = [1., 4.];
+            reader.balance.reads = 0; // Force all three replica reads even on the retry pass.
             if pass == 1 {
                 other.set_len(4096)?;
             }
@@ -723,12 +727,21 @@ mod tests {
         let mut b = Balance::default();
         assert_eq!(b.pick([0, 0]), 0);
         assert_eq!(b.pick([1, 0]), 1);
-        b.observe(0, 2, 10000, std::time::Duration::from_micros(100));
+        b.speed = [2., 1.];
         for _ in 3..32 {
-            assert_eq!(b.pick([2, 0]), 0);
+            assert_eq!(b.pick([0, 0]), 0);
         }
-        assert_eq!(b.pick([2, 0]), 1);
-        b.observe(1, 1, 100000, std::time::Duration::from_micros(100));
         assert_eq!(b.pick([0, 0]), 1);
+        for fast in 0..2 {
+            b.speed = [1., 1.];
+            b.observe(fast, 2, 10000, std::time::Duration::from_micros(100));
+            for _ in 0..3 {
+                assert_eq!(b.pick([0, 0]), fast);
+            }
+            assert_eq!(b.pick([0, 0]), 1 - fast);
+            b.observe(1 - fast, 1, 100000, std::time::Duration::from_micros(100));
+            assert_eq!(b.pick([0, 0]), 1 - fast);
+            b.reads = 0;
+        }
     }
 }

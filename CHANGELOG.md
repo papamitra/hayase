@@ -5,6 +5,7 @@
 ## Unreleased
 
 - **R9700** spends less time on IQ expert calculations during generation by reusing inputs and precomputing sign masks. Input reuse alone raised decode throughput from 40.73 to 40.83 tok/s across 27 synthetic tests, with identical output in every case.
+- **Dual SSDs** now recover more quickly when an outdated speed estimate sends most expert reads to one drive. On R9700 with the dynamic expert cache and drive speed estimates reset for each of 15 synthetic prompts, total prefill time fell from 41.30 to 40.80 seconds. Output was identical.
 
 ## 0.2.2 (2026-12-14)
 
