@@ -504,11 +504,20 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
     }
 }
 
+// On RDNA 4, share each activation load between two gate/up pairs or
+// four down rows. Each lane still accumulates the same groups in order.
+template <unsigned Kind, bool Gate>
+constexpr unsigned ShortIqRows =
+#if defined(__HIP__)
+    (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) ? (Gate ? 2 : 4) :
+#endif
+    1;
+
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Expanded = false, bool Staged = false>
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
-    constexpr unsigned Outputs = Expanded ? 8 : (Tile >= 6 ? 2 : 1);
+    constexpr unsigned Outputs = Expanded ? 8 : (Tile >= 6 ? 2 : ShortIqRows<Kind, FusedGate>);
     const unsigned row = Outputs * ((Expanded ? blockIdx.y : blockIdx.x) * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
@@ -521,7 +530,7 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         if (down) use[i].token = index;
         else use[i].slot = index;
     }
-    if constexpr (Expanded || Tile >= 6) {
+    if constexpr (Outputs > 1) {
         iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded, Staged>(weights, up, inputs, output, use,
             rows, columns, row, lane, tokens - first, uses, first, down);
         return;
@@ -557,7 +566,8 @@ struct Q8MergedBatch {
 template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch>
 __global__ void batched_expert_q8(Batch batch, const ExpertQ8Block* inputs, float* output,
     unsigned rows, unsigned columns) {
-    const unsigned row_id = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    constexpr unsigned Outputs = ShortIqRows<Kind, FusedGate>;
+    const unsigned row_id = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
     if (row_id >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
     unsigned index = blockIdx.y;
@@ -573,8 +583,13 @@ __global__ void batched_expert_q8(Batch batch, const ExpertQ8Block* inputs, floa
                 if constexpr (FusedGate) use[i].slot = slot;
                 else use[i].token = slot;
             }
-            apply_iq_rows<Kind, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
-                pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count);
+            if constexpr (Outputs > 1) {
+                iq_outputs<Kind, Bytes, FusedGate, 4, Outputs, false, false>(FusedGate ? pair.gate : pair.down,
+                    pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count, nullptr, 0, !FusedGate);
+            } else {
+                apply_iq_rows<Kind, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
+                    pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count);
+            }
             return;
         }
     }
@@ -588,7 +603,20 @@ __global__ void batched_expert_q8(Batch batch, const ExpertQ8Block* inputs, floa
         a.token = first;
         b.token = second;
     }
-    apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
-        pair.up, inputs, output, rows, columns, row_id, lane, paired, a, b);
+    if constexpr (Outputs > 1) {
+        const auto* src = FusedGate ? pair.gate : pair.down;
+        if (paired) {
+            const PrefillExpertUse use[] = {a, b};
+            iq_outputs<Kind, Bytes, FusedGate, 2, Outputs, false, false>(src, pair.up,
+                inputs, output, use, rows, columns, row_id, lane, 2, nullptr, 0, !FusedGate);
+        } else {
+            const PrefillExpertUse use[] = {a};
+            iq_outputs<Kind, Bytes, FusedGate, 1, Outputs, false, false>(src, pair.up,
+                inputs, output, use, rows, columns, row_id, lane, 1, nullptr, 0, !FusedGate);
+        }
+    } else {
+        apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
+            pair.up, inputs, output, rows, columns, row_id, lane, paired, a, b);
+    }
 }
 } // namespace

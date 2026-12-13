@@ -1133,8 +1133,23 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
             return;
         }
         // A pair is cheaper than a four-row tail for five or six tokens.
+        if constexpr (ShortIqRows<Kind, true> > 1) {
+            if (up && tokens <= 2) {
+                const dim3 grid((blocks - 1) / ShortIqRows<Kind, true> + 1);
+                if (tokens == 1)
+                    submit(packed_iq_rows<Kind, Bytes, true, 1>, grid);
+                else
+                    submit(packed_iq_rows<Kind, Bytes, true, 2>, grid);
+                return;
+            }
+            if (!up && tokens == 2) {
+                submit(packed_iq_rows<Kind, Bytes, false, 2>, dim3((blocks - 1) / ShortIqRows<Kind, false> + 1));
+                return;
+            }
+        }
         if (tokens >= 9 || tokens == 3 || tokens == 4) {
-            const dim3 grid(blocks, (tokens - 1) / 4 + 1);
+            const unsigned outputs = up ? ShortIqRows<Kind, true> : ShortIqRows<Kind, false>;
+            const dim3 grid((blocks - 1) / outputs + 1, (tokens - 1) / 4 + 1);
             if (up == nullptr)
                 submit(packed_iq_rows<Kind, Bytes, false, 4>, grid);
             else
@@ -1178,7 +1193,8 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Batch>
 static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block* input,
                                 float* output, unsigned rows, unsigned columns, bool down) {
-    const dim3 grid((rows - 1) / Q8Waves + 1, count);
+    const unsigned outputs = down ? ShortIqRows<Kind, false> : ShortIqRows<Kind, true>;
+    const dim3 grid((rows - 1) / (outputs * Q8Waves) + 1, count);
     if (down)
         batched_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns);
     else
