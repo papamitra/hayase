@@ -959,6 +959,15 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
             }
             return;
         }
+#else
+        // A partially filled 16-position tile still computes every position.
+        // Keep the 8-position path when it saves a half tile on short runs.
+        if (up && tokens >= 13 && (tokens >= 41 || (tokens - 1) % 16 >= 8)) {
+            const dim3 grid((blocks + 1) / 2, (tokens - 1) / 16 + 1);
+            packed_iq_rows<Kind, Bytes, true, 16><<<grid, Threads>>>(
+                weights, up, input, output, uses, rows, columns, tokens, false);
+            return;
+        }
 #endif
         // Amortize codebook loads across long runs of the same expert.
         if (tokens == 7 || tokens == 8 || tokens >= 13) {

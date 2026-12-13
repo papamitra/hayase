@@ -357,7 +357,7 @@ template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, bool Exp
 __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens, bool down) {
-    constexpr unsigned Outputs = Expanded ? 8 : (Tile == 8 ? 2 : 1);
+    constexpr unsigned Outputs = Expanded ? 8 : (Tile >= 8 ? 2 : 1);
     const unsigned row = Outputs * ((Expanded ? blockIdx.y : blockIdx.x) * Q8Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
@@ -370,7 +370,7 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
         if (down) use[i].token = index;
         else use[i].slot = index;
     }
-    if constexpr (Expanded || Tile == 8) {
+    if constexpr (Expanded || Tile >= 8) {
         iq_outputs<Kind, Bytes, FusedGate, Tile, Outputs, Expanded>(weights, up, inputs, output, use,
             rows, columns, row, lane, tokens - first);
         return;
