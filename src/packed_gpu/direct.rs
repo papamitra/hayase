@@ -126,9 +126,10 @@ impl PackedMatvec {
             .direct
             .as_mut()
             .ok_or_else(|| io::Error::other("--io-uring on CUDA requires --direct-expert-reads"))?;
-        let ring = IoUring::new((reader.slots.len() * 3).next_power_of_two() as u32)?;
+        // Fixed reads use only the first batch and never the prefetch queue.
+        let ring = IoUring::new((reader.batch_size * 3).next_power_of_two() as u32)?;
         let mut buffers = Vec::new();
-        for slots in &mut reader.slots {
+        for slots in &mut reader.slots[..reader.batch_size] {
             for (slot, cap) in slots.iter_mut().zip(reader.capacities) {
                 let bytes = slot.prepare(cap)?;
                 buffers.push(libc::iovec {
@@ -165,10 +166,10 @@ impl PackedMatvec {
             .div_ceil(3)
             .clamp(1, super::MAX_EXPERT_BATCH);
         let mut slots = Vec::new();
-        // Keep one more batch reading while the previous batch uploads.
-        // Preload and decode still submit at most one batch at a time.
+        // Allow two batches to remain in CUDA transfers while two more
+        // are being read. Preload and decode still submit one at a time.
         let depth = if self.parallel_weight_reads {
-            2 * count
+            4 * count
         } else {
             count
         };
@@ -212,7 +213,10 @@ impl PackedMatvec {
         else {
             return Ok(());
         };
-        while reader.pending.len() < reader.slots.len()
+        // Leave spare slots for refills so a new read need not wait on
+        // the upload just submitted. Use all slots if memory is tight.
+        let limit = reader.slots.len().min(2 * reader.batch_size);
+        while reader.pending.len() < limit
             && let Some(work) = experts.next()
         {
             let Some(route @ (layer, id)) = work.expert.routed else {
@@ -639,9 +643,10 @@ mod tests {
                 if !ring {
                     // Abandon a plan after dispatch, before any cache claims. A
                     // subsequent request must have all host buffers available.
-                    gpu.start_direct_reads(&model, &mut groups.iter())?;
+                    let mut plan = groups.iter().cycle().take(20);
+                    gpu.start_direct_reads(&model, &mut plan)?;
                     let reader = gpu.direct.as_mut().unwrap();
-                    assert_eq!(reader.pending.len(), reader.slots.len().min(6));
+                    assert_eq!(reader.pending.len(), reader.slots.len().min(8));
                     assert!(reader.slots[0][0].prepare(1).is_err());
                     reader.drain();
                     for slot in reader.slots.iter_mut().flatten() {
