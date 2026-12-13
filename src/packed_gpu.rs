@@ -3525,7 +3525,7 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_batched_bf16_projection_preserves_individual_rows_bitwise() -> io::Result<()> {
         const ROWS: usize = 24;
-        for (columns, batches) in [(513, 2), (20_480, 5), (20_480, 35)] {
+        for (columns, batches) in [(513, 2), (20_480, 5), (20_480, 35), (20_480, 131)] {
             let weights: Vec<u16> = (0..columns * ROWS)
                 .map(|i| {
                     let weight = ((i * 13 % 113) as f32 - 56.0) * 0.0013;
@@ -3656,22 +3656,26 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_router_batches_odd_windows_without_changing_the_scalar_results() -> io::Result<()> {
+        check_router_window(3)?;
+        check_router_window(131)
+    }
+
+    fn check_router_window(tokens: usize) -> io::Result<()> {
         const EXPERTS: usize = 8;
         const COLUMNS: usize = 512;
-        const TOKENS: usize = 3;
         const TOP: usize = 2;
         let matrix = std::array::from_fn::<_, { EXPERTS * COLUMNS }, _>(|i| {
             ((i * 57 % 113) as f32 - 56.0) * 0.007
         });
-        let rows = std::array::from_fn::<_, { TOKENS * COLUMNS }, _>(|i| {
-            ((i * 89 % 223) as f32 - 111.0) * 0.003
-        });
+        let rows: Vec<_> = (0..tokens * COLUMNS)
+            .map(|i| ((i * 89 % 223) as f32 - 111.0) * 0.003)
+            .collect();
         let offsets = [0.0f32; EXPERTS];
-        let input = Buffer::new(size_of_val(&rows))?;
+        let input = Buffer::new(size_of_val(rows.as_slice()))?;
         let weights = Buffer::new(size_of_val(&matrix))?;
         let bias = Buffer::new(size_of_val(&offsets))?;
-        let logits = Buffer::new(TOKENS * EXPERTS * size_of::<f32>())?;
-        let choices = Buffer::new(TOKENS * TOP * size_of::<RouterChoice>())?;
+        let logits = Buffer::new(tokens * EXPERTS * size_of::<f32>())?;
+        let choices = Buffer::new(tokens * TOP * size_of::<RouterChoice>())?;
         for (buffer, host) in [
             (&input, rows.as_ptr()),
             (&weights, matrix.as_ptr()),
@@ -3681,9 +3685,9 @@ mod tests {
                 ds_gpu_upload(buffer.address, host.cast(), buffer.bytes)
             })?;
         }
-        let mut scalar_logits = [0.0f32; TOKENS * EXPERTS];
-        let mut scalar_choices = [RouterChoice::default(); TOKENS * TOP];
-        for token in 0..TOKENS {
+        let mut scalar_logits = vec![0.0f32; tokens * EXPERTS];
+        let mut scalar_choices = vec![RouterChoice::default(); tokens * TOP];
+        for token in 0..tokens {
             let projected = logits.at(token * EXPERTS * size_of::<f32>());
             let selected = choices.at(token * TOP * size_of::<RouterChoice>());
             check("project scalar router test row", unsafe {
@@ -3722,7 +3726,7 @@ mod tests {
                 logits.address,
                 COLUMNS as u32,
                 EXPERTS as u32,
-                TOKENS as u32,
+                tokens as u32,
             )
         })?;
         check("select router test window experts", unsafe {
@@ -3732,17 +3736,25 @@ mod tests {
                 choices.address,
                 EXPERTS as u32,
                 TOP as u32,
-                TOKENS as u32,
+                tokens as u32,
             )
         })?;
-        let mut batch_logits = [0.0f32; TOKENS * EXPERTS];
-        let mut batch_choices = [RouterChoice::default(); TOKENS * TOP];
+        let mut batch_logits = vec![0.0f32; tokens * EXPERTS];
+        let mut batch_choices = vec![RouterChoice::default(); tokens * TOP];
         download(&mut batch_logits, &mut batch_choices)?;
         assert_eq!(
-            scalar_logits.map(f32::to_bits),
-            batch_logits.map(f32::to_bits)
+            scalar_logits
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            batch_logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
-        assert_eq!(scalar_choices.map(|x| x.id), batch_choices.map(|x| x.id));
+        assert!(
+            scalar_choices
+                .iter()
+                .zip(batch_choices)
+                .all(|(x, y)| x.id == y.id)
+        );
         Ok(())
     }
 

@@ -331,13 +331,20 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
 #if defined(__gfx1201__)
         if (rows == 24 && batch >= 32) {
             const dim3 tiles(rows / 4, (batch + 3) / 4);
-            bf16_projection_tile<<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
+            dense_projection_tile<4><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
                 input, output, columns, batch);
             return hipGetLastError();
         }
 #endif
         packed_matvec<30, 1, 2, false, true, true><<<grid, Threads>>>(weights, input, output, columns, false);
         return hipGetLastError();
+    }
+#else
+    if (rows == 24 && batch >= 128 && columns % Threads == 0 && uintptr_t(weights) % alignof(uint16_t) == 0) {
+        const dim3 tiles(rows / 8, (batch - 1) / 8 + 1);
+        dense_projection_tile<8><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
+            input, output, columns, batch);
+        return cudaGetLastError();
     }
 #endif
     packed_matvec<30, 1, 2, false, false, true><<<grid, Threads>>>(weights, input, output, columns, false);
@@ -1331,6 +1338,14 @@ struct RouterChoice {
 extern "C" int ds_gpu_f32_matvec_batch(const uint8_t* weights, const float* input,
     float* output, unsigned columns, unsigned rows, unsigned tokens) {
     if (!columns || !rows || !tokens) return RUNTIME(ErrorInvalidValue);
+#if !defined(__HIP__)
+    if (rows % 8 == 0 && tokens >= 128 && columns % Threads == 0 && uintptr_t(weights) % alignof(float) == 0) {
+        const dim3 tiles(rows / 8, (tokens - 1) / 8 + 1);
+        dense_projection_tile<8><<<tiles, Threads>>>(reinterpret_cast<const float*>(weights),
+            input, output, columns, tokens);
+        return cudaGetLastError();
+    }
+#endif
     const dim3 blocks(rows, (tokens + 1) / 2);
     f32_matvec_batch<<<blocks, Threads>>>(weights, input, output, columns, tokens);
     return RUNTIME(GetLastError)();

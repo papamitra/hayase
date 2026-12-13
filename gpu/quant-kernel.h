@@ -195,49 +195,53 @@ __device__ __forceinline__ void matvec_row(const uint8_t* row, const float* inpu
 #endif
 }
 
-#if defined(__HIP__) && defined(__gfx1201__)
-// Share BF16 loads across four positions and inputs across four output rows.
+// Reuse dense weights across positions and inputs across output rows.
 // Keep the scalar kernel's 128 FMA chains and reduction order per result.
-__global__ void bf16_projection_tile(const uint16_t* weights, const float* input, float* output,
+template <unsigned Tile, class Weight>
+__global__ void dense_projection_tile(const Weight* weights, const float* input, float* output,
                                      unsigned columns, unsigned batch) {
-    const unsigned first = blockIdx.y * 4;
-    const unsigned row = blockIdx.x * 4;
+    static_assert(Tile % WavesPerBlock == 0);
+    const unsigned first = blockIdx.y * Tile;
+    const unsigned row = blockIdx.x * Tile;
     const unsigned t = threadIdx.x;
-    float sums[4][4]{};
+    float sums[Tile][Tile]{};
 #pragma unroll 2
     for (unsigned col = t; col < columns; col += Threads) {
-        float x[4];
+        float x[Tile];
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < Tile; ++i) {
             const unsigned p = first + i < batch ? first + i : first;
             x[i] = input[uint64_t(p) * columns + col];
         }
 #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const auto bits = weights[uint64_t(row + j) * columns + col];
-            const float w = __uint_as_float(uint32_t(bits) << 16);
+        for (unsigned j = 0; j < Tile; ++j) {
+            const auto value = weights[uint64_t(row + j) * columns + col];
+            float w;
+            if constexpr (sizeof(Weight) == 2) w = __uint_as_float(uint32_t(value) << 16);
+            else w = value;
 #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) sums[j][i] = fmaf(w, x[i], sums[j][i]);
+            for (unsigned i = 0; i < Tile; ++i) sums[j][i] = fmaf(w, x[i], sums[j][i]);
         }
     }
-    __shared__ float partial[4][4][Threads];
+    __shared__ float partial[Tile][Tile][Threads];
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
+    for (unsigned j = 0; j < Tile; ++j) {
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) partial[j][i][t] = sums[j][i];
+        for (unsigned i = 0; i < Tile; ++i) partial[j][i][t] = sums[j][i];
     }
     __syncthreads();
     const unsigned lane = t % WaveLanes;
-    const unsigned i = t / WaveLanes;
-    if (first + i >= batch) return;
 #pragma unroll
-    for (unsigned j = 0; j < 4; ++j) {
-        const auto* v = partial[j][i] + lane;
-        const float sum = reduce_wave32((v[0] + v[64]) + (v[32] + v[96]), lane);
-        if (lane == 0) output[uint64_t(first + i) * (gridDim.x * 4) + row + j] = sum;
+    for (unsigned i = t / WaveLanes; i < Tile; i += WavesPerBlock) {
+        if (first + i >= batch) return;
+#pragma unroll
+        for (unsigned j = 0; j < Tile; ++j) {
+            const auto* v = partial[j][i] + lane;
+            const float sum = reduce_wave32((v[0] + v[64]) + (v[32] + v[96]), lane);
+            if (lane == 0) output[uint64_t(first + i) * (gridDim.x * Tile) + row + j] = sum;
+        }
     }
 }
-#endif
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Grouped = false,
           bool UnrollDense = false, bool SharedWeights = false>
