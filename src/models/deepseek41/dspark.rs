@@ -11,7 +11,8 @@ use crate::packed_gpu::{
 use super::{
     CONTEXT, DIM, DeepSeek41, GROUPS, HEAD_DIM, HEADS, LAYERS, LayerExperts, MAX_CONTEXT, MIX_EPS,
     MIX_SIZE, Mix, NORM_EPS, OUT_RANK, QUERY_RANK, RotaryPhases, SLIDING_WINDOW, STREAMS, VOCAB,
-    WIDTH, apply_rms, block, invalid, inverse_rms, prefill::expert_plan, router_score, sigmoid,
+    WIDTH, apply_rms, block, invalid, inverse_rms_from_sum, prefill::expert_plan, router_score,
+    sigmoid,
 };
 
 const ARCH: &str = "deepseek41-dflash-draft";
@@ -822,7 +823,8 @@ impl Drafter<'_> {
                 // Before the first attention step, all mask rows have the
                 // same residual and coefficients. Their positions diverge in attention.
                 let (unique, repeated) = input.split_at_mut(2 * DIM);
-                let mut mix = prepare_rows(&parameters.attention, &mut self.context, rows, unique)?;
+                let mut mix =
+                    prepare_rows::<2>(&parameters.attention, &mut self.context, rows, unique)?;
                 if !share_mask_projection {
                     for values in repeated.chunks_exact_mut(DIM) {
                         values.copy_from_slice(&unique[DIM..]);
@@ -831,7 +833,7 @@ impl Drafter<'_> {
                 mix.resize(BLOCK, mix[1].clone());
                 mix
             } else {
-                prepare_rows(&parameters.attention, &mut self.context, rows, &mut input)?
+                prepare_rows::<BLOCK>(&parameters.attention, &mut self.context, rows, &mut input)?
             };
             let attention_input = if share_mask_projection {
                 &input[..2 * DIM]
@@ -841,7 +843,7 @@ impl Drafter<'_> {
             self.context
                 .attend_stage(stage, attention_input, &mut attention)?;
             rows.update(&mix, &attention);
-            let mix = prepare_rows(
+            let mix = prepare_rows::<BLOCK>(
                 &parameters.feed_forward,
                 &mut self.context,
                 rows,
@@ -1042,13 +1044,58 @@ impl Drafter<'_> {
     }
 }
 
-fn prepare_rows(
+// Interleave independent sums so the CPU can issue multiple additions
+// per cycle without changing the order of any one row's reduction.
+fn row_norms<const N: usize, const W: usize>(rows: &[[f32; W]; N]) -> [f32; N] {
+    let mut sums = [0.0; N];
+    for i in 0..W {
+        for (sum, row) in sums.iter_mut().zip(rows) {
+            *sum += row[i] * row[i];
+        }
+    }
+    sums.map(|sum| inverse_rms_from_sum(sum, W))
+}
+
+#[test]
+fn draft_norms_match_individual_reductions() {
+    fn check<const N: usize, const W: usize>() {
+        let mut state = 1729u32;
+        let rows: Vec<[f32; W]> = (0..N)
+            .map(|row| {
+                std::array::from_fn(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if row == 0 {
+                        -0.0
+                    } else {
+                        state as i32 as f32 * 1e-9
+                    }
+                })
+            })
+            .collect();
+        let norms = row_norms::<N, W>(rows.as_slice().try_into().unwrap());
+        for (norm, row) in norms.iter().zip(rows.iter()) {
+            assert_eq!(norm.to_bits(), super::inverse_rms(row).to_bits());
+        }
+    }
+    check::<2, DIM>();
+    check::<2, { STREAMS * DIM }>();
+    check::<BLOCK, DIM>();
+    check::<BLOCK, { STREAMS * DIM }>();
+}
+
+fn prepare_rows<const N: usize>(
     parameters: &DraftMix,
     context: &mut ContextProjector<'_>,
     rows: &DraftRows,
     input: &mut [f32],
 ) -> io::Result<Vec<Mix>> {
-    let streams = &rows.streams[..input.len() / DIM];
+    let (input, []) = input.as_chunks_mut::<DIM>() else {
+        return Err(invalid("incomplete DSpark row"));
+    };
+    let input: &mut [[f32; DIM]; N] = input
+        .try_into()
+        .map_err(|_| invalid("invalid DSpark row count"))?;
+    let streams = rows.streams.first_chunk::<N>().expect("draft block fits");
     context.gpu.enqueue_bf16_projection_batch(
         &parameters.matrix,
         streams.as_flattened(),
@@ -1056,17 +1103,19 @@ fn prepare_rows(
         MIX_SIZE,
     )?;
     // Keep the host RMS reductions in the same order while the GPU projects all rows.
-    let mut norms = [0.0; BLOCK];
-    for (i, values) in input.chunks_exact_mut(DIM).enumerate() {
+    for (i, values) in input.iter_mut().enumerate() {
         rows.collapse_into(i, values);
-        apply_rms(&parameters.norm, values);
-        norms[i] = inverse_rms(&streams[i]);
     }
-    let mut scores = [[0.0; MIX_SIZE]; BLOCK];
-    context
-        .gpu
-        .download(scores[..streams.len()].as_flattened_mut())?;
-    Ok(scores[..streams.len()]
+    let norms = row_norms(streams);
+    let scales = row_norms(input);
+    for (values, scale) in input.iter_mut().zip(scales) {
+        for (value, weight) in values.iter_mut().zip(&parameters.norm) {
+            *value *= weight * scale;
+        }
+    }
+    let mut scores = [[0.0; MIX_SIZE]; N];
+    context.gpu.download(scores.as_flattened_mut())?;
+    Ok(scores
         .iter()
         .zip(norms)
         .map(|(scores, norm)| Mix::from_scores(scores, norm, &parameters.scale, &parameters.base))
