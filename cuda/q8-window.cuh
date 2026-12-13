@@ -1,4 +1,5 @@
 #pragma once
+#include <cuda.h>
 
 namespace {
 // One warp per output row. Keep the lane assignment, FMA order and XOR
@@ -33,10 +34,105 @@ __global__ void window_projection(const uint8_t* weights, const DenseQ8Block* in
     }
 }
 
+// One activation tile covers 32 positions and 256 columns. The tensor map
+// skips the other projection groups between consecutive positions.
+constexpr unsigned TileBlocks = 256 / Q8Width;
+constexpr unsigned TileWords = TileBlocks * sizeof(DenseQ8Block) / sizeof(uint32_t);
+constexpr unsigned TileBytes = 32 * TileBlocks * sizeof(DenseQ8Block);
+
+bool activation_map(CUtensorMap& map, const DenseQ8Block* x, unsigned columns, unsigned groups) {
+    const cuuint64_t row_bytes = uint64_t(columns / Q8Width) * sizeof(DenseQ8Block);
+    const cuuint64_t dims[] = {row_bytes / sizeof(uint32_t), groups, 32};
+    const cuuint64_t strides[] = {row_bytes, row_bytes * groups};
+    const cuuint32_t box[] = {TileWords, 1, 32}, stride[] = {1, 1, 1};
+    return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT32, 3,
+        const_cast<DenseQ8Block*>(x), dims, strides, box, stride, CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+__device__ __forceinline__ void fetch_tile(const CUtensorMap* map, unsigned dest,
+                                            unsigned barrier, unsigned tile) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(barrier), "n"(TileBytes) : "memory");
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3, 0}], [%4];"
+                 :: "r"(dest), "l"(map), "r"(tile * TileWords), "r"(blockIdx.y), "r"(barrier) : "memory");
+}
+
+template <unsigned Kind, unsigned Elements, unsigned Bytes>
+__global__ void staged_window(const uint8_t* weights, const __grid_constant__ CUtensorMap map,
+                              float* output, unsigned rows, unsigned columns) {
+    __shared__ __align__(128) DenseQ8Block data[2][32][TileBlocks];
+    __shared__ unsigned long long ready[2];
+    const unsigned base = __cvta_generic_to_shared(data);
+    const unsigned bar = __cvta_generic_to_shared(ready);
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1; "
+                     "mbarrier.init.shared::cta.b64 [%1], 1; fence.proxy.async.shared::cta;"
+                     :: "r"(bar), "r"(bar + 8) : "memory");
+        fetch_tile(&map, base, bar, 0);
+    }
+    __syncthreads();
+
+    // Each warp reuses one activation for two adjacent output rows.
+    const unsigned row = 2 * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
+    const unsigned lane = threadIdx.x % Q8Width;
+    const auto index = uint64_t(blockIdx.y) * rows + row;
+    const auto* w = weights + index * (columns / Elements) * Bytes;
+    float sums[2][32]{};
+    for (unsigned tile = 0; tile < columns / 256; ++tile) {
+        const unsigned slot = tile % 2;
+        const unsigned col = tile * 256 + lane * 8;
+        DenseQ8WeightChunk chunks[2];
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+            const auto* block = w + (col / Elements + j * (columns / Elements)) * Bytes;
+            chunks[j] = dense_q8_weight_chunk<Kind, Elements>(block, col);
+        }
+        // Everyone must finish reading the previous slot before it is reused.
+        if (tile) __syncthreads();
+        if (threadIdx.x == 0 && tile + 1 < columns / 256) {
+            fetch_tile(&map, base + (1 - slot) * TileBytes, bar + (1 - slot) * 8, tile + 1);
+        }
+        asm volatile("{ .reg .pred p; wait_tile: "
+                     "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra wait_tile; }"
+                     :: "r"(bar + slot * 8), "r"((tile / 2) % 2) : "memory");
+#pragma unroll
+        for (unsigned t = 0; t < 32; ++t) {
+            const auto& x = data[slot][t][lane / 4];
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j)
+                sums[j][t] = chunks[j].accumulate(x, (lane % 4) * 2, sums[j][t]);
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
+#pragma unroll
+            for (unsigned t = 0; t < 32; ++t) sums[j][t] += q8_xor(sums[j][t], distance);
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (unsigned t = 0; t < 32; ++t)
+                output[uint64_t(t) * gridDim.y * rows + index + j] = sums[j][t];
+        }
+    }
+}
+
 template <unsigned Kind, unsigned Elements, unsigned Bytes>
 int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned rows,
                   unsigned columns, unsigned groups, unsigned tokens) {
     const dim3 grid((rows - 1) / Q8Waves + 1, groups);
+    // A full block participates in the shared-memory barriers. Short rows
+    // do not have enough tiles to amortize setting up the transfer.
+    if (tokens == 32 && rows % (2 * Q8Waves) == 0 && columns >= 1024 && columns % 256 == 0) {
+        CUtensorMap map{};
+        if (activation_map(map, x, columns, groups)) {
+            staged_window<Kind, Elements, Bytes><<<dim3(grid.x / 2, groups), Threads>>>(w, map, y, rows, columns);
+            return cudaGetLastError();
+        }
+    }
     // Reuse the short specializations for incomplete 32-position windows.
     if (tokens > 16 && tokens < 32) {
         window_projection<Kind, Elements, Bytes, 16><<<grid, Threads>>>(w, x, y, rows, columns);

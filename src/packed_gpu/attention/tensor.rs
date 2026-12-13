@@ -664,16 +664,21 @@ mod tests {
     #[test]
     #[ignore = "requires GB10"]
     fn attention_windows_match_single_projections_bitwise() -> io::Result<()> {
+        check_projection_window::<17, 3, 1280>()?;
+        check_projection_window::<16, 8, 4096>()?;
+        check_projection_window::<16, 1, 2304>()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_projection_window<const ROWS: usize, const GROUPS: usize, const COLUMNS: usize>()
+    -> io::Result<()> {
         use crate::packed_gpu::ds_gpu_grouped_dense_q8;
-        const ROWS: usize = 17;
-        const GROUPS: usize = 3;
-        const COLUMNS: usize = 1280;
-        const INPUT: usize = COLUMNS * GROUPS;
-        const OUTPUT: usize = ROWS * GROUPS;
-        let inputs: Vec<_> = (0..32 * INPUT)
+        let input_len = COLUMNS * GROUPS;
+        let output_len = ROWS * GROUPS;
+        let inputs: Vec<_> = (0..32 * input_len)
             .map(|i| ((i * 29 % 127) as f32 - 63.0) * 0.012)
             .collect();
-        let mut gpu = PackedMatvec::new(4, inputs.len(), 32 * OUTPUT)?;
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 32 * output_len)?;
         gpu.reserve_dense_q8_input(inputs.len())?;
         gpu.pack_dense_q8_rows(&inputs)?;
         let packed = gpu.dense_q8_input.as_ref().unwrap();
@@ -682,7 +687,7 @@ mod tests {
             (TensorType::Q8_0, 32, 34, 0),
             (TensorType::Q6K, 256, 210, 208),
         ] {
-            let mut data: Vec<_> = (0..OUTPUT * (COLUMNS / elements) * bytes)
+            let mut data: Vec<_> = (0..output_len * (COLUMNS / elements) * bytes)
                 .map(|i| (i * 23 + i / 29) as u8)
                 .collect();
             for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
@@ -695,20 +700,24 @@ mod tests {
                     ds_gpu_grouped_dense_q8(
                         kind as u32,
                         weights.address,
-                        packed.at(i * (INPUT / 32) * 36),
-                        gpu.output.at(i * OUTPUT * 4),
+                        packed.at(i * (input_len / 32) * 36),
+                        gpu.output.at(i * output_len * 4),
                         ROWS as u32,
                         COLUMNS as u32,
                         GROUPS as u32,
                     )
                 })?;
             }
-            let mut expected = [0u32; OUTPUT * 32];
+            let mut expected = vec![0u32; output_len * 32];
             check("read reference projections", unsafe {
-                ds_gpu_download(expected.as_mut_ptr().cast(), out, size_of_val(&expected))
+                ds_gpu_download(
+                    expected.as_mut_ptr().cast(),
+                    out,
+                    size_of_val(expected.as_slice()),
+                )
             })?;
             for n in 1..=32 {
-                let actual = upload(&vec![0; size_of_val(&expected)])?;
+                let actual = upload(&vec![0; size_of_val(expected.as_slice())])?;
                 check("project window", unsafe {
                     ds_gpu_window_q8(
                         kind as u32,
@@ -721,11 +730,15 @@ mod tests {
                         n as u32,
                     )
                 })?;
-                let mut bits = [0u32; OUTPUT * 32];
+                let mut bits = vec![0u32; output_len * 32];
                 check("read projection window", unsafe {
-                    ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, size_of_val(&bits))
+                    ds_gpu_download(
+                        bits.as_mut_ptr().cast(),
+                        actual.address,
+                        size_of_val(bits.as_slice()),
+                    )
                 })?;
-                let len = n * OUTPUT;
+                let len = n * output_len;
                 assert_eq!(&bits[..len], &expected[..len], "{kind:?}, {n} rows");
                 assert!(bits[len..].iter().all(|&x| x == 0));
             }
