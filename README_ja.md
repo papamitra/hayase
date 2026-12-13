@@ -29,7 +29,9 @@ Hayaseは、推論処理の設計と高速化で [Abyss](https://github.com/zeph
 | GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
 
-**外部参考値**　[Basaltの精度測定](https://github.com/jesdga95/basalt/blob/main/docs/precision/deepseek41.md#against-the-bf16-reference)では、Unslothの `UD-IQ2_XXS`（FP16キャッシュ）の平均KLは **0.2408** でした。WikiText-2の512トークン×100区間とllama.cppのBF16参照を使っています。上表とは評価データと参照分布が異なるため、数値の差からHayaseの精度低下量は求められません。
+**Hayaseでの比較基準**　`gb10.toml` は6経路すべてを使い、DSparkとSSD上のexpertの省略を無効にした設定です。この条件での平均KLは **0.2341** でした。量子化に加えてHayaseの演算やキャッシュの影響も含みます。R9700の `r9700-direct.toml` では、SSD上の寄与率2%未満のexpertを省略する設定が有効です。
+
+**別エンジンでの参考値**　[BasaltでUnslothの `UD-IQ2_XXS` を実行した結果](https://github.com/jesdga95/basalt/blob/main/docs/precision/deepseek41.md#against-the-bf16-reference)は平均KL **0.2408** です。BasaltはFP16キャッシュを使い、WikiText-2の512トークン×100区間でllama.cppのBF16参照と比較しています。評価条件が異なるため、上表の値とは直接比較できません。
 
 - **速度**　公開入力4件を各1,920トークンで区切り、greedyで最大128トークンずつ生成しました。各段階の総トークン数を合計処理時間で割っています。モデル読み込みを除き、最初の1トークンの計算はprefillに含めます。EOSで早く終了するため生成長は一定ではありません。
 - **KL**　[brandonmusicの公開logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362)（[DeepSeek公式重み](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170)で算出）を参照し、別の計測で各入力の続き128位置を公開トークン列に固定しました。全語彙で求めた KL(参照 ‖ Hayase) の512位置平均です。小さいほど参照分布に近く、タスクの正答率とは異なります。DSparkの候補検証はKL計測に含みません。
