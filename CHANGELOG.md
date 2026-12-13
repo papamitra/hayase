@@ -6,6 +6,7 @@
 
 - **R9700** reuses expert weights across prompt tokens and reduces repeated work during generation. With dual SSDs, a test of weight sharing reduced total prefill time from 40.74 to 40.53 seconds across 15 synthetic prompts. All outputs matched. The baseline included a 51 ms GPU queue eviction.
 - **Dual SSDs** now recover more quickly when an outdated speed estimate sends most expert reads to one drive. On R9700 with the dynamic expert cache and drive speed estimates reset for each of 15 synthetic prompts, total prefill time fell from 41.30 to 40.80 seconds. Output was identical.
+- **DSpark** reuses CPU buffers when drafting tokens. On R9700, this reduced total draft time from 2.864 to 2.815 seconds across 15 synthetic prompts, with the same proposals and generated output.
 
 ## 0.2.2 (2026-12-14)
 

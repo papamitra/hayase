@@ -382,6 +382,12 @@ impl Mix {
 
     fn collapse(streams: &[f32], weights: &[f32; STREAMS]) -> Vec<f32> {
         let mut output = vec![0.0; DIM];
+        Self::collapse_into(streams, weights, &mut output);
+        output
+    }
+
+    fn collapse_into(streams: &[f32], weights: &[f32; STREAMS], output: &mut [f32]) {
+        let output: &mut [f32; DIM] = output.try_into().expect("complete layer input");
         let ([a, b, c, d], []) = streams.as_chunks::<DIM>() else {
             unreachable!("four complete streams")
         };
@@ -394,28 +400,25 @@ impl Mix {
             x += d[i] * wd;
             *dst = x;
         }
-        output
     }
 
-    fn expand(&self, update: &[f32], streams: &[f32]) -> Vec<f32> {
-        let mut result = vec![0.0; STREAMS * DIM];
-        let ([a, b, c, d], []) = streams.as_chunks::<DIM>() else {
+    fn expand(&self, update: &[f32], streams: &mut [f32]) {
+        let ([a, b, c, d], []) = streams.as_chunks_mut::<DIM>() else {
             unreachable!("four complete streams")
         };
         let update: &[f32; DIM] = update.try_into().expect("complete layer output");
-        for (dst, stream) in result.as_chunks_mut::<DIM>().0.iter_mut().enumerate() {
-            let [wa, wb, wc, wd] = self.residual.map(|row| row[dst]);
-            let post = self.post[dst];
-            for (i, out) in stream.iter_mut().enumerate() {
-                let mut x = update[i] * post;
-                x += wa * a[i];
-                x += wb * b[i];
-                x += wc * c[i];
-                x += wd * d[i];
-                *out = x;
-            }
+        // Read all four sources before replacing any element at this position.
+        for i in 0..DIM {
+            let old = [a[i], b[i], c[i], d[i]];
+            let next: [f32; STREAMS] = std::array::from_fn(|dst| {
+                let mut x = update[i] * self.post[dst];
+                for (value, row) in old.iter().zip(&self.residual) {
+                    x += row[dst] * value;
+                }
+                x
+            });
+            [a[i], b[i], c[i], d[i]] = next;
         }
-        result
     }
 }
 
@@ -1713,16 +1716,16 @@ impl<'a> DeepSeek41<'a> {
         self.measure(
             |p| &mut p.connections_and_norm_ns,
             |model| {
-                state.streams = attn_mix.expand(&update, &state.streams);
+                attn_mix.expand(&update, &mut state.streams);
                 model.mix_input(layer, "ffn", &state.streams, &attn_mix.pre)
             },
         )
     }
 
     fn finish_layer(&mut self, state: &mut TokenState, mix: &Mix, update: &[f32]) {
-        state.streams = self.measure(
+        self.measure(
             |p| &mut p.connections_and_norm_ns,
-            |_| mix.expand(update, &state.streams),
+            |_| mix.expand(update, &mut state.streams),
         );
         state.pre = mix.pre;
     }

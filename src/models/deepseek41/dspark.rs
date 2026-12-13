@@ -347,6 +347,7 @@ impl DraftCheckpoint {
         let confidence_bias = context.vector("dflash.dspark.confidence.bias", 1)?[0];
         Ok(Drafter {
             heat: None,
+            rows: DraftRows::new(),
             skipped_routes: 0,
             output_pairs: 0,
             host_markov_rows: 0,
@@ -483,7 +484,6 @@ impl DraftCheckpoint {
             hidden: vec![0.0; COMMIT_ROWS * DIM],
             committed: 0,
             capacity: context,
-            mix_inputs: Vec::with_capacity(BLOCK * DIM * STREAMS),
         })
     }
 }
@@ -522,7 +522,6 @@ struct ContextProjector<'a> {
     hidden: Vec<f32>,
     committed: usize,
     capacity: usize,
-    mix_inputs: Vec<f32>,
 }
 
 impl ContextProjector<'_> {
@@ -616,15 +615,39 @@ impl DraftMix {
     }
 }
 
-struct DraftRow {
-    streams: Vec<f32>,
-    pre: [f32; STREAMS],
+// Keep all rows contiguous so the projection can consume the residuals directly.
+struct DraftRows {
+    streams: Vec<[f32; STREAMS * DIM]>,
+    pre: [[f32; STREAMS]; BLOCK],
 }
 
-impl DraftRow {
-    fn update(&mut self, mix: Mix, output: &[f32]) {
-        self.streams = mix.expand(output, &self.streams);
-        self.pre = mix.pre;
+impl DraftRows {
+    fn new() -> Self {
+        Self {
+            streams: vec![[0.0; STREAMS * DIM]; BLOCK],
+            pre: [[0.0; STREAMS]; BLOCK],
+        }
+    }
+
+    fn reset(&mut self, embedding: &[f32], mask: &[f32]) {
+        for stream in self.streams[0].chunks_exact_mut(DIM) {
+            stream.copy_from_slice(embedding);
+        }
+        for row in &mut self.streams[1..] {
+            row.copy_from_slice(mask);
+        }
+        self.pre.fill([1.0, 0.0, 0.0, 0.0]);
+    }
+
+    fn update(&mut self, mixes: &[Mix], output: &[f32]) {
+        for (i, mix) in mixes.iter().enumerate() {
+            mix.expand(&output[i * DIM..(i + 1) * DIM], &mut self.streams[i]);
+            self.pre[i] = mix.pre;
+        }
+    }
+
+    fn collapse_into(&self, i: usize, output: &mut [f32]) {
+        Mix::collapse_into(&self.streams[i], &self.pre[i], output);
     }
 }
 
@@ -642,6 +665,7 @@ pub struct Candidate {
 }
 
 pub struct Drafter<'a> {
+    rows: DraftRows,
     heat: Option<Box<[[f32; EXPERTS]; STAGES]>>,
     pub(super) skipped_routes: u64,
     pub(super) output_pairs: u64,
@@ -774,9 +798,7 @@ impl Drafter<'_> {
         {
             return Err(invalid("invalid DSpark proposal input"));
         }
-        let embedding = target
-            .unpack("token_embd.weight", u64::from(pending), DIM)?
-            .repeat(STREAMS);
+        let embedding = target.unpack("token_embd.weight", u64::from(pending), DIM)?;
         let fallback_mask;
         let mask = if let Some(capture) = target
             .dspark_capture
@@ -790,14 +812,8 @@ impl Drafter<'_> {
                 .repeat(STREAMS);
             &fallback_mask
         };
-        let mut rows: [DraftRow; BLOCK] = std::array::from_fn(|i| DraftRow {
-            streams: if i == 0 {
-                embedding.clone()
-            } else {
-                mask.to_vec()
-            },
-            pre: [1.0, 0.0, 0.0, 0.0],
-        });
+        let rows = &mut self.rows;
+        rows.reset(&embedding, mask);
         let mut input = vec![0.0; BLOCK * DIM];
         let mut attention = vec![0.0; BLOCK * DIM];
         for (stage, parameters) in self.stages.iter().enumerate() {
@@ -806,8 +822,7 @@ impl Drafter<'_> {
                 // Before the first attention step, all mask rows have the
                 // same residual and coefficients. Their positions diverge in attention.
                 let (unique, repeated) = input.split_at_mut(2 * DIM);
-                let mut mix =
-                    prepare_rows(&parameters.attention, &mut self.context, &rows[..2], unique)?;
+                let mut mix = prepare_rows(&parameters.attention, &mut self.context, rows, unique)?;
                 if !share_mask_projection {
                     for values in repeated.chunks_exact_mut(DIM) {
                         values.copy_from_slice(&unique[DIM..]);
@@ -816,7 +831,7 @@ impl Drafter<'_> {
                 mix.resize(BLOCK, mix[1].clone());
                 mix
             } else {
-                prepare_rows(&parameters.attention, &mut self.context, &rows, &mut input)?
+                prepare_rows(&parameters.attention, &mut self.context, rows, &mut input)?
             };
             let attention_input = if share_mask_projection {
                 &input[..2 * DIM]
@@ -825,13 +840,11 @@ impl Drafter<'_> {
             };
             self.context
                 .attend_stage(stage, attention_input, &mut attention)?;
-            for ((row, mix), output) in rows.iter_mut().zip(mix).zip(attention.chunks_exact(DIM)) {
-                row.update(mix, output);
-            }
+            rows.update(&mix, &attention);
             let mix = prepare_rows(
                 &parameters.feed_forward,
                 &mut self.context,
-                &rows,
+                rows,
                 &mut input,
             )?;
             let bias = &self.biases[stage * EXPERTS..(stage + 1) * EXPERTS];
@@ -844,17 +857,19 @@ impl Drafter<'_> {
                 bias,
                 &input,
             )?;
-            for ((row, mix), values) in rows.iter_mut().zip(mix).zip(output.chunks_exact(DIM)) {
-                row.update(mix, values);
-            }
+            rows.update(&mix, &output);
         }
         let mut previous = pending;
         let mut candidates = Vec::with_capacity(count);
         let mut markov = [0.0; MARKOV];
         let mut packed_markov = [0; MARKOV * size_of::<u16>()];
         let mut projected = 0..0;
-        for (index, row) in rows.iter().take(count).enumerate() {
-            let mut hidden = Mix::collapse(&row.streams, &row.pre);
+        // Keep unnormalized rows for confidence when the output head runs ahead.
+        let hidden = attention.as_chunks_mut::<DIM>().0;
+        for index in 0..count {
+            if !projected.contains(&index) {
+                rows.collapse_into(index, &mut hidden[index]);
+            }
             // Confidence already uses this FP16 row on the host.
             self.context
                 .model
@@ -864,7 +879,7 @@ impl Drafter<'_> {
             }
             self.host_markov_rows += 1;
             let confidence = sigmoid(
-                hidden
+                hidden[index]
                     .iter()
                     .chain(&markov)
                     .zip(&self.confidence)
@@ -881,23 +896,21 @@ impl Drafter<'_> {
             let base_row = if projected.contains(&index) {
                 index - projected.start
             } else {
-                apply_rms(&self.head_norm, &mut hidden);
-                // Only the Markov correction depends on the previous proposal.
-                // Project the base logits together, still testing confidence in order.
-                let n = target.dspark_output_window.min(count - index);
-                if n >= 2 {
-                    projected = index..index + n;
-                    let mut inputs = Vec::with_capacity(n * DIM);
-                    inputs.extend_from_slice(&hidden);
-                    for next in &rows[index + 1..projected.end] {
-                        let mut x = Mix::collapse(&next.streams, &next.pre);
-                        apply_rms(&self.head_norm, &mut x);
-                        inputs.extend_from_slice(&x);
+                let n = target.dspark_output_window.min(count - index).max(1);
+                projected = index..index + n;
+                let inputs = &mut input[..n * DIM];
+                for (next, values) in projected.clone().zip(inputs.chunks_exact_mut(DIM)) {
+                    if next != index {
+                        rows.collapse_into(next, &mut hidden[next]);
                     }
+                    values.copy_from_slice(&hidden[next]);
+                    apply_rms(&self.head_norm, values);
+                }
+                if n >= 2 {
                     target.gpu.enqueue_resident_output_window(
                         target.model,
                         "output.weight",
-                        &inputs,
+                        inputs,
                         DIM,
                         VOCAB,
                     )?;
@@ -905,12 +918,12 @@ impl Drafter<'_> {
                 } else if !target.gpu.enqueue_rows_q8(
                     target.model,
                     "output.weight",
-                    &hidden,
+                    inputs,
                     VOCAB,
                 )? {
                     target
                         .gpu
-                        .enqueue_rows(target.model, "output.weight", 0, &hidden, VOCAB)?;
+                        .enqueue_rows(target.model, "output.weight", 0, inputs, VOCAB)?;
                 }
                 0
             };
@@ -1032,33 +1045,70 @@ impl Drafter<'_> {
 fn prepare_rows(
     parameters: &DraftMix,
     context: &mut ContextProjector<'_>,
-    rows: &[DraftRow],
+    rows: &DraftRows,
     input: &mut [f32],
 ) -> io::Result<Vec<Mix>> {
-    context.mix_inputs.clear();
-    for row in rows {
-        context.mix_inputs.extend_from_slice(&row.streams);
-    }
+    let streams = &rows.streams[..input.len() / DIM];
     context.gpu.enqueue_bf16_projection_batch(
         &parameters.matrix,
-        &context.mix_inputs,
+        streams.as_flattened(),
         STREAMS * DIM,
         MIX_SIZE,
     )?;
     // Keep the host RMS reductions in the same order while the GPU projects all rows.
     let mut norms = [0.0; BLOCK];
-    for ((row, values), norm) in rows.iter().zip(input.chunks_exact_mut(DIM)).zip(&mut norms) {
-        values.copy_from_slice(&Mix::collapse(&row.streams, &row.pre));
+    for (i, values) in input.chunks_exact_mut(DIM).enumerate() {
+        rows.collapse_into(i, values);
         apply_rms(&parameters.norm, values);
-        *norm = inverse_rms(&row.streams);
+        norms[i] = inverse_rms(&streams[i]);
     }
     let mut scores = [[0.0; MIX_SIZE]; BLOCK];
     context
         .gpu
-        .download(scores[..rows.len()].as_flattened_mut())?;
-    Ok(scores[..rows.len()]
+        .download(scores[..streams.len()].as_flattened_mut())?;
+    Ok(scores[..streams.len()]
         .iter()
         .zip(norms)
         .map(|(scores, norm)| Mix::from_scores(scores, norm, &parameters.scale, &parameters.base))
         .collect())
+}
+
+#[test]
+fn draft_rows_keep_stream_order_across_updates_and_reset() {
+    let mut rows = DraftRows::new();
+    let values = |n| {
+        (0..n)
+            .map(|i| ((i * 71 % 257) as f32 - 128.0) / 73.0)
+            .collect::<Vec<_>>()
+    };
+    let embedding = values(DIM);
+    let mask = values(STREAMS * DIM);
+    rows.reset(&embedding, &mask);
+    let output = values(BLOCK * DIM);
+    let mix = Mix::from_scores(
+        &std::array::from_fn(|i| i as f32 / 21.0),
+        0.75,
+        &[1.0; 3],
+        &[0.0; MIX_SIZE],
+    );
+    for _ in 0..2 {
+        let old = rows.streams.clone();
+        rows.update(&vec![mix.clone(); BLOCK], &output);
+        for (i, src) in old.iter().enumerate() {
+            assert_eq!(rows.pre[i], mix.pre);
+            for (dst, stream) in rows.streams[i].chunks_exact(DIM).enumerate() {
+                for (j, &value) in stream.iter().enumerate() {
+                    let mut expected = output[i * DIM + j] * mix.post[dst];
+                    for k in 0..STREAMS {
+                        expected += mix.residual[k][dst] * src[k * DIM + j];
+                    }
+                    assert_eq!(expected.to_bits(), value.to_bits());
+                }
+            }
+        }
+    }
+    rows.reset(&embedding, &mask);
+    assert_eq!(rows.streams[0].as_slice(), embedding.repeat(STREAMS));
+    assert!(rows.streams[1..].iter().all(|r| r.as_slice() == mask));
+    assert_eq!(rows.pre, [[1.0, 0.0, 0.0, 0.0]; BLOCK]);
 }
