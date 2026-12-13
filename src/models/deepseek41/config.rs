@@ -353,6 +353,18 @@ fn defaults(values: &mut Settings) -> Result<()> {
     {
         return Err("ssd_skip_coverage_pct requires ssd_tail_keep".into());
     }
+    let keep = values
+        .get("engine.disk_keep")
+        .and_then(Value::as_integer)
+        .unwrap_or(6);
+    let share = values.get("engine.disk_skip_below").map(|v| {
+        v.as_float()
+            .unwrap_or_else(|| v.as_integer().unwrap() as f64)
+    });
+    if keep == 6 && share.is_some_and(|s| s > 0.) {
+        return Err("disk_skip_below requires disk_keep from 1 to 5".into());
+    }
+    let prompt_ranked = keep < 6 && share != Some(0.);
     let ranked = disk > 0;
     if ranked
         && (!q8
@@ -363,19 +375,18 @@ fn defaults(values: &mut Settings) -> Result<()> {
     {
         return Err("ssd_tail_keep requires cached Q8, GPU residual and no max_cold_share".into());
     }
-    let tail =
-        values
-            .entry("engine.tail_skip_w")
-            .or_insert(Value::Float(if q8 && !legacy && !ranked {
-                DEFAULT_TAIL_SKIP_W
-            } else {
-                0.0
-            }));
+    let tail = values.entry("engine.tail_skip_w").or_insert(Value::Float(
+        if q8 && !legacy && !ranked && !prompt_ranked {
+            DEFAULT_TAIL_SKIP_W
+        } else {
+            0.0
+        },
+    ));
     if tail
         .as_float()
         .unwrap_or_else(|| tail.as_integer().unwrap() as f64)
         > 0.0
-        && (!q8 || legacy || ranked)
+        && (!q8 || legacy || ranked || prompt_ranked)
     {
         return Err("tail_skip_w requires cached Q8 without max_cold_share or rank pruning".into());
     }
@@ -567,6 +578,28 @@ mod tests {
         assert!(run(&["--print-config", "--gpu-residual", "--ssd-tail-keep", "6"]).is_err());
         assert!(run(&["--print-config", "--ssd-tail-keep", "1"]).is_err());
     }
+    #[test]
+    fn prompt_and_decode_ranks_disable_the_implicit_tail_threshold() {
+        let cfg = printed(&["--print-config", "--disk-keep", "3"]);
+        assert_eq!(cfg["engine"]["tail_skip_w"].as_float(), Some(0.));
+        assert!(
+            run(&[
+                "--print-config",
+                "--disk-keep",
+                "3",
+                "--tail-skip-w",
+                "0.02"
+            ])
+            .is_err()
+        );
+        assert!(run(&["--print-config", "--disk-skip-below", "0.15"]).is_err());
+        let fast = printed(&["--config", "configs/gb10-fast.toml", "--print-config"]);
+        assert_eq!(fast["engine"]["disk_keep"].as_integer(), Some(3));
+        assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
+        assert_eq!(fast["engine"]["tail_skip_w"].as_float(), Some(0.));
+        assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
+    }
+
     #[test]
     fn disk_tail_defaults_and_overrides() {
         assert_eq!(

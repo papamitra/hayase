@@ -178,7 +178,7 @@ impl DeepSeek41<'_> {
                     compression.push(self.measure(
                         |p| &mut p.attention_ns,
                         |model| {
-                            if cfg!(feature = "hip") && (tokens.len() == 1 || verification) {
+                            if tokens.len() == 1 || verification {
                                 return model.prepare_compression_from(
                                     layer,
                                     start + row,
