@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **R9700** now reuses input data across IQ expert calculations. Decode throughput rose slightly from 40.73 to 40.83 tok/s across 27 synthetic test cases, with identical output in every case.
+- **R9700** spends less time on IQ expert calculations during generation by reusing inputs and precomputing sign masks. Input reuse alone raised decode throughput from 40.73 to 40.83 tok/s across 27 synthetic tests, with identical output in every case.
 
 ## 0.2.2 (2026-12-14)
 

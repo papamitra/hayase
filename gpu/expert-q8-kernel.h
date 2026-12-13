@@ -100,6 +100,31 @@ struct ExpertWeightGroup {
     float scale;
 };
 
+#if defined(__HIP__)
+// Seven stored signs and an even parity bit select eight signed bytes.
+// Expand the 128 masks at compile time instead of spreading bits per dot.
+struct IqSignMasks {
+    uint64_t bytes[128]{};
+
+    constexpr IqSignMasks() {
+        for (unsigned raw = 0; raw < 128; ++raw) {
+            unsigned signs = raw | ((__builtin_popcount(raw) & 1) << 7);
+            for (unsigned i = 0; i < 8; ++i)
+                if (signs & (1u << i)) bytes[raw] |= uint64_t(255) << (8 * i);
+        }
+    }
+};
+static __device__ const IqSignMasks iq_sign_masks{};
+
+__device__ __forceinline__ ExpertWeightGroup signed_iq_group(uint64_t grid, unsigned raw, float scale) {
+    const uint64_t mask = iq_sign_masks.bytes[raw];
+    // All magnitudes are positive, so adding one cannot carry into another byte.
+    const uint32_t lo = mask, hi = mask >> 32;
+    return {(uint32_t(grid) ^ lo) + (lo & 0x01010101u),
+            (uint32_t(grid >> 32) ^ hi) + (hi & 0x01010101u), scale};
+}
+#endif
+
 template <unsigned Kind, bool WideGate = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
@@ -116,28 +141,36 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         const unsigned aux = le(codes + 4, 4);
         grid = iq2xxs_grid[codes[slice]];
         const unsigned raw = (aux >> (7 * slice)) & 127;
-#if !defined(__HIP__)
+        scale = base * (0.5f + (aux >> 28)) * 0.25f;
+#if defined(__HIP__)
+        return signed_iq_group(grid, raw, scale);
+#else
         if constexpr (WideGate) {
             // IQ2_XXS stores seven signs and completes even parity.
             signs = raw | ((__popc(raw) & 1) << 7);
         } else {
             signs = ksigns_iq2xs[raw];
         }
-#else
-        signs = ksigns_iq2xs[raw];
 #endif
-        scale = base * (0.5f + (aux >> 28)) * 0.25f;
     } else if constexpr (Kind == 17) {
         const unsigned code = le(block + 2 + group * 2, 2);
         grid = iq2xs_grid[code & 511];
-        signs = ksigns_iq2xs[code >> 9];
         scale = base * (0.5f + ((block[66 + chunk] >> (4 * (slice / 2))) & 15)) * 0.25f;
+#if defined(__HIP__)
+        return signed_iq_group(grid, code >> 9, scale);
+#else
+        signs = ksigns_iq2xs[code >> 9];
+#endif
     } else if constexpr (Kind == 18) {
         const unsigned aux = le(block + 66 + chunk * 4, 4);
         const auto* codes = block + 2 + group * 2;
         grid = iq3xxs_grid[codes[0]] | (uint64_t(iq3xxs_grid[codes[1]]) << 32);
-        signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
         scale = base * (0.5f + (aux >> 28)) * 0.5f;
+#if defined(__HIP__)
+        return signed_iq_group(grid, (aux >> (7 * slice)) & 127, scale);
+#else
+        signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
+#endif
     } else if constexpr (Kind == 19) {
         const unsigned high = le(block + 34 + chunk * 2, 2);
         const unsigned code = block[2 + group] | (((high >> (3 * slice)) & 7) << 8);
