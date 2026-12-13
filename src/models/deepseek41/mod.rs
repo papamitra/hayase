@@ -524,6 +524,7 @@ impl<'a> DeepSeek41<'a> {
             mode,
             true,
             CONTEXT,
+            false,
         )?
         .with_q8_dense_projections(true, true)
     }
@@ -550,6 +551,7 @@ impl<'a> DeepSeek41<'a> {
         expert_mode: ExpertMode,
         bf16_residual_mix: bool,
         context: usize,
+        fp16_index: bool,
     ) -> io::Result<Self> {
         if !(CONTEXT..=MAX_CONTEXT).contains(&context) {
             return Err(invalid("unsupported DeepSeek context length"));
@@ -619,7 +621,7 @@ impl<'a> DeepSeek41<'a> {
         let input_capacity = (STREAMS * DIM).max(HEADS * HEAD_DIM);
         let mut gpu = PackedMatvec::new(packed_weight_capacity(model)?, input_capacity, VOCAB)?;
         let engram = Engram::read(model, &mut gpu)?;
-        let index = indexer::Index::reserve(model, context, &ratios)?;
+        let index = indexer::Index::reserve(model, context, &ratios, fp16_index)?;
         if budget.limit != Some(0) {
             gpu =
                 gpu.with_expert_scratch(WIDTH, expert_weight_capacity(model)?, TOP_EXPERTS + 1)?;

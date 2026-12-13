@@ -199,7 +199,10 @@ pub(in crate::models) fn run(
     let mut auto_verify = false;
     let mut fast_verify = false;
     let mut prompt_skip = false;
-    let mut ngram_draft = 0;
+    let mut wmma_index = false;
+    let mut wmma_attention = false;
+    let mut fp16_index = false;
+    let mut ngram_draft = None;
     let mut draft_path = None;
     let mut draft_cache = None;
     let mut draft_host_cache = None;
@@ -269,6 +272,9 @@ pub(in crate::models) fn run(
             || arg == "--auto-verify"
             || arg == "--fast-verify"
             || arg == "--prompt-skip"
+            || arg == "--wmma-index"
+            || arg == "--wmma-attention"
+            || arg == "--fp16-index"
             || arg == "--ngram-draft"
             || arg == "--dspark"
             || arg == "--dspark-cache-mib"
@@ -430,13 +436,20 @@ pub(in crate::models) fn run(
             fast_verify = true;
         } else if arg == "--prompt-skip" {
             prompt_skip = true;
+        } else if arg == "--wmma-index" {
+            wmma_index = true;
+        } else if arg == "--wmma-attention" {
+            wmma_attention = true;
+        } else if arg == "--fp16-index" {
+            fp16_index = true;
         } else if arg == "--ngram-draft" {
-            ngram_draft = args
+            let width: usize = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
                 .ok_or("--ngram-draft requires an integer from 0 to 8")?
                 .parse()?;
-            if ngram_draft > 8 {
+            ngram_draft = Some(width);
+            if width > 8 {
                 return Err("--ngram-draft requires an integer from 0 to 8".into());
             }
         } else if arg == "--dspark" {
@@ -522,6 +535,7 @@ pub(in crate::models) fn run(
     if wave32_matvec == Some(true) && !cfg!(feature = "hip") {
         return Err("--wave32-matvec requires a HIP build for gfx1201".into());
     }
+    let ngram_draft = ngram_draft.unwrap_or(if adaptive_ngram { 5 } else { 0 });
     if ngram_draft > 0 && counts_output.is_some() {
         return Err("--ngram-draft and --expert-profile-out cannot be used together".into());
     }
@@ -748,6 +762,12 @@ pub(in crate::models) fn run(
             WarmPolicy::Independent
         };
     }
+    if (wmma_attention || wmma_index) && !cfg!(feature = "hip") {
+        return Err("WMMA requires gfx1201".into());
+    }
+    if wmma_attention {
+        tiled_attention = true;
+    }
     let mut engine = DeepSeek41::with_cache_budget(
         &model,
         WeightCacheBudget {
@@ -760,7 +780,10 @@ pub(in crate::models) fn run(
         expert_mode,
         bf16_residual_mix,
         context,
+        fp16_index,
     )?;
+    engine.gpu.wmma_index = wmma_index;
+    engine.gpu.wmma_attention = wmma_attention;
     engine.fast_verify = fast_verify;
     engine.auto_verify = auto_verify;
     engine.prompt_skip = prompt_skip;
@@ -1003,6 +1026,9 @@ pub(in crate::models) fn run(
             "auto_verify": auto_verify,
             "fast_verify": fast_verify,
             "prompt_skip": prompt_skip,
+            "wmma_index": wmma_index,
+            "wmma_attention": wmma_attention,
+            "fp16_index": fp16_index,
             "ngram_draft": ngram_draft,
             "dspark": drafter.as_ref().map(|draft| json!({
                 "width": dspark_width,

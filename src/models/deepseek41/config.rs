@@ -97,6 +97,9 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("speculative.auto_verify", "auto-verify", OFF),
     ("speculative.fast_verify", "fast-verify", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
+    ("gpu.wmma_index", "wmma-index", OFF),
+    ("gpu.wmma_attention", "wmma-attention", OFF),
+    ("gpu.fp16_index", "fp16-index", OFF),
     ("speculative.ngram_draft", "ngram-draft", Number(0, 8)),
     ("speculative.dspark_cache_mib", "dspark-cache-mib", MIB),
     (

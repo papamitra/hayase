@@ -1,0 +1,97 @@
+#pragma once
+#if defined(__HIP__)
+namespace {
+// gfx12 wave32. Each half-wave owns eight contiguous K elements per
+// operand. Lane mod 16 selects the column of the accumulator.
+using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+using Float8 = float __attribute__((ext_vector_type(8)));
+__device__ inline Float8 mma16(Half8 a, Half8 b, Float8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a,b,c);
+}
+template<class T>
+__global__ void matrix_index(const T* keys, const float* q, const float* w, float* out, unsigned rows) {
+    const unsigned t = threadIdx.x, col = t % 16, group = t / 32;
+    const unsigned row = blockIdx.x * 16 + col, head = group * 16 + col;
+    q += blockIdx.y * 4096 + head * 128;
+    w += blockIdx.y * 32;
+    keys += min(rows - 1, row) * 128;
+    Float8 acc{};
+    for (unsigned k = (t / 16 % 2) * 8; k < 128; k += 16) {
+        Half8 a, b, lo, rem;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            float key = float(keys[k+i]);
+            a[i] = q[k+i];
+            lo[i] = q[k+i] - float(a[i]);
+            b[i] = key;
+            rem[i] = key - float(b[i]);
+        }
+        acc = mma16(a,b,acc);
+        acc = mma16(lo,b,acc);
+        if constexpr (sizeof(T)==4) acc = mma16(a,rem,acc);
+    }
+    __shared__ float scores[32][16];
+    for (unsigned i=0;i<8;++i) scores[t/16*8+i][col]=acc[i];
+    __syncthreads();
+    if (t < 16 && row < rows) {
+        float sum=0;
+        for (unsigned h=0;h<32;h++) sum+=w[h]*fmaxf(0.f,scores[h][col]);
+        out[size_t(blockIdx.y)*rows+row]=sum;
+    }
+}
+
+template<class Selection>
+__global__ void matrix_attention(float* partials, const float* query, const __half2* raw,
+    const __half2* extra, unsigned heads, unsigned raw_rows, unsigned total,
+    RotaryPairs forward, float scale, Selection selection) {
+    __shared__ __half2 tile[16][AttentionPairs];
+    __shared__ float scores[16][16];
+    unsigned t=threadIdx.x, wave=t/32, lane=t%32;
+    unsigned first=blockIdx.y*16, n=min(16u,total-first), base=blockIdx.x*16;
+    if (wave<n) {
+        unsigned index=first+wave;
+        const auto* src=index<raw_rows ? raw+index*AttentionPairs :
+            extra+selection(index-raw_rows)*AttentionPairs;
+        for(unsigned j=lane;j<AttentionPairs;j+=32) tile[wave][j]=src[j];
+    }
+    __syncthreads();
+    if (!wave) {
+        unsigned col=lane%16;
+        auto* q=reinterpret_cast<const float2*>(query)+(base+col)*AttentionPairs;
+        Float8 acc{};
+        for(unsigned k=lane/16*4;k<AttentionPairs;k+=8) {
+            Half8 a,lo,b;
+#pragma unroll
+            for(unsigned i=0;i<4;++i) {
+                float2 x=rotate_attention_pair(q[k+i],forward,2*(k+i));
+                float2 key=__half22float2(tile[min(col,n-1)][k+i]);
+                a[2*i]=x.x; a[2*i+1]=x.y;
+                lo[2*i]=x.x-float(a[2*i]); lo[2*i+1]=x.y-float(a[2*i+1]);
+                b[2*i]=key.x; b[2*i+1]=key.y;
+            }
+            acc=mma16(a,b,acc);
+            acc=mma16(lo,b,acc);
+        }
+        for(unsigned i=0;i<8;++i) scores[lane/16*8+i][col]=acc[i]*scale;
+    }
+    __syncthreads();
+    float v=lane<n?scores[wave][lane]:-INFINITY;
+    float m=v;
+    for(unsigned d=16;d;d/=2) m=fmaxf(m,q8_xor(m,d));
+    float w=lane<n?expf(v-m):0.f, den=w;
+    for(unsigned d=16;d;d/=2) den+=q8_xor(den,d);
+    auto* dst=partials+(blockIdx.y*heads+base+wave)*PartialStride;
+    if(!lane){dst[0]=m;dst[1]=den;}
+    for(unsigned k=lane;k<AttentionPairs;k+=32){
+        float2 sum{};
+        for(unsigned i=0;i<n;i++){
+            float weight=__shfl(w,i,32);
+            float2 x=__half22float2(tile[i][k]);
+            sum.x=fmaf(weight,x.x,sum.x);
+            sum.y=fmaf(weight,x.y,sum.y);
+        }
+        reinterpret_cast<float2*>(dst+2)[k]=sum;
+    }
+}
+}
+#endif

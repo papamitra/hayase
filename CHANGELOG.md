@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- 索引キーの半精度保存 `--fp16-index` と、R9700の索引・タイルAttentionでFP16の上位値と残差を使う `--wmma-index`、`--wmma-attention` を追加した。TOMLは `gpu.fp16_index`、`gpu.wmma_index`、`gpu.wmma_attention`。丸めで順位や出力が変わり得るため既定で無効。
+- TOMLを介さない直接起動でも `--adaptive-ngram` の幅を未指定時5にした。
+
 - DeepSeek V4.1の投機生成に、ドラフトの常駐expertだけを再正規化して使い各段最大4件を補充する `--dspark-resident-only`（ドラフト全体のホストキャッシュが必要）、採用実績で幅を制御する `--adaptive-ngram`、検証時のAttention射影をまとめる `--fast-verify`、幅ごとにペア処理と一括処理を計測する `--auto-verify` を追加した。TOMLでは `[speculative]` の同名キー（ハイフンをアンダースコアに置換）で指定できる。
 - 長文の一括prefillで最終圧縮KVを作成した後、末尾の計算に影響しない上層の処理を省く `--prompt-skip`（`engine.prompt_skip`）を追加した。以上は既定で無効。
 

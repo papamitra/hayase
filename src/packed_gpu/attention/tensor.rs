@@ -617,6 +617,7 @@ mod tests {
                     w.inverse,
                     root,
                     w.selected,
+                    false,
                 )
             })?;
         }

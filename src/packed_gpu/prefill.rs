@@ -2005,6 +2005,8 @@ unsafe extern "C" {
         output: *mut c_void,
         rows: u32,
         batch: u32,
+        half: bool,
+        wmma: bool,
     ) -> i32;
 }
 
@@ -2107,6 +2109,7 @@ impl PackedMatvec {
         w: &[f32],
         scores: &mut [f32],
         rows: usize,
+        half: bool,
     ) -> io::Result<()> {
         let n = q.len() / 4096;
         let scratch = self
@@ -2134,7 +2137,7 @@ impl PackedMatvec {
         self.upload_activation(weights, w)?;
         for (i, chunk) in scores.chunks_mut(batch * rows).enumerate() {
             let first = i * batch * size_of::<f32>();
-            self.launch("batched index scores", |_| unsafe {
+            self.launch("batched index scores", |gpu| unsafe {
                 ds_gpu_index_scores(
                     keys,
                     query.wrapping_byte_add(first * 4096),
@@ -2142,6 +2145,8 @@ impl PackedMatvec {
                     dst,
                     rows as u32,
                     (chunk.len() / rows) as u32,
+                    half,
+                    gpu.wmma_index,
                 )
             })?;
             self.download_bytes(dst, chunk.as_mut_ptr().cast(), size_of_val(chunk))?;

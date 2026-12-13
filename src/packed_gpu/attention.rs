@@ -31,12 +31,15 @@ unsafe extern "C" {
         indices: *const u32,
         count: u32,
     ) -> i32;
+    fn ds_gpu_store_half(dst: *mut c_void, src: *const c_void, n: u32) -> i32;
     fn ds_gpu_rectified_dot_scores(
         keys: *const c_void,
         query: *const c_void,
         weights: *const c_void,
         scores: *mut c_void,
         rows: u32,
+        half: bool,
+        wmma: bool,
     ) -> i32;
     fn ds_gpu_projection_pair(
         kind: u32,
@@ -113,6 +116,7 @@ unsafe extern "C" {
         inverse: *const f32,
         sqrt_width: f32,
         selected: *const u32,
+        wmma: bool,
     ) -> i32;
 }
 
@@ -948,7 +952,7 @@ impl PackedMatvec {
         let sinks = work.norm.cast::<f32>().wrapping_add(WIDTH);
         let tiled = !work.tile_partials.is_null();
         if tiled {
-            self.launch("compute and merge GPU attention tiles", |_| unsafe {
+            self.launch("compute and merge GPU attention tiles", |gpu| unsafe {
                 ds_gpu_attention_tiled(
                     attended,
                     q,
@@ -963,6 +967,7 @@ impl PackedMatvec {
                     step.inverse.as_ptr().cast(),
                     (WIDTH as f32).sqrt(),
                     direct,
+                    gpu.wmma_attention,
                 )
             })?;
         } else {
@@ -1275,13 +1280,15 @@ impl PackedMatvec {
 
 /// Storage for 32-head sparse routing independent of the attention projections.
 pub(crate) struct IndexKeys {
+    half: bool,
     keys: Buffer,
     scores: Buffer,
 }
 impl IndexKeys {
-    pub(crate) fn reserve(rows: usize) -> io::Result<Self> {
+    pub(crate) fn reserve(rows: usize, half: bool) -> io::Result<Self> {
         Ok(Self {
-            keys: Buffer::new(rows * 128 * 4)?,
+            half,
+            keys: Buffer::new(rows * 128 * if half { 2 } else { 4 })?,
             scores: Buffer::new(rows * 4)?,
         })
     }
@@ -1294,7 +1301,7 @@ impl IndexKeys {
         if key.len() != 128 || index >= self.scores.bytes / 4 {
             return Err(io::Error::other("invalid sparse key"));
         }
-        gpu.upload_activation(self.keys.at(index * 128 * 4), key)
+        self.store_batch(gpu, index, key)
     }
     pub(crate) fn scores(
         &self,
@@ -1321,6 +1328,8 @@ impl IndexKeys {
                 gpu.output.address,
                 self.scores.address,
                 out.len() as u32,
+                self.half,
+                gpu.wmma_index,
             )
         })?;
         gpu.download_bytes(
@@ -1342,7 +1351,7 @@ mod tests {
         let mut gpu = PackedMatvec::new(4, 32 * 128, 32)?;
         // Exercise full tiles followed by a partial tile on both backends.
         const ROWS: usize = 17;
-        let keys = IndexKeys::reserve(ROWS)?;
+        let keys = IndexKeys::reserve(ROWS, false)?;
         // Small integers make the reference independent of FMA contraction.
         let queries: Vec<_> = (0..32 * 128)
             .map(|i| ((i * 7 + i / 128) % 11) as f32 - 5.)
@@ -1393,6 +1402,8 @@ mod tests {
                         out.address,
                         ROWS as u32,
                         5,
+                        false,
+                        false,
                     ),
                 )?;
                 check(
@@ -1411,10 +1422,23 @@ mod tests {
                 assert_eq!(single, actual[i * ROWS..(i + 1) * ROWS]);
             }
         }
-        for count in 1..=ROWS {
-            let mut actual = vec![0.; count];
-            keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
-            assert_eq!(actual, &expected[..count]);
+        for (half, wmma) in [(false, false), (true, false), (true, true), (false, true)] {
+            if wmma && !cfg!(feature = "hip") {
+                continue;
+            }
+            gpu.wmma_index = wmma;
+            let keys = IndexKeys::reserve(ROWS, half)?;
+            for row in 0..ROWS {
+                let key: Vec<_> = (0..128)
+                    .map(|i| ((row + i * 13) % 17) as f32 - 8.)
+                    .collect();
+                keys.store(&mut gpu, row, &key)?;
+            }
+            for count in 1..=ROWS {
+                let mut actual = vec![0.; count];
+                keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
+                assert_eq!(actual, &expected[..count]);
+            }
         }
         Ok(())
     }
@@ -1424,7 +1448,7 @@ mod tests {
     fn gpu_index_and_gather_reach_the_last_context_row() -> io::Result<()> {
         const N: usize = 262144;
         let mut gpu = PackedMatvec::new(4, 4096, 512)?;
-        let keys = IndexKeys::reserve(N)?;
+        let keys = IndexKeys::reserve(N, false)?;
         let mut scores = vec![0.; N];
         keys.store(&mut gpu, 0, &[-1.; 128])?;
         keys.store(&mut gpu, N - 1, &[1.; 128])?;
@@ -1496,7 +1520,7 @@ mod tests {
                     count,
                 )
             })?;
-            let mut run = |values, ids, heads: usize| -> io::Result<Vec<u32>> {
+            let mut run = |values, ids, heads: usize, wmma: bool| -> io::Result<Vec<u32>> {
                 for h in (0..HEADS).step_by(heads) {
                     check("run attention tiles", unsafe {
                         ds_gpu_attention_tiled(
@@ -1513,6 +1537,7 @@ mod tests {
                             phases.as_ptr().cast(),
                             (WIDTH as f32).sqrt(),
                             ids,
+                            wmma,
                         )
                     })?;
                 }
@@ -1525,9 +1550,13 @@ mod tests {
                 Ok(bits)
             };
             // Four heads force the single-head path even for long sequences.
-            let expected = run(gathered, std::ptr::null(), 4)?;
-            assert!(expected == run(gathered, std::ptr::null(), HEADS)?);
-            let direct = run(src, selected.as_ptr(), HEADS)?;
+            let expected = run(gathered, std::ptr::null(), 4, false)?;
+            assert!(expected == run(gathered, std::ptr::null(), HEADS, false)?);
+            let direct = run(src, selected.as_ptr(), HEADS, false)?;
+            let approx = run(src, selected.as_ptr(), HEADS, true)?;
+            for (&a, b) in expected.iter().zip(approx) {
+                assert!((f32::from_bits(a) - f32::from_bits(b)).abs() < 0.0001);
+            }
             assert!(expected == direct, "sparse count {count}");
         }
         Ok(())
@@ -1857,7 +1886,24 @@ impl IndexKeys {
         if !keys.len().is_multiple_of(128) || first + keys.len() / 128 > self.scores.bytes / 4 {
             return Err(io::Error::other("invalid sparse key batch"));
         }
-        gpu.upload_activation(self.keys.at(first * 128 * 4), keys)
+        if !self.half {
+            return gpu.upload_activation(self.keys.at(first * 128 * 4), keys);
+        }
+        let capacity = gpu.input.bytes / 4;
+        if capacity == 0 {
+            return Err(io::Error::other("missing half key scratch"));
+        }
+        for (i, chunk) in keys.chunks(capacity).enumerate() {
+            gpu.upload_activation(gpu.input.address, chunk)?;
+            gpu.launch("store half keys", |g| unsafe {
+                ds_gpu_store_half(
+                    self.keys.at((first * 128 + i * capacity) * 2),
+                    g.input.address,
+                    chunk.len() as u32,
+                )
+            })?;
+        }
+        Ok(())
     }
     pub(crate) fn score_batch(
         &self,
@@ -1870,7 +1916,7 @@ impl IndexKeys {
             return Err(io::Error::other("invalid sparse index length"));
         }
         let mut output = vec![0.; q.len() / 4096 * rows];
-        gpu.score_index_queries(self.keys.address, q, w, &mut output, rows)?;
+        gpu.score_index_queries(self.keys.address, q, w, &mut output, rows, self.half)?;
         Ok(output)
     }
 }

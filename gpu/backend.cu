@@ -21,6 +21,7 @@
 #include "../cuda/q8-window.cuh"
 #endif
 #include "tiled-attention-kernel.h"
+#include "wmma.h"
 #include "residual-kernel.h"
 
 extern "C" int ds_gpu_remove_projection_directions(float* values, const float* basis,
@@ -617,7 +618,7 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
 extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const void* values,
     const void* compressed_values, const float* sinks, float* scratch, unsigned heads,
     unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width,
-    const unsigned* selected) {
+    const unsigned* selected, bool matrix) {
     if (!heads || heads % HeadsPerTile || !rows || rows > AttentionMaxRows || compressed > AttentionMaxRows
         || rows + compressed > AttentionMaxScores || values == nullptr
         || (compressed && compressed_values == nullptr) || scratch == nullptr)
@@ -633,7 +634,11 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     constexpr unsigned waves = AttentionThreads / Q8Width;
     const unsigned blocks = (heads + waves - 1) / waves;
     const auto launch = [&](auto selection) {
-        if (total >= 352 && heads % (2 * waves) == 0) {
+        if (matrix && heads % 16 == 0) {
+            matrix_attention<<<dim3(heads/16,tiles),512>>>(scratch,query,
+                static_cast<const __half2*>(values),static_cast<const __half2*>(compressed_values),
+                heads,rows,total,fwd,1.0f/root_width,selection);
+        } else if (total >= 352 && heads % (2 * waves) == 0) {
             attention_tile<2><<<dim3(blocks / 2, tiles), AttentionThreads>>>(scratch, query,
                 static_cast<const __half2*>(values), static_cast<const __half2*>(compressed_values),
                 heads, rows, total, fwd, 1.0f / root_width, selection);
@@ -1385,7 +1390,18 @@ constexpr unsigned IndexBatch = 8;
 #else
 constexpr unsigned IndexBatch = 4;
 #endif
-__global__ void batched_dot_scores(const float* keys, const float* query,
+__global__ void store_half(__half* dst, const float* src, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half(src[i]);
+}
+
+extern "C" int ds_gpu_store_half(__half* dst, const float* src, unsigned n) {
+    store_half<<<(n+255)/256,256>>>(dst,src,n);
+    return RUNTIME(GetLastError)();
+}
+
+template<class T>
+__global__ void batched_dot_scores(const T* keys, const float* query,
                                     const float* weights, float* scores, unsigned rows) {
     query += blockIdx.y * 4096;
     weights += blockIdx.y * 32;
@@ -1400,7 +1416,8 @@ __global__ void batched_dot_scores(const float* keys, const float* query,
         for (unsigned i = 0; i < IndexBatch; ++i) {
             // Keep all lanes participating in shuffles on the final partial block.
             const unsigned row = min(first + i, rows - 1);
-            float4 k = reinterpret_cast<const float4*>(keys)[row * 32 + j];
+            const T* p = keys + row * 128 + j * 4;
+            float4 k = make_float4(float(p[0]),float(p[1]),float(p[2]),float(p[3]));
             sums[i] += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
         }
     }
@@ -1419,8 +1436,11 @@ __global__ void batched_dot_scores(const float* keys, const float* query,
     }
 }
 
+extern "C" int ds_gpu_index_scores(const float*,const float*,const float*,float*,unsigned,unsigned,bool,bool);
+
 extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,
-    const float* weights, float* scores, unsigned rows) {
+    const float* weights, float* scores, unsigned rows, bool half_keys, bool matrix) {
+    if (half_keys || matrix) return ds_gpu_index_scores(keys,query,weights,scores,rows,1,half_keys,matrix);
     if (!rows) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
     rectified_dot_scores<<<rows, 128>>>(keys, query, weights, scores);
@@ -1476,9 +1496,19 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
 }
 
 extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const float* w,
-    float* output, unsigned rows, unsigned batch) {
+    float* output, unsigned rows, unsigned batch, bool half_keys, bool matrix) {
     if (!rows || !batch || batch > 65535) return RUNTIME(ErrorInvalidValue);
     const dim3 grid((rows - 1) / IndexBatch + 1, batch);
-    batched_dot_scores<<<grid, 128>>>(keys, q, w, output, rows);
+    auto launch = [&](auto* ptr) {
+#if defined(__HIP__)
+        if (matrix) {
+            matrix_index<<<dim3((rows+15)/16,batch),64>>>(ptr,q,w,output,rows);
+            return;
+        }
+#endif
+        batched_dot_scores<<<grid, 128>>>(ptr, q, w, output, rows);
+    };
+    if (half_keys) launch(reinterpret_cast<const __half*>(keys));
+    else launch(keys);
     return RUNTIME(GetLastError)();
 }

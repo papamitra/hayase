@@ -80,6 +80,7 @@ impl Index {
         model: &Gguf,
         context: usize,
         ratios: &[u64],
+        half: bool,
     ) -> io::Result<Option<Self>> {
         if context <= TOP {
             return Ok(None);
@@ -114,7 +115,7 @@ impl Index {
         }
         let keys = SOURCES[..4]
             .iter()
-            .map(|&layer| IndexKeys::reserve(context / ratios[layer] as usize))
+            .map(|&layer| IndexKeys::reserve(context / ratios[layer] as usize, half))
             .collect::<io::Result<_>>()?;
         Ok(Some(Self {
             keys,
