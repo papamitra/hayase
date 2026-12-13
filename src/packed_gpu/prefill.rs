@@ -2101,7 +2101,7 @@ mod tests {
             let matrices = upload(&weights)?;
             for n in [
                 3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20, 21, 24, 25, 32, 33, 40,
-                41, 63, 64, 65, 66, 67, 68, 69, 96, 97,
+                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97,
             ] {
                 let uses = (0..n)
                     .map(|i| PrefillUse {
@@ -2121,7 +2121,13 @@ mod tests {
                                 "clear test output",
                                 ds_gpu_zero(output.address, output.bytes),
                             )?;
-                            for i in (0..n).step_by(width) {
+                            for start in (0..n).step_by(width) {
+                                // Overlap the last fused reference tile so its tail also uses WMMA.
+                                let i = if wmma && fused && width == 16 && n >= 16 {
+                                    start.min(n - 16)
+                                } else {
+                                    start
+                                };
                                 check(
                                     "run IQ rows",
                                     ds_gpu_prefill_expert_q8(
@@ -2162,6 +2168,9 @@ mod tests {
                     if wmma {
                         if down && n >= 32 && n % 16 == 0 {
                             assert_eq!(got, run(16)?, "paired down kind={kind} n={n}");
+                        }
+                        if fused && n > 16 && (n <= 48 || !matches!(kind, 17 | 22)) {
+                            assert_eq!(got, run(16)?, "paired gate/up kind={kind} n={n}");
                         }
                         let mut diff = 0f64;
                         let mut norm = 0f64;
