@@ -199,6 +199,8 @@ pub(in crate::models) fn run(
     let mut auto_verify = false;
     let mut fast_verify = false;
     let mut prompt_skip = false;
+    let mut wmma_experts = false;
+    let mut wmma_dense = false;
     let mut wmma_index = false;
     let mut wmma_attention = false;
     let mut fp16_index = false;
@@ -213,6 +215,7 @@ pub(in crate::models) fn run(
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
     let mut max_cold_share = None;
+    let mut prefill_experts = super::TOP_EXPERTS;
     let mut ssd_tail_keep = 0usize;
     let mut host_tail_keep = 0usize;
     let mut ssd_skip_coverage_pct = 0u32;
@@ -277,6 +280,8 @@ pub(in crate::models) fn run(
             || arg == "--auto-verify"
             || arg == "--fast-verify"
             || arg == "--prompt-skip"
+            || arg == "--wmma-experts"
+            || arg == "--wmma-dense"
             || arg == "--wmma-index"
             || arg == "--wmma-attention"
             || arg == "--fp16-index"
@@ -291,6 +296,7 @@ pub(in crate::models) fn run(
             || arg == "--dspark-backoff"
             || arg == "--ssd-tail-keep"
             || arg == "--host-tail-keep"
+            || arg == "--prefill-experts"
             || arg == "--ssd-skip-coverage-pct"
             || arg == "--expert-mode"
             || arg == "--tail-skip-w"
@@ -423,6 +429,12 @@ pub(in crate::models) fn run(
             } else {
                 max_cold_share = Some(share);
             }
+        } else if arg == "--prefill-experts" {
+            prefill_experts = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .filter(|n| (1..=super::TOP_EXPERTS).contains(n))
+                .ok_or("--prefill-experts requires 1 to 6")?;
         } else if arg == "--ssd-skip-coverage-pct" {
             ssd_skip_coverage_pct = args
                 .next()
@@ -463,6 +475,10 @@ pub(in crate::models) fn run(
             fast_verify = true;
         } else if arg == "--prompt-skip" {
             prompt_skip = true;
+        } else if arg == "--wmma-experts" {
+            wmma_experts = true;
+        } else if arg == "--wmma-dense" {
+            wmma_dense = true;
         } else if arg == "--wmma-index" {
             wmma_index = true;
         } else if arg == "--wmma-attention" {
@@ -636,6 +652,11 @@ pub(in crate::models) fn run(
             "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
                 .into(),
         );
+    }
+    if prefill_experts < super::TOP_EXPERTS
+        && (expert_mode != ExpertMode::Q8 || cache_limit == Some(0) || max_cold_share.is_some())
+    {
+        return Err("--prefill-experts below 6 requires cached Q8 without --max-cold-share".into());
     }
     if ssd_skip_coverage_pct != 0 && ssd_tail_keep == 0 {
         return Err("--ssd-skip-coverage-pct requires --ssd-tail-keep".into());
@@ -811,7 +832,7 @@ pub(in crate::models) fn run(
             WarmPolicy::Independent
         };
     }
-    if (wmma_attention || wmma_index) && !cfg!(feature = "hip") {
+    if (wmma_experts || wmma_dense || wmma_attention || wmma_index) && !cfg!(feature = "hip") {
         return Err("WMMA requires gfx1201".into());
     }
     if wmma_attention {
@@ -841,6 +862,8 @@ pub(in crate::models) fn run(
         return Err("auto expert GEMM requires gfx1201".into());
     }
     engine.gpu.cpu_expert = cpu_expert;
+    engine.gpu.wmma_experts = wmma_experts;
+    engine.gpu.wmma_dense = wmma_dense;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
     engine.fast_verify = fast_verify;
@@ -852,6 +875,7 @@ pub(in crate::models) fn run(
     if ssd_tail_keep > 0 && engine.gpu.routed_cache_slots() == 0 {
         return Err("--ssd-tail-keep requires a routed cache".into());
     }
+    engine.prefill_experts = prefill_experts;
     engine.ssd_tail_keep = ssd_tail_keep;
     engine.host_tail_keep = host_tail_keep;
     engine.ssd_skip_coverage_pct = ssd_skip_coverage_pct;
@@ -1086,11 +1110,18 @@ pub(in crate::models) fn run(
             "tiled_attention_bytes": engine.gpu.tiled_attention_bytes(),
             "prefill_chunk": capacity,
             "prefill_buffer_bytes": engine.gpu.prefill_bytes(),
+        }) else {
+            unreachable!()
+        };
+        ready.extend(precision_and_buffers);
+        let Json::Object(policies) = json!({
             "adaptive_ngram": adaptive_ngram,
             "dspark_resident_only": dspark_resident_only,
             "auto_verify": auto_verify,
             "fast_verify": fast_verify,
             "prompt_skip": prompt_skip,
+            "wmma_experts": wmma_experts,
+            "wmma_dense": wmma_dense,
             "wmma_index": wmma_index,
             "wmma_attention": wmma_attention,
             "fp16_index": fp16_index,
@@ -1109,6 +1140,7 @@ pub(in crate::models) fn run(
             })),
             "expert_mode": expert_mode.name(),
             "max_cold_share": max_cold_share,
+            "prefill_experts": prefill_experts,
             "ssd_tail_keep": ssd_tail_keep,
             "host_tail_keep": host_tail_keep,
             "ssd_skip_coverage_pct":ssd_skip_coverage_pct,
@@ -1120,7 +1152,7 @@ pub(in crate::models) fn run(
         }) else {
             unreachable!()
         };
-        ready.extend(precision_and_buffers);
+        ready.extend(policies);
         trace.emit("ready", Json::Object(ready))?;
         trace.read_bytes = process_read_bytes();
     }

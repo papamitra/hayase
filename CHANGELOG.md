@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- R9700で `--wmma-dense`（`gpu.wmma_dense`）と `--wmma-experts`（`gpu.wmma_experts`）を追加した。対応するQ8・Q6_Kの固定行列とIQ・Q8のexpertにINT8行列命令を使う。浮動小数点の加算順序が変わるため既定では無効。
+- `--prefill-experts`（`engine.prefill_experts`、1〜6、既定6）で、キャッシュを使うQ8の128トークン以上の入力バッチについて寄与の大きいexpertだけを残せるようにした。共有expertとデコードの選択規則は変更せず、残した重みは再正規化しない。速度優先の `configs/r9700-prefill.toml` は上位3件と上記の行列命令を使用する。生成結果は変わり得る。
+
 - DeepSeek V4.1の `--prompt-skip` で、共有する圧縮KVと索引キーを残し、上層の計算に必要な行数を層ごとに減らすようにした。末尾512位置と残りの局所Attentionの依存範囲を保持する。
 
 - DeepSeek V4.1の順位省略に `--ssd-skip-coverage-pct`（`engine.ssd_skip_coverage_pct`）を追加した。各行で保持するVRAM・RAM上のexpertの重みが全ルートの指定割合以上なら、上位でもSSD上だけのexpertを省略する。共有expertは割合に含めない。既定の0は無効。出力が変わり得る速度優先の設定例 `configs/r9700-low-io.toml` は15%を指定する。

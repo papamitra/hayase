@@ -453,9 +453,15 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 
 #if defined(__HIP__)
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
-    float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
+    float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens, bool wmma) {
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
+    if (wmma && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0 && (kind==8 || kind==14)) {
+        const dim3 tile(rows/16,groups,tokens/16);
+        if (kind==8) matrix_dense_q8<8,8><<<tile,256>>>(weights,x,output,rows,columns);
+        else matrix_dense_q8<14,8><<<tile,256>>>(weights,x,output,rows,columns);
+        return hipGetLastError();
+    }
     const auto grid = [&](unsigned outputs) {
         return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
@@ -910,7 +916,24 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 template <unsigned Kind, unsigned Elements, unsigned Bytes>
 static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
-    void* scratch, size_t scratch_bytes) {
+    void* scratch, size_t scratch_bytes, bool wmma) {
+#if defined(__HIP__)
+    if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
+        // The per-16 scales in IQ2_XS and IQ2_S require twice as many
+        // FP32 rescalings. Prefer the expanded path for larger groups.
+        constexpr bool fine = Kind == 17 || Kind == 22;
+        const unsigned limit = fine ? (up ? 48 : 128) : 128;
+        if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
+            (Kind == 8 || (!fine && down) || tokens <= limit)) {
+            const dim3 tile(rows / 16, (tokens + 15) / 16);
+            if (up)
+                matrix_expert<Kind, Bytes, true, 4><<<tile, 128>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+            else
+                matrix_expert<Kind, Bytes, false, 4><<<tile, 128>>>(weights, up, input, output, uses, rows, columns, tokens, down);
+            return;
+        }
+    }
+#endif
     const unsigned blocks = (rows - 1) / Q8Waves + 1;
     if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
 #if defined(__HIP__)
@@ -965,14 +988,14 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
 
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
-    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes) {
+    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes, bool wmma) {
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes); \
+        launch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, wmma); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);

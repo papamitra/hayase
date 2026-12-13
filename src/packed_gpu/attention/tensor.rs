@@ -46,6 +46,7 @@ unsafe extern "C" {
         columns: u32,
         groups: u32,
         tokens: u32,
+        wmma: bool,
     ) -> i32;
     #[cfg(feature = "cuda")]
     fn ds_gpu_window_q8(
@@ -224,7 +225,7 @@ impl PackedMatvec {
         tokens: usize,
     ) -> io::Result<()> {
         #[cfg(feature = "hip")]
-        self.launch("HIP batched projection", |_| unsafe {
+        self.launch("HIP batched projection", |gpu| unsafe {
             ds_gpu_hip_batch_q8(
                 matrix.kind as u32,
                 matrix.weights,
@@ -234,6 +235,7 @@ impl PackedMatvec {
                 columns as u32,
                 groups as u32,
                 tokens as u32,
+                gpu.wmma_dense,
             )
         })?;
         #[cfg(feature = "cuda")]
@@ -736,7 +738,7 @@ mod tests {
     fn grouped_q8_batch_respects_token_and_group_boundaries() -> io::Result<()> {
         const ROWS: usize = 128;
         const GROUPS: usize = 3;
-        const BLOCKS: usize = 5;
+        const BLOCKS: usize = if cfg!(feature = "hip") { 8 } else { 5 };
         const TOKENS: usize = 128;
         const WIDTH: usize = GROUPS * ROWS;
         // Powers of two keep the CPU sum exact and exercise signed Q8_0 scales.
@@ -788,6 +790,7 @@ mod tests {
                     (BLOCKS * 32) as u32,
                     GROUPS as u32,
                     n as u32,
+                    true,
                 );
                 #[cfg(feature = "cuda")]
                 let result = ds_gpu_tensor_q8(
@@ -950,6 +953,39 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
+                if rows == 16 {
+                    check(
+                        "matrix projection",
+                        ds_gpu_hip_batch_q8(
+                            kind,
+                            weights.address,
+                            x.address,
+                            y.address,
+                            rows as u32,
+                            K as u32,
+                            GROUPS as u32,
+                            N as u32,
+                            true,
+                        ),
+                    )?;
+                    check(
+                        "read matrix",
+                        ds_gpu_download(wide.as_mut_ptr().cast(), y.address, wide.len()),
+                    )?;
+                    let mut delta = 0f64;
+                    let mut norm = 0f64;
+                    for (a, b) in paired.chunks_exact(4).zip(wide.chunks_exact(4)) {
+                        let value = f32::from_ne_bytes(a.try_into().unwrap()) as f64;
+                        let wmma = f32::from_ne_bytes(b.try_into().unwrap()) as f64;
+                        delta += (value - wmma).powi(2);
+                        norm += value * value;
+                    }
+                    assert!(
+                        delta < 1e-10 * norm,
+                        "kind={kind}, relative L2={}",
+                        (delta / norm).sqrt()
+                    );
+                }
                 for n in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 24, 31, N] {
                     let batch = Buffer::new(n * stride)?;
                     check(
@@ -963,6 +999,7 @@ mod tests {
                             K as u32,
                             GROUPS as u32,
                             n as u32,
+                            false,
                         ),
                     )?;
                     check(

@@ -38,6 +38,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.trace", "trace", OFF),
     ("engine.trace_content", "trace-content", OFF),
     ("engine.expert_mode", "expert-mode", Text),
+    ("engine.prefill_experts", "prefill-experts", Number(1, 6)),
     ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
     ("engine.host_tail_keep", "host-tail-keep", Number(0, 5)),
     (
@@ -104,6 +105,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("speculative.auto_verify", "auto-verify", OFF),
     ("speculative.fast_verify", "fast-verify", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
+    ("gpu.wmma_experts", "wmma-experts", OFF),
+    ("gpu.wmma_dense", "wmma-dense", OFF),
     ("gpu.wmma_index", "wmma-index", OFF),
     ("gpu.wmma_attention", "wmma-attention", OFF),
     ("gpu.fp16_index", "fp16-index", OFF),
@@ -307,6 +310,7 @@ fn defaults(values: &mut Settings) -> Result<()> {
     }
     for (key, n) in [
         ("engine.context", 128),
+        ("engine.prefill_experts", 6),
         ("engine.ssd_tail_keep", 0),
         ("engine.host_tail_keep", 0),
         ("engine.prefill_chunk", 1),
@@ -327,6 +331,11 @@ fn defaults(values: &mut Settings) -> Result<()> {
         .unwrap_or("q8")
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
+    if values["engine.prefill_experts"].as_integer() != Some(6)
+        && (!q8 || values.contains_key("engine.max_cold_share"))
+    {
+        return Err("prefill_experts below 6 requires cached Q8 without max_cold_share".into());
+    }
     let legacy = values.contains_key("engine.max_cold_share");
     let disk = values["engine.ssd_tail_keep"].as_integer().unwrap_or(0);
     let host = values["engine.host_tail_keep"].as_integer().unwrap_or(0);
@@ -475,6 +484,29 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--host-expert-file-pages"));
     }
 
+    #[test]
+    fn prefill_limit_is_independent_of_decode() {
+        assert_eq!(
+            printed(&["--print-config"])["engine"]["prefill_experts"].as_integer(),
+            Some(6)
+        );
+        for (k, valid) in [("0", false), ("1", true), ("3", true), ("7", false)] {
+            assert_eq!(
+                run(&["--print-config", "--prefill-experts", k]).is_ok(),
+                valid
+            );
+        }
+        assert!(
+            run(&[
+                "--print-config",
+                "--prefill-experts",
+                "3",
+                "--expert-mode",
+                "fp32"
+            ])
+            .is_err()
+        );
+    }
     #[test]
     fn rank_skip_replaces_implicit_weight_threshold() {
         for (disk, coverage, ok) in [

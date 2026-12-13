@@ -75,6 +75,7 @@ unsafe extern "C" {
         down: bool,
         scratch: *mut c_void,
         scratch_bytes: usize,
+        wmma: bool,
     ) -> i32;
     fn ds_gpu_batched_expert_q8(
         kind: u32,
@@ -1200,7 +1201,7 @@ impl PackedMatvec {
                 if down {
                     self.pack_expert_q8(input, hidden_q8, columns, count)?;
                 }
-                self.launch("apply expert weights to Q8 activations", |_| unsafe {
+                self.launch("apply expert weights to Q8 activations", |gpu| unsafe {
                     ds_gpu_prefill_expert_q8(
                         kind as u32,
                         weights,
@@ -1214,6 +1215,7 @@ impl PackedMatvec {
                         down,
                         if down { up } else { std::ptr::null_mut() },
                         up_bytes,
+                        gpu.wmma_experts,
                     )
                 })?;
                 self.record_q8_expert_products(u64::from(count));
@@ -1286,7 +1288,7 @@ impl PackedMatvec {
             self.expert_matrix(model, gate, geometry, claim.map(|claim| (claim, 0)), None)?;
         let up = self.expert_matrix(model, up, geometry, claim.map(|claim| (claim, 1)), None)?;
         if let Some(input_q8) = input_q8 {
-            self.launch("apply fused gate and up to Q8 activations", |_| unsafe {
+            self.launch("apply fused gate and up to Q8 activations", |gpu| unsafe {
                 ds_gpu_prefill_expert_q8(
                     kind as u32,
                     gate,
@@ -1300,6 +1302,7 @@ impl PackedMatvec {
                     false,
                     buffers.up,
                     buffers.up_bytes,
+                    gpu.wmma_experts,
                 )
             })?;
             self.record_q8_expert_products(2 * u64::from(count));
@@ -1932,7 +1935,12 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn iq_tiled_rows_match_pairs_bitwise() -> io::Result<()> {
-        const ROWS: usize = 13;
+        check_expert_rows::<13>(false)?;
+        #[cfg(feature = "hip")]
+        check_expert_rows::<32>(true)?;
+        Ok(())
+    }
+    fn check_expert_rows<const ROWS: usize>(wmma: bool) -> io::Result<()> {
         const COLS: usize = 512;
         const STRIDE: usize = COLS / 32 * 36;
         let mut codes = vec![0u8; STRIDE * 97];
@@ -1946,8 +1954,9 @@ mod tests {
         let output = Buffer::new(ROWS * 97 * 4)?;
         let routes = Buffer::new(97 * size_of::<PrefillUse>())?;
         let scratch = Buffer::new(ROWS * COLS * 3)?;
-        for (kind, bytes) in [(16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
-            let mut weights = vec![0u8; ROWS * (COLS / 256) * bytes * 2];
+        for (kind, bytes) in [(8, 34), (16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
+            let mut weights =
+                vec![0u8; ROWS * (COLS / if kind == 8 { 32 } else { 256 }) * bytes * 2];
             for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
                 block[..2].copy_from_slice(&0x1800u16.to_le_bytes());
                 for (j, b) in block[2..].iter_mut().enumerate() {
@@ -1996,6 +2005,7 @@ mod tests {
                                         down,
                                         scratch.address,
                                         scratch.bytes,
+                                        wmma,
                                     ),
                                 )?;
                             }
@@ -2012,11 +2022,24 @@ mod tests {
                     };
                     let expected = run(2)?;
                     assert!(expected.iter().any(|&b| b != 0));
-                    assert_eq!(
-                        run(n)?,
-                        expected,
-                        "kind={kind} n={n} down={down} fused={fused}"
-                    );
+                    let got = run(n)?;
+                    if wmma {
+                        let mut diff = 0f64;
+                        let mut norm = 0f64;
+                        for (a, b) in got.into_iter().zip(expected) {
+                            let x = f32::from_bits(a) as f64;
+                            let y = f32::from_bits(b) as f64;
+                            diff += (x - y).powi(2);
+                            norm += y * y;
+                        }
+                        assert!(
+                            diff < norm * 1e-9,
+                            "kind={kind} n={n} down={down} fused={fused} relative L2={}",
+                            (diff / norm).sqrt()
+                        );
+                    } else {
+                        assert_eq!(got, expected, "kind={kind} n={n} down={down} fused={fused}");
+                    }
                 }
             }
         }

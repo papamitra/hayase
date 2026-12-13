@@ -61,6 +61,18 @@ pub(super) fn expert_plan(
     (uses, experts)
 }
 
+// Select by actual contribution, retaining router order and the original
+// weights. A uniform limit allows compact GPU slots without padding.
+fn keep_strongest(routes: &mut [(usize, f32); TOP_EXPERTS], keep: usize) {
+    for end in (keep + 1..=TOP_EXPERTS).rev() {
+        let weakest = (0..end)
+            .rev()
+            .min_by(|&a, &b| routes[a].1.total_cmp(&routes[b].1))
+            .unwrap();
+        routes.copy_within(weakest + 1..end, weakest);
+    }
+}
+
 // Decide per token, before grouping: an expert shared by two verification
 // rows may have very different weights in each. Preserve the original slots
 // and scales so no probability mass is redistributed to surviving experts.
@@ -802,7 +814,13 @@ impl DeepSeek41<'_> {
         route: impl Fn(&mut Self, usize) -> io::Result<[(usize, f32); TOP_EXPERTS]>,
         execute: impl FnOnce(&mut Self, &[PrefillUse], &[PrefillExpert<'_>]) -> io::Result<T>,
     ) -> io::Result<T> {
-        let routed = TOP_EXPERTS - usize::from(self.expert_mode == ExpertMode::Q8SkipWeakest);
+        let limit = if !verification && tokens >= super::SLIDING_WINDOW {
+            self.prefill_experts
+        } else {
+            TOP_EXPERTS
+        };
+        let routed =
+            limit.min(TOP_EXPERTS - usize::from(self.expert_mode == ExpertMode::Q8SkipWeakest));
         let names = LayerExperts::new(layer);
         let routes = routed + 1;
         let mut entries = Vec::with_capacity(tokens * routes);
@@ -814,7 +832,9 @@ impl DeepSeek41<'_> {
         };
         for token in 0..tokens {
             let mut selected = route(self, token)?;
-            if routed < TOP_EXPERTS {
+            if limit < TOP_EXPERTS {
+                keep_strongest(&mut selected, limit);
+            } else if routed < TOP_EXPERTS {
                 let (weakest, _) = selected
                     .iter()
                     .enumerate()
@@ -865,6 +885,12 @@ impl DeepSeek41<'_> {
 mod pruning_tests {
     use super::*;
 
+    #[test]
+    fn strongest_keeps_earlier_ties_and_router_order() {
+        let mut routes = [(1, 1.), (3, 2.), (2, 1.), (4, 2.), (5, 5.), (6, 2.)];
+        keep_strongest(&mut routes, 3);
+        assert_eq!(&routes[..3], &[(3, 2.), (4, 2.), (5, 5.)]);
+    }
     #[test]
     fn disk_tail_is_per_row_and_preserves_cached_and_boundary_weights() {
         let mut entries = Vec::new();
