@@ -7,6 +7,8 @@ use crate::gguf::Gguf;
 use super::{Buffer, resident::ALIGNMENT};
 
 const RECENT_WINDOWS: u64 = u8::BITS as u64;
+#[cfg(feature = "cuda")]
+const STARTUP_FRACTION_DENOMINATOR: usize = 5;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,11 +37,15 @@ pub(crate) struct RoutedCacheProfile<'a> {
 
 impl RoutedCacheProfile<'_> {
     fn default_fixed_slots(&self, slots: usize) -> usize {
-        // In a live conversation preload the same working set, but let recent
-        // requests replace even the most popular startup entries.
+        // A wide prefill can need most slots at once. Preserve the same
+        // startup working set but leave more entries replaceable.
         #[cfg(feature = "cuda")]
-        if self.warm && self.warm_policy == WarmPolicy::Session && self.placement.is_none() {
-            return 0;
+        if self.warm && self.placement.is_none() {
+            match self.warm_policy {
+                WarmPolicy::Session => return 0,
+                WarmPolicy::Independent => return slots / STARTUP_FRACTION_DENOMINATOR,
+                WarmPolicy::Standard => {}
+            }
         }
         slots / 2
     }
@@ -190,7 +196,7 @@ fn fits_placement_budget(planned: usize, default: usize, expert_stride: usize) -
         .is_some_and(|tail| tail <= expert_stride)
 }
 
-// Normalize against the most frequent replaceable expert. One recent
+// Normalize at the independent cache's pin threshold. One recent
 // appearance weighs more than the full range of profile scores (1..=7).
 #[cfg(feature = "cuda")]
 fn warm_prior(counts: &[u32], cutoff: u32) -> Vec<u8> {
@@ -209,6 +215,8 @@ fn warm_prior(counts: &[u32], cutoff: u32) -> Vec<u8> {
 struct Layer {
     #[cfg(feature = "cuda")]
     prior: Vec<u8>,
+    #[cfg(feature = "cuda")]
+    prior_min_routes: usize,
     start: usize,
     layout: Layout,
     slots: usize,
@@ -238,14 +246,24 @@ impl ExpertUse {
 
 struct LayerWindows {
     current: u64,
+    #[cfg(feature = "cuda")]
+    routes: usize,
     uses: Vec<ExpertUse>,
 }
 
 impl LayerWindows {
     fn record(&mut self, first: usize, remaining: impl Iterator<Item = usize>) {
         self.current += 1;
+        #[cfg(feature = "cuda")]
+        {
+            self.routes = 0;
+        }
         for expert in std::iter::once(first).chain(remaining) {
             let usage = &mut self.uses[expert];
+            #[cfg(feature = "cuda")]
+            if usage.window != self.current {
+                self.routes += 1;
+            }
             *usage = ExpertUse {
                 window: self.current,
                 mask: usage.recent(self.current) | 1,
@@ -419,6 +437,8 @@ impl RoutedWeights {
                 Layer {
                     #[cfg(feature = "cuda")]
                     prior: Vec::new(),
+                    #[cfg(feature = "cuda")]
+                    prior_min_routes: 0,
                     start: offset,
                     by_expert: vec![None; layout.experts],
                     layout,
@@ -471,12 +491,19 @@ impl RoutedWeights {
             {
                 let mut extra = ranked_experts(&counts[i]);
                 #[cfg(feature = "cuda")]
-                if profile.warm_policy == WarmPolicy::Independent
+                if profile.warm_policy != WarmPolicy::Standard
                     && profile.placement.is_none()
-                    && fixed > 0
+                    && self.layers[i].slots > 0
                     && self.layers[i].slots < extra.len()
                 {
-                    self.layers[i].prior = warm_prior(&counts[i], counts[i][extra[fixed]]);
+                    let bank = &mut self.layers[i];
+                    let cutoff = extra[bank.slots / STARTUP_FRACTION_DENOMINATOR];
+                    bank.prior = warm_prior(&counts[i], counts[i][cutoff]);
+                    // Sparse conversation turns benefit from recency alone.
+                    // Use the startup distribution only for wide windows.
+                    if profile.warm_policy == WarmPolicy::Session {
+                        bank.prior_min_routes = bank.slots.div_ceil(2);
+                    }
                 }
                 extra.retain(|id| !experts.contains(id));
                 extra.truncate(self.layers[i].slots - fixed);
@@ -533,6 +560,8 @@ impl RoutedWeights {
                 .iter()
                 .map(|layer| LayerWindows {
                     current: 0,
+                    #[cfg(feature = "cuda")]
+                    routes: 0,
                     uses: vec![ExpertUse::default(); layer.layout.experts],
                 })
                 .collect()
@@ -627,7 +656,9 @@ impl RoutedWeights {
         } else {
             let victim @ (age, slot, evicted) = match &self.windows {
                 #[cfg(feature = "cuda")]
-                Some(windows) if !bank.prior.is_empty() => {
+                Some(windows)
+                    if !bank.prior.is_empty() && windows[layer].routes >= bank.prior_min_routes =>
+                {
                     windows[layer].warm_victim(&bank.oldest, &bank.prior)
                 }
                 Some(windows) => windows[layer].victim(&bank.oldest),
@@ -702,7 +733,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn only_unplanned_warm_sessions_release_the_fixed_slots() {
+    fn unplanned_warm_profiles_limit_fixed_slots() {
         let mut profile = RoutedCacheProfile {
             warm_policy: WarmPolicy::Session,
             ..Default::default()
@@ -715,7 +746,24 @@ mod tests {
         assert_eq!(profile.default_fixed_slots(9), 4);
         profile.placement = None;
         profile.warm_policy = WarmPolicy::Independent;
+        assert_eq!(profile.default_fixed_slots(9), 1);
+        assert_eq!(profile.default_fixed_slots(10), 2);
+        profile.warm_policy = WarmPolicy::Standard;
         assert_eq!(profile.default_fixed_slots(9), 4);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn session_counts_distinct_routes_in_only_the_current_window() {
+        let mut windows = LayerWindows {
+            current: 0,
+            routes: 0,
+            uses: vec![ExpertUse::default(); 5],
+        };
+        windows.record(0, [1, 2, 2, 0, 3].into_iter());
+        assert_eq!(windows.routes, 4);
+        windows.record(2, [2].into_iter());
+        assert_eq!(windows.routes, 1);
     }
 
     #[cfg(feature = "cuda")]
@@ -735,6 +783,7 @@ mod tests {
     fn warm_priority_yields_to_recent_use_and_decays_when_idle() {
         let mut windows = LayerWindows {
             current: 0,
+            routes: 0,
             uses: vec![ExpertUse::default(); 3],
         };
         let slots = BTreeSet::from([(1, 0, 0), (2, 1, 1)]);
@@ -792,6 +841,8 @@ mod tests {
             layers: vec![Layer {
                 #[cfg(feature = "cuda")]
                 prior: Vec::new(),
+                #[cfg(feature = "cuda")]
+                prior_min_routes: 0,
                 start: 0,
                 layout: Layout {
                     offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
@@ -867,6 +918,8 @@ mod tests {
     fn evicts_least_used_expert_and_expires_old_windows() {
         let mut windows = LayerWindows {
             current: 0,
+            #[cfg(feature = "cuda")]
+            routes: 0,
             uses: vec![ExpertUse::default(); 3],
         };
         windows.record(0, [1].into_iter());

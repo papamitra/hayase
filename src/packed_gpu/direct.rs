@@ -619,10 +619,10 @@ mod tests {
                 }
             );
             if warm {
-                let available = if warm_policy == WarmPolicy::Session {
-                    6
-                } else {
-                    3
+                let available = match warm_policy {
+                    WarmPolicy::Session => 6,
+                    WarmPolicy::Independent => 5,
+                    WarmPolicy::Standard => 3,
                 };
                 assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), available);
             }
