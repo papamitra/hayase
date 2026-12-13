@@ -859,7 +859,11 @@ pub(in crate::models) fn run(
     let mut drafter = draft_weights
         .as_ref()
         .map(|checkpoint| {
-            checkpoint.drafter_for_context(draft_cache.unwrap_or(1241 << 20), context)
+            checkpoint.drafter_for_context(
+                draft_cache.unwrap_or(1241 << 20),
+                context,
+                warm_expert_cache,
+            )
         })
         .transpose()?;
     if let Some(draft) = &mut drafter
@@ -1201,6 +1205,7 @@ pub(in crate::models) fn run(
                 "dense_weight_bytes": draft.weight_bytes(),
                 "resident_expert_batch_bytes": draft.resident_expert_batch_bytes(),
                 "expert_cache_bytes": draft.expert_cache_bytes(),
+                "preloaded_experts": draft.preloaded_experts(),
                 "host_expert_cache_bytes": draft.host_expert_cache_bytes(),
                 "attention_pair_bytes": draft.attention_pair_bytes(),
             })),
@@ -1222,7 +1227,6 @@ pub(in crate::models) fn run(
         ready.insert("disk_keep".into(), json!(disk_keep));
         ready.insert("disk_skip_below".into(), json!(disk_skip_below));
         trace.emit("ready", Json::Object(ready))?;
-        trace.read_bytes = process_read_bytes();
     }
     let settings = GenerationSettings {
         capacity,
@@ -1311,7 +1315,6 @@ pub(in crate::models) fn run(
             if let Some(trace) = &mut trace {
                 trace.request = Some(index + 1);
                 trace.started = Instant::now();
-                trace.read_bytes = process_read_bytes();
             }
             let result = generate(
                 &mut engine,
@@ -1523,6 +1526,10 @@ fn generate(
     if let Some(trace) = trace.as_ref().filter(|trace| trace.content) {
         trace.emit("input", json!({"text": text, "token_ids": prompt}))?;
     }
+    let prefill_read_bytes = trace.as_mut().and_then(|trace| {
+        trace.read_bytes = process_read_bytes();
+        trace.read_bytes
+    });
     let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, reused, capacity);
     let mut prefill_ns = 0;
     for chunk in preceding {
@@ -1683,6 +1690,9 @@ fn generate(
             decode_ns += trace.step(engine, started, (position, count), phase, true)?;
         }
     }
+    let prefill_storage_bytes = decode_read_bytes
+        .zip(prefill_read_bytes)
+        .and_then(|(after, before)| after.checked_sub(before));
     let decode_storage_bytes =
         decode_read_bytes.and_then(|before| process_read_bytes()?.checked_sub(before));
     let output_text = tokenizer
@@ -1734,6 +1744,7 @@ fn generate(
             "verification_ns": verification_ns,
             "gemm_calls":engine.gpu.gemm_calls,"gemm_trials":engine.gpu.gemm_trials,"cpu_routes":engine.gpu.cpu_routes, "verification_rounds": verification_rounds, "batch_verifications":engine.batch_verifications,"upper_rows_skipped":engine.upper_rows_skipped,
             "verification_output_pairs": engine.verification_output_pairs,
+            "prefill_storage_read_bytes": prefill_storage_bytes,
             "decode_storage_read_bytes": decode_storage_bytes,
             "finish_reason": if token == eos { "eos" } else { "limit" },
         });

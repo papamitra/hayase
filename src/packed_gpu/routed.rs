@@ -471,7 +471,16 @@ impl RoutedWeights {
     ) -> io::Result<()> {
         let counts = profile.counts;
         let placement = profile.placement.filter(|_| self.profile_placement);
-        if counts.is_none() && placement.is_none() {
+        // A cache without routing statistics can still be warmed if every
+        // expert fits. Check actual slots after any allocation retries.
+        let unranked = counts.is_none() && placement.is_none();
+        if unranked
+            && (!profile.warm
+                || self
+                    .layers
+                    .iter()
+                    .any(|bank| bank.slots < bank.layout.experts))
+        {
             return Ok(());
         }
         for (i, names) in names.iter().enumerate() {
@@ -486,7 +495,9 @@ impl RoutedWeights {
                 experts
             };
             let fixed = experts.len();
-            if profile.warm
+            if unranked {
+                experts.extend(0..self.layers[i].layout.experts);
+            } else if profile.warm
                 && let Some(counts) = counts
             {
                 let mut extra = ranked_experts(&counts[i]);

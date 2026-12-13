@@ -298,13 +298,14 @@ impl DraftCheckpoint {
 
     /// Reserve the drafter and its routed-expert cache before generation starts.
     pub fn drafter(&self, expert_cache_bytes: usize) -> io::Result<Drafter<'_>> {
-        self.drafter_for_context(expert_cache_bytes, CONTEXT)
+        self.drafter_for_context(expert_cache_bytes, CONTEXT, false)
     }
 
     pub(super) fn drafter_for_context(
         &self,
         expert_cache_bytes: usize,
         context: usize,
+        warm: bool,
     ) -> io::Result<Drafter<'_>> {
         if !(CONTEXT..=MAX_CONTEXT).contains(&context) {
             return Err(invalid("unsupported DSpark context length"));
@@ -326,7 +327,8 @@ impl DraftCheckpoint {
                     .iter()
                     .flat_map(|stage| stage.shared.iter().map(String::as_str)),
             );
-        let mut context = self.context_projector(dense, &routed, expert_cache_bytes, context)?;
+        let mut context =
+            self.context_projector(dense, &routed, expert_cache_bytes, context, warm)?;
 
         let mut parameters = Vec::with_capacity(STAGES);
         let mut biases = Vec::with_capacity(STAGES * EXPERTS);
@@ -370,6 +372,7 @@ impl DraftCheckpoint {
         routed: &[[&str; 3]; STAGES],
         expert_cache_bytes: usize,
         context: usize,
+        warm: bool,
     ) -> io::Result<ContextProjector<'a>> {
         let query = |stage| {
             ["attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight"].map(|name| block(stage, name))
@@ -403,7 +406,10 @@ impl DraftCheckpoint {
             &self.model,
             names,
             routed,
-            RoutedCacheProfile::default(),
+            RoutedCacheProfile {
+                warm,
+                ..Default::default()
+            },
             WeightCacheBudget {
                 limit: Some(budget),
                 ..Default::default()
@@ -689,6 +695,10 @@ impl Drafter<'_> {
 
     pub(super) fn weight_bytes(&self) -> usize {
         self.context.gpu.resident_weight_bytes()
+    }
+
+    pub(super) fn preloaded_experts(&self) -> usize {
+        self.context.gpu.preloaded_experts()
     }
 
     pub(super) fn expert_cache_bytes(&self) -> usize {

@@ -1696,6 +1696,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn unranked_warmup_requires_room_for_every_expert() -> io::Result<()> {
+        use crate::packed_gpu::{RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT};
+        let model = q8_fixture("warm-all")?;
+        let names = [["gate", "up", "down"]];
+        let stride = 3 * (32usize * 34).next_multiple_of(ALIGNMENT);
+        for (slots, warm, expected) in [(5, true, 0), (6, false, 0), (6, true, 6)] {
+            let profile = RoutedCacheProfile {
+                warm,
+                ..Default::default()
+            };
+            let mut cache = RoutedWeights::new(&model, &names, profile, slots * stride)?.unwrap();
+            let mut seen = Vec::new();
+            cache.preload(&model, &names, profile, |expert, _| {
+                seen.push(expert.routed.unwrap().1);
+                Ok(())
+            })?;
+            assert_eq!(seen, (0..expected).collect::<Vec<_>>());
+            for id in 0..6 {
+                assert_eq!(cache.is_resident(0, id), id < expected);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "hip")]
     #[test]
     #[ignore = "requires HIP and direct I/O"]
