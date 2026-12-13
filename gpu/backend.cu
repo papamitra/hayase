@@ -293,6 +293,12 @@ extern "C" int ds_gpu_event_elapsed(float* ms, void* start, void* stop) {
 static int launch_matvec(unsigned kind, const uint8_t* weights, const float* input,
                          float* output, unsigned rows, unsigned columns, bool accumulate) {
 #if defined(__HIP__)
+    if (kind == 1 && columns == 256 && !accumulate && rows % WavesPerBlock == 0
+        && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
+        half_matvec_256<<<rows / WavesPerBlock, Threads>>>(
+            reinterpret_cast<const uint16_t*>(weights), input, output);
+        return hipGetLastError();
+    }
     if (columns != 0 && columns % (4 * Threads) == 0) {
         if (kind == 0 && reinterpret_cast<uintptr_t>(weights) % alignof(float) == 0) {
             packed_matvec<0, 1, 4, false, true><<<rows, Threads>>>(weights, input, output,

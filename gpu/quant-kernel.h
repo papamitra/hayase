@@ -195,6 +195,27 @@ __device__ __forceinline__ void matvec_row(const uint8_t* row, const float* inpu
 #endif
 }
 
+#if defined(__HIP__)
+// A single wave owns a 256-column F16 row. Four independent partials per
+// lane reproduce the 128-thread kernel's FMA chains and reduction tree.
+__global__ void half_matvec_256(const uint16_t* weights, const float* input, float* output) {
+    const unsigned lane = threadIdx.x % WaveLanes;
+    const unsigned row = blockIdx.x * WavesPerBlock + threadIdx.x / WaveLanes;
+    const auto* w = weights + uint64_t(row) * 256 + lane;
+    float sums[WavesPerBlock];
+#pragma unroll
+    for (unsigned i = 0; i < WavesPerBlock; ++i) {
+        const unsigned offset = WaveLanes * i;
+        const float a = __half2float(__ushort_as_half(w[offset]));
+        const float b = __half2float(__ushort_as_half(w[offset + Threads]));
+        const float first = fmaf(a, input[lane + offset], 0.0f);
+        sums[i] = fmaf(b, input[lane + offset + Threads], first);
+    }
+    const float sum = reduce_wave32((sums[0] + sums[2]) + (sums[1] + sums[3]), lane);
+    if (lane == 0) output[row] = sum;
+}
+#endif
+
 // Reuse dense weights across positions and inputs across output rows.
 // Keep the scalar kernel's 128 FMA chains and reduction order per result.
 template <unsigned Tile, class Weight>

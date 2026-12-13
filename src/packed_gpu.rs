@@ -3486,6 +3486,48 @@ impl PackedMatvec {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn short_f16_projection_matches_generic_reduction() -> io::Result<()> {
+        const WIDTH: usize = 256;
+        const ROWS: usize = 4096;
+        let mut seed = 9u32;
+        let data: Vec<u16> = (0..(ROWS + 1) * WIDTH)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let bits = (seed >> 16) as u16;
+                if bits & 0x7c00 == 0x7c00 { 0 } else { bits }
+            })
+            .collect();
+        let input: Vec<f32> = (0..WIDTH)
+            .map(|i| ((i * 17 % 197) as f32 - 97.) * 0.0017)
+            .collect();
+        let weights = Buffer::new(size_of_val(data.as_slice()))?;
+        check("upload F16 weights", unsafe {
+            ds_gpu_upload(weights.address, data.as_ptr().cast(), weights.bytes)
+        })?;
+        let mut gpu = PackedMatvec::new(4, WIDTH, ROWS + 1)?;
+        gpu.upload_activation(gpu.input.address, &input)?;
+        let mut run = |rows: usize| -> io::Result<Vec<u32>> {
+            gpu.upload_activation(gpu.output.address, &vec![f32::NAN; rows])?;
+            gpu.matvec(
+                TensorType::F16,
+                weights.address,
+                gpu.input.address,
+                gpu.output.address,
+                (WIDTH, rows, false),
+            )?;
+            let mut output = vec![0.0f32; rows];
+            gpu.download(&mut output)?;
+            Ok(output.into_iter().map(f32::to_bits).collect())
+        };
+        // An extra row forces the generic block reduction.
+        let expected = run(ROWS + 1)?;
+        assert_eq!(run(ROWS)?, expected[..ROWS]);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the configured GPU"]
     fn host_f16_decoding_matches_the_gpu() -> io::Result<()> {
