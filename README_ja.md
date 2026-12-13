@@ -4,16 +4,58 @@
 
 HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験的なLLM推論エンジンです。
 
+**現在のHayaseは、ほぼ DeepSeek V4.1 Flash 1017 の `UD-IQ2_XXS`（GGUF）専用です。** 開発と実機検証はこの構成を中心に行っており、他のモデルや量子化形式での動作は保証していません。
+
 Hayaseは、推論処理の設計と高速化で [Abyss](https://github.com/zephel01/Abyss) の実装を大いに参考にしています。
 
 ## 実機テスト環境
 
-両機種で DeepSeek V4.1 Flash 1017（GGUF、`UD-IQ2_XXS`）を使い、合成入力で推論をテストしました。
+両機種で DeepSeek V4.1 Flash 1017（GGUF、`UD-IQ2_XXS`）を使い、合成入力と公開データで推論をテストしました。
 
 | ハードウェア | OS | メモリ | ストレージ | バックエンド |
 |---|---|---|---|---|
 | AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS（x86_64） | RAM 128 GB + VRAM 32 GB | NVMe SSD 2台 | HIP（`gfx1201`） |
 | NVIDIA GB10 | Ubuntu 24.04.5 LTS（aarch64） | 統合メモリ 128 GB | NVMe SSD 1台 | CUDA 13.0（`sm_121`） |
+
+## プリセット別の速度とKL
+
+2026-12-13に上記の実機で各設定を1回ずつ計測しました。表のリビジョンはHayase本体とTOMLの両方を指します。リンク先の設定は計測後に変わっている場合があります。
+
+| GPU | 設定 | リビジョン | Prefill (tok/s) | Decode (tok/s) | Decode対象トークン数 | 平均KL (nat/token) ↓ |
+|---|---|---|---:|---:|---:|---:|
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `f1c55e453b74` | 200.82 | 29.47 | 412 | 0.3761 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `f1c55e453b74` | 190.65 | 30.74 | 412 | 0.3315 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `f1c55e453b74` | 146.82 | 14.88 | 412 | 0.2271 |
+| GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
+| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
+
+**外部参考値**　[Basaltの精度測定](https://github.com/jesdga95/basalt/blob/main/docs/precision/deepseek41.md#against-the-bf16-reference)では、Unslothの `UD-IQ2_XXS`（FP16キャッシュ）の平均KLは **0.2408** でした。WikiText-2の512トークン×100区間とllama.cppのBF16参照を使っています。上表とは評価データと参照分布が異なるため、数値の差からHayaseの精度低下量は求められません。
+
+- **速度**　公開入力4件を各1,920トークンで区切り、greedyで最大128トークンずつ生成しました。各段階の総トークン数を合計処理時間で割っています。モデル読み込みを除き、最初の1トークンの計算はprefillに含めます。EOSで早く終了するため生成長は一定ではありません。
+- **KL**　[brandonmusicの公開logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362)（[DeepSeek公式重み](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170)で算出）を参照し、別の計測で各入力の続き128位置を公開トークン列に固定しました。全語彙で求めた KL(参照 ‖ Hayase) の512位置平均です。小さいほど参照分布に近く、タスクの正答率とは異なります。DSparkの候補検証はKL計測に含みません。
+
+<details>
+<summary>計測手順とデータの出典</summary>
+
+計測時のコミットは `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
+
+```sh
+cargo build --locked --release --features hip,teacher-bench --target-dir target
+python3 tools/teacher_bench.py --fetch target/teacher
+./target/release/hayase --config configs/r9700.toml --model "$first_shard" \
+  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft" \
+  --max-tokens 128 --timing --teacher-dir target/teacher \
+  >target/scores.jsonl 2>target/timing.jsonl
+python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jsonl
+```
+
+GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
+
+共通の外部expertプロファイルのSHA-256は `2fe610def36128ecfb4e250d8d886b9586e86abcdf4c0b834f5bb3b148af72f5` です。公開logits（MIT）はスクリプトで取得し、SHA-256を検証します。元の入力データには各配布元の条件が適用されます。
+
+[000 NVIDIA Agentic](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2), [076 Nebius SWE-agent](https://huggingface.co/datasets/nebius/SWE-agent-trajectories), [248 NVIDIA Competitive Programming](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Competitive-Programming-v2), [296 NVIDIA Chat](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Instruction-Following-Chat-v3) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+
+</details>
 
 ## ビルド
 

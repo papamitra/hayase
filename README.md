@@ -4,16 +4,58 @@
 
 Hayase is an experimental LLM inference engine written in Rust for Linux on amd64 (x86_64) and aarch64.
 
+**Model support is currently narrow.** Hayase is built and tested almost exclusively for DeepSeek V4.1 Flash 1017 in the `UD-IQ2_XXS` GGUF format. Other models and quantizations may not work.
+
 Hayase draws heavily on the [Abyss](https://github.com/zephel01/Abyss) implementation for inference design and performance optimizations.
 
 ## Test systems
 
-We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts on both systems.
+We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts and public data on both systems.
 
 | Hardware | OS | Memory | Storage | Backend |
 |---|---|---|---|---|
 | AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS (x86_64) | 128 GB RAM + 32 GB VRAM | 2 NVMe SSDs | HIP (`gfx1201`) |
 | NVIDIA GB10 | Ubuntu 24.04.5 LTS (aarch64) | 128 GB unified memory | 1 NVMe SSD | CUDA 13.0 (`sm_121`) |
+
+## Preset benchmarks
+
+Measured once per preset on the systems above on 2026-12-13. Each revision identifies both the engine and its TOML configuration. Linked presets may have changed since measurement.
+
+| GPU | Preset | Revision | Prefill (tok/s) | Decode (tok/s) | Tokens in decode | Mean KL (nats/token) ↓ |
+|---|---|---|---:|---:|---:|---:|
+| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `f1c55e453b74` | 200.82 | 29.47 | 412 | 0.3761 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `f1c55e453b74` | 190.65 | 30.74 | 412 | 0.3315 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `f1c55e453b74` | 146.82 | 14.88 | 412 | 0.2271 |
+| GB10 | [`gb10.toml`](configs/gb10.toml) (default) | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
+| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
+
+**External reference** — [Basalt](https://github.com/jesdga95/basalt/blob/main/docs/precision/deepseek41.md#against-the-bf16-reference) reports a mean KL of **0.2408** for Unsloth `UD-IQ2_XXS` with FP16 caches, using 100 × 512-token WikiText-2 chunks against a llama.cpp BF16 reference. The dataset and reference distributions differ, so subtracting this value from a row above cannot isolate the effect of Hayase's optimizations.
+
+- **Speed** uses four public 1,920-token prefixes and greedy generation capped at 128 tokens each. Rates divide total tokens by total time per phase. Model loading is excluded. Prefill includes computation of the first token. Early EOS changes the number of tokens in decode.
+- **KL** uses [brandonmusic's teacher logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362) from the [official DeepSeek weights](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170). A separate pass feeds the published continuation tokens and averages full-vocabulary KL(teacher ‖ Hayase) over 128 positions per input, 512 in total. Lower values indicate closer distributions. This measures neither task accuracy nor DSpark verification quality.
+
+<details>
+<summary>Reproduction and data sources</summary>
+
+Measured commit `f1c55e453b741447437b7c365addf512bf518eae`. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
+
+```sh
+cargo build --locked --release --features hip,teacher-bench --target-dir target
+python3 tools/teacher_bench.py --fetch target/teacher
+./target/release/hayase --config configs/r9700.toml --model "$first_shard" \
+  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft" \
+  --max-tokens 128 --timing --teacher-dir target/teacher \
+  >target/scores.jsonl 2>target/timing.jsonl
+python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jsonl
+```
+
+For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
+
+Both machines used an external expert profile with SHA-256 `2fe610def36128ecfb4e250d8d886b9586e86abcdf4c0b834f5bb3b148af72f5`. The script fetches and verifies the published logits (MIT) by SHA-256. Upstream terms apply to the inputs.
+
+[000 NVIDIA Agentic](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2), [076 Nebius SWE-agent](https://huggingface.co/datasets/nebius/SWE-agent-trajectories), [248 NVIDIA Competitive Programming](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Competitive-Programming-v2), [296 NVIDIA Chat](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Instruction-Following-Chat-v3) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+
+</details>
 
 ## Build
 
