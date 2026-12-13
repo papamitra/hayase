@@ -3812,6 +3812,43 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn gpu_router_compares_across_waves_and_checks_the_seventh_score() -> io::Result<()> {
+        let ids = [511, 0, 32, 255, 31, 402];
+        let scores = [49.0f32, 36.0, 25.0, 16.0, 9.0, 4.0];
+        let mut rows = [[0.0f32; 512]; 3];
+        for row in &mut rows {
+            for (id, value) in ids.into_iter().zip(scores) {
+                row[id as usize] = value;
+            }
+        }
+        rows[1][500] = scores[5];
+        rows[2][128] = f32::NAN;
+        let offsets = [0.0f32; 512];
+        let mut results = [[RouterChoice::default(); 6]; 3];
+        let logits = Buffer::new(size_of_val(&rows))?;
+        let bias = Buffer::new(size_of_val(&offsets))?;
+        let choices = Buffer::new(size_of_val(&results))?;
+        check("upload test logits", unsafe {
+            ds_gpu_upload(logits.address, rows.as_ptr().cast(), logits.bytes)
+        })?;
+        check("upload test bias", unsafe {
+            ds_gpu_upload(bias.address, offsets.as_ptr().cast(), bias.bytes)
+        })?;
+        check("select test experts", unsafe {
+            ds_gpu_router_topk_batch(logits.address, bias.address, choices.address, 512, 6, 3)
+        })?;
+        check("download test choices", unsafe {
+            ds_gpu_download(results.as_mut_ptr().cast(), choices.address, choices.bytes)
+        })?;
+        assert_eq!(results[0].map(|c| c.id), ids);
+        assert_eq!(results[0].map(|c| c.logit), scores);
+        assert_eq!(results[1][0].id, u32::MAX);
+        assert_eq!(results[2][0].id, u32::MAX);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn gpu_router_selects_ranked_experts_and_defers_ambiguous_results() -> io::Result<()> {
         let logits = Buffer::new(8 * size_of::<f32>())?;
         let bias = Buffer::new(logits.bytes)?;

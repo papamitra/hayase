@@ -1418,19 +1418,32 @@ __device__ LogitChoice higher_logit(LogitChoice a, LogitChoice b) {
     return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
 }
 
-__device__ void reduce_logits(LogitChoice* shared, LogitChoice choice, unsigned lane) {
-    shared[lane] = choice;
-    __syncthreads();
-    for (unsigned stride = Threads / 2; stride != 0; stride /= 2) {
-        if (lane < stride) shared[lane] = higher_logit(shared[lane], shared[lane + stride]);
-        __syncthreads();
+// Each group chooses a winner in registers. Only the first group needs
+// the block result. Scores are compared, never added or rounded here.
+__device__ __forceinline__ LogitChoice wave_max(LogitChoice best) {
+    for (unsigned offset = 16; offset; offset >>= 1) {
+        best = higher_logit(best, {q8_xor(best.score, offset), q8_xor(best.id, offset)});
     }
+    return best;
+}
+
+template <unsigned Count>
+__device__ __forceinline__ LogitChoice block_max(LogitChoice choice) {
+    static_assert(Count % 32 == 0 && Count <= 1024);
+    __shared__ LogitChoice winners[Count / 32];
+    const unsigned lane = threadIdx.x;
+    const auto best = wave_max(choice);
+    if (lane % 32 == 0) winners[lane / 32] = best;
+    __syncthreads();
+    if (lane < 32) {
+        return wave_max(lane < Count / 32 ? winners[lane] : LogitChoice{-INFINITY, NoChoice});
+    }
+    return best;
 }
 
 template <bool AddBias>
 __global__ void logit_partials(const float* logits, const float* bias,
                               LogitReduction* result, unsigned count) {
-    __shared__ LogitChoice shared[Threads];
     const unsigned lane = threadIdx.x;
     logits += size_t(blockIdx.y) * count;
     LogitChoice best{-INFINITY, NoChoice};
@@ -1440,15 +1453,14 @@ __global__ void logit_partials(const float* logits, const float* bias,
         best = higher_logit(best, isfinite(score) ? LogitChoice{score, static_cast<unsigned>(index)}
                                                  : LogitChoice{INFINITY, NoChoice});
     }
-    reduce_logits(shared, best, lane);
-    if (lane == 0) result[blockIdx.y].partial[blockIdx.x] = shared[0];
+    const auto winner = block_max<Threads>(best);
+    if (lane == 0) result[blockIdx.y].partial[blockIdx.x] = winner;
 }
 
 __global__ void select_logit(LogitReduction* result) {
-    __shared__ LogitChoice shared[Threads];
     const unsigned lane = threadIdx.x;
-    reduce_logits(shared, result[blockIdx.x].partial[lane], lane);
-    if (lane == 0) result->tokens[blockIdx.x] = shared[0].id;
+    const auto winner = block_max<Threads>(result[blockIdx.x].partial[lane]);
+    if (lane == 0) result->tokens[blockIdx.x] = winner.id;
 }
 
 extern "C" size_t ds_gpu_greedy_workspace_bytes() {
@@ -1474,8 +1486,6 @@ __global__ void router_topk(const float* logits, const float* bias, RouterChoice
                             unsigned count, unsigned top) {
     logits += size_t(blockIdx.x) * count;
     choices += size_t(blockIdx.x) * top;
-    __shared__ float scores[RouterThreads];
-    __shared__ unsigned candidates[RouterThreads];
     __shared__ unsigned selected;
     __shared__ float previous;
     __shared__ unsigned uncertain;
@@ -1486,30 +1496,18 @@ __global__ void router_topk(const float* logits, const float* bias, RouterChoice
     const float ranked = lane < count ? sqrtf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)))) + bias[lane] : 0.0f;
     const bool valid = lane < count && isfinite(x) && isfinite(ranked);
     if (lane < count && !valid) atomicExch(&uncertain, 1u);
-    scores[lane] = ranked;
     bool available = valid;
-    __syncthreads();
 
     // Select one extra expert to verify the margin at the cutoff.
     for (unsigned rank = 0; rank <= top; ++rank) {
-        candidates[lane] = available ? lane : NoChoice;
-        __syncthreads();
-        for (unsigned stride = RouterThreads / 2; stride != 0; stride /= 2) {
-            if (lane < stride) {
-                const unsigned a = candidates[lane], b = candidates[lane + stride];
-                if (b != NoChoice && (a == NoChoice || scores[b] > scores[a]
-                    || (scores[b] == scores[a] && b < a))) {
-                    candidates[lane] = b;
-                }
-            }
-            __syncthreads();
-        }
+        const auto winner = block_max<RouterThreads>(
+            available ? LogitChoice{ranked, lane} : LogitChoice{-INFINITY, NoChoice});
         if (lane == 0) {
-            selected = candidates[0];
+            selected = winner.id;
             if (selected == NoChoice) {
                 uncertain = 1;
             } else {
-                const float value = scores[selected];
+                const float value = winner.score;
                 // Near ties are resolved by the reference CPU score and sort.
                 if (rank != 0) {
                     const float scale = fmaxf(1.0f, fmaxf(fabsf(previous), fabsf(value)));
