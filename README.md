@@ -1,6 +1,6 @@
 # Hayase
 
-[日本語](README_ja.md)
+[日本語](README_ja.md) · [Changelog](CHANGELOG.md)
 
 Hayase is an experimental LLM inference engine written in Rust for Linux on amd64 (x86_64) and aarch64.
 

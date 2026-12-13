@@ -1,6 +1,6 @@
 # Hayase
 
-[英語版](README.md)
+[英語版](README.md) · [変更履歴](CHANGELOG_ja.md)
 
 HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験的なLLM推論エンジンです。
 
