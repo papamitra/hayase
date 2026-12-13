@@ -81,6 +81,8 @@ With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-ski
 
 `configs/gb10-fast.toml` opts into approximate decoding with DSpark. Supply the model, expert profile and draft checkpoint paths. During decoding and verification, Hayase keeps all cached routes. If they cover at least 15% of the six routed weights at a position, it skips every disk-only route there. Otherwise it also protects any expert ranked first anywhere in the verification window. The shared expert is always computed. The 15% threshold does **not** cap the discarded weight.
 
+For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.toml`. In prompt batches of at least 128 tokens it keeps the four largest routed weights per token before applying the disk policy. Even cached routes can be dropped. This can change the generated text. Shorter batches, decoding and draft verification retain the routing rules of `gb10-fast.toml`.
+
 ## Refusal suppression
 
 Set `first_shard` to the first DeepSeek V4.1 Flash 1017 GGUF shard and `tokenizer_json` to the official tokenizer file. Run the command from the repository root. [Official tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)

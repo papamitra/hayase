@@ -634,6 +634,11 @@ mod tests {
         assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
         assert_eq!(fast["engine"]["tail_skip_w"].as_float(), Some(0.));
         assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
+        assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
+        let prefill = printed(&["--config", "configs/gb10-prefill.toml", "--print-config"]);
+        let mut expected = fast;
+        expected["engine"]["prefill_experts"] = Value::Integer(4);
+        assert_eq!(prefill, expected);
     }
 
     #[test]
