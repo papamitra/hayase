@@ -673,6 +673,8 @@ mod tests {
     #[ignore = "requires GB10"]
     fn attention_windows_match_single_projections_bitwise() -> io::Result<()> {
         check_projection_window::<17, 3, 1280>()?;
+        check_projection_window::<16, 1, 1280>()?;
+        check_projection_window::<16, 1, 8192>()?;
         check_projection_window::<16, 8, 4096>()?;
         check_projection_window::<16, 1, 2304>()
     }

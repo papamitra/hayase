@@ -60,7 +60,7 @@ __device__ __forceinline__ void fetch_tile(const CUtensorMap* map, unsigned dest
                  :: "r"(dest), "l"(map), "r"(tile * TileWords), "r"(blockIdx.y), "r"(barrier) : "memory");
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Scatter>
 __global__ void staged_window(const uint8_t* weights, const __grid_constant__ CUtensorMap map,
                               float* output, unsigned rows, unsigned columns) {
     __shared__ __align__(128) DenseQ8Block data[2][32][TileBlocks];
@@ -106,6 +106,27 @@ __global__ void staged_window(const uint8_t* weights, const __grid_constant__ CU
                 sums[j][t] = chunks[j].accumulate(x, (lane % 4) * 2, sums[j][t]);
         }
     }
+    if constexpr (Scatter) {
+        // Keep the XOR tree, but halve the live positions at each step.
+        // Lane L keeps the half containing position L and sends the other
+        // half to its partner. Each lane ends with both rows for one position.
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+#pragma unroll
+            for (unsigned d = Q8Width / 2; d; d /= 2) {
+#pragma unroll
+                for (unsigned t = 0; t < d; ++t) {
+                    const float a = sums[j][t], b = sums[j][t + d];
+                    const float keep = lane & d ? b : a;
+                    const float send = lane & d ? a : b;
+                    sums[j][t] = keep + q8_xor(send, d);
+                }
+            }
+        }
+        auto* out = output + uint64_t(lane) * gridDim.y * rows + index;
+        *reinterpret_cast<float2*>(out) = make_float2(sums[0][0], sums[1][0]);
+        return;
+    }
 #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
         for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
@@ -129,7 +150,11 @@ int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned ro
     if (tokens == 32 && rows % (2 * Q8Waves) == 0 && columns >= 1024 && columns % 256 == 0) {
         CUtensorMap map{};
         if (activation_map(map, x, columns, groups)) {
-            staged_window<Kind, Elements, Bytes><<<dim3(grid.x / 2, groups), Threads>>>(w, map, y, rows, columns);
+            const dim3 tiles(grid.x / 2, groups);
+            if ((Kind == 8 || columns <= 5120) && uintptr_t(y) % alignof(float2) == 0)
+                staged_window<Kind, Elements, Bytes, true><<<tiles, Threads>>>(w, map, y, rows, columns);
+            else
+                staged_window<Kind, Elements, Bytes, false><<<tiles, Threads>>>(w, map, y, rows, columns);
             return cudaGetLastError();
         }
     }
