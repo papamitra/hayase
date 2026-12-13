@@ -35,6 +35,24 @@ fn rank(id: u32, score: f32) -> u64 {
     (u64::from(!(bits ^ sign)) << 32) | u64::from(id)
 }
 
+// Emit the selected positions in time order without sorting or rescoring.
+fn ordered_positions(selected: &[u64], count: usize, rows: &mut Vec<u32>) {
+    let mut bits = [0u64; BLOCKS * BLOCK / 64];
+    for &key in selected {
+        let pos = key as u32 as usize;
+        bits[pos / 64] |= 1 << (pos % 64);
+    }
+    rows.clear();
+    rows.reserve(selected.len());
+    for (i, &word) in bits[..count.div_ceil(64)].iter().enumerate() {
+        let mut remaining = word;
+        while remaining != 0 {
+            rows.push((64 * i) as u32 + remaining.trailing_zeros());
+            remaining &= remaining - 1;
+        }
+    }
+}
+
 fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) {
     let keys = scores
         .iter()
@@ -47,7 +65,10 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
             .collect()
     };
     if ranked.len() > limit {
-        let cutoff = *ranked.select_nth_unstable(limit).1;
+        let (selected, &mut cutoff, _) = ranked.select_nth_unstable(limit);
+        if limit == TOP && (1280..=BLOCKS * BLOCK).contains(&scores.len()) {
+            return ordered_positions(selected, scores.len(), rows);
+        }
         // For short unfiltered histories a linear scan beats sorting the
         // winners. One spare slot absorbs rejected keys after the last hit.
         if candidates.is_empty() && scores.len() <= 4096 {
@@ -258,7 +279,9 @@ mod tests {
     #[test]
     fn ranking_matches_total_order_and_earliest_ties() {
         let mut state = 1u32;
-        for n in [512, 513, 1024, 4096, 4097, 16385, 65536] {
+        for n in [
+            512, 513, 1024, 1279, 1280, 1281, 4096, 4097, 16383, 16384, 16385, 65536,
+        ] {
             let mut rows = Vec::new();
             let scores: Vec<_> = (0..n)
                 .map(|i| {
