@@ -511,29 +511,50 @@ impl DeepSeek41<'_> {
         for v in low.chunks_exact_mut(QUERY_RANK) {
             apply_rms(&norm, v);
         }
-        let mut q = self.index_matrix(
-            layer,
-            "indexer.attn_q_b.weight",
-            IndexInput::Host(&low),
-            QUERY_RANK,
-            HEADS * WIDTH,
-        )?;
-        for (i, query) in q.chunks_exact_mut(HEADS * WIDTH).enumerate() {
-            let phases = phase(i);
-            for head in query.chunks_exact_mut(WIDTH) {
-                rotary(head, phases);
-            }
-        }
-        let w = self.index_matrix(
-            layer,
-            "indexer.proj.weight",
-            IndexInput::Residual(inputs),
-            DIM,
-            HEADS,
-        )?;
         let bank = self.bank(layer);
+        let phases: Vec<_> = (0..inputs.len())
+            .map(|i| phase(i).map(|(sin, cos)| [sin, cos]))
+            .collect();
+        let projected = self.index.as_ref().unwrap().keys[bank].projected_scores(
+            &mut self.gpu,
+            (
+                self.model,
+                [
+                    &block(layer, "indexer.attn_q_b.weight"),
+                    &block(layer, "indexer.proj.weight"),
+                ],
+            ),
+            inputs.clone(),
+            &low,
+            &phases,
+            count,
+        )?;
+        let scores = if let Some(scores) = projected {
+            scores
+        } else {
+            let mut q = self.index_matrix(
+                layer,
+                "indexer.attn_q_b.weight",
+                IndexInput::Host(&low),
+                QUERY_RANK,
+                HEADS * WIDTH,
+            )?;
+            for (i, query) in q.chunks_exact_mut(HEADS * WIDTH).enumerate() {
+                let phases = phase(i);
+                for head in query.chunks_exact_mut(WIDTH) {
+                    rotary(head, phases);
+                }
+            }
+            let w = self.index_matrix(
+                layer,
+                "indexer.proj.weight",
+                IndexInput::Residual(inputs),
+                DIM,
+                HEADS,
+            )?;
+            self.index.as_ref().unwrap().keys[bank].score_batch(&mut self.gpu, &q, &w, count)?
+        };
         let index = self.index.as_mut().unwrap();
-        let scores = index.keys[bank].score_batch(&mut self.gpu, &q, &w, count)?;
         update_batch(
             &mut index.slots,
             layer,

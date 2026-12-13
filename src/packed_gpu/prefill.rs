@@ -1501,6 +1501,10 @@ mod tests {
     }
 
     fn q8_fixture(tag: &str) -> io::Result<Gguf> {
+        q8_fixture_with_rows(tag, 32)
+    }
+
+    fn q8_fixture_with_rows(tag: &str, rows: u64) -> io::Result<Gguf> {
         use std::{fs::File, io::Write};
         let path =
             std::env::temp_dir().join(format!("hayase-prefill-{tag}-{}-gguf", std::process::id()));
@@ -1514,15 +1518,15 @@ mod tests {
             header.extend((name.len() as u64).to_le_bytes());
             header.extend(name.as_bytes());
             header.extend(3u32.to_le_bytes());
-            for n in [32u64, 32, 6] {
+            for n in [32u64, rows, 6] {
                 header.extend(n.to_le_bytes());
             }
             header.extend(8u32.to_le_bytes());
-            header.extend((index as u64 * 32 * 34 * 6).to_le_bytes());
+            header.extend((index as u64 * rows * 34 * 6).to_le_bytes());
         }
         header.resize(header.len().next_multiple_of(32), 0);
         file.write_all(&header)?;
-        for block in 0..(3 * 6 * 32) {
+        for block in 0..(3 * 6 * rows as usize) {
             file.write_all(&[0, 0x20])?;
             let codes = std::array::from_fn::<u8, 32, _>(|j| ((block * 17 + j * 13) % 251) as u8);
             file.write_all(&codes)?;
@@ -1532,6 +1536,71 @@ mod tests {
         std::fs::remove_file(&path)?;
 
         Ok(model)
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn projected_index_scores_match_host_rotation() -> io::Result<()> {
+        use crate::packed_gpu::IndexKeys;
+        let model = q8_fixture_with_rows("index-rotary", 4096)?;
+        let mut gpu =
+            PackedMatvec::new(34 * 4096, 4096, 4096)?.with_expert_scratch(4096, 128, 7)?;
+        gpu.reserve_prefill(5, 4096, false)?;
+        let mut state = 333u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state as i32 as f32 / 2147483648.
+        };
+        let keys: Vec<_> = (0..517 * 128).map(|_| sample()).collect();
+        let inputs: Vec<_> = (0..6 * 32).map(|_| sample()).collect();
+        gpu.test_residual_input(&inputs, 32)?;
+        for n in [1, 3, 5] {
+            let low: Vec<_> = (0..n * 32).map(|_| sample()).collect();
+            let phases: Vec<[[f32; 2]; 32]> = (0..n)
+                .map(|_| std::array::from_fn(|_| [sample(), sample()]))
+                .collect();
+            let mut q = gpu.index_projection(&model, "gate", IndexInput::Host(&low), 32, 4096)?;
+            for (query, phase) in q.chunks_exact_mut(4096).zip(&phases) {
+                for head in query.chunks_exact_mut(128) {
+                    for (pair, &[sin, cos]) in
+                        head[64..].as_chunks_mut::<2>().0.iter_mut().zip(phase)
+                    {
+                        let [x, y] = *pair;
+                        *pair = [x * cos - y * sin, x * sin + y * cos];
+                    }
+                }
+            }
+            let w = gpu.index_projection(
+                &model,
+                "up",
+                IndexInput::Host(&inputs[32..(1 + n) * 32]),
+                32,
+                32,
+            )?;
+            for half in [false, true] {
+                let bank = IndexKeys::reserve(517, half)?;
+                bank.store_batch(&mut gpu, 0, &keys)?;
+                let expected = bank.score_batch(&mut gpu, &q, &w, 517)?;
+                let actual = bank
+                    .projected_scores(
+                        &mut gpu,
+                        (&model, ["gate", "up"]),
+                        1..1 + n,
+                        &low,
+                        &phases,
+                        517,
+                    )?
+                    .unwrap();
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "hip")]
@@ -2295,6 +2364,105 @@ pub(crate) enum IndexInput<'a> {
 }
 
 impl PackedMatvec {
+    // Reuse MoE scratch until scoring finishes. Phase data first occupies
+    // the query input buffer, then the 32 per-head weights replace it.
+    fn rotate_index_queries(&mut self, phases: &[[[f32; 2]; 32]]) -> io::Result<()> {
+        unsafe extern "C" {
+            fn ds_gpu_rotate_index_queries(
+                queries: *mut c_void,
+                phases: *const c_void,
+                n: u32,
+            ) -> i32;
+        }
+        let scratch = self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing index scratch"))?;
+        scratch.input.require("index phases", size_of_val(phases))?;
+        scratch
+            .output
+            .require("projected index queries", phases.len() * 4096 * 4)?;
+        let (src, dst) = (scratch.input.address, scratch.output.address);
+        self.upload_activation(src, phases.as_flattened().as_flattened())?;
+        self.launch("rotate index queries", |_| unsafe {
+            ds_gpu_rotate_index_queries(dst, src, phases.len() as u32)
+        })
+    }
+
+    pub(super) fn project_index_queries(
+        &mut self,
+        model: &Gguf,
+        names: [&str; 2],
+        inputs: Range<usize>,
+        low: &[f32],
+        phases: &[[[f32; 2]; 32]],
+    ) -> io::Result<bool> {
+        let n = inputs.len();
+        let Some(scratch) = &self.prefill else {
+            return Ok(false);
+        };
+        if n == 0
+            || n > scratch.tokens
+            || inputs.end > self.residual_rows()
+            || phases.len() != n
+            || low.is_empty()
+            || !low.len().is_multiple_of(n)
+            || scratch.dim < 4096
+        {
+            return Ok(false);
+        }
+        let width = low.len() / n;
+        let dim = self.residual_width();
+        for (name, cols, rows) in [(names[0], width, 4096), (names[1], dim, 32)] {
+            let kind = model.tensor(name)?.kind;
+            if !self.supports_index_projection(kind, cols, rows) {
+                return Ok(false);
+            }
+        }
+        scratch
+            .input
+            .require("low-rank queries", size_of_val(low))?;
+        scratch.input.require("index weights", n * 32 * 4)?;
+        scratch.output.require("index queries", n * 4096 * 4)?;
+        let (temp, q) = (scratch.input.address, scratch.output.address);
+        let hidden = self.residual_hidden(inputs.start);
+        self.upload_activation(temp, low)?;
+        self.launch_index_projection(model, names[0], (width, 4096, n), temp, q)?;
+        self.rotate_index_queries(phases)?;
+        self.launch_index_projection(model, names[1], (dim, 32, n), hidden, temp)?;
+        Ok(true)
+    }
+
+    fn supports_index_projection(&self, kind: TensorType, columns: usize, rows: usize) -> bool {
+        matches!(kind, TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0)
+            && !self.uses_wave32(kind, columns as u32, rows as u32)
+    }
+
+    fn launch_index_projection(
+        &mut self,
+        model: &Gguf,
+        name: &str,
+        shape: (usize, usize, usize),
+        src: *const c_void,
+        dst: *mut c_void,
+    ) -> io::Result<()> {
+        let (columns, rows, n) = shape;
+        let info = model.tensor(name)?;
+        let bytes = matrix_bytes(info, columns, rows)?;
+        let weights = self.weight_address(model, name, 0, bytes, info.row_bytes, false)?;
+        self.launch("index projections", |_| unsafe {
+            ds_gpu_index_projection(
+                info.kind as u32,
+                weights,
+                src,
+                dst,
+                rows as u32,
+                columns as u32,
+                n as u32,
+            )
+        })
+    }
+
     // Before MoE starts, its input and contribution buffers are free for index queries.
     pub(crate) fn index_projection(
         &mut self,
@@ -2326,11 +2494,7 @@ impl PackedMatvec {
             return Err(io::Error::other("invalid index projection batch"));
         }
         let mut result = vec![0.; rows * n];
-        if !matches!(
-            info.kind,
-            TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0
-        ) || self.uses_wave32(info.kind, columns as u32, rows as u32)
-        {
+        if !self.supports_index_projection(info.kind, columns, rows) {
             // Preserve the original per-row projection for unsupported formats.
             let mut host;
             let values = match input {
@@ -2357,22 +2521,10 @@ impl PackedMatvec {
             IndexInput::Residual(range) => self.residual_hidden(range.start),
         };
         let dst = scratch.output.address;
-        let bytes = matrix_bytes(info, columns, rows)?;
-        let weights = self.weight_address(model, name, 0, bytes, info.row_bytes, false)?;
         if let IndexInput::Host(values) = input {
             self.upload_activation(src, values)?;
         }
-        self.launch("index projections", |_| unsafe {
-            ds_gpu_index_projection(
-                info.kind as u32,
-                weights,
-                src,
-                dst,
-                rows as u32,
-                columns as u32,
-                n as u32,
-            )
-        })?;
+        self.launch_index_projection(model, name, (columns, rows, n), src, dst)?;
         self.download_bytes(
             dst,
             result.as_mut_ptr().cast(),
@@ -2403,17 +2555,32 @@ impl PackedMatvec {
         {
             return Err(io::Error::other("invalid batched index scores"));
         }
-        scratch.input.require("index queries", size_of_val(q))?;
-        scratch.output.require("index weights", size_of_val(w))?;
-        let query = scratch.input.address;
-        let weights = scratch.output.address;
+        scratch.output.require("index queries", size_of_val(q))?;
+        scratch.input.require("index weights", size_of_val(w))?;
+        let query = scratch.output.address;
+        let weights = scratch.input.address;
+        self.upload_activation(query, q)?;
+        self.upload_activation(weights, w)?;
+        self.score_device_index(keys, scores, rows, half)
+    }
+
+    pub(super) fn score_device_index(
+        &mut self,
+        keys: *const c_void,
+        scores: &mut [f32],
+        rows: usize,
+        half: bool,
+    ) -> io::Result<()> {
+        let scratch = self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing index scratch"))?;
+        let (query, weights) = (scratch.output.address, scratch.input.address);
         let dst = scratch.contributions.address;
         let batch = (scratch.contributions.bytes / size_of::<f32>()) / rows;
         if batch == 0 {
             return Err(io::Error::other("index scores exceed scratch"));
         }
-        self.upload_activation(query, q)?;
-        self.upload_activation(weights, w)?;
         for (i, chunk) in scores.chunks_mut(batch * rows).enumerate() {
             let first = i * batch * size_of::<f32>();
             self.launch("batched index scores", |gpu| unsafe {

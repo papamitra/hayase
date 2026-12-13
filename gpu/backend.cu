@@ -1700,6 +1700,36 @@ __global__ void batched_dot_scores(const T* keys, const float* query,
     }
 }
 
+// One wave per index head. The final 64 features use the same rotary
+// pairs as full attention, with separately rounded multiplies.
+__global__ void rotate_index_queries(float2* queries, const RotaryPairs* phases) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned head = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned offset = (blockIdx.y * 32 + head) * 64 + 32 + lane;
+#if defined(__HIP__)
+    // HIP can contract even the round-to-nearest intrinsics in the
+    // attention helper. Match the host's two separately rounded products.
+    {
+#pragma clang fp contract(off)
+        const float2 pair = queries[offset];
+        const float sine = phases[blockIdx.y].val[2 * lane];
+        const float cosine = phases[blockIdx.y].val[2 * lane + 1];
+        queries[offset] = make_float2(pair.x * cosine - pair.y * sine,
+                                      pair.x * sine + pair.y * cosine);
+    }
+#else
+    queries[offset] = rotate_attention_pair(queries[offset], phases[blockIdx.y],
+                                           AttentionWidth - AttentionRotaryWidth + 2 * lane);
+#endif
+}
+
+extern "C" int ds_gpu_rotate_index_queries(float* queries, const float* phases, unsigned n) {
+    if (!n || n > 65535) return RUNTIME(ErrorInvalidValue);
+    rotate_index_queries<<<dim3(8, n), 128>>>(reinterpret_cast<float2*>(queries),
+                                               reinterpret_cast<const RotaryPairs*>(phases));
+    return RUNTIME(GetLastError)();
+}
+
 extern "C" int ds_gpu_index_scores(const float*,const float*,const float*,float*,unsigned,unsigned,bool,bool);
 
 extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,

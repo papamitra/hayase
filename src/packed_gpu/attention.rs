@@ -1943,6 +1943,28 @@ impl IndexKeys {
         }
         Ok(())
     }
+    pub(crate) fn projected_scores(
+        &self,
+        gpu: &mut PackedMatvec,
+        projections: (&Gguf, [&str; 2]),
+        inputs: Range<usize>,
+        low: &[f32],
+        phases: &[[[f32; 2]; 32]],
+        rows: usize,
+    ) -> io::Result<Option<Vec<f32>>> {
+        if rows == 0 || rows > self.scores.bytes / 4 {
+            return Err(io::Error::other("invalid sparse index length"));
+        }
+        let n = inputs.len();
+        let (model, names) = projections;
+        if !gpu.project_index_queries(model, names, inputs, low, phases)? {
+            return Ok(None);
+        }
+        let mut scores = vec![0.; n * rows];
+        gpu.score_device_index(self.keys.address, &mut scores, rows, self.half)?;
+        Ok(Some(scores))
+    }
+
     pub(crate) fn score_batch(
         &self,
         gpu: &mut PackedMatvec,
