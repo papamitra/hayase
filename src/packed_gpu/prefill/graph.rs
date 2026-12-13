@@ -194,6 +194,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     false,
                     std::ptr::null_mut(),
                     0,
+                    false,
                 ),
             )?;
             check(
@@ -215,6 +216,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     true,
                     std::ptr::null_mut(),
                     0,
+                    false,
                 ),
             )?;
             let expected = read()?;
