@@ -89,9 +89,11 @@ fn ranked_router_choices<const EXPERTS: usize, const TOP: usize>(
 }
 
 fn inverse_rms(values: &[f32]) -> f32 {
-    (values.iter().map(|value| value * value).sum::<f32>() / values.len() as f32 + NORM_EPS)
-        .sqrt()
-        .recip()
+    inverse_rms_from_sum(values.iter().map(|value| value * value).sum(), values.len())
+}
+
+fn inverse_rms_from_sum(sum: f32, len: usize) -> f32 {
+    (sum / len as f32 + NORM_EPS).sqrt().recip()
 }
 
 fn apply_rms(weights: &[f32], data: &mut [f32]) {
@@ -1180,15 +1182,17 @@ impl<'a> DeepSeek41<'a> {
         let weights = gate_weights.chunks_exact(DIM);
         for (i, (stream, weight)) in streams.chunks_exact_mut(DIM).zip(weights).enumerate() {
             let key = &projected[i * DIM..(i + 1) * DIM];
-            let dot = stream
-                .iter()
-                .zip(key)
-                .zip(weight)
-                .map(|((&x, &key), &weight)| x * weight * key)
-                .sum::<f32>()
-                * inverse_rms(stream)
-                * inverse_rms(key)
-                / (DIM as f32).sqrt();
+            // Interleave the three independent sums without changing the order
+            // of additions within any one of them.
+            let (mut dot, mut stream_sq, mut key_sq) = (-0.0_f32, -0.0_f32, -0.0_f32);
+            for ((&x, &k), &w) in stream.iter().zip(key).zip(weight) {
+                dot += x * w * k;
+                stream_sq += x * x;
+                key_sq += k * k;
+            }
+            let dot =
+                dot * inverse_rms_from_sum(stream_sq, DIM) * inverse_rms_from_sum(key_sq, DIM)
+                    / (DIM as f32).sqrt();
             let gate = sigmoid(dot.abs().max(1e-6).sqrt().copysign(dot));
             for (dst, src) in stream.iter_mut().zip(value) {
                 *dst += gate * src;
@@ -1854,5 +1858,42 @@ fn rotary(row: &mut [f32], sin_cos: &RotarySinCos) {
         let [a, b] = [pair[0], pair[1]];
         pair[0] = a * cos - b * sin;
         pair[1] = a * sin + b * cos;
+    }
+}
+
+#[test]
+fn engram_gate_preserves_separate_reductions() {
+    let mut seed = 731u32;
+    let mut values = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as i32 as f32 / 2147483648.0
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut streams = values(STREAMS * DIM);
+    streams[..DIM].fill(0.);
+    let weights = values(STREAMS * DIM);
+    let projected = values((STREAMS + 1) * DIM);
+    let mut expected = streams.clone();
+    let value = &projected[STREAMS * DIM..];
+    for ((row, key), weight) in expected
+        .chunks_exact_mut(DIM)
+        .zip(projected.chunks_exact(DIM))
+        .zip(weights.chunks_exact(DIM))
+    {
+        let dot = (0..DIM).map(|i| row[i] * weight[i] * key[i]).sum::<f32>()
+            * inverse_rms(row)
+            * inverse_rms(key)
+            / (DIM as f32).sqrt();
+        let gate = sigmoid(dot.abs().max(1e-6).sqrt().copysign(dot));
+        for (x, &v) in row.iter_mut().zip(value) {
+            *x += gate * v;
+        }
+    }
+    DeepSeek41::engram_gate(&mut streams, &projected, &weights);
+    for (actual, original) in streams.iter().zip(expected) {
+        assert_eq!(actual.to_bits(), original.to_bits());
     }
 }
