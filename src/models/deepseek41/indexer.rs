@@ -2,9 +2,9 @@
 use super::{CONTEXT, DeepSeek41, QUERY_RANK, block, invalid, meta_array, rotary, rotary_sin_cos};
 use crate::{
     gguf::{Gguf, Value},
-    packed_gpu::IndexKeys,
+    packed_gpu::{IndexInput, IndexKeys},
 };
-use std::io;
+use std::{io, ops::Range};
 
 const SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 const CANDIDATE: usize = 20;
@@ -213,7 +213,7 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         role: &str,
-        x: &[f32],
+        x: IndexInput<'_>,
         cols: usize,
         rows: usize,
     ) -> io::Result<Vec<f32>> {
@@ -227,15 +227,25 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         start: usize,
-        inputs: &[f32],
+        inputs: Range<usize>,
         ratio: usize,
     ) -> io::Result<Vec<Vec<f32>>> {
         use super::{DIM, HEAD_DIM, apply_rms, sigmoid};
-        let latent =
-            self.index_matrix(layer, "attn_compressor_kv.weight", inputs, DIM, HEAD_DIM)?;
+        let latent = self.index_matrix(
+            layer,
+            "attn_compressor_kv.weight",
+            IndexInput::Residual(inputs.clone()),
+            DIM,
+            HEAD_DIM,
+        )?;
         let mut values = if ratio == 2 {
-            let gates =
-                self.index_matrix(layer, "attn_compressor_gate.weight", inputs, DIM, HEAD_DIM)?;
+            let gates = self.index_matrix(
+                layer,
+                "attn_compressor_gate.weight",
+                IndexInput::Residual(inputs.clone()),
+                DIM,
+                HEAD_DIM,
+            )?;
             let mut combined = Vec::with_capacity(latent.len() / 2);
             for (v, g) in latent
                 .chunks_exact(2 * HEAD_DIM)
@@ -255,8 +265,13 @@ impl DeepSeek41<'_> {
             apply_rms(&norm, v);
         }
         if self.context / ratio > TOP {
-            let mut keys =
-                self.index_matrix(layer, "indexer.attn_k.weight", &values, HEAD_DIM, WIDTH)?;
+            let mut keys = self.index_matrix(
+                layer,
+                "indexer.attn_k.weight",
+                IndexInput::Host(&values),
+                HEAD_DIM,
+                WIDTH,
+            )?;
             let norm = self.vector(&block(layer, "indexer.k_norm.weight"), WIDTH)?;
             for (i, key) in keys.chunks_exact_mut(WIDTH).enumerate() {
                 apply_rms(&norm, key);
@@ -275,7 +290,7 @@ impl DeepSeek41<'_> {
         }
         self.attention[layer]
             .compressed
-            .resize_with((start + inputs.len() / DIM) / ratio, Vec::new);
+            .resize_with((start + inputs.len()) / ratio, Vec::new);
         Ok(result)
     }
 
@@ -283,12 +298,18 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         start: usize,
-        inputs: &[f32],
+        inputs: Range<usize>,
         ratio: usize,
     ) -> io::Result<()> {
         use super::{DIM, apply_rms};
-        let count = (start + inputs.len() / DIM) / ratio;
-        let mut low = self.index_matrix(layer, "attn_q_a.weight", inputs, DIM, QUERY_RANK)?;
+        let count = (start + inputs.len()) / ratio;
+        let mut low = self.index_matrix(
+            layer,
+            "attn_q_a.weight",
+            IndexInput::Residual(inputs.clone()),
+            DIM,
+            QUERY_RANK,
+        )?;
         let norm = self.vector(&block(layer, "attn_q_a_norm.weight"), QUERY_RANK)?;
         for v in low.chunks_exact_mut(QUERY_RANK) {
             apply_rms(&norm, v);
@@ -296,7 +317,7 @@ impl DeepSeek41<'_> {
         let mut q = self.index_matrix(
             layer,
             "indexer.attn_q_b.weight",
-            &low,
+            IndexInput::Host(&low),
             QUERY_RANK,
             HEADS * WIDTH,
         )?;
@@ -306,7 +327,13 @@ impl DeepSeek41<'_> {
                 rotary(head, &phases);
             }
         }
-        let w = self.index_matrix(layer, "indexer.proj.weight", inputs, DIM, HEADS)?;
+        let w = self.index_matrix(
+            layer,
+            "indexer.proj.weight",
+            IndexInput::Residual(inputs),
+            DIM,
+            HEADS,
+        )?;
         let bank = self.bank(layer);
         let index = self.index.as_mut().unwrap();
         let scores = index.keys[bank].score_batch(&mut self.gpu, &q, &w, count)?;
@@ -326,11 +353,11 @@ impl DeepSeek41<'_> {
         &mut self,
         layer: usize,
         start: usize,
-        inputs: &[f32],
+        inputs: Range<usize>,
     ) -> io::Result<Vec<super::DeviceCompression>> {
-        use super::{DIM, DeviceCompression};
+        use super::{ActivationRow, DeviceCompression};
         let ratio = self.ratios[layer] as usize;
-        let rows = inputs.len() / DIM;
+        let rows = inputs.len();
         let src = self.sources[layer];
         if ratio == 0
             || !start.is_multiple_of(ratio)
@@ -340,13 +367,14 @@ impl DeepSeek41<'_> {
             || !source(layer)
         {
             return inputs
-                .chunks_exact(DIM)
                 .enumerate()
-                .map(|(i, x)| self.prepare_device_compression(layer, start + i, x))
+                .map(|(i, row)| {
+                    self.prepare_compression_from(layer, start + i, ActivationRow::Residual(row))
+                })
                 .collect();
         }
         let mut latents = if src == layer {
-            self.compress_batch(layer, start, inputs, ratio)?
+            self.compress_batch(layer, start, inputs.clone(), ratio)?
         } else {
             Vec::new()
         }

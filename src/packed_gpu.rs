@@ -30,7 +30,7 @@ use host_experts::HostExperts;
 use pipeline::Pipeline;
 use prefetch::{PrefetchedUpload, Prefetcher, ReadyExpert};
 use prefill::PrefillScratch;
-pub(crate) use prefill::{ExpertInputs, PrefillExpert, PrefillUse, SharedExpertEdit};
+pub(crate) use prefill::{ExpertInputs, IndexInput, PrefillExpert, PrefillUse, SharedExpertEdit};
 use resident::{ResidentWeights, cache_budget};
 #[cfg(feature = "cuda")]
 pub(crate) use routed::WarmPolicy;

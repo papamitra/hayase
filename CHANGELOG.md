@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- DeepSeek V4.1の長文prefillで、圧縮Attentionと索引の射影にGPU上の中間結果を直接使うようにした。CPUとの往復転送を減らし、Engram用の一時領域を最大256行に抑えた。
+
 - R9700でメモリ回収時のGPUキュー退避による長い停止を軽減する設定 `--config configs/r9700-direct.toml` を追加した。専用RAMへのexpertの格納と、io_uringによるexpertの先読みにO_DIRECTを使う。ファイルシステム側の対応が必要で、起動時間とSSD読み出し量が増える場合がある。既定の設定は維持した。
 - HIPの専用RAMでもexpertの一括転送と計算の並行実行に対応し、ロード後にGPUの処理完了を確認してから起動完了を通知する。
 

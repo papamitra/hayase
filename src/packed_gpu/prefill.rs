@@ -1293,12 +1293,10 @@ mod tests {
         check_ahead(true)
     }
 
-    #[cfg(feature = "hip")]
-    fn check_ahead(ring: bool) -> io::Result<()> {
-        use crate::packed_gpu::{RoutedCacheProfile, WeightCacheBudget};
+    fn q8_fixture(tag: &str) -> io::Result<Gguf> {
         use std::{fs::File, io::Write};
         let path =
-            std::env::temp_dir().join(format!("hayase-prefill-{ring}-{}-gguf", std::process::id()));
+            std::env::temp_dir().join(format!("hayase-prefill-{tag}-{}-gguf", std::process::id()));
         let mut file = File::create_new(&path)?;
         let names = ["gate", "up", "down"];
         let mut header = Vec::from(*b"GGUF");
@@ -1326,6 +1324,41 @@ mod tests {
         let model = Gguf::open(&path)?;
         std::fs::remove_file(&path)?;
 
+        Ok(model)
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn index_projection_matches_host_for_nonzero_residual_range() -> io::Result<()> {
+        let model = q8_fixture("index")?;
+        let mut gpu = PackedMatvec::new(4096, 32, 32)?.with_expert_scratch(32, 4096, 7)?;
+        gpu.reserve_prefill(5, 32, true)?;
+        let input = (0..5 * 32)
+            .map(|i| ((i * 13 % 113) as f32 - 55.) / 127.)
+            .collect::<Vec<_>>();
+        gpu.test_residual_input(&input, 32)?;
+        let expected =
+            gpu.index_projection(&model, "gate", IndexInput::Host(&input[32..128]), 32, 32)?;
+        let actual = gpu.index_projection(&model, "gate", IndexInput::Residual(1..4), 32, 32)?;
+        assert_eq!(actual.len(), 96);
+        assert!(expected.iter().any(|x| *x != 0.));
+        for (x, y) in expected.iter().zip(actual) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        for range in [0..0, 3..6] {
+            assert!(
+                gpu.index_projection(&model, "gate", IndexInput::Residual(range), 32, 32)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    fn check_ahead(ring: bool) -> io::Result<()> {
+        use crate::packed_gpu::{RoutedCacheProfile, WeightCacheBudget};
+        let model = q8_fixture(if ring { "ring" } else { "ahead" })?;
+        let names = ["gate", "up", "down"];
         const TOKENS: usize = 32;
         let uses = (0..7)
             .flat_map(|slot| {
@@ -1466,7 +1499,7 @@ mod tests {
                         if file { "file" } else { "copy" }
                     );
                 }
-                gpu.test_residual_input(&[0.25; 32])?;
+                gpu.test_residual_input(&[0.25; 32], 32)?;
                 gpu.enable_profile()?;
                 let slots: Vec<_> = (0..7).map(|i| uses[i * TOKENS]).collect();
                 let plan: Vec<_> = groups
@@ -1942,23 +1975,40 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+pub(crate) enum IndexInput<'a> {
+    Host(&'a [f32]),
+    Residual(Range<usize>),
+}
+
 impl PackedMatvec {
     // Before MoE starts, its input and contribution buffers are free for index queries.
     pub(crate) fn index_projection(
         &mut self,
         model: &Gguf,
         name: &str,
-        values: &[f32],
+        input: IndexInput<'_>,
         columns: usize,
         rows: usize,
     ) -> io::Result<Vec<f32>> {
         let info = model.tensor(name)?;
-        let n = values.len() / columns;
+        let n = match &input {
+            IndexInput::Host(values) if columns > 0 && values.len().is_multiple_of(columns) => {
+                values.len() / columns
+            }
+            IndexInput::Residual(range)
+                if !range.is_empty()
+                    && range.end <= self.residual_rows()
+                    && columns == self.residual_width() =>
+            {
+                range.len()
+            }
+            _ => return Err(io::Error::other("invalid index projection input")),
+        };
         let scratch = self
             .prefill
             .as_ref()
             .ok_or_else(|| io::Error::other("missing index projection scratch"))?;
-        if n == 0 || n > scratch.tokens || values.len() != n * columns || rows > scratch.dim {
+        if n == 0 || n > scratch.tokens || rows > scratch.dim {
             return Err(io::Error::other("invalid index projection batch"));
         }
         let mut result = vec![0.; rows * n];
@@ -1967,6 +2017,16 @@ impl PackedMatvec {
             TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0
         ) || self.uses_wave32(info.kind, columns as u32, rows as u32)
         {
+            // Preserve the original per-row projection for unsupported formats.
+            let mut host;
+            let values = match input {
+                IndexInput::Host(values) => values,
+                IndexInput::Residual(range) => {
+                    host = vec![0.; n * columns];
+                    self.read_residual_hidden(range.start, &mut host)?;
+                    &host
+                }
+            };
             for (x, y) in values
                 .chunks_exact(columns)
                 .zip(result.chunks_exact_mut(rows))
@@ -1975,12 +2035,19 @@ impl PackedMatvec {
             }
             return Ok(result);
         }
-        scratch.input.require("index input", size_of_val(values))?;
-        let src = scratch.input.address;
+        let src = match &input {
+            IndexInput::Host(values) => {
+                scratch.input.require("index input", size_of_val(values))?;
+                scratch.input.address
+            }
+            IndexInput::Residual(range) => self.residual_hidden(range.start),
+        };
         let dst = scratch.output.address;
         let bytes = matrix_bytes(info, columns, rows)?;
         let weights = self.weight_address(model, name, 0, bytes, info.row_bytes, false)?;
-        self.upload_activation(src, values)?;
+        if let IndexInput::Host(values) = input {
+            self.upload_activation(src, values)?;
+        }
         self.launch("index projections", |_| unsafe {
             ds_gpu_index_projection(
                 info.kind as u32,

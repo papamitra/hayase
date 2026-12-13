@@ -783,18 +783,19 @@ impl PackedMatvec {
         })
     }
 
-    #[cfg(all(test, feature = "hip"))]
-    pub(super) fn test_residual_input(&mut self, input: &[f32]) -> io::Result<()> {
-        let width = input.len();
+    #[cfg(test)]
+    pub(super) fn test_residual_input(&mut self, input: &[f32], width: usize) -> io::Result<()> {
+        let rows = input.len() / width;
+        assert_eq!(input.len(), rows * width);
         self.residual = Some(DeviceResidual {
             width,
-            rows: 1,
+            rows,
             projections: vec![],
             parameters: Buffer::new(4)?,
-            streams: Buffer::new(width * STREAMS * 4)?,
-            hidden: Buffer::new(width * 4)?,
-            scores: Buffer::new(COEFFICIENTS * 4)?,
-            coefficients: Buffer::new(2 * COEFFICIENTS * 4)?,
+            streams: Buffer::new(rows * width * STREAMS * 4)?,
+            hidden: Buffer::new(size_of_val(input))?,
+            scores: Buffer::new(rows * COEFFICIENTS * 4)?,
+            coefficients: Buffer::new(rows * 2 * COEFFICIENTS * 4)?,
             removed_directions: None,
         });
         self.upload_activation(self.residual_hidden(0), input)

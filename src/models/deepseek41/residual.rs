@@ -265,6 +265,7 @@ impl DeepSeek41<'_> {
         layer: usize,
         module: usize,
         start: usize,
+        n: usize,
         inputs: &mut [f32],
     ) -> io::Result<()> {
         use super::{STREAMS, TensorType};
@@ -272,7 +273,6 @@ impl DeepSeek41<'_> {
         use std::collections::HashMap;
         const WIDTH: usize = STREAMS * DIM;
         const PROJECTED: usize = WIDTH + DIM;
-        let n = inputs.len() / DIM;
         let name = block(layer, "engram_kv.weight");
         let batched = self.q8_engram
             && n >= 128
@@ -349,7 +349,8 @@ impl DeepSeek41<'_> {
         use super::{RotaryPhases, STREAMS};
         let n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
-        let mut inputs = vec![0.; DIM * n];
+        // Only Engram needs host scratch, for at most 256 four-stream rows.
+        let mut engram = vec![0.; DIM * n.min(STREAMS * 256)];
         let mut rotations = Vec::with_capacity(n);
         if cfg!(feature = "hip") && self.images.is_empty() {
             if self.context > 512 && !self.gpu.has_fp16_kv() {
@@ -386,7 +387,7 @@ impl DeepSeek41<'_> {
             if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
                 self.measure(
                     |p| &mut p.engram_ns,
-                    |model| model.wide_engram(layer, module, start, &mut inputs),
+                    |model| model.wide_engram(layer, module, start, n, &mut engram),
                 )?;
             }
             let part = 2 * layer;
@@ -398,11 +399,6 @@ impl DeepSeek41<'_> {
                 |p| &mut p.attention_ns,
                 |model| {
                     let compressed = usize::from(model.ratios[layer] != 0);
-                    if compressed != 0
-                        && (model.sources[layer] == layer || super::indexer::source(layer))
-                    {
-                        model.gpu.read_residual_hidden(0, &mut inputs)?;
-                    }
                     let strength = model
                         .ablation
                         .as_ref()
@@ -416,7 +412,7 @@ impl DeepSeek41<'_> {
                         let compression = model.wide_compression(
                             layer,
                             start + first,
-                            &inputs[first * DIM..(first + rows.len()) * DIM],
+                            first..first + rows.len(),
                         )?;
                         let steps = compression
                             .iter()
