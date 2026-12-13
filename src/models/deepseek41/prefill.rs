@@ -8,6 +8,39 @@ use super::{
     ranked_router_choices,
 };
 
+#[derive(Default)]
+pub(super) struct VerifyTimes {
+    samples: [u128; 6],
+    n: usize,
+}
+impl VerifyTimes {
+    fn batch(&self) -> bool {
+        if self.n < 6 {
+            return self.n % 2 == 1;
+        }
+        let median = |mut v: [u128; 3]| {
+            v.sort_unstable();
+            v[1]
+        };
+        let s = &self.samples;
+        median([s[1], s[3], s[5]]) < median([s[0], s[2], s[4]])
+    }
+    fn record(&mut self, ns: u128) {
+        if self.n < 6 {
+            self.samples[self.n] = ns;
+            self.n += 1;
+        }
+    }
+}
+#[test]
+fn verify_medians_ignore_outliers() {
+    let mut v = VerifyTimes::default();
+    for (i, t) in [10, 9, 10, 7, 11, 100].into_iter().enumerate() {
+        assert_eq!(v.batch(), i % 2 == 1);
+        v.record(t);
+    }
+    assert!(v.batch());
+}
 pub(super) type CompressionJournal = [Vec<CompressionPending>; LAYERS];
 
 pub(super) fn expert_plan(
@@ -228,6 +261,18 @@ impl DeepSeek41<'_> {
                 Vec::new()
             }
         });
+        let width = input.len();
+        let tune = self.auto_verify
+            && residual
+            && width < self.verify_times.len()
+            && (0..LAYERS).all(|l| self.gpu.supports_projection_batch(l, width));
+        let original = self.fast_verify;
+        let timer = if tune {
+            self.fast_verify = self.verify_times[width].batch();
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let result = (|| {
             let states = if residual {
                 self.run_residual_window(&input, Some(&mut pending))?
@@ -303,9 +348,14 @@ impl DeepSeek41<'_> {
             }
             // Device KV beyond this position is masked and overwritten on reuse.
         }
+        self.fast_verify = original;
+        if let Some(timer) = timer
+            && result.is_ok()
+        {
+            self.verify_times[width].record(timer.elapsed().as_nanos());
+        }
         result
     }
-
     fn run_prefill_chunk(
         &mut self,
         tokens: &[u32],

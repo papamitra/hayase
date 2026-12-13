@@ -88,6 +88,15 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.tiled_attention", "tiled-gpu-attention", OFF),
     ("gpu.residual", "gpu-residual", OFF),
     ("gpu.residual_prefill", "gpu-residual-prefill", OFF),
+    ("speculative.adaptive_ngram", "adaptive-ngram", OFF),
+    (
+        "speculative.dspark_resident_only",
+        "dspark-resident-only",
+        OFF,
+    ),
+    ("speculative.auto_verify", "auto-verify", OFF),
+    ("speculative.fast_verify", "fast-verify", OFF),
+    ("engine.prompt_skip", "prompt-skip", OFF),
     ("speculative.ngram_draft", "ngram-draft", Number(0, 8)),
     ("speculative.dspark_cache_mib", "dspark-cache-mib", MIB),
     (
@@ -287,7 +296,14 @@ fn defaults(values: &mut Settings) -> Result<()> {
     for (key, n) in [
         ("engine.context", 128),
         ("engine.prefill_chunk", 1),
-        ("speculative.ngram_draft", 0),
+        (
+            "speculative.ngram_draft",
+            if values["speculative.adaptive_ngram"].as_bool() == Some(true) {
+                5
+            } else {
+                0
+            },
+        ),
     ] {
         values.entry(key).or_insert(Value::Integer(n));
     }

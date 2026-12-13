@@ -323,6 +323,8 @@ impl DraftCheckpoint {
         let confidence = context.vector("dflash.dspark.confidence.weight", DIM + MARKOV)?;
         let confidence_bias = context.vector("dflash.dspark.confidence.bias", 1)?[0];
         Ok(Drafter {
+            heat: None,
+            skipped_routes: 0,
             output_pairs: 0,
             host_markov_rows: 0,
             skipped_context_rows: 0,
@@ -617,6 +619,8 @@ pub struct Candidate {
 }
 
 pub struct Drafter<'a> {
+    heat: Option<Box<[[f32; EXPERTS]; STAGES]>>,
+    pub(super) skipped_routes: u64,
     pub(super) output_pairs: u64,
     pub(super) host_markov_rows: u64,
     pub(super) skipped_context_rows: usize,
@@ -647,6 +651,15 @@ impl Drafter<'_> {
         self.context.gpu.host_expert_cache_bytes()
     }
 
+    pub(super) fn enable_resident_only(&mut self) -> io::Result<()> {
+        if !(0..STAGES).all(|stage| self.context.gpu.can_refresh(stage, EXPERTS)) {
+            return Err(invalid(
+                "resident-only DSpark requires VRAM slots and full draft host cache",
+            ));
+        }
+        self.heat = Some(Box::new([[0.; EXPERTS]; STAGES]));
+        Ok(())
+    }
     pub(super) fn reserve_host_experts(
         &mut self,
         limit: usize,
@@ -680,6 +693,7 @@ impl Drafter<'_> {
     pub fn reset(&mut self) {
         self.context.reset();
         self.output_pairs = 0;
+        self.skipped_routes = 0;
         self.host_markov_rows = 0;
         self.skipped_context_rows = 0;
     }
@@ -798,7 +812,15 @@ impl Drafter<'_> {
                 &mut input,
             )?;
             let bias = &self.biases[stage * EXPERTS..(stage + 1) * EXPERTS];
-            let output = Self::run_moe(&mut self.context, stage, parameters, bias, &input)?;
+            let output = Self::run_moe(
+                &mut self.context,
+                self.heat.as_mut().map(|h| &mut h[stage]),
+                &mut self.skipped_routes,
+                stage,
+                parameters,
+                bias,
+                &input,
+            )?;
             for ((row, mix), values) in rows.iter_mut().zip(mix).zip(output.chunks_exact(DIM)) {
                 row.update(mix, values);
             }
@@ -884,6 +906,8 @@ impl Drafter<'_> {
 
     fn run_moe(
         context: &mut ContextProjector<'_>,
+        mut heat: Option<&mut [f32; EXPERTS]>,
+        skipped: &mut u64,
         stage: usize,
         parameters: &DraftStage,
         bias: &[f32],
@@ -892,6 +916,12 @@ impl Drafter<'_> {
         let model = context.model;
         let gpu = &mut context.gpu;
         let mut entries = Vec::with_capacity(BLOCK * ROUTES);
+        let mut misses = [false; EXPERTS];
+        if let Some(h) = heat.as_deref_mut() {
+            for score in h {
+                *score *= 0.95;
+            }
+        }
         let mut output_scales = [1.0; BLOCK * ROUTES];
         let mut logits = [[0.0; EXPERTS]; BLOCK];
         let mut choices = [[RouterChoice::default(); TOP]; BLOCK];
@@ -914,7 +944,18 @@ impl Drafter<'_> {
             {
                 return Err(invalid("DSpark returned an invalid expert"));
             }
-            let scores = choices.map(|choice| router_score(choice.logit));
+            let scores = choices.map(|choice| {
+                let id = choice.id as usize;
+                if let Some(h) = heat.as_deref_mut() {
+                    h[id] += 1.;
+                    if !gpu.cached_route(stage, id) {
+                        misses[id] = true;
+                        *skipped += 1;
+                        return 0.;
+                    }
+                }
+                router_score(choice.logit)
+            });
             let factor = 1.5 / scores.iter().sum::<f32>().max(1.0 / 16384.0);
             let slot = (token * ROUTES) as u32;
             entries.push((
@@ -928,6 +969,9 @@ impl Drafter<'_> {
             for (rank, choice) in choices.iter().enumerate() {
                 let output_slot = slot + rank as u32 + 1;
                 output_scales[output_slot as usize] = scores[rank] * factor;
+                if misses[choice.id as usize] {
+                    continue;
+                }
                 entries.push((
                     choice.id as usize + 1,
                     PrefillUse {
@@ -938,15 +982,25 @@ impl Drafter<'_> {
                 ));
             }
         }
-        let (uses, experts) = expert_plan(&parameters.experts, entries);
-        gpu.sum_prefill_experts(
+        let (mut uses, experts) = expert_plan(&parameters.experts, entries);
+        // Preserve physical slots. The unreferenced tail triggers zeroing in the reducer.
+        uses.resize(BLOCK * ROUTES, uses[0]);
+        let result = gpu.sum_prefill_experts(
             model,
             ExpertInputs::Routed(BLOCK),
             &uses,
             &experts,
             None,
             Some(&output_scales),
-        )
+        )?;
+        if let Some(h) = heat {
+            let mut cold: Vec<_> = (0..EXPERTS).filter(|&i| misses[i]).collect();
+            cold.sort_unstable_by(|&a, &b| h[b].total_cmp(&h[a]));
+            for id in cold.into_iter().take(4) {
+                gpu.refresh_route(stage, id)?;
+            }
+        }
+        Ok(result)
     }
 }
 

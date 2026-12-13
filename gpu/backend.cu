@@ -239,6 +239,19 @@ extern "C" void ds_gpu_free(void* ptr) {
     (void)RUNTIME(Free)(ptr);
 }
 
+extern "C" int ds_gpu_move_left(void* dst, size_t skip, size_t remaining) {
+    if (!skip) return RUNTIME(ErrorInvalidValue);
+    auto* p = static_cast<uint8_t*>(dst);
+    while (remaining) {
+        const size_t n = remaining < skip ? remaining : skip;
+        const int error = RUNTIME(MemcpyAsync)(p, p + skip, n, RUNTIME(MemcpyDeviceToDevice), 0);
+        if (error) return error;
+        remaining -= n;
+        p += n;
+    }
+    return 0;
+}
+
 extern "C" int ds_gpu_zero(void* dst, size_t bytes) {
     return RUNTIME(MemsetAsync)(dst, 0, bytes, 0);
 }

@@ -106,12 +106,21 @@ impl DeepSeek41<'_> {
             let compressed = usize::from(self.ratios[layer] != 0);
             let source = self.sources[layer];
             // Prepare independent residuals together, then write attention rows in causal order.
-            let window = pair_width;
+            let batch = verification
+                && self.fast_verify
+                && self.gpu.supports_projection_batch(layer, states.len());
+            if layer == 0 && batch {
+                self.batch_verifications += 1;
+            }
+            let window = if batch { states.len() } else { pair_width };
             #[cfg(feature = "cuda")]
-            let window = self
-                .gpu
-                .projection_window(layer, states.len(), !verification)
-                .unwrap_or(window);
+            let window = if verification {
+                window
+            } else {
+                self.gpu
+                    .projection_window(layer, states.len(), !verification)
+                    .unwrap_or(window)
+            };
             for (group, rows) in states.chunks_mut(window).enumerate() {
                 let first = group * window;
                 compression.clear();
@@ -162,8 +171,7 @@ impl DeepSeek41<'_> {
                 self.measure(
                     |p| &mut p.attention_ns,
                     |model| {
-                        #[cfg(feature = "cuda")]
-                        if rows.len() > 2 {
+                        if batch || rows.len() > 2 {
                             let phases = rows
                                 .iter()
                                 .map(|row| row.phases[compressed].device_pairs())
@@ -343,11 +351,11 @@ impl DeepSeek41<'_> {
     /// host path's ordered RMS, coefficients, and final output head.
     pub(super) fn ordered_prefill(
         &mut self,
-        start: usize,
+        mut start: usize,
         tokens: &[u32],
     ) -> io::Result<TokenState> {
         use super::{RotaryPhases, STREAMS};
-        let n = tokens.len();
+        let mut n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
         // Only Engram needs host scratch, for at most 256 four-stream rows.
         let mut engram = vec![0.; DIM * n.min(STREAMS * 256)];
@@ -383,6 +391,28 @@ impl DeepSeek41<'_> {
             }
         }
         for layer in 0..LAYERS {
+            // The last compressed KV and index key bank is produced at layer 20.
+            // Subsequent queries may select any of those keys, but depend on
+            // earlier upper-layer states only through 128-row local attention.
+            const FIRST: usize = 21;
+            const RETAIN: usize = (LAYERS - FIRST) * 127 + 512;
+            if layer == FIRST
+                && self.prompt_skip
+                && self.images.is_empty()
+                && self.index.is_some()
+                && (FIRST..LAYERS).all(|l| self.ratios[l] == 1 && self.sources[l] == FIRST - 1)
+            {
+                let cut = n.saturating_sub(RETAIN) / ORDERED_ROWS * ORDERED_ROWS;
+                if cut >= 1024 {
+                    self.gpu.retain_residual_suffix(cut, n)?;
+                    self.gpu.clear_local_suffix(FIRST)?;
+                    stats.drain(..cut);
+                    rotations.drain(..cut);
+                    start += cut;
+                    n -= cut;
+                    self.upper_rows_skipped += cut;
+                }
+            }
             self.check_cancelled()?;
             if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
                 self.measure(

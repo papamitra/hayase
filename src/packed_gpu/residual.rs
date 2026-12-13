@@ -215,6 +215,25 @@ impl PackedMatvec {
         self.residual.as_ref().expect("reserved GPU residual")
     }
 
+    pub(crate) fn retain_residual_suffix(&self, cut: usize, n: usize) -> io::Result<()> {
+        unsafe extern "C" {
+            fn ds_gpu_move_left(dst: *mut c_void, skip: usize, remaining: usize) -> i32;
+        }
+        let r = self.residual();
+        if cut >= n || n > r.rows {
+            return Err(io::Error::other("invalid residual suffix"));
+        }
+        for (dst, width) in [
+            (r.streams.address, STREAMS * r.width),
+            (r.coefficients.address, 2 * COEFFICIENTS),
+        ] {
+            let stride = width * size_of::<f32>();
+            super::check("move residual suffix", unsafe {
+                ds_gpu_move_left(dst, cut * stride, (n - cut) * stride)
+            })?;
+        }
+        Ok(())
+    }
     pub(crate) fn start_residual(
         &mut self,
         row: usize,

@@ -3094,6 +3094,38 @@ impl PackedMatvec {
         }
     }
 
+    pub(crate) fn cached_route(&self, layer: usize, id: usize) -> bool {
+        self.routed
+            .as_ref()
+            .is_some_and(|cache| cache.is_resident(layer, id))
+    }
+    pub(crate) fn can_refresh(&self, layer: usize, count: usize) -> bool {
+        self.routed
+            .as_ref()
+            .is_some_and(|cache| cache.claimable_slots(layer) > 0)
+            && self
+                .host_experts
+                .as_ref()
+                .is_some_and(|host| (0..count).all(|id| host.contains((layer, id))))
+    }
+    pub(crate) fn refresh_route(&mut self, layer: usize, id: usize) -> io::Result<()> {
+        let Some(claim) = self
+            .routed
+            .as_mut()
+            .and_then(|cache| cache.claim(layer, id))
+        else {
+            return Ok(());
+        };
+        if claim.hit {
+            return Ok(());
+        }
+        let result = self.upload_host_expert((layer, id), claim);
+        self.routed
+            .as_mut()
+            .unwrap()
+            .complete(claim, matches!(result, Ok(true)));
+        result.map(|_| ())
+    }
     fn upload_host_expert(&mut self, route: (usize, usize), claim: Claim) -> io::Result<bool> {
         let Some(host) = &self.host_experts else {
             return Ok(false);

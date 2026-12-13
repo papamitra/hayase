@@ -314,7 +314,6 @@ impl PackedMatvec {
         self.expand_residual_rows(first, steps.len(), part, output, true)
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn attend_residual_batch(
         &mut self,
         steps: &[AttentionStep<'_>],

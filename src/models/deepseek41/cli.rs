@@ -194,6 +194,11 @@ pub(in crate::models) fn run(
     let mut gpu_residual_prefill = false;
     let mut tensor_prefill = false;
     let mut prefill_chunk = 1;
+    let mut adaptive_ngram = false;
+    let mut dspark_resident_only = false;
+    let mut auto_verify = false;
+    let mut fast_verify = false;
+    let mut prompt_skip = false;
     let mut ngram_draft = 0;
     let mut draft_path = None;
     let mut draft_cache = None;
@@ -259,6 +264,11 @@ pub(in crate::models) fn run(
             || arg == "--gpu-residual-prefill"
             || arg == "--context"
             || arg == "--prefill-chunk"
+            || arg == "--adaptive-ngram"
+            || arg == "--dspark-resident-only"
+            || arg == "--auto-verify"
+            || arg == "--fast-verify"
+            || arg == "--prompt-skip"
             || arg == "--ngram-draft"
             || arg == "--dspark"
             || arg == "--dspark-cache-mib"
@@ -410,6 +420,16 @@ pub(in crate::models) fn run(
             expert_mode = Some(ExpertMode::Q8);
         } else if arg == "--legacy-expert-q8" {
             legacy_expert_q8 = true;
+        } else if arg == "--adaptive-ngram" {
+            adaptive_ngram = true;
+        } else if arg == "--dspark-resident-only" {
+            dspark_resident_only = true;
+        } else if arg == "--auto-verify" {
+            auto_verify = true;
+        } else if arg == "--fast-verify" {
+            fast_verify = true;
+        } else if arg == "--prompt-skip" {
+            prompt_skip = true;
         } else if arg == "--ngram-draft" {
             ngram_draft = args
                 .next()
@@ -709,6 +729,12 @@ pub(in crate::models) fn run(
     {
         draft.reserve_host_experts(limit, weight_read_threads, weight_copy_stream)?;
     }
+    if dspark_resident_only {
+        drafter
+            .as_mut()
+            .ok_or("--dspark-resident-only requires --dspark")?
+            .enable_resident_only()?;
+    }
     let mut cache_profile = placements
         .as_ref()
         .map_or_else(Default::default, routing_profile::Profile::cache_profile);
@@ -735,6 +761,9 @@ pub(in crate::models) fn run(
         bf16_residual_mix,
         context,
     )?;
+    engine.fast_verify = fast_verify;
+    engine.auto_verify = auto_verify;
+    engine.prompt_skip = prompt_skip;
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
     }
@@ -969,6 +998,11 @@ pub(in crate::models) fn run(
             "tiled_attention_bytes": engine.gpu.tiled_attention_bytes(),
             "prefill_chunk": capacity,
             "prefill_buffer_bytes": engine.gpu.prefill_bytes(),
+            "adaptive_ngram": adaptive_ngram,
+            "dspark_resident_only": dspark_resident_only,
+            "auto_verify": auto_verify,
+            "fast_verify": fast_verify,
+            "prompt_skip": prompt_skip,
             "ngram_draft": ngram_draft,
             "dspark": drafter.as_ref().map(|draft| json!({
                 "width": dspark_width,
@@ -998,6 +1032,7 @@ pub(in crate::models) fn run(
         capacity,
         limit,
         eos,
+        adaptive_ngram,
         ngram_draft,
         dspark_width,
         draft_confidence,
@@ -1222,6 +1257,7 @@ struct GenerationSettings {
     capacity: usize,
     limit: usize,
     eos: u32,
+    adaptive_ngram: bool,
     ngram_draft: usize,
     dspark_width: usize,
     draft_confidence: f32,
@@ -1255,11 +1291,13 @@ fn generate(
         capacity,
         limit,
         eos,
+        adaptive_ngram,
         ngram_draft,
         dspark_width,
         draft_confidence,
         max_draft_backoff,
     } = *settings;
+    engine.upper_rows_skipped = 0;
     if prompt.len() > engine.context {
         return Err(format!(
             "input exceeds the {}-token context, including BOS",
@@ -1313,6 +1351,8 @@ fn generate(
     let mut decode_ns = 0;
     let mut drafted = 0;
     let mut accepted = 0;
+    engine.batch_verifications = 0;
+    let mut acceptance = Acceptance::default();
     let mut ngram_drafted = 0;
     let mut ngram_accepted = 0;
     let mut dspark_attempts = 0;
@@ -1352,6 +1392,11 @@ fn generate(
         let position = engine.history.len();
         let remaining = limit - generated.len() - 1;
         let repeated = lookup_draft(&lookup, remaining.min(ngram_draft), eos);
+        let repeated = if adaptive_ngram {
+            &repeated[..acceptance.width(repeated.len())]
+        } else {
+            repeated
+        };
         let from_ngram = !repeated.is_empty();
         let wants_dspark = !from_ngram && remaining != 0 && drafter.is_some();
         let from_dspark = wants_dspark && position >= next_dspark;
@@ -1390,6 +1435,7 @@ fn generate(
             drafted += candidates.len();
             accepted += draft.accepted;
             if from_ngram {
+                acceptance.observe(candidates.len(), draft.accepted);
                 ngram_drafted += candidates.len();
                 ngram_accepted += draft.accepted;
             }
@@ -1466,7 +1512,7 @@ fn generate(
             "accepted_draft_tokens": accepted,
             "ngram_drafted_tokens": ngram_drafted,
             "ngram_accepted_tokens": ngram_accepted,
-            "dspark_attempts": dspark_attempts,
+            "dspark_routes_skipped": drafter.as_ref().map_or(0,|d| d.skipped_routes), "dspark_attempts": dspark_attempts,
             "dspark_empty_attempts": dspark_empty_attempts,
             "dspark_rejected_attempts": dspark_rejected_attempts,
             "dspark_skipped": dspark_skipped,
@@ -1477,7 +1523,7 @@ fn generate(
             "dspark_commit_ns": dspark_commit_ns,
             "dspark_context_rows_skipped": drafter.as_ref().map_or(0, |draft| draft.skipped_context_rows),
             "verification_ns": verification_ns,
-            "verification_rounds": verification_rounds,
+            "verification_rounds": verification_rounds, "batch_verifications":engine.batch_verifications,"upper_rows_skipped":engine.upper_rows_skipped,
             "verification_output_pairs": engine.verification_output_pairs,
             "decode_storage_read_bytes": decode_storage_bytes,
             "finish_reason": if token == eos { "eos" } else { "limit" },
@@ -1512,8 +1558,64 @@ fn lookup_draft(history: &[u32], max: usize, eos: u32) -> &[u32] {
     &[]
 }
 
+// A rejected token censors all subsequent observations in its window.
+#[derive(Default)]
+struct Acceptance {
+    counts: [(u32, u32); 8],
+    matches: u32,
+}
+impl Acceptance {
+    fn width(&mut self, max: usize) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        self.matches += 1;
+        if self.matches.is_multiple_of(16) {
+            return max;
+        }
+        let mut joint = 1.;
+        for (i, &(hits, total)) in self.counts[..max].iter().enumerate() {
+            joint *= (hits + 9) as f32 / (total + 10) as f32;
+            if joint < if i == 0 { 0.75 } else { 0.5 } {
+                return i;
+            }
+        }
+        max
+    }
+    fn observe(&mut self, width: usize, accepted: usize) {
+        for (i, (hits, total)) in self.counts[..width.min(accepted + 1)]
+            .iter_mut()
+            .enumerate()
+        {
+            *hits += u32::from(i < accepted);
+            *total += 1;
+            if *total >= 64 {
+                *hits /= 2;
+                *total /= 2;
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adaptive_width_probes_after_rejections() {
+        let mut a = super::Acceptance::default();
+        for _ in 0..8 {
+            a.observe(5, 1);
+        }
+        assert_eq!(a.width(5), 1);
+        assert_eq!(a.counts[2], (0, 0));
+        for _ in 0..8 {
+            a.observe(5, 0);
+        }
+        assert_eq!(a.width(5), 0);
+        for _ in 0..13 {
+            a.width(5);
+        }
+        assert_eq!(a.width(5), 5);
+    }
+
     use super::lookup_draft;
 
     #[test]

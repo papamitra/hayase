@@ -1874,3 +1874,23 @@ impl IndexKeys {
         Ok(output)
     }
 }
+
+impl PackedMatvec {
+    pub(crate) fn clear_local_suffix(&self, first: usize) -> io::Result<()> {
+        unsafe extern "C" {
+            fn ds_gpu_zero(dst: *mut c_void, bytes: usize) -> i32;
+        }
+        let raw = &self
+            .attention
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing local KV"))?
+            .raw;
+        let offset = first * raw.bank_bytes * (1 + usize::from(raw.transposed_keys));
+        if offset >= raw.buffer.bytes {
+            return Err(io::Error::other("invalid KV suffix"));
+        }
+        super::check("clear upper local KV", unsafe {
+            ds_gpu_zero(raw.buffer.at(offset), raw.buffer.bytes - offset)
+        })
+    }
+}
