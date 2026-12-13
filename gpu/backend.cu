@@ -980,19 +980,21 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
         }
         const bool use_eight = tokens == 7 || tokens == 8 || tokens >= 13;
 #else
+        // For short runs, reducing each position in a subgroup also frees
+        // registers for direct loads instead of shared-memory staging.
+        if constexpr (Kind == 19 || Kind == 22) {
+            if (up && tokens >= 4 && tokens <= 6) {
+                packed_iq_rows<Kind, Bytes, true, 6><<<(blocks + 1) / 2, Threads>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+                return;
+            }
+        }
         // Staging uses block-wide barriers and aligned 16-byte copies.
         // Only launch full blocks, with identical loop counts in every lane.
         if (rows % (2 * Q8Waves) == 0 && columns % 256 == 0 && uintptr_t(input) % 16 == 0) {
             const unsigned x = blocks / 2;
-            if constexpr (Kind == 19 || Kind == 22) {
-                if (up && tokens >= 4 && tokens <= 8) {
-                    packed_iq_rows<Kind, Bytes, true, 8, false, true><<<x, Threads>>>(
-                        weights, up, input, output, uses, rows, columns, tokens, false);
-                    return;
-                }
-            }
             if constexpr (Kind == 16 || Kind == 19 || Kind == 22) {
-                if (up && ((tokens >= 11 && tokens <= 12) || (tokens >= 21 && tokens <= 24))) {
+                if (Kind == 16 && up && ((tokens >= 11 && tokens <= 12) || (tokens >= 21 && tokens <= 24))) {
                     packed_iq_rows<Kind, Bytes, true, 12, false, true><<<dim3(x, (tokens + 11) / 12), Threads>>>(
                         weights, up, input, output, uses, rows, columns, tokens, false);
                     return;
@@ -1004,13 +1006,18 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
                 }
             }
             if constexpr (Kind == 18 || Kind == 22) {
-                if (down && !up && tokens >= 7 && tokens <= 8) {
+                if (Kind == 18 && down && !up && tokens >= 7 && tokens <= 8) {
                     packed_iq_rows<Kind, Bytes, false, 8, false, true><<<x, Threads>>>(
                         weights, up, input, output, uses, rows, columns, tokens, true);
                     return;
                 }
                 if (down && !up && tokens >= 9 && tokens <= 10) {
                     packed_iq_rows<Kind, Bytes, false, 10, false, true><<<x, Threads>>>(
+                        weights, up, input, output, uses, rows, columns, tokens, true);
+                    return;
+                }
+                if (Kind == 18 && down && !up && tokens >= 11 && tokens <= 12) {
+                    packed_iq_rows<Kind, Bytes, false, 12, false, true><<<x, Threads>>>(
                         weights, up, input, output, uses, rows, columns, tokens, true);
                     return;
                 }
@@ -1021,10 +1028,8 @@ static void launch_prefill_expert(const uint8_t* weights, const uint8_t* up, con
                 }
             }
         }
-        // On GB10 the ten-position gate/up kernel is faster than eight
-        // even with a short tail for IQ1_S and IQ2_S.
-        if constexpr (Kind == 19 || Kind == 22) {
-            if (up && ((tokens >= 4 && tokens <= 10) || (tokens >= 17 && tokens <= 20))) {
+        if constexpr (Kind == 16 || Kind == 19 || Kind == 22) {
+            if (up && ((tokens >= 9 && tokens <= 10) || (tokens >= 17 && tokens <= 20))) {
                 const dim3 grid((blocks + 1) / 2, (tokens - 1) / 10 + 1);
                 packed_iq_rows<Kind, Bytes, true, 10><<<grid, Threads>>>(
                     weights, up, input, output, uses, rows, columns, tokens, false);

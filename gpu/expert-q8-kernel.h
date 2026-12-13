@@ -420,6 +420,44 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
                 sums[m][i] = q8_partial(codes[m], x, Staged ? lane : group, sums[m][i]);
         }
     }
+#if !defined(__HIP__)
+    // Each subgroup finishes one position in the original XOR order.
+    // Pad non-power-of-two tiles only in the lanes that will be discarded.
+    constexpr bool scatter = !Expanded && Outputs == 2 &&
+        (FusedGate ? ((Kind == 16 || Kind == 19 || Kind == 22) &&
+                      (Tile <= 10 || (Tile == 12 && Kind != 16) || (Tile == 16 && Kind != 19)))
+                   : ((Kind == 18 && Staged) || (Kind == 22 && Tile >= 6)));
+    if constexpr (scatter) {
+        constexpr unsigned Stride = Tile <= 8 ? 4 : 2;
+#pragma unroll
+        for (unsigned m = 0; m < Matrices; ++m) {
+#pragma unroll
+            for (unsigned d = Q8Width / 2; d >= Stride; d /= 2) {
+#pragma unroll
+                for (unsigned t = 0; t < d / Stride; ++t) {
+                    const unsigned other = t + d / Stride;
+                    const float a = sums[m][t], b = other < Tile ? sums[m][other] : 0.0f;
+                    const float keep = lane & d ? b : a;
+                    const float send = lane & d ? a : b;
+                    sums[m][t] = keep + q8_xor(send, d);
+                }
+            }
+#pragma unroll
+            for (unsigned d = Stride / 2; d; d /= 2) sums[m][0] += q8_xor(sums[m][0], d);
+        }
+        const unsigned i = lane / Stride;
+        if (lane % Stride || i >= Tile || i >= count) return;
+        const auto at = uses[first + i];
+#pragma unroll
+        for (unsigned j = 0; j < Outputs; ++j) {
+            if (row + j >= rows) continue;
+            float value = sums[j][0];
+            if constexpr (FusedGate) value = expert_activation(value, sums[Outputs + j][0], at.scale);
+            output[uint64_t(down ? at.slot : first + i) * rows + row + j] = value;
+        }
+        return;
+    }
+#endif
 #pragma unroll
     for (unsigned d = Q8Width / 2; d; d /= 2) {
 #pragma unroll
