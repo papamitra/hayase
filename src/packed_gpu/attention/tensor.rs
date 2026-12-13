@@ -37,6 +37,20 @@ unsafe extern "C" {
         tokens: u32,
     ) -> i32;
     #[cfg(feature = "hip")]
+    fn ds_gpu_hip_query_kv(
+        input: *const c_void,
+        query_kind: u32,
+        kv_kind: u32,
+        query_weights: *const c_void,
+        kv_weights: *const c_void,
+        query: *mut c_void,
+        kv: *mut c_void,
+        query_rows: u32,
+        kv_rows: u32,
+        columns: u32,
+        tokens: u32,
+    ) -> i32;
+    #[cfg(feature = "hip")]
     fn ds_gpu_hip_batch_q8(
         kind: u32,
         weights: *const c_void,
@@ -427,6 +441,42 @@ impl PackedMatvec {
         Ok(true)
     }
 
+    fn project_query_kv(
+        &mut self,
+        q: QueryProjection,
+        packed: *const c_void,
+        [low, kv]: [*mut c_void; 2],
+        input: usize,
+        n: usize,
+    ) -> io::Result<()> {
+        #[cfg(feature = "hip")]
+        if (2..=6).contains(&n) && (input, q.q_a.rows, q.kv.rows) == (5120, 1280, 512) {
+            self.launch("project query and KV window", |_| unsafe {
+                ds_gpu_hip_query_kv(
+                    packed,
+                    q.q_a.kind as u32,
+                    q.kv.kind as u32,
+                    q.q_a.weights,
+                    q.kv.weights,
+                    low,
+                    kv,
+                    q.q_a.rows as u32,
+                    q.kv.rows as u32,
+                    input as u32,
+                    n as u32,
+                )
+            })?;
+            if let Some(profile) = &mut self.profile {
+                profile.stats.resident_weight_calls += 2;
+                profile.stats.resident_weight_bytes += q.q_a.bytes + q.kv.bytes;
+                profile.stats.dense_q8_projections += 2 * n as u64;
+            }
+            return Ok(());
+        }
+        self.tensor_project(q.q_a, packed, low, input, 1, n)?;
+        self.tensor_project(q.kv, packed, kv, input, 1, n)
+    }
+
     fn attention_batch(
         &mut self,
         steps: &[AttentionStep<'_>],
@@ -473,8 +523,7 @@ impl PackedMatvec {
             })
         };
         pack(self, src, input)?;
-        self.tensor_project(q.q_a, packed, low, input, 1, n)?;
-        self.tensor_project(q.kv, packed, kv, input, 1, n)?;
+        self.project_query_kv(q, packed, [low, kv], input, n)?;
         self.launch("normalize and pack Q8 query batch", |_| unsafe {
             ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
         })?;
@@ -920,6 +969,89 @@ mod tests {
                     .zip(&expected)
                     .all(|(x, y)| x.to_bits() == y.to_bits())
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires R9700"]
+    fn query_kv_windows_match_separate_projections() -> io::Result<()> {
+        const K: usize = 5120;
+        const Q: usize = 1280;
+        const KV: usize = 512;
+        const N: usize = 6;
+        let blocks = |count: usize, bytes: usize, scale: usize| {
+            let mut data: Vec<u8> = (0..count * bytes)
+                .map(|i| (i * 17 + i / 53) as u8)
+                .collect();
+            for (i, block) in data.chunks_exact_mut(bytes).enumerate() {
+                block[scale..scale + 2]
+                    .copy_from_slice(&(0x2780 + (i % 1024) as u16).to_le_bytes());
+            }
+            upload(&data)
+        };
+        let x = blocks(N * K / 32, 36, 0)?;
+        let weights = |kind, rows| {
+            if kind == 8 {
+                blocks(rows * K / 32, 34, 0)
+            } else {
+                blocks(rows * K / 256, 210, 208)
+            }
+        };
+        let sentinel = vec![0xff; N * (Q + KV) * 4];
+        let reference = Buffer::new(sentinel.len())?;
+        for a in [8, 14] {
+            let query = weights(a, Q)?;
+            for b in [8, 14] {
+                let kv = weights(b, KV)?;
+                for n in 2..=N {
+                    let actual = upload(&sentinel)?;
+                    let mut expected = sentinel.clone();
+                    let mut result = vec![0; sentinel.len()];
+                    for (kind, w, rows, offset) in [(a, &query, Q, 0), (b, &kv, KV, N * Q * 4)] {
+                        check("separate projection", unsafe {
+                            ds_gpu_hip_batch_q8(
+                                kind,
+                                w.address,
+                                x.address,
+                                reference.address,
+                                rows as u32,
+                                K as u32,
+                                1,
+                                n as u32,
+                                true,
+                            )
+                        })?;
+                        check("read separate projection", unsafe {
+                            ds_gpu_download(
+                                expected[offset..].as_mut_ptr().cast(),
+                                reference.address,
+                                rows * n * 4,
+                            )
+                        })?;
+                    }
+                    check("joint projection", unsafe {
+                        ds_gpu_hip_query_kv(
+                            x.address,
+                            a,
+                            b,
+                            query.address,
+                            kv.address,
+                            actual.address,
+                            actual.at(N * Q * 4),
+                            Q as u32,
+                            KV as u32,
+                            K as u32,
+                            n as u32,
+                        )
+                    })?;
+                    check("read joint projection", unsafe {
+                        ds_gpu_download(result.as_mut_ptr().cast(), actual.address, result.len())
+                    })?;
+                    assert!(result == expected, "query={a} kv={b} tokens={n}");
+                }
+            }
         }
         Ok(())
     }

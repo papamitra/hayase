@@ -476,6 +476,27 @@ extern "C" int ds_gpu_rms_pack_batch(float* values, const float* weights, unsign
 }
 
 #if defined(__HIP__)
+extern "C" int ds_gpu_hip_query_kv(const DenseQ8Block* input, unsigned query_kind, unsigned kv_kind,
+    const uint8_t* query_weights, const uint8_t* kv_weights, float* query, float* kv,
+    unsigned query_rows, unsigned kv_rows, unsigned columns, unsigned tokens) {
+    if ((query_kind != 8 && query_kind != 14) || (kv_kind != 8 && kv_kind != 14) ||
+        !query_rows || !kv_rows || !columns || columns % 256 ||
+        query_rows % Q8Waves || kv_rows % Q8Waves) return hipErrorInvalidValue;
+    const unsigned blocks = (query_rows + kv_rows) / Q8Waves;
+#define QUERY_KV(n) query_kv_window<n><<<blocks, Threads>>>(input, query_kind, kv_kind, \
+    query_weights, kv_weights, query, kv, query_rows, kv_rows, columns)
+    switch (tokens) {
+    case 2: QUERY_KV(2); break;
+    case 3: QUERY_KV(3); break;
+    case 4: QUERY_KV(4); break;
+    case 5: QUERY_KV(5); break;
+    case 6: QUERY_KV(6); break;
+    default: return hipErrorInvalidValue;
+    }
+#undef QUERY_KV
+    return hipGetLastError();
+}
+
 // Match short verification windows exactly. Large projections have enough
 // rows to keep the GPU occupied while sharing input loads across four rows.
 template <unsigned Kind, unsigned Outputs>

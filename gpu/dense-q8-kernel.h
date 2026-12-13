@@ -203,6 +203,41 @@ __global__ void two_input_dense_q8(const uint8_t* weights, const DenseQ8Block* p
 } // namespace
 
 #if defined(__HIP__)
+// A short verification window uses the same packed activations for Q_A
+// and KV. Give each wave one row and select its matrix once per block.
+template <unsigned Tile>
+__global__ void query_kv_window(const DenseQ8Block* input, unsigned query_kind, unsigned kv_kind,
+                                const uint8_t* query_weights, const uint8_t* kv_weights,
+                                float* query, float* kv, unsigned query_rows, unsigned kv_rows,
+                                unsigned columns) {
+    const unsigned index = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
+    const bool second = index >= query_rows;
+    const unsigned row = second ? index - query_rows : index;
+    const unsigned rows = second ? kv_rows : query_rows;
+    const bool q8 = (second ? kv_kind : query_kind) == 8;
+    const unsigned stride = q8 ? (columns / 32) * 34 : (columns / 256) * 210;
+    const auto* weights = (second ? kv_weights : query_weights) + uint64_t(row) * stride;
+    float* output = second ? kv : query;
+    const unsigned lane = threadIdx.x % Q8Width;
+    float sums[Tile]{};
+#pragma unroll 2
+    for (unsigned col = lane * 8; col < columns; col += Q8Width * 8) {
+        const auto chunk = q8
+            ? dense_q8_weight_chunk<8, 32>(weights + (col / 32) * 34, col)
+            : dense_q8_weight_chunk<14, 256>(weights + (col / 256) * 210, col);
+#pragma unroll
+        for (unsigned i = 0; i < Tile; ++i) {
+            const auto& x = input[i * (columns / Q8Width) + col / Q8Width];
+            sums[i] = chunk.accumulate(x, (col % Q8Width) / 4, sums[i]);
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i) {
+        for (unsigned d = Q8Width / 2; d; d /= 2) sums[i] += q8_xor(sums[i], d);
+        if (lane == 0) output[i * rows + row] = sums[i];
+    }
+}
+
 // Q8_0 fits four outputs per wave. Q6_K needs more registers to unpack,
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
 template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8>
