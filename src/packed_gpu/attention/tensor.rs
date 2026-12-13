@@ -215,7 +215,7 @@ impl PackedMatvec {
         self.download_bytes(dst, output.as_mut_ptr().cast(), size_of_val(output))
     }
 
-    fn tensor_project(
+    pub(in crate::packed_gpu) fn tensor_project(
         &mut self,
         matrix: ResidentProjection,
         packed: *const c_void,
@@ -995,6 +995,29 @@ mod tests {
                         "read matrix",
                         ds_gpu_download(wide.as_mut_ptr().cast(), y.address, wide.len()),
                     )?;
+                    // Both 16-token tiles must retain the single-tile order exactly.
+                    for first in [0, 16] {
+                        check(
+                            "single WMMA tile",
+                            ds_gpu_hip_batch_q8(
+                                kind,
+                                weights.address,
+                                x.address.byte_add(first * GROUPS * (K / 32) * 36),
+                                y.address,
+                                rows as u32,
+                                K as u32,
+                                GROUPS as u32,
+                                16,
+                                true,
+                            ),
+                        )?;
+                        let mut tile = vec![0u8; 16 * stride];
+                        check(
+                            "read single tile",
+                            ds_gpu_download(tile.as_mut_ptr().cast(), y.address, tile.len()),
+                        )?;
+                        assert_eq!(tile, wide[first * stride..(first + 16) * stride]);
+                    }
                     let mut delta = 0f64;
                     let mut norm = 0f64;
                     for (a, b) in paired.chunks_exact(4).zip(wide.chunks_exact(4)) {

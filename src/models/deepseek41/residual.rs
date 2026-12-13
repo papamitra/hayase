@@ -5,8 +5,36 @@ use super::{
     TokenState, block, prefill::CompressionJournal,
 };
 
-// Exact Q8 projections reuse weights across this many prompt positions.
+// Keep compression, upper-layer cuts and the final partial tile aligned.
 pub(super) const ORDERED_ROWS: usize = 32;
+#[cfg(feature = "hip")]
+pub(super) const PROJECTION_ROWS: usize = 128;
+
+// Appending a partial tile can switch a complete WMMA projection to
+// the scalar path. Keep that tail in a separate launch.
+fn projection_ranges(rows: usize, window: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let full = rows / ORDERED_ROWS * ORDERED_ROWS;
+    (0..full)
+        .step_by(window)
+        .map(move |first| first..(first + window).min(full))
+        .chain((full < rows).then_some(full..rows))
+}
+
+#[test]
+fn wider_projections_keep_the_same_compression_tiles() {
+    for n in [1, 16, 31, 32, 33, 63, 96, 127, 128, 129, 7000, 7001, 8192] {
+        let original = projection_ranges(n, ORDERED_ROWS).collect::<Vec<_>>();
+        let mut tiles = Vec::new();
+        for range in projection_ranges(n, 128) {
+            assert!(range.len() <= 128);
+            assert!(range.len().is_multiple_of(ORDERED_ROWS) || range.len() < ORDERED_ROWS);
+            for first in range.clone().step_by(ORDERED_ROWS) {
+                tiles.push(first..(first + ORDERED_ROWS).min(range.end));
+            }
+        }
+        assert_eq!(tiles, original);
+    }
+}
 
 // Each remaining local attention layer can extend a dependency by
 // at most 127 positions. Keep the DSpark capture plus a rollback window.
@@ -80,6 +108,12 @@ impl DeepSeek41<'_> {
         }
     }
 
+    pub(super) fn supports_verification_batch(&self, layer: usize, rows: usize) -> bool {
+        // Extra HIP projection scratch is for ordered prompts only.
+        (!cfg!(feature = "hip") || rows <= ORDERED_ROWS)
+            && self.gpu.supports_projection_batch(layer, rows)
+    }
+
     pub(super) fn run_residual_window(
         &mut self,
         tokens: &[u32],
@@ -97,7 +131,11 @@ impl DeepSeek41<'_> {
             states.push(state);
         }
         self.history.extend_from_slice(tokens);
-        let mut input = vec![0.0; DIM];
+        let scratch_rows = tokens
+            .len()
+            .min(super::dspark::CAPTURE_ROWS)
+            .max(super::STREAMS * tokens.len().min(32));
+        let mut input = vec![0.0; DIM * scratch_rows];
         let pair_width = 1 + usize::from(self.gpu.attention_pair_bytes() != 0);
         let verification = pending.is_some();
         let mut compression = Vec::with_capacity(states.len());
@@ -129,7 +167,7 @@ impl DeepSeek41<'_> {
             // Prepare independent residuals together, then write attention rows in causal order.
             let batch = verification
                 && self.fast_verify
-                && self.gpu.supports_projection_batch(layer, states.len());
+                && self.supports_verification_batch(layer, states.len());
             if layer == 0 && batch {
                 self.batch_verifications += 1;
             }
@@ -142,27 +180,17 @@ impl DeepSeek41<'_> {
                     .projection_window(layer, states.len(), !verification)
                     .unwrap_or(window)
             };
-            for (group, rows) in states.chunks_mut(window).enumerate() {
+            if let Some(module) = module {
+                self.measure(
+                    |p| &mut p.engram_ns,
+                    |model| {
+                        model.wide_engram(layer, module, start, tokens.len(), &mut input, false)
+                    },
+                )?;
+            }
+            for (group, rows) in states.chunks(window).enumerate() {
                 let first = group * window;
                 compression.clear();
-                for (i, state) in rows.iter_mut().enumerate() {
-                    let row = first + i;
-                    if let Some(module) = module {
-                        self.measure(
-                            |p| &mut p.engram_ns,
-                            |model| {
-                                model.gpu.read_residual_streams(row, &mut state.streams)?;
-                                model.apply_engram(
-                                    layer,
-                                    module,
-                                    start + row,
-                                    &mut state.streams,
-                                )?;
-                                model.gpu.write_residual_streams(row, &state.streams)
-                            },
-                        )?;
-                    }
-                }
                 self.measure(
                     |p| &mut p.connections_and_norm_ns,
                     |model| {
@@ -189,9 +217,9 @@ impl DeepSeek41<'_> {
                                 && (source == layer
                                     || (start + row >= 512 && super::indexer::source(layer)))
                             {
-                                model.gpu.read_residual_hidden(row, &mut input)?;
+                                model.gpu.read_residual_hidden(row, &mut input[..DIM])?;
                             }
-                            model.prepare_device_compression(layer, start + row, &input)
+                            model.prepare_device_compression(layer, start + row, &input[..DIM])
                         },
                     )?);
                     if let Some(snapshots) = &mut snapshots {
@@ -259,11 +287,7 @@ impl DeepSeek41<'_> {
                 |model| model.residual_moe(layer, states.len(), part + 1, verification),
             )?;
             if let Some(capture) = &mut self.dspark_capture {
-                for row in 0..states.len() {
-                    if let Some(output) = capture.row(layer, start + row) {
-                        self.gpu.read_residual_mean(row, output)?;
-                    }
-                }
+                capture.capture_batch(&mut self.gpu, layer, start, states.len(), &mut input)?;
             }
         }
         Ok(states)
@@ -305,6 +329,7 @@ impl DeepSeek41<'_> {
         start: usize,
         n: usize,
         inputs: &mut [f32],
+        allow_q8_batch: bool,
     ) -> io::Result<()> {
         use super::{STREAMS, TensorType};
         use rayon::prelude::*;
@@ -312,7 +337,8 @@ impl DeepSeek41<'_> {
         const WIDTH: usize = STREAMS * DIM;
         const PROJECTED: usize = WIDTH + DIM;
         let name = block(layer, "engram_kv.weight");
-        let batched = self.q8_engram
+        let batched = allow_q8_batch
+            && self.q8_engram
             && n >= 128
             && matches!(
                 self.model.tensor(&name)?.kind,
@@ -448,7 +474,7 @@ impl DeepSeek41<'_> {
             if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
                 self.measure(
                     |p| &mut p.engram_ns,
-                    |model| model.wide_engram(layer, module, start, n, &mut engram),
+                    |model| model.wide_engram(layer, module, start, n, &mut engram, true),
                 )?;
             }
             let part = 2 * layer;
@@ -464,17 +490,31 @@ impl DeepSeek41<'_> {
                         .ablation
                         .as_ref()
                         .map_or(0., |e| e.strength(layer, Output::Attention));
-                    for (group, rows) in rotations.chunks(ORDERED_ROWS).enumerate() {
-                        let first = group * ORDERED_ROWS;
+                    let window = ORDERED_ROWS;
+                    #[cfg(feature = "hip")]
+                    let window = if model.gpu.wmma_dense
+                        && model.gpu.supports_projection_batch(layer, PROJECTION_ROWS)
+                    {
+                        PROJECTION_ROWS
+                    } else {
+                        window
+                    };
+                    for range in projection_ranges(n, window) {
+                        let (first, end) = (range.start, range.end);
+                        let rows = &rotations[first..end];
                         let phases = rows
                             .iter()
                             .map(|r| r[compressed].device_pairs())
                             .collect::<Vec<_>>();
-                        let compression = model.wide_compression(
-                            layer,
-                            start + first,
-                            first..first + rows.len(),
-                        )?;
+                        // Index selection and compression retain their original boundaries.
+                        let mut compression = Vec::with_capacity(rows.len());
+                        for base in (first..end).step_by(ORDERED_ROWS) {
+                            compression.extend(model.wide_compression(
+                                layer,
+                                start + base,
+                                base..end.min(base + ORDERED_ROWS),
+                            )?);
+                        }
                         let steps = compression
                             .iter()
                             .zip(&phases)
@@ -499,11 +539,7 @@ impl DeepSeek41<'_> {
                 |m| m.residual_moe(layer, n, part + 1, false),
             )?;
             if let Some(capture) = &mut self.dspark_capture {
-                for row in n.saturating_sub(super::dspark::CAPTURE_ROWS)..n {
-                    if let Some(dst) = capture.row(layer, start + row) {
-                        self.gpu.read_residual_mean(row, dst)?;
-                    }
-                }
+                capture.capture_batch(&mut self.gpu, layer, start, n, &mut engram)?;
             }
         }
         let mut last = TokenState {

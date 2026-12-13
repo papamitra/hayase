@@ -66,16 +66,17 @@ extern "C" int ds_gpu_expand_residual(float* streams, const float* update,
     return RUNTIME(GetLastError)();
 }
 
-extern "C" int ds_gpu_residual_stream_mean(const float* streams, float* output, unsigned width) {
-    const unsigned blocks = (width + ResidualThreads - 1) / ResidualThreads;
+extern "C" int ds_gpu_residual_stream_mean(const float* streams, float* output, unsigned width, unsigned rows) {
+    if (!width || !rows || rows > 65535) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((width - 1) / ResidualThreads + 1, rows);
     residual_stream_mean<<<blocks, ResidualThreads>>>(streams, output, width);
     return RUNTIME(GetLastError)();
 }
 
 extern "C" int ds_gpu_collapse_residual(const float* streams, const float* weights,
-                                        float* output, unsigned width) {
-    if (width == 0) return RUNTIME(ErrorInvalidValue);
-    const unsigned blocks = (width - 1) / ResidualThreads + 1;
+                                        float* output, unsigned width, unsigned rows) {
+    if (!width || !rows || rows > 65535) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((width - 1) / ResidualThreads + 1, rows);
     collapse_residual<<<blocks, ResidualThreads>>>(streams, weights, output, width);
     return RUNTIME(GetLastError)();
 }
@@ -328,14 +329,13 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
     const dim3 grid(rows, batch);
 #if defined(__HIP__)
     if (columns % (4 * Threads) == 0 && reinterpret_cast<uintptr_t>(weights) % alignof(uint16_t) == 0) {
-#if defined(__gfx1201__)
+        // This dispatch is compiled for the host, where __gfx1201__ is unset.
         if (rows == 24 && batch >= 32) {
             const dim3 tiles(rows / 4, (batch + 3) / 4);
             dense_projection_tile<4><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
                 input, output, columns, batch);
             return hipGetLastError();
         }
-#endif
         packed_matvec<30, 1, 2, false, true, true><<<grid, Threads>>>(weights, input, output, columns, false);
         return hipGetLastError();
     }
@@ -464,8 +464,11 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
     if (wmma && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0 && (kind==8 || kind==14)) {
-        const dim3 tile(rows/16,groups,tokens/16);
-        if (kind==8) matrix_dense_q8<8,8><<<tile,256>>>(weights,x,output,rows,columns);
+        const bool pair = tokens % 32 == 0;
+        const dim3 tile(rows/16,groups,tokens/(pair ? 32 : 16));
+        if (pair && kind==8) matrix_dense_q8<8,8,2><<<tile,256>>>(weights,x,output,rows,columns);
+        else if (pair) matrix_dense_q8<14,8,2><<<tile,256>>>(weights,x,output,rows,columns);
+        else if (kind==8) matrix_dense_q8<8,8><<<tile,256>>>(weights,x,output,rows,columns);
         else matrix_dense_q8<14,8><<<tile,256>>>(weights,x,output,rows,columns);
         return hipGetLastError();
     }
@@ -941,6 +944,16 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
         if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
             (Kind == 8 || (!fine && down) || tokens <= limit)) {
+            // Pair two tiles only when the last wave has useful work.
+            // Large IQ2_XXS and IQ3_XXS groups favor the occupancy of one tile.
+            constexpr bool reuse_down = Kind == 8 || Kind == 19 || fine;
+            const bool pair = ((tokens - 1) / 16) % 2 && (tokens <= 32 || reuse_down);
+            if (down && !up && pair) {
+                const dim3 pair(rows / 16, (tokens + 31) / 32);
+                matrix_expert<Kind, Bytes, false, 4, true><<<pair, 128>>>(
+                    weights, nullptr, input, output, uses, rows, columns, tokens, true);
+                return;
+            }
             const dim3 tile(rows / 16, (tokens + 15) / 16);
             if (up)
                 matrix_expert<Kind, Bytes, true, 4><<<tile, 128>>>(weights, up, input, output, uses, rows, columns, tokens, down);
@@ -1352,7 +1365,14 @@ struct RouterChoice {
 extern "C" int ds_gpu_f32_matvec_batch(const uint8_t* weights, const float* input,
     float* output, unsigned columns, unsigned rows, unsigned tokens) {
     if (!columns || !rows || !tokens) return RUNTIME(ErrorInvalidValue);
-#if !defined(__HIP__)
+#if defined(__HIP__)
+    if (rows % 4 == 0 && tokens >= 32 && columns % Threads == 0 && uintptr_t(weights) % alignof(float) == 0) {
+        const dim3 tiles(rows / 4, (tokens - 1) / 4 + 1);
+        dense_projection_tile<4><<<tiles, Threads>>>(reinterpret_cast<const float*>(weights),
+            input, output, columns, tokens);
+        return hipGetLastError();
+    }
+#else
     if (rows % 8 == 0 && tokens >= 128 && columns % Threads == 0 && uintptr_t(weights) % alignof(float) == 0) {
         const dim3 tiles(rows / 8, (tokens - 1) / 8 + 1);
         dense_projection_tile<8><<<tiles, Threads>>>(reinterpret_cast<const float*>(weights),
@@ -1374,7 +1394,8 @@ struct LogitChoice {
 };
 
 struct LogitReduction {
-    unsigned token;
+    // Results are contiguous in the first workspace for a single readback.
+    unsigned tokens[6];
     LogitChoice partial[Threads];
 };
 
@@ -1396,6 +1417,7 @@ __global__ void logit_partials(const float* logits, const float* bias,
                               LogitReduction* result, unsigned count) {
     __shared__ LogitChoice shared[Threads];
     const unsigned lane = threadIdx.x;
+    logits += size_t(blockIdx.y) * count;
     LogitChoice best{-INFINITY, NoChoice};
     for (uint64_t index = blockIdx.x * Threads + lane; index < count; index += Threads * Threads) {
         const float score = AddBias ? logits[index] + bias[index] : logits[index];
@@ -1404,14 +1426,14 @@ __global__ void logit_partials(const float* logits, const float* bias,
                                                  : LogitChoice{INFINITY, NoChoice});
     }
     reduce_logits(shared, best, lane);
-    if (lane == 0) result->partial[blockIdx.x] = shared[0];
+    if (lane == 0) result[blockIdx.y].partial[blockIdx.x] = shared[0];
 }
 
 __global__ void select_logit(LogitReduction* result) {
     __shared__ LogitChoice shared[Threads];
     const unsigned lane = threadIdx.x;
-    reduce_logits(shared, result->partial[lane], lane);
-    if (lane == 0) result->token = shared[0].id;
+    reduce_logits(shared, result[blockIdx.x].partial[lane], lane);
+    if (lane == 0) result->tokens[blockIdx.x] = shared[0].id;
 }
 
 extern "C" size_t ds_gpu_greedy_workspace_bytes() {
@@ -1419,16 +1441,17 @@ extern "C" size_t ds_gpu_greedy_workspace_bytes() {
 }
 
 extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitReduction* result,
-                                  unsigned count) {
-    if (count == 0) return RUNTIME(ErrorInvalidValue);
+                                  unsigned count, unsigned batch) {
+    if (!count || !batch || batch > 6 || (bias && batch != 1)) return RUNTIME(ErrorInvalidValue);
     if (bias != nullptr) {
         logit_partials<true><<<Threads, Threads>>>(logits, bias, result, count);
     } else {
-        logit_partials<false><<<Threads, Threads>>>(logits, nullptr, result, count);
+        const dim3 grid(Threads, batch);
+        logit_partials<false><<<grid, Threads>>>(logits, nullptr, result, count);
     }
     const auto status = RUNTIME(GetLastError)();
     if (status != RUNTIME(Success)) return status;
-    select_logit<<<1, Threads>>>(result);
+    select_logit<<<batch, Threads>>>(result);
     return RUNTIME(GetLastError)();
 }
 

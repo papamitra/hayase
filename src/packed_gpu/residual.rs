@@ -38,12 +38,18 @@ unsafe extern "C" {
         rows: u32,
         ordered: bool,
     ) -> i32;
-    fn ds_gpu_residual_stream_mean(streams: *const c_void, output: *mut c_void, width: u32) -> i32;
+    fn ds_gpu_residual_stream_mean(
+        streams: *const c_void,
+        output: *mut c_void,
+        width: u32,
+        rows: u32,
+    ) -> i32;
     fn ds_gpu_collapse_residual(
         streams: *const c_void,
         weights: *const c_void,
         output: *mut c_void,
         width: u32,
+        rows: u32,
     ) -> i32;
 }
 
@@ -256,16 +262,24 @@ impl PackedMatvec {
         )
     }
 
-    pub(crate) fn read_residual_mean(&mut self, row: usize, output: &mut [f32]) -> io::Result<()> {
+    pub(crate) fn read_residual_means(
+        &mut self,
+        first: usize,
+        output: &mut [f32],
+    ) -> io::Result<()> {
         let state = self.residual();
         let width = state.width;
-        if output.len() != width {
-            return Err(io::Error::other("invalid residual mean output width"));
+        let rows = output.len() / width;
+        if rows == 0
+            || !output.len().is_multiple_of(width)
+            || rows > state.rows.saturating_sub(first)
+        {
+            return Err(io::Error::other("invalid residual mean output geometry"));
         }
-        let streams = state.streams(row);
-        let scratch = state.hidden(row);
+        let streams = state.streams(first);
+        let scratch = state.hidden(first);
         self.launch("average GPU residual streams", |_| unsafe {
-            ds_gpu_residual_stream_mean(streams, scratch, width as u32)
+            ds_gpu_residual_stream_mean(streams, scratch, width as u32, rows as u32)
         })?;
         self.download_bytes(scratch, output.as_mut_ptr().cast(), size_of_val(output))
     }
@@ -299,18 +313,16 @@ impl PackedMatvec {
             return Err(io::Error::other("invalid GPU residual output geometry"));
         }
         let width = u32::try_from(width).map_err(io::Error::other)?;
-        for row in first..first + rows {
-            let state = self.residual();
-            let (streams, weights, scratch) = (
-                state.streams(row),
-                state.coefficients(row, 1),
-                state.hidden(row),
-            );
-            self.launch(
-                "combine GPU residual streams for the output head",
-                |_| unsafe { ds_gpu_collapse_residual(streams, weights, scratch, width) },
-            )?;
-        }
+        let state = self.residual();
+        let (streams, weights, scratch) = (
+            state.streams(first),
+            state.coefficients(first, 1),
+            state.hidden(first),
+        );
+        self.launch(
+            "combine GPU residual streams for the output head",
+            |_| unsafe { ds_gpu_collapse_residual(streams, weights, scratch, width, rows as u32) },
+        )?;
         self.download_bytes(
             self.residual_hidden(first),
             output.as_mut_ptr().cast(),
@@ -707,6 +719,17 @@ mod tests {
         let mut output = vec![0.0; WIDTH];
         gpu.read_residual_output(1, &mut output)?;
         let mut both = vec![f32::NAN; 2 * WIDTH];
+        gpu.read_residual_means(0, &mut both)?;
+        assert!(both[..WIDTH].iter().all(|x| *x == 0.));
+        for (i, x) in both[WIDTH..].iter().enumerate() {
+            let expected = 0.25
+                * (streams[i]
+                    + streams[i + WIDTH]
+                    + streams[i + 2 * WIDTH]
+                    + streams[i + 3 * WIDTH]);
+            assert_eq!(x.to_bits(), expected.to_bits());
+        }
+        assert!(gpu.read_residual_means(1, &mut both).is_err());
         gpu.read_residual_output_rows(0, &mut both)?;
         assert!(both[..WIDTH].iter().all(|value| value.to_bits() == 0));
         assert!(gpu.read_residual_output_rows(1, &mut both).is_err());

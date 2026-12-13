@@ -603,27 +603,6 @@ impl PackedMatvec {
         } else {
             None
         };
-        if let ExpertInputs::Host(values) = inputs {
-            self.upload_activation(input, values)?;
-        }
-        let started = self.profile.is_some().then(Instant::now);
-        check("upload prefill routing", unsafe {
-            ds_gpu_upload(
-                buffers.uses.cast_mut(),
-                uses.as_ptr().cast(),
-                size_of_val(uses),
-            )
-        })?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
-            profile.stats.activation_upload_bytes += size_of_val(uses);
-            profile.stats.activation_upload_ns += elapsed_ns(started);
-        }
-        if let Some([input, _]) = buffers.q8 {
-            // Send the routing table before scheduling quantization so its
-            // synchronous upload does not stall the compute stream.
-            self.pack_expert_q8(buffers.input, input, dim, n as u32)?;
-        }
-
         // Queue only disk misses, in the same order as the GPU submissions.
         // Resident batches and host hits don't consume queue slots.
         let mut misses = Vec::new();
@@ -645,6 +624,32 @@ impl PackedMatvec {
             }
         }
         let mut remaining_misses = misses.as_slice();
+        // Let the first SSD reads overlap the synchronous routing upload
+        // and input packing. Only cache misses enter the reader, in demand order.
+        if !remaining_misses.is_empty() {
+            self.start_expert_read(model, (remaining_misses, 0), n >= 2048)?;
+        }
+        if let ExpertInputs::Host(values) = inputs {
+            self.upload_activation(input, values)?;
+        }
+        let started = self.profile.is_some().then(Instant::now);
+        check("upload prefill routing", unsafe {
+            ds_gpu_upload(
+                buffers.uses.cast_mut(),
+                uses.as_ptr().cast(),
+                size_of_val(uses),
+            )
+        })?;
+        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+            profile.stats.activation_upload_bytes += size_of_val(uses);
+            profile.stats.activation_upload_ns += elapsed_ns(started);
+        }
+        if let Some([input, _]) = buffers.q8 {
+            // Send the routing table before scheduling quantization so its
+            // synchronous upload does not stall the compute stream.
+            self.pack_expert_q8(buffers.input, input, dim, n as u32)?;
+        }
+
         let mut next = 0;
         while next < experts.len() {
             #[cfg(feature = "cuda")]
@@ -2045,6 +2050,9 @@ mod tests {
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
                     if wmma {
+                        if down && n >= 32 && n % 16 == 0 {
+                            assert_eq!(got, run(16)?, "paired down kind={kind} n={n}");
+                        }
                         let mut diff = 0f64;
                         let mut norm = 0f64;
                         for (a, b) in got.into_iter().zip(expected) {

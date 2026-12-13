@@ -8,67 +8,88 @@ using Float8 = float __attribute__((ext_vector_type(8)));
 __device__ inline Float8 mma16(Half8 a, Half8 b, Float8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a,b,c);
 }
-// One wave computes a 16 by 16 tile. Split the K dimension across
+// Reuse each weight fragment across one or two 16-token tiles. Split the K dimension across
 // waves and convert integer products to FP32 at each quantization scale.
 using Packed8 = int __attribute__((ext_vector_type(2)));
 using Dot8 = int __attribute__((ext_vector_type(8)));
-template <unsigned Kind, unsigned Waves>
+template <unsigned Kind, unsigned Waves, unsigned Tiles = 1>
 __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* input, float* output,
                                 unsigned rows, unsigned columns) {
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned col = lane % 16, half_wave = lane / 16;
     const unsigned row = blockIdx.x * 16 + col;
-    const unsigned token = blockIdx.z * 16 + col;
+    const unsigned token = blockIdx.z * Tiles * 16 + col;
     constexpr unsigned Elements = Kind == 8 ? 32 : 256;
     constexpr unsigned Bytes = Kind == 8 ? 34 : 210;
     constexpr unsigned Step = Kind == 8 ? 32 : 16;
     weights += (size_t(blockIdx.y) * rows + row) * (columns / Elements) * Bytes;
     input += (token * gridDim.y + blockIdx.y) * (columns / 32);
-    float sum[8]{};
+    const unsigned stride = 16 * gridDim.y * (columns / 32);
+    float sum[Tiles][8]{};
     for (unsigned k = wave * Step; k < columns; k += Waves * Step) {
-        Dot8 dot{};
+        Dot8 dot[Tiles]{};
         float scale;
 #pragma unroll
         for (unsigned j = 0; j < Step; j += 16) {
             unsigned index = k + j + half_wave * 8;
             auto w = dense_q8_weight_chunk<Kind, Elements>(weights + index / Elements * Bytes, index);
             scale = w.scale;
-            auto x = input[index / 32].values + index % 32 / 4;
-            Packed8 a{int(x[0]), int(x[1])}, b{int(w.first), int(w.second)};
-            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, dot, false);
+            Packed8 b{int(w.first), int(w.second)};
+#pragma unroll
+            for (unsigned t = 0; t < Tiles; ++t) {
+                auto x = input[t * stride + index / 32].values + index % 32 / 4;
+                Packed8 a{int(x[0]), int(x[1])};
+                dot[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, dot[t], false);
+            }
         }
-        float xs = __half2float(input[k / 32].scale);
+#pragma unroll
+        for (unsigned t = 0; t < Tiles; ++t) {
+            float xs = __half2float(input[t * stride + k / 32].scale);
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+                sum[t][i] = fmaf(float(dot[t][i]), scale * __shfl(xs, half_wave * 8 + i, 32), sum[t][i]);
+        }
+    }
+    __shared__ float partial[Tiles][Waves][8][32];
+#pragma unroll
+    for (unsigned t = 0; t < Tiles; ++t)
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i)
-            sum[i] = fmaf(float(dot[i]), scale * __shfl(xs, half_wave * 8 + i, 32), sum[i]);
-    }
-    __shared__ float partial[Waves][8][32];
-#pragma unroll
-    for (unsigned i = 0; i < 8; ++i)
-        partial[wave][i][lane] = sum[i];
+            partial[t][wave][i][lane] = sum[t][i];
     __syncthreads();
-    for (unsigned p = threadIdx.x; p < 256; p += Waves * 32) {
-        float acc = 0;
 #pragma unroll
-        for (unsigned w = 0; w < Waves; ++w)
-            acc += partial[w][p / 32][p % 32];
-        const unsigned t = blockIdx.z * 16 + (p / 16 % 2) * 8 + p / 32;
-        output[(t * gridDim.y + blockIdx.y) * rows + blockIdx.x * 16 + p % 16] = acc;
+    for (unsigned tile = 0; tile < Tiles; ++tile) {
+        for (unsigned p = threadIdx.x; p < 256; p += Waves * 32) {
+            float acc = 0;
+#pragma unroll
+            for (unsigned w = 0; w < Waves; ++w)
+                acc += partial[tile][w][p / 32][p % 32];
+            const unsigned t = (blockIdx.z * Tiles + tile) * 16 + (p / 16 % 2) * 8 + p / 32;
+            output[(t * gridDim.y + blockIdx.y) * rows + blockIdx.x * 16 + p % 16] = acc;
+        }
     }
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
-template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves>
+template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, bool PairDown = false>
 __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
                               float* out, const PrefillExpertUse* uses, unsigned rows, unsigned columns,
                               unsigned tokens, bool down) {
     constexpr unsigned Step = Kind == 17 || Kind == 22 ? 16 : 32;
     constexpr unsigned Block = Kind == 8 ? 32 : 256;
-    constexpr unsigned M = Fused ? 2 : 1;
+    // Two accumulators share either the input (gate/up) or the decoded
+    // weight (two contiguous tiles of down-projection activations).
+    static_assert(!Fused || !PairDown);
+    constexpr unsigned M = Fused || PairDown ? 2 : 1;
+    constexpr unsigned Span = PairDown ? 32 : 16;
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32, c = lane % 16, h = lane / 16;
-    const unsigned row = blockIdx.x * 16 + c, token = blockIdx.y * 16 + c;
-    const unsigned src = min(token, tokens - 1);
-    input += (down ? src : uses[src].token) * (columns / 32);
+    const unsigned row = blockIdx.x * 16 + c, token = blockIdx.y * Span + c;
+    const ExpertQ8Block* inputs[M];
+#pragma unroll
+    for (unsigned m = 0; m < M; ++m) {
+        unsigned src = min(token + (PairDown ? m * 16 : 0), tokens - 1);
+        inputs[m] = input + (down ? src : uses[src].token) * (columns / 32);
+    }
     float sum[M][8]{};
     for (unsigned k = wave * Step; k < columns; k += Step * Waves) {
         Dot8 dot[M]{};
@@ -76,12 +97,12 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
 #pragma unroll
         for (unsigned j = 0; j < Step; j += 16) {
             const unsigned col = k + j + h * 8;
-            auto x = input[col / 32].values + col % 32 / 4;
-            Packed8 a{int(x[0]), int(x[1])};
 #pragma unroll
             for (unsigned m = 0; m < M; m++) {
-                const uint8_t* w =
-                    (m ? up : weights) + (size_t(row) * (columns / Block) + col / Block) * Bytes;
+                auto x = inputs[m][col / 32].values + col % 32 / 4;
+                Packed8 a{int(x[0]), int(x[1])};
+                const uint8_t* w = (Fused && m ? up : weights)
+                    + (size_t(row) * (columns / Block) + col / Block) * Bytes;
                 auto codes = expert_weight_group<Kind>(w, col % Block / 8);
                 Packed8 b{int(codes.low), int(codes.high)};
                 scales[m] = codes.scale;
@@ -90,10 +111,11 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
         }
 #pragma unroll
         for (unsigned i = 0; i < 8; i++) {
-            float xs = __shfl(input[k / 32].scale, h * 8 + i, 32);
 #pragma unroll
-            for (unsigned m = 0; m < M; m++)
+            for (unsigned m = 0; m < M; m++) {
+                float xs = __shfl(inputs[m][k / 32].scale, h * 8 + i, 32);
                 sum[m][i] = fmaf(float(dot[m][i]), xs * scales[m], sum[m][i]);
+            }
         }
     }
     __shared__ float partial[M][Waves][8][32];
@@ -104,7 +126,7 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
             partial[m][wave][i][lane] = sum[m][i];
     __syncthreads();
     for (unsigned p = threadIdx.x; p < 256; p += Waves * 32) {
-        unsigned t = blockIdx.y * 16 + p / 16;
+        unsigned t = blockIdx.y * Span + p / 16;
         if (t >= tokens)
             continue;
         float v[M]{};
@@ -116,7 +138,12 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
         float value = v[0];
         if constexpr (Fused)
             value = expert_activation(value, v[1], uses[t].scale);
-        out[size_t(down ? uses[t].slot : t) * rows + blockIdx.x * 16 + p % 16] = value;
+        const unsigned dst = blockIdx.x * 16 + p % 16;
+        out[size_t(down ? uses[t].slot : t) * rows + dst] = value;
+        if constexpr (PairDown) {
+            if (t + 16 < tokens)
+                out[size_t(uses[t + 16].slot) * rows + dst] = v[1];
+        }
     }
 }
 

@@ -43,6 +43,29 @@ pub(super) struct TargetCapture {
 }
 
 impl TargetCapture {
+    // Download a contiguous suffix once per capture layer. The host ring
+    // interleaves stages, while the GPU scratch contains one stage at a time.
+    pub(super) fn capture_batch(
+        &mut self,
+        gpu: &mut PackedMatvec,
+        layer: usize,
+        start: usize,
+        rows: usize,
+        scratch: &mut [f32],
+    ) -> io::Result<()> {
+        let Some(stage) = self.layers.iter().position(|&l| l == layer) else {
+            return Ok(());
+        };
+        let first = rows.saturating_sub(CAPTURE_ROWS);
+        let values = &mut scratch[..(rows - first) * DIM];
+        gpu.read_residual_means(first, values)?;
+        for (i, row) in values.chunks_exact(DIM).enumerate() {
+            let offset = (((start + first + i) % CAPTURE_ROWS) * STAGES + stage) * DIM;
+            self.features[offset..offset + DIM].copy_from_slice(row);
+        }
+        Ok(())
+    }
+
     pub(super) fn row(&mut self, layer: usize, position: usize) -> Option<&mut [f32; DIM]> {
         let index = self
             .layers
@@ -73,10 +96,10 @@ impl DeepSeek41<'_> {
         Ok(())
     }
 
-    pub(super) fn enable_dspark_output_pair(&mut self) -> io::Result<()> {
-        self.dspark_output_pair =
+    pub(super) fn enable_dspark_output_window(&mut self) -> io::Result<()> {
+        self.dspark_output_window =
             self.gpu
-                .reserve_resident_output_pair(self.model, "output.weight", DIM, VOCAB)?;
+                .reserve_resident_output_window(self.model, "output.weight", DIM, VOCAB)?;
         Ok(())
     }
 
@@ -829,7 +852,7 @@ impl Drafter<'_> {
         let mut candidates = Vec::with_capacity(count);
         let mut markov = [0.0; MARKOV];
         let mut packed_markov = [0; MARKOV * size_of::<u16>()];
-        let mut next_output_is_ready = false;
+        let mut projected = 0..0;
         for (index, row) in rows.iter().take(count).enumerate() {
             let mut hidden = Mix::collapse(&row.streams, &row.pre);
             // Confidence already uses this FP16 row on the host.
@@ -855,28 +878,30 @@ impl Drafter<'_> {
             if confidence < min_confidence {
                 break;
             }
-            let base_row = if std::mem::take(&mut next_output_is_ready) {
-                1
+            let base_row = if projected.contains(&index) {
+                index - projected.start
             } else {
                 apply_rms(&self.head_norm, &mut hidden);
-                // The next base projection is independent of the token that the
-                // Markov correction will select for this row.
-                if target.dspark_output_pair && index + 1 < count {
-                    let next = &rows[index + 1];
-                    let mut next_hidden = Mix::collapse(&next.streams, &next.pre);
-                    apply_rms(&self.head_norm, &mut next_hidden);
-                    let mut pair = [0.0; 2 * DIM];
-                    pair[..DIM].copy_from_slice(&hidden);
-                    pair[DIM..].copy_from_slice(&next_hidden);
-                    target.gpu.enqueue_resident_output_pair(
+                // Only the Markov correction depends on the previous proposal.
+                // Project the base logits together, still testing confidence in order.
+                let n = target.dspark_output_window.min(count - index);
+                if n >= 2 {
+                    projected = index..index + n;
+                    let mut inputs = Vec::with_capacity(n * DIM);
+                    inputs.extend_from_slice(&hidden);
+                    for next in &rows[index + 1..projected.end] {
+                        let mut x = Mix::collapse(&next.streams, &next.pre);
+                        apply_rms(&self.head_norm, &mut x);
+                        inputs.extend_from_slice(&x);
+                    }
+                    target.gpu.enqueue_resident_output_window(
                         target.model,
                         "output.weight",
-                        &pair,
+                        &inputs,
                         DIM,
                         VOCAB,
                     )?;
-                    next_output_is_ready = true;
-                    self.output_pairs += 1;
+                    self.output_pairs += (n / 2) as u64;
                 } else if !target.gpu.enqueue_rows_q8(
                     target.model,
                     "output.weight",

@@ -513,7 +513,7 @@ pub struct DeepSeek41<'a> {
     profile: Option<StepProfile>,
     routing_counts: Option<Vec<Vec<u32>>>,
     dspark_capture: Option<dspark::TargetCapture>,
-    dspark_output_pair: bool,
+    dspark_output_window: usize,
     verification_output_pairs: usize,
 }
 
@@ -705,7 +705,7 @@ impl<'a> DeepSeek41<'a> {
             profile: None,
             routing_counts: None,
             dspark_capture: None,
-            dspark_output_pair: false,
+            dspark_output_window: 0,
             verification_output_pairs: 0,
         };
         if budget.limit != Some(0) && PackedMatvec::supports_wave32_matvec() {

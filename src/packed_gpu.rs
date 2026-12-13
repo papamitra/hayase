@@ -228,6 +228,7 @@ unsafe extern "C" {
         bias: *const c_void,
         workspace: *mut c_void,
         count: u32,
+        batch: u32,
     ) -> i32;
     fn ds_gpu_router_topk(
         logits: *const c_void,
@@ -384,6 +385,8 @@ struct ExpertScratch {
 
 // This count is also used for the by-value argument to the GPU kernels.
 const MAX_EXPERT_BATCH: usize = 6;
+// Matches the short HIP projection specializations and LogitReduction::tokens.
+pub(crate) const MAX_OUTPUT_WINDOW: usize = 6;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -2141,7 +2144,7 @@ impl PackedMatvec {
         Ok(true)
     }
 
-    fn resident_q8_output_pair(
+    fn resident_q8_output_projection(
         &self,
         model: &Gguf,
         name: &str,
@@ -2161,33 +2164,45 @@ impl PackedMatvec {
         )
     }
 
-    pub(crate) fn reserve_resident_output_pair(
+    pub(crate) fn reserve_resident_output_window(
         &mut self,
         model: &Gguf,
         name: &str,
         columns: usize,
         rows: usize,
-    ) -> io::Result<bool> {
+    ) -> io::Result<usize> {
         if self
-            .resident_q8_output_pair(model, name, columns, rows)?
+            .resident_q8_output_projection(model, name, columns, rows)?
             .is_none()
         {
-            return Ok(false);
+            return Ok(0);
         }
-        match self.reserve_dense_q8_input(2 * columns).and_then(|()| {
-            let bytes = 2 * rows * size_of::<f32>();
-            if self.output.bytes < bytes {
-                self.output = Buffer::new(bytes)?;
+        let max_rows =
+            if cfg!(feature = "hip") && columns.is_multiple_of(256) && rows.is_multiple_of(4) {
+                MAX_OUTPUT_WINDOW
+            } else {
+                2
+            };
+        for count in (2..=max_rows).rev() {
+            if self.input.bytes < count * columns * size_of::<f32>() {
+                continue;
             }
-            Ok(())
-        }) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => Ok(false),
-            Err(error) => Err(error),
+            match self.reserve_dense_q8_input(count * columns).and_then(|()| {
+                let bytes = count * rows * size_of::<f32>();
+                if self.output.bytes < bytes {
+                    self.output = Buffer::new(bytes)?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => continue,
+                Err(error) => return Err(error),
+            }
         }
+        Ok(0)
     }
 
-    pub(crate) fn enqueue_resident_output_pair(
+    pub(crate) fn enqueue_resident_output_window(
         &mut self,
         model: &Gguf,
         name: &str,
@@ -2195,16 +2210,25 @@ impl PackedMatvec {
         columns: usize,
         rows: usize,
     ) -> io::Result<()> {
+        let count = input.len() / columns;
         let projection = self
-            .resident_q8_output_pair(model, name, columns, rows)?
-            .filter(|_| input.len() == 2 * columns)
+            .resident_q8_output_projection(model, name, columns, rows)?
+            .filter(|_| input.len() == count * columns && (2..=MAX_OUTPUT_WINDOW).contains(&count))
             .ok_or_else(|| {
-                io::Error::other("paired output requires two inputs and a resident Q8_1 projection")
+                io::Error::other(
+                    "output window requires aligned inputs and a resident Q8_1 projection",
+                )
             })?;
         self.output
-            .require("paired output", 2 * rows * size_of::<f32>())?;
+            .require("output window", count * rows * size_of::<f32>())?;
         self.pack_dense_q8_rows(input)?;
         let packed = self.dense_q8_input.as_ref().expect("packed input").address;
+        if count > 2 {
+            #[cfg(feature = "hip")]
+            return self.tensor_project(projection, packed, self.output.address, columns, 1, count);
+            #[cfg(feature = "cuda")]
+            return Err(io::Error::other("CUDA output window exceeds two rows"));
+        }
         self.launch("project paired output", |gpu| unsafe {
             ds_gpu_two_input_dense_q8(
                 projection.kind as u32,
@@ -2320,11 +2344,16 @@ impl PackedMatvec {
         self.pick_greedy_output(logits, bias, rows)
     }
 
-    pub(crate) fn greedy_projected_row(&mut self, row: usize, rows: usize) -> io::Result<u32> {
-        let row_bytes = rows * size_of::<f32>();
+    // Validate only consumed positions. An unused speculative row can have
+    // non-finite logits without invalidating the accepted prefix.
+    pub(crate) fn greedy_projected_rows(
+        &mut self,
+        rows: usize,
+        tokens: &mut [u32],
+    ) -> io::Result<()> {
         self.output
-            .require("greedy output row", (row + 1) * row_bytes)?;
-        self.pick_greedy_output(self.output.at(row * row_bytes), std::ptr::null(), rows)
+            .require("greedy output rows", tokens.len() * rows * size_of::<f32>())?;
+        self.pick_greedy_rows(self.output.address, std::ptr::null(), rows, tokens)
     }
 
     fn pick_greedy_output(
@@ -2333,25 +2362,37 @@ impl PackedMatvec {
         bias: *const c_void,
         rows: usize,
     ) -> io::Result<u32> {
-        let count = u32::try_from(rows).map_err(io::Error::other)?;
-        // The projection has consumed its input before this queued
-        // reduction overwrites it with partial maxima and the result token.
-        self.input.require("greedy workspace", unsafe {
-            ds_gpu_greedy_workspace_bytes()
-        })?;
-        self.launch("select greedy token", |gpu| unsafe {
-            ds_gpu_greedy_pick(logits, bias, gpu.input.address, count)
-        })?;
-        let mut token = 0u32;
-        self.download_bytes(
-            self.input.address,
-            (&mut token as *mut u32).cast(),
-            size_of::<u32>(),
-        )?;
-        if token >= count {
+        let mut tokens = [0];
+        self.pick_greedy_rows(logits, bias, rows, &mut tokens)?;
+        if tokens[0] as usize >= rows {
             return Err(io::Error::other("DS returned non-finite logits"));
         }
-        Ok(token)
+        Ok(tokens[0])
+    }
+
+    fn pick_greedy_rows(
+        &mut self,
+        logits: *const c_void,
+        bias: *const c_void,
+        rows: usize,
+        tokens: &mut [u32],
+    ) -> io::Result<()> {
+        let count = u32::try_from(rows).map_err(io::Error::other)?;
+        let batch = u32::try_from(tokens.len()).map_err(io::Error::other)?;
+        // The projection has consumed its input before this queued
+        // reduction overwrites it with partial maxima and the result tokens.
+        self.input.require(
+            "greedy workspace",
+            tokens.len() * unsafe { ds_gpu_greedy_workspace_bytes() },
+        )?;
+        self.launch("select greedy tokens", |gpu| unsafe {
+            ds_gpu_greedy_pick(logits, bias, gpu.input.address, count, batch)
+        })?;
+        self.download_bytes(
+            self.input.address,
+            tokens.as_mut_ptr().cast(),
+            size_of_val(tokens),
+        )
     }
 
     pub(crate) fn project_gathered_rows(
@@ -3596,7 +3637,7 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_greedy_preserves_ties_and_detects_invalid_scores() -> io::Result<()> {
         const ROWS: usize = 19_857;
-        let mut logits = PackedMatvec::new(4, 512, 2 * ROWS)?;
+        let mut logits = PackedMatvec::new(4, 4096, 2 * ROWS)?;
         let mut correction = PackedMatvec::new(4, 512, ROWS)?;
         let (mut scores, mut bias) = (vec![-9.0; ROWS], vec![0.0; ROWS]);
         let mut select = |scores: &[f32], bias: Option<&[f32]>| {
@@ -3635,7 +3676,6 @@ mod tests {
         scores[2] = f32::NAN;
         assert!(select(&scores, Some(&bias)).is_err());
         assert!(select(&scores, None).is_err());
-        assert!(logits.greedy_projected_row(0, ROWS).is_err());
 
         scores.fill(-9.0);
         scores[193] = 5.0;
@@ -3643,8 +3683,10 @@ mod tests {
         logits.upload_activation(logits.output.at(ROWS * size_of::<f32>()), &scores)?;
         correction.upload_activation(correction.output.address, &bias)?;
         assert_eq!(correction.greedy_output_row(Some((&logits, 1)), ROWS)?, 193);
-        assert_eq!(logits.greedy_projected_row(1, ROWS)?, 193);
-        assert!(logits.greedy_projected_row(2, ROWS).is_err());
+        let mut picks = [0; 2];
+        logits.greedy_projected_rows(ROWS, &mut picks)?;
+        assert_eq!(picks, [u32::MAX, 193]);
+        assert!(logits.greedy_projected_rows(ROWS, &mut [0; 3]).is_err());
         assert!(
             correction
                 .greedy_output_row(Some((&logits, 2)), ROWS)

@@ -974,7 +974,7 @@ pub(in crate::models) fn run(
     }
     engine = engine.with_q8_dense_projections(q8_output_head, q8_engram)?;
     if drafter.is_some() {
-        engine.enable_dspark_output_pair()?;
+        engine.enable_dspark_output_window()?;
     }
     if !paired_attention_input {
         engine = engine.without_paired_attention_input();
@@ -1038,7 +1038,21 @@ pub(in crate::models) fn run(
             engine = engine.with_paired_gpu_attention()?;
             #[cfg(feature = "hip")]
             if prefill_chunk > CONTEXT {
-                engine.gpu.reserve_attention_window(32, false)?;
+                let width = if wmma_dense {
+                    super::residual::PROJECTION_ROWS
+                } else {
+                    super::residual::ORDERED_ROWS
+                };
+                if let Err(e) = engine.gpu.reserve_attention_window(width, false) {
+                    if width == super::residual::ORDERED_ROWS
+                        || e.kind() != io::ErrorKind::OutOfMemory
+                    {
+                        return Err(e.into());
+                    }
+                    engine
+                        .gpu
+                        .reserve_attention_window(super::residual::ORDERED_ROWS, false)?;
+                }
             }
         }
     }

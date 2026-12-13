@@ -404,7 +404,7 @@ impl DeepSeek41<'_> {
         let tune = self.auto_verify
             && residual
             && width < self.verify_times.len()
-            && (0..LAYERS).all(|l| self.gpu.supports_projection_batch(l, width));
+            && (0..LAYERS).all(|l| self.supports_verification_batch(l, width));
         let original = self.fast_verify;
         let timer = if tune {
             self.fast_verify = self.verify_times[width].batch();
@@ -419,25 +419,27 @@ impl DeepSeek41<'_> {
                 self.run_prefill_chunk(&input, Some(&mut pending))?
             };
             let mut tokens = Vec::with_capacity(input.len());
-            let pair_outputs = residual && self.dspark_output_pair && self.q8_output_head;
-            let mut second_ready = false;
+            let window = if residual && self.q8_output_head {
+                self.dspark_output_window
+            } else {
+                0
+            };
+            let mut projected = 0..0;
+            let mut picks = [0; crate::packed_gpu::MAX_OUTPUT_WINDOW];
             for (i, state) in states.iter().enumerate() {
-                let target = if std::mem::take(&mut second_ready) {
+                let n = window.min(states.len() - i);
+                if i >= projected.end && n >= 2 {
+                    projected = i..i + n;
                     self.measure(
                         |profile| &mut profile.output_head_ns,
-                        |model| model.gpu.greedy_projected_row(1, VOCAB),
-                    )?
-                } else if pair_outputs && i + 1 < states.len() {
-                    let target = self.measure(
-                        |profile| &mut profile.output_head_ns,
                         |model| {
-                            let mut hidden = [0.0; DIM * 2];
+                            let mut hidden = vec![0.0; DIM * n];
                             model.gpu.read_residual_output_rows(i, &mut hidden)?;
                             let weights = model.vector("output_norm.weight", DIM)?;
                             for values in hidden.chunks_exact_mut(DIM) {
                                 super::apply_rms(&weights, values);
                             }
-                            model.gpu.enqueue_resident_output_pair(
+                            model.gpu.enqueue_resident_output_window(
                                 model.model,
                                 "output.weight",
                                 &hidden,
@@ -445,15 +447,19 @@ impl DeepSeek41<'_> {
                                 VOCAB,
                             )?;
                             if let Some(profile) = &mut model.profile {
-                                profile.output_head_q8_1 += 2;
+                                profile.output_head_q8_1 += n as u64;
                             }
-                            model.gpu.greedy_projected_row(0, VOCAB)
+                            model.gpu.greedy_projected_rows(VOCAB, &mut picks[..n])
                         },
                     )?;
-                    // The second score is only read if the first candidate matches.
-                    second_ready = true;
-                    self.verification_output_pairs += 1;
-                    target
+                    self.verification_output_pairs += n / 2;
+                }
+                let target = if projected.contains(&i) {
+                    let token = picks[i - projected.start];
+                    if token as usize >= VOCAB {
+                        return Err(io::Error::other("DS returned non-finite logits"));
+                    }
+                    token
                 } else {
                     self.token_greedy(if residual {
                         OutputHeadInput::Residual(i)

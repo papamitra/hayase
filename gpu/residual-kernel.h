@@ -1,15 +1,18 @@
 #pragma once
 
 namespace {
-__global__ void residual_stream_mean(const float* streams, float* output, unsigned width) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < width) {
-        output[i] = 0.25f * (streams[i] + streams[width + i] + streams[2 * width + i] + streams[3 * width + i]);
-    }
-}
 constexpr unsigned ResidualThreads = 256;
 constexpr unsigned ResidualStreams = 4;
 constexpr unsigned ResidualCoefficients = 24;
+
+__global__ void residual_stream_mean(const float* streams, float* output, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) {
+        streams += size_t(blockIdx.y) * width * ResidualStreams;
+        output += size_t(blockIdx.y) * width;
+        output[i] = 0.25f * (streams[i] + streams[width + i] + streams[2 * width + i] + streams[3 * width + i]);
+    }
+}
 
 // Keep each direction's accumulation order the same as the CPU's.
 template <bool StageProducts>
@@ -100,6 +103,9 @@ __global__ void collapse_residual(const float* streams, const float* weights, fl
 #endif
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
+    streams += size_t(blockIdx.y) * width * ResidualStreams;
+    weights += blockIdx.y * 2 * ResidualCoefficients;
+    output += size_t(blockIdx.y) * width;
     float value = 0.0f;
     for (unsigned stream = 0; stream < ResidualStreams; ++stream) {
         const float source = streams[stream * width + i];
