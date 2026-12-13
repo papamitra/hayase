@@ -1538,6 +1538,76 @@ mod tests {
         Ok(model)
     }
 
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn tiled_index_queries_match_single_rows() -> io::Result<()> {
+        const WIDTH: usize = 5120;
+        const ROWS: usize = 1280;
+        const N: usize = 17;
+        let mut state = 731u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let input: Vec<_> = (0..N * WIDTH)
+            .map(|_| next() as i32 as f32 / 2147483648.)
+            .collect();
+        let mut gpu = PackedMatvec::new(4, WIDTH * N, ROWS * N)?;
+        gpu.upload_activation(gpu.input.address, &input)?;
+        for (kind, elements, bytes, scale) in [
+            (TensorType::Q8_0, 32, 34, 0),
+            (TensorType::Q6K, 256, 210, 208),
+        ] {
+            let mut data: Vec<u8> = (0..ROWS * WIDTH / elements * bytes)
+                .map(|_| (next() >> 24) as u8)
+                .collect();
+            for block in data.chunks_exact_mut(bytes) {
+                block[scale + 1] = 0x20 + (next() % 16) as u8;
+            }
+            let weights = Buffer::new(data.len())?;
+            check("upload index test weights", unsafe {
+                ds_gpu_upload(weights.address, data.as_ptr().cast(), data.len())
+            })?;
+            for i in 0..N {
+                gpu.matvec(
+                    kind,
+                    weights.address,
+                    gpu.input.at(i * WIDTH * 4),
+                    gpu.output.at(i * ROWS * 4),
+                    (WIDTH, ROWS, false),
+                )?;
+            }
+            let mut expected = vec![0.0f32; ROWS * N];
+            gpu.download(&mut expected)?;
+            for batch in [2, 4, 5, N] {
+                let mut actual = vec![f32::NAN; ROWS * N];
+                gpu.upload_activation(gpu.output.address, &actual)?;
+                check("project index test rows", unsafe {
+                    ds_gpu_index_projection(
+                        kind as u32,
+                        weights.address,
+                        gpu.input.address,
+                        gpu.output.address,
+                        ROWS as u32,
+                        WIDTH as u32,
+                        batch as u32,
+                    )
+                })?;
+                gpu.download(&mut actual)?;
+                let (written, tail) = actual.split_at(batch * ROWS);
+                assert!(tail.iter().all(|x| x.is_nan()));
+                assert!(
+                    written
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the configured GPU"]
     fn projected_index_scores_match_host_rotation() -> io::Result<()> {

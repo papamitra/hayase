@@ -218,7 +218,7 @@ __global__ void half_matvec_256(const uint16_t* weights, const float* input, flo
 
 // Reuse dense weights across positions and inputs across output rows.
 // Keep the scalar kernel's 128 FMA chains and reduction order per result.
-template <unsigned Tile, class Weight>
+template <unsigned Tile, unsigned Kind = 0, class Weight>
 __global__ void dense_projection_tile(const Weight* weights, const float* input, float* output,
                                      unsigned columns, unsigned batch) {
     static_assert(Tile % WavesPerBlock == 0);
@@ -236,10 +236,17 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
         }
 #pragma unroll
         for (unsigned j = 0; j < Tile; ++j) {
-            const auto value = weights[uint64_t(row + j) * columns + col];
+            const uint64_t index = uint64_t(row + j) * columns + col;
             float w;
-            if constexpr (sizeof(Weight) == 2) w = __uint_as_float(uint32_t(value) << 16);
-            else w = value;
+            if constexpr (Kind == 8) {
+                w = unpack<8>(weights + (index / 32) * 34, index % 32);
+            } else if constexpr (Kind == 14) {
+                w = unpack<14>(weights + (index / 256) * 210, index % 256);
+            } else if constexpr (sizeof(Weight) == 2) {
+                w = __uint_as_float(uint32_t(weights[index]) << 16);
+            } else {
+                w = weights[index];
+            }
 #pragma unroll
             for (unsigned i = 0; i < Tile; ++i) sums[j][i] = fmaf(w, x[i], sums[j][i]);
         }

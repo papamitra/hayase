@@ -3637,9 +3637,16 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_batched_bf16_projection_preserves_individual_rows_bitwise() -> io::Result<()> {
-        const ROWS: usize = 24;
-        for (columns, batches) in [(513, 2), (20_480, 5), (20_480, 35), (20_480, 131)] {
-            let weights: Vec<u16> = (0..columns * ROWS)
+        for (rows, columns, batches) in [
+            (24, 513, 2),
+            (24, 20480, 5),
+            (24, 20480, 35),
+            (24, 20480, 131),
+            (4096, 1280, 5),
+            (512, 5120, 4),
+            (32, 5120, 17),
+        ] {
+            let weights: Vec<u16> = (0..columns * rows)
                 .map(|i| {
                     let weight = ((i * 13 % 113) as f32 - 56.0) * 0.0013;
                     (weight.to_bits() >> 16) as u16
@@ -3650,7 +3657,7 @@ mod tests {
                 .collect();
             let weight_device = Buffer::new(size_of_val(weights.as_slice()))?;
             let input_device = Buffer::new(size_of_val(inputs.as_slice()))?;
-            let output = Buffer::new(ROWS * batches * size_of::<f32>())?;
+            let output = Buffer::new(rows * batches * size_of::<f32>())?;
             check("upload batched BF16 test weights", unsafe {
                 ds_gpu_upload(
                     weight_device.address,
@@ -3671,27 +3678,32 @@ mod tests {
                         TensorType::Bf16 as u32,
                         weight_device.address,
                         input_device.at(index * columns * size_of::<f32>()),
-                        output.at(index * ROWS * size_of::<f32>()),
-                        ROWS as u32,
+                        output.at(index * rows * size_of::<f32>()),
+                        rows as u32,
                         columns as u32,
                     )
                 })?;
             }
-            let mut expected = vec![0.0f32; ROWS * batches];
+            let mut expected = vec![0.0f32; rows * batches];
             check("download single BF16 test projections", unsafe {
                 ds_gpu_download(expected.as_mut_ptr().cast(), output.address, output.bytes)
+            })?;
+            // Poison the reference buffer so an unwritten partial tile fails.
+            let empty = vec![f32::NAN; rows * batches];
+            check("clear BF16 test output", unsafe {
+                ds_gpu_upload(output.address, empty.as_ptr().cast(), output.bytes)
             })?;
             check("project BF16 test rows together", unsafe {
                 ds_gpu_batched_bf16_matvec(
                     weight_device.address,
                     input_device.address,
                     output.address,
-                    ROWS as u32,
+                    rows as u32,
                     columns as u32,
                     batches as u32,
                 )
             })?;
-            let mut actual = vec![0.0f32; ROWS * batches];
+            let mut actual = vec![0.0f32; rows * batches];
             check("download batched BF16 test projections", unsafe {
                 ds_gpu_download(actual.as_mut_ptr().cast(), output.address, output.bytes)
             })?;
