@@ -10,6 +10,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "teacher-bench")]
+mod teacher;
 use super::dspark;
 use super::{
     CONTEXT, DeepSeek41, EXPERTS, ExpertMode, LAYERS, MAX_CONTEXT, MAX_WEIGHT_READ_THREADS,
@@ -154,6 +156,8 @@ pub(in crate::models) fn run(
     let mut reuse_prefix = false;
     let mut profile = false;
     let mut timing = false;
+    #[cfg(feature = "teacher-bench")]
+    let mut teacher_dir = None;
     let mut trace_content = false;
     let mut cache_limit = None;
     let mut vram_headroom = None;
@@ -229,6 +233,7 @@ pub(in crate::models) fn run(
             || arg == "--stream-json"
             || arg == "--reuse-prefix"
             || arg == "--timing"
+            || (cfg!(feature = "teacher-bench") && arg == "--teacher-dir")
             || arg == "--uncensor"
             || arg == "--vram-cache-mib"
             || arg == "--vram-headroom-mib"
@@ -308,6 +313,12 @@ pub(in crate::models) fn run(
             || arg == "--q8-experts"
             || arg == "--legacy-expert-q8"
     }) {
+        #[cfg(feature = "teacher-bench")]
+        if arg == "--teacher-dir" {
+            teacher_dir = Some(args.next().ok_or("--teacher-dir requires a directory")?);
+            timing = true;
+            continue;
+        }
         if arg == "--trace" || arg == "--trace-content" {
             profile = true;
             trace_content |= arg == "--trace-content";
@@ -765,6 +776,17 @@ pub(in crate::models) fn run(
     if reuse_prefix && (stream_tokenizer.is_none() || context <= 512 || profile || timing) {
         return Err("--reuse-prefix requires --stream-json, context >512 and no tracing".into());
     }
+    #[cfg(feature = "teacher-bench")]
+    if teacher_dir.is_some()
+        && (mode != InputMode::Batch
+            || stream_tokenizer.is_some()
+            || profile
+            || context < teacher::ROWS
+            || limit > teacher::ROWS - teacher::PREFIX
+            || counts_output.is_some())
+    {
+        return Err("teacher benchmark requires batch mode, context >=2048, max_tokens <=128 and no streaming, trace or profile output".into());
+    }
     if limit > context {
         return Err(format!("output token limit exceeds the {context}-token context").into());
     }
@@ -1212,6 +1234,17 @@ pub(in crate::models) fn run(
         draft_confidence,
         max_draft_backoff,
     };
+    #[cfg(feature = "teacher-bench")]
+    if let Some(dir) = teacher_dir {
+        return teacher::run(
+            Path::new(&dir),
+            &mut engine,
+            drafter.as_mut(),
+            &settings,
+            &mut trace,
+            &mut output,
+        );
+    }
     if mode == InputMode::Batch {
         let mut prefix = if reuse_prefix {
             super::prefix::Prefix::reserve(&engine)

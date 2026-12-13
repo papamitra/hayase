@@ -6,6 +6,7 @@ license = "MIT"
 
 [features]
 default = ["model-deepseek41"]
+teacher-bench = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]
 cuda = ["dep:libc", "dep:io-uring"]
 packed-gguf = ["dep:rayon", "dep:serde"]

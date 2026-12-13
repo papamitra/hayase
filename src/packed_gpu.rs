@@ -935,6 +935,9 @@ impl PackedMatvec {
                     .as_mut()
                     .expect("routed cache")
                     .set_host_cache(host);
+                if let Some(reader) = self.prefetch.as_mut().filter(|p| p.io_uring) {
+                    reader.extend_for_dma(resident::host_available() / 16);
+                }
             }
         }
         Ok(())

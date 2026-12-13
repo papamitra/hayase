@@ -132,7 +132,7 @@ pub(super) struct Prefetcher {
     pub(super) io_uring: bool,
     pub(super) pressure: Option<super::pressure::Pressure>,
     worker: Option<JoinHandle<()>>,
-    slots: [Slot; SLOT_COUNT],
+    slots: Vec<Slot>,
     head: usize,
     pending: VecDeque<(usize, usize)>,
     slot_bytes: usize,
@@ -141,11 +141,9 @@ pub(super) struct Prefetcher {
 impl Prefetcher {
     pub(super) fn new(files: Vec<File>, slot_bytes: usize, backend: Backend) -> io::Result<Self> {
         let io_uring = !matches!(backend, Backend::Threads);
-        let slots = [
-            Slot::new(slot_bytes)?,
-            Slot::new(slot_bytes)?,
-            Slot::new(slot_bytes)?,
-        ];
+        let slots = (0..SLOT_COUNT)
+            .map(|_| Slot::new(slot_bytes))
+            .collect::<io::Result<Vec<_>>>()?;
         let (send, receive) = mpsc::sync_channel(MAX_PENDING);
         let (done, responses) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -169,7 +167,20 @@ impl Prefetcher {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.slot_bytes * SLOT_COUNT
+        self.slot_bytes * self.slots.len()
+    }
+
+    #[cfg(feature = "hip")]
+    pub(super) fn extend_for_dma(&mut self, budget: usize) {
+        // The read queue remains two experts deep. Additional slots let
+        // DMA retain completed reads without forcing buffered I/O on wrap.
+        let extra = (budget / self.slot_bytes).min(8 - self.slots.len());
+        for _ in 0..extra {
+            let Ok(slot) = Slot::new(self.slot_bytes) else {
+                break;
+            };
+            self.slots.push(slot);
+        }
     }
 
     pub(super) fn memory_fits(slot_bytes: usize, host_budget: usize) -> bool {
@@ -233,7 +244,7 @@ impl Prefetcher {
             buffer.memory = Some(failed.0.memory);
             return Err(io::Error::other("expert read-ahead worker stopped"));
         }
-        self.head = (self.head + 1) % SLOT_COUNT;
+        self.head = (self.head + 1) % self.slots.len();
         self.pending.push_back(route);
         Ok(true)
     }

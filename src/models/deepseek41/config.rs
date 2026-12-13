@@ -24,6 +24,8 @@ const ON: Kind = Switch(true);
 // become positional arguments in the legacy interface.
 const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.model", "model", Text),
+    #[cfg(feature = "teacher-bench")]
+    ("paths.teacher_dir", "teacher-dir", Text),
     ("paths.stream_json", "stream-json", Text),
     ("paths.uncensor", "uncensor", Text),
     ("paths.expert_profile", "expert-profile", Text),
