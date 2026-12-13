@@ -48,15 +48,10 @@ __device__ __forceinline__ void store_attention_value(Cache* keys, Cache* values
         pair.y = __fmul_rn(pair.y, __fmul_rn(weights[feature + 1], scale));
     }
     if (rotate) pair = rotate_attention_pair(pair, phases, feature);
-    // HIP retains three 128-row windows for two checkpoints and a tail.
+    // Retain three 128-row windows for two checkpoints and a tail.
     // Only the first window needs a mirror to read across the wrap.
-#if defined(__HIP__)
     constexpr unsigned Ring = 384;
     constexpr unsigned LocalRows = 517;
-#else
-    constexpr unsigned Ring = 256;
-    constexpr unsigned LocalRows = 512;
-#endif
     const bool ring = Normalize && capacity > 512;
     if (ring) {
         capacity = LocalRows;

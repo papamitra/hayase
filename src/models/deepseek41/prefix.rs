@@ -28,11 +28,10 @@ pub(super) fn prefill_parts(
     // A wide MoE batch should not force a long tail on the next request.
     let stride = capacity.min(SLIDING_WINDOW);
     let last = (prompt.len() - 1) / stride * stride;
-    // HIP retains two complete windows plus a partial tail. When the
+    // The KV ring retains two complete windows plus a partial tail. When the
     // starting position is aligned, keep the tail in the last wide pass
     // instead of loading every layer again just to save checkpoints.
-    let wide = cfg!(feature = "hip")
-        && capacity >= 512
+    let wide = capacity >= 512
         && capacity.is_multiple_of(SLIDING_WINDOW)
         && reused.is_multiple_of(SLIDING_WINDOW);
     let split_at = if wide {
@@ -236,13 +235,8 @@ mod tests {
         let ids = [0; 7000];
         for reused in [0, 128, 6656, 6784] {
             let (chunks, tail) = prefill_parts(&ids, reused, 8192);
-            if cfg!(feature = "hip") {
-                assert_eq!(chunks.count(), 0);
-                assert_eq!(tail.len(), 7000 - reused);
-                continue;
-            }
-            assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [6912 - reused]);
-            assert_eq!(tail.len(), 88);
+            assert_eq!(chunks.count(), 0);
+            assert_eq!(tail.len(), 7000 - reused);
         }
     }
 
@@ -251,16 +245,23 @@ mod tests {
         let ids = [0; 1246];
         let (chunks, tail) = prefill_parts(&ids, 0, 512);
         let lengths = chunks.map(|x| x.len()).collect::<Vec<_>>();
-        if cfg!(feature = "hip") {
-            assert_eq!(lengths, [512, 512]);
-            assert_eq!(tail.len(), 222);
-        } else {
-            assert_eq!(lengths, [512, 512, 128]);
-            assert_eq!(tail.len(), 94);
-        }
+        assert_eq!(lengths, [512, 512]);
+        assert_eq!(tail.len(), 222);
     }
 
-    #[cfg(feature = "hip")]
+    #[test]
+    fn one_wide_pass_for_aligned_windows_only() {
+        let ids = [0; 640];
+        for start in [0, 128] {
+            let (chunks, tail) = prefill_parts(&ids[..start + 512], start, 512);
+            assert_eq!(chunks.count(), 0);
+            assert_eq!(tail.len(), 512);
+        }
+        let (chunks, tail) = prefill_parts(&ids[..513], 1, 512);
+        assert_eq!(chunks.map(|x| x.len()).collect::<Vec<_>>(), [511]);
+        assert_eq!(tail.len(), 1);
+    }
+
     #[test]
     fn aligned_suffix_uses_the_fewest_wide_passes() {
         let ids = vec![0; 3 * 8192 + 128];

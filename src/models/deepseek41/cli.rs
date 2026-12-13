@@ -1459,8 +1459,7 @@ fn generate(
     }
     let started = trace.as_ref().map(|_| Instant::now());
     let mut token = engine.prefill_chunk_greedy(final_chunk)?;
-    if cfg!(feature = "hip")
-        && final_chunk.len() > super::SLIDING_WINDOW
+    if final_chunk.len() > super::SLIDING_WINDOW
         && let Some(cache) = prefix.as_mut()
     {
         cache.save(engine, prompt_tokens, capacity)?;

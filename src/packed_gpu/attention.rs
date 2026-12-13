@@ -15,9 +15,9 @@ const MAX_ROWS: usize = 262_149;
 const MAX_DIRECT: usize = 512;
 // Matches store_attention_value. The remaining local rows mirror the
 // beginning of the ring so a 128-row window always stays contiguous.
-const RING: usize = if cfg!(feature = "hip") { 384 } else { 256 };
+const RING: usize = 384;
 // The draft block can see five proposal rows beyond the target window.
-const LOCAL_ROWS: usize = if cfg!(feature = "hip") { 517 } else { 512 };
+const LOCAL_ROWS: usize = 517;
 const TOP: usize = 512;
 pub(crate) const MAX_KV_STORE_ROWS: usize = 8;
 
@@ -1780,11 +1780,6 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_batched_attention_store_preserves_keys_and_values_bitwise() -> io::Result<()> {
         const CAPACITY: usize = 1024;
-        const START: usize = if cfg!(feature = "hip") {
-            LOCAL_ROWS - 4
-        } else {
-            RING - 2
-        };
         const COUNT: usize = 6;
         let rows: Vec<f32> = (0..COUNT * WIDTH)
             .map(|i| ((i * 47 % 157) as f32 - 78.0) * 0.013)
@@ -1807,7 +1802,7 @@ mod tests {
             let bytes = CAPACITY * WIDTH * if half { 2 } else { 4 };
             let keys = Buffer::new(bytes)?;
             let values = Buffer::new(bytes)?;
-            let store = |batch: bool| -> io::Result<Vec<u8>> {
+            let store = |start: usize, batch: bool| -> io::Result<Vec<u8>> {
                 let mut readback = vec![0; 2 * bytes];
                 for buffer in [&keys, &values] {
                     check("initialize KV test buffer", unsafe {
@@ -1821,7 +1816,7 @@ mod tests {
                             values.address,
                             input.address,
                             CAPACITY as u32,
-                            START as u32,
+                            start as u32,
                             COUNT as u32,
                             phases.as_ptr().cast(),
                             weights.address,
@@ -1837,7 +1832,7 @@ mod tests {
                                 values.address,
                                 input.at(row * WIDTH * size_of::<f32>()),
                                 CAPACITY as u32,
-                                (START + row) as u32,
+                                (start + row) as u32,
                                 phase.as_ptr().cast(),
                                 weights.address,
                                 1e-6,
@@ -1856,21 +1851,21 @@ mod tests {
                 }
                 Ok(readback)
             };
-            let actual = store(true)?;
-            assert_eq!(store(false)?, actual);
-            let values = &actual[bytes..];
-            let stride = bytes / CAPACITY;
-            for i in 0..4 {
+            for start in [RING - 2, LOCAL_ROWS - 4] {
+                let actual = store(start, true)?;
+                assert_eq!(store(start, false)?, actual);
+                let values = &actual[bytes..];
+                let stride = bytes / CAPACITY;
                 let row = |j: usize| &values[j * stride..(j + 1) * stride];
-                let index = if cfg!(feature = "hip") {
-                    START % RING + i
-                } else {
-                    i
-                };
-                assert!(row(index).iter().any(|&b| b != 0));
-                assert_eq!(row(index), row(index + RING));
+                for i in 0..COUNT {
+                    let index = (start + i) % RING;
+                    assert!(row(index).iter().any(|&b| b != 0));
+                    if index + RING < LOCAL_ROWS {
+                        assert_eq!(row(index), row(index + RING));
+                    }
+                }
+                assert!(values[LOCAL_ROWS * stride..].iter().all(|&b| b == 0));
             }
-            assert!(values[LOCAL_ROWS * stride..].iter().all(|&b| b == 0));
         }
         Ok(())
     }

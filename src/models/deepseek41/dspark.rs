@@ -16,7 +16,7 @@ use super::{
 
 const ARCH: &str = "deepseek41-dflash-draft";
 const STAGES: usize = 3;
-pub(super) const CAPTURE_ROWS: usize = if cfg!(feature = "hip") { 3 } else { 2 } * SLIDING_WINDOW;
+pub(super) const CAPTURE_ROWS: usize = 3 * SLIDING_WINDOW;
 pub const BLOCK: usize = 5;
 const COMMIT_ROWS: usize = BLOCK + 1;
 pub(super) const DEFAULT_CONFIDENCE: f32 = 0.6;
