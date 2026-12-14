@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- DeepSeek V4.1 sizes compressed KV banks by compression ratio, saving 384 MiB of GPU memory at a 262,144-token context with FP16 KV.
+
 - The server supports systemd readiness notifications, optional IP restrictions and health checks reporting context size and busy state. Waiting requests time out after 30 seconds with HTTP 429.
 
 - The optional `server` feature adds `hayase-server` with OpenAI-compatible chat, SSE, function calls and separate reasoning and answer fields. It reuses matching system and tool prefixes across sessions and cancels inference on disconnect. Images require an external encoder. Existing CLI settings are unchanged.

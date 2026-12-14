@@ -136,7 +136,6 @@ pub(crate) struct AttentionGeometry {
     pub(crate) rows: usize,
     pub(crate) local_window: usize,
     pub(crate) grouped_output: (usize, usize),
-    pub(crate) compressed_banks: usize,
     pub(crate) half_kv: bool,
 }
 
@@ -255,7 +254,8 @@ impl PairScratch {
 
 struct KvBanks {
     buffer: Buffer,
-    bank_bytes: usize,
+    layout: Vec<(usize, usize)>, // byte offset and row capacity
+    row_bytes: usize,
     transposed_keys: bool,
 }
 
@@ -266,32 +266,38 @@ impl KvBanks {
         half_kv: bool,
         transposed_keys: bool,
     ) -> io::Result<Self> {
-        let item_bytes = if half_kv {
-            size_of::<u16>()
-        } else {
-            size_of::<f32>()
-        };
-        let bank_bytes = rows * WIDTH * item_bytes;
+        Self::with_rows(&vec![rows; banks], half_kv, transposed_keys)
+    }
+
+    fn with_rows(rows: &[usize], half_kv: bool, transposed_keys: bool) -> io::Result<Self> {
+        let row_bytes = WIDTH * if half_kv { 2 } else { 4 };
         let arrays = 1 + usize::from(transposed_keys);
+        let mut bytes = 0;
+        let layout = rows
+            .iter()
+            .map(|&capacity| {
+                let offset = bytes;
+                bytes += capacity * row_bytes * arrays;
+                (offset, capacity)
+            })
+            .collect();
         Ok(Self {
-            buffer: Buffer::new(arrays * bank_bytes * banks)?,
-            bank_bytes,
+            buffer: Buffer::new(bytes)?,
+            layout,
+            row_bytes,
             transposed_keys,
         })
     }
 
     fn bank(&self, index: usize) -> [*mut c_void; 2] {
+        let (offset, rows) = self.layout[index];
         if self.transposed_keys {
-            let offset = 2 * index * self.bank_bytes;
             [
                 self.buffer.at(offset),
-                self.buffer.at(offset + self.bank_bytes),
+                self.buffer.at(offset + rows * self.row_bytes),
             ]
         } else {
-            [
-                std::ptr::null_mut(),
-                self.buffer.at(index * self.bank_bytes),
-            ]
+            [std::ptr::null_mut(), self.buffer.at(offset)]
         }
     }
 }
@@ -399,12 +405,16 @@ impl PackedMatvec {
         model: &Gguf,
         options: AttentionGeometry,
         definitions: &[AttentionLayer],
+        compressed_rows: &[usize],
     ) -> io::Result<()> {
         if options.width != WIDTH
             || !(1..=MAX_ROWS).contains(&options.rows)
             || options.local_window == 0
             || options.local_window > 128
-            || (options.compressed_banks > 0 && options.rows > TOP && !options.half_kv)
+            || (!compressed_rows.is_empty() && options.rows > TOP && !options.half_kv)
+            || compressed_rows
+                .iter()
+                .any(|&n| n == 0 || n > options.rows || (options.rows <= TOP && n != options.rows))
             || definitions.is_empty()
         {
             return Err(io::Error::other("invalid GPU attention geometry"));
@@ -417,7 +427,7 @@ impl PackedMatvec {
                 || definition.sink.len() != options.heads
                 || definition
                     .compressed_source
-                    .is_some_and(|i| i >= options.compressed_banks)
+                    .is_some_and(|i| i >= compressed_rows.len())
             {
                 return Err(io::Error::other("invalid GPU attention layer parameters"));
             }
@@ -451,7 +461,7 @@ impl PackedMatvec {
         } else {
             options.rows
         };
-        let sparse = options.rows > TOP && options.compressed_banks != 0;
+        let sparse = options.rows > TOP && !compressed_rows.is_empty();
         let tile_partials =
             if self.tiled_attention && options.half_kv && Self::supports_tiled_attention() {
                 let bytes = unsafe {
@@ -463,15 +473,8 @@ impl PackedMatvec {
             };
         let transposed = tile_partials.is_none();
         let raw = KvBanks::reserve(local_rows, layers.len(), options.half_kv, transposed)?;
-        let compressed = (options.compressed_banks != 0)
-            .then(|| {
-                KvBanks::reserve(
-                    options.rows,
-                    options.compressed_banks,
-                    options.half_kv,
-                    transposed && !sparse,
-                )
-            })
+        let compressed = (!compressed_rows.is_empty())
+            .then(|| KvBanks::with_rows(compressed_rows, options.half_kv, transposed && !sparse))
             .transpose()?;
         let gathered = sparse
             .then(|| KvBanks::reserve(TOP, 1, true, transposed))
@@ -775,8 +778,10 @@ impl PackedMatvec {
             .ok_or_else(|| io::Error::other("GPU attention layer out of range"))?;
         let shape = state.options;
         if step.position >= shape.rows
-            || step.compressed_rows > shape.rows
-            || (step.compressed_rows != 0 && layer.compressed_source.is_none())
+            || step.compressed_rows
+                > layer
+                    .compressed_source
+                    .map_or(0, |i| state.compressed.as_ref().unwrap().layout[i].1)
         {
             return Err(io::Error::other("invalid GPU attention step"));
         }
@@ -826,13 +831,20 @@ impl PackedMatvec {
         scratch: *mut c_void,
     ) -> io::Result<()> {
         let count = rows.len() / WIDTH;
+        let capacity = self
+            .attention
+            .as_ref()
+            .and_then(|a| a.compressed.as_ref())
+            .zip(work.layer.compressed_source)
+            .map(|(banks, i)| banks.layout[i].1)
+            .ok_or_else(|| io::Error::other("missing compressed bank"))?;
         self.upload_activation(scratch, rows)?;
         self.launch("store compressed attention rows", |_| unsafe {
             ds_gpu_store_compressed_rows(
                 work.compressed[0],
                 work.compressed[1],
                 scratch,
-                work.shape.rows as u32,
+                capacity as u32,
                 start as u32,
                 count as u32,
                 work.shape.half_kv,
@@ -1347,6 +1359,17 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn compressed_banks_use_independent_capacities() -> io::Result<()> {
+        let banks = KvBanks::with_rows(&[513, 513, 513, 1027], true, false)?;
+        assert_eq!(banks.buffer.bytes, (513 * 3 + 1027) * 1024);
+        for i in 0..4 {
+            assert_eq!(banks.bank(i)[1], banks.buffer.at(i * 513 * 1024));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn verification_index_scores_match_scalar_prefixes() -> io::Result<()> {
         let mut gpu = PackedMatvec::new(4, 4096, 512)?.with_expert_scratch(4096, 128, 7)?;
         gpu.reserve_prefill(5, 4096, false)?;
@@ -1775,7 +1798,6 @@ mod tests {
                     rows: CAPACITY,
                     local_window: 128,
                     grouped_output: (0, 0),
-                    compressed_banks: 1,
                     half_kv: half,
                 },
                 layer,
@@ -1991,10 +2013,10 @@ impl PackedMatvec {
             .as_ref()
             .ok_or_else(|| io::Error::other("missing local KV"))?
             .raw;
-        let offset = first * raw.bank_bytes * (1 + usize::from(raw.transposed_keys));
-        if offset >= raw.buffer.bytes {
-            return Err(io::Error::other("invalid KV suffix"));
-        }
+        let &(offset, _) = raw
+            .layout
+            .get(first)
+            .ok_or_else(|| io::Error::other("invalid KV suffix"))?;
         super::check("clear upper local KV", unsafe {
             ds_gpu_zero(raw.buffer.at(offset), raw.buffer.bytes - offset)
         })

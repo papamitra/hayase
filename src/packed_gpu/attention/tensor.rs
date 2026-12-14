@@ -951,7 +951,6 @@ mod tests {
             rows: 32,
             local_window: 32,
             grouped_output: (1, 512),
-            compressed_banks: 0,
             half_kv: true,
         };
         gpu.attention = Some(DeviceAttention {
