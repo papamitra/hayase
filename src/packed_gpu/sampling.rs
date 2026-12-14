@@ -1,0 +1,236 @@
+use super::{Buffer, PackedMatvec, check, ds_gpu_upload};
+use crate::sampling::Sampling;
+use std::{
+    ffi::c_void,
+    io::{self, Read},
+};
+
+// Matches sampling::Options in gpu/sampling.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Options {
+    seed: u64,
+    position: u64,
+    top_k: u32,
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    repetition: f32,
+    frequency: f32,
+    presence: f32,
+}
+
+unsafe extern "C" {
+    fn ds_gpu_sample_workspace(n: u32, bytes: *mut usize) -> i32;
+    fn ds_gpu_sample(
+        logits: *const c_void,
+        scratch: *mut c_void,
+        bytes: usize,
+        n: u32,
+        opts: *const Options,
+    ) -> i32;
+}
+
+pub(crate) struct Sampler {
+    workspace: Buffer,
+    vocab: u32,
+    options: Option<Options>,
+}
+
+impl Sampler {
+    pub(crate) fn reserve(vocab: usize) -> io::Result<Self> {
+        if vocab == 0 || vocab > i32::MAX as usize {
+            return Err(io::Error::other("invalid sampling vocabulary"));
+        }
+        let mut bytes = 0;
+        check("size GPU sampler", unsafe {
+            ds_gpu_sample_workspace(vocab as u32, &mut bytes)
+        })?;
+        Ok(Self {
+            workspace: Buffer::new(bytes)?,
+            vocab: vocab as u32,
+            options: None,
+        })
+    }
+
+    fn reset(&mut self, policy: Sampling, prompt: &[u32]) -> io::Result<()> {
+        self.options = None;
+        if policy.is_greedy() {
+            return Ok(());
+        }
+        // High bit marks prompt membership for repetition penalty. Low bits
+        // count only generated occurrences for frequency and presence.
+        let mut counts = vec![0u32; self.vocab as usize];
+        if policy.repetition_penalty != 1. {
+            for &id in prompt {
+                *counts
+                    .get_mut(id as usize)
+                    .ok_or_else(|| io::Error::other("invalid prompt token"))? = 1 << 31;
+            }
+        }
+        check("reset sampling counts", unsafe {
+            ds_gpu_upload(
+                self.workspace.address,
+                counts.as_ptr().cast(),
+                size_of_val(&counts[..]),
+            )
+        })?;
+        let seed = if let Some(seed) = policy.seed {
+            seed
+        } else {
+            let mut bytes = [0; 8];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+            u64::from_ne_bytes(bytes)
+        };
+        self.options = Some(Options {
+            seed,
+            position: 0,
+            top_k: policy.top_k,
+            temperature: policy.temperature,
+            top_p: policy.top_p,
+            min_p: policy.min_p,
+            repetition: policy.repetition_penalty,
+            frequency: policy.frequency_penalty,
+            presence: policy.presence_penalty,
+        });
+        Ok(())
+    }
+}
+
+impl PackedMatvec {
+    pub(crate) fn start_sampling(&mut self, policy: Sampling, prompt: &[u32]) -> io::Result<()> {
+        match self.sampler.as_mut() {
+            Some(sampler) => sampler.reset(policy, prompt),
+            None if policy.is_greedy() => Ok(()),
+            None => Err(io::Error::other("sampling workspace not reserved")),
+        }
+    }
+
+    pub(crate) fn sampling(&self) -> bool {
+        self.sampler.as_ref().is_some_and(|s| s.options.is_some())
+    }
+
+    pub(crate) fn select_output(&mut self, vocab: usize, row: usize) -> io::Result<u32> {
+        if !self.sampling() {
+            debug_assert_eq!(row, 0);
+            return self.greedy_output(None, vocab);
+        }
+        let sampler = self.sampler.as_mut().unwrap();
+        if vocab != sampler.vocab as usize || row >= super::MAX_OUTPUT_WINDOW {
+            return Err(io::Error::other("invalid sampling shape"));
+        }
+        let stride = vocab * size_of::<f32>();
+        self.output.require("sample logits", (row + 1) * stride)?;
+        let logits = self.output.at(row * stride);
+        let result = sampler.workspace.at(stride);
+        let state = sampler.options.as_mut().unwrap();
+        let options = *state;
+        state.position += 1;
+        let scratch = sampler.workspace.address;
+        let bytes = sampler.workspace.bytes;
+        self.launch("sample output", |_| unsafe {
+            ds_gpu_sample(logits, scratch, bytes, vocab as u32, &options)
+        })?;
+        let mut id = 0u32;
+        self.download_bytes(result, (&mut id as *mut u32).cast(), size_of::<u32>())?;
+        if id as usize >= vocab {
+            return Err(io::Error::other("non-finite sampling scores"));
+        }
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn gpu_sampling_filters_penalties_and_request_reset() -> io::Result<()> {
+        const N: usize = 129280;
+        let mut gpu = PackedMatvec::new(4, 4096, 2 * N)?;
+        gpu.sampler = Some(Sampler::reserve(N)?);
+        let mut scores = vec![-1000.; 2 * N];
+        scores[7] = 3.;
+        scores[N - 1] = 2.;
+        scores[N + 15] = 2.;
+        scores[N + 19] = 1.;
+        gpu.upload_activation(gpu.output.address, &scores)?;
+        let policy = Sampling {
+            temperature: 1.,
+            seed: Some(0),
+            ..Default::default()
+        };
+        // SplitMix64(0) gives 0.8833, between softmax(1) and softmax(1/0.4).
+        for (params, expected) in [
+            (policy, N - 1),
+            (
+                Sampling {
+                    temperature: 0.4,
+                    ..policy
+                },
+                7,
+            ),
+            (Sampling { top_k: 1, ..policy }, 7),
+            (
+                Sampling {
+                    top_p: 0.7,
+                    ..policy
+                },
+                7,
+            ),
+            (
+                Sampling {
+                    min_p: 0.4,
+                    ..policy
+                },
+                7,
+            ),
+            (
+                Sampling {
+                    temperature: 0.,
+                    repetition_penalty: 2.,
+                    ..policy
+                },
+                N - 1,
+            ),
+        ] {
+            gpu.start_sampling(params, &[7])?;
+            assert_eq!(gpu.select_output(N, 0)?, expected as u32);
+        }
+        let penalties = Sampling {
+            temperature: 0.,
+            presence_penalty: 0.6,
+            frequency_penalty: 0.6,
+            ..policy
+        };
+        for _ in 0..2 {
+            gpu.start_sampling(penalties, &[15])?;
+            assert_eq!(gpu.select_output(N, 1)?, 15);
+            assert_eq!(gpu.select_output(N, 1)?, 19);
+        }
+        gpu.start_sampling(Default::default(), &[])?;
+        assert!(!gpu.sampling());
+        assert_eq!(gpu.select_output(N, 0)?, 7);
+        // Ties, a partial final tile, and a nucleus spanning multiple tiles.
+        scores.fill(0.);
+        gpu.upload_activation(gpu.output.address, &scores)?;
+        gpu.start_sampling(
+            Sampling {
+                top_k: 1025,
+                top_p: 0.5,
+                ..policy
+            },
+            &[],
+        )?;
+        assert_eq!(gpu.select_output(N, 0)?, 453);
+        gpu.start_sampling(policy, &[])?;
+        assert_eq!(
+            gpu.select_output(N, 1)?,
+            (0.8833108082136426 * N as f64) as u32
+        );
+        scores[N - 2] = f32::NAN;
+        gpu.upload_activation(gpu.output.address, &scores)?;
+        assert!(gpu.select_output(N, 0).is_err());
+        Ok(())
+    }
+}

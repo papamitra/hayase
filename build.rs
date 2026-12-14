@@ -4,6 +4,7 @@ fn main() {
     for file in [
         "gpu/build.sh",
         "gpu/backend.cu",
+        "gpu/sampling.h",
         "gpu/wmma.h",
         "gpu/quant-kernel.h",
         "gpu/attention-kernel.h",

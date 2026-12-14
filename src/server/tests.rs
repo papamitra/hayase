@@ -174,6 +174,7 @@ async fn worker_uses_injected_chat_adapter() {
                     .as_str()
                     .ok_or("missing text")?;
                 Ok(Prepared {
+                    sampling: Default::default(),
                     text: format!("!{text}!"),
                     special_ranges: Some(vec![0..1, text.len() + 1..text.len() + 2]),
                     files: None,

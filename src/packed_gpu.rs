@@ -24,6 +24,7 @@ mod pressure;
 mod resident;
 mod residual;
 mod routed;
+mod sampling;
 use attention::DeviceAttention;
 pub(crate) use attention::{
     AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys, IndexMap,
@@ -39,6 +40,7 @@ use resident::{ResidentWeights, cache_budget};
 pub(crate) use routed::WarmPolicy;
 use routed::{Claim, RoutedWeights};
 pub(crate) use routed::{ExpertLayerPlacement, RoutedCacheProfile};
+pub(crate) use sampling::Sampler;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WeightCacheBudget {
@@ -513,6 +515,7 @@ pub struct PackedMatvec {
     weights: Buffer,
     input: Buffer,
     output: Buffer,
+    pub(crate) sampler: Option<Sampler>,
     dense_q8_input: Option<Buffer>,
     q8_attention_output: bool,
     query_q8_input: Option<Buffer>,
@@ -578,6 +581,7 @@ impl PackedMatvec {
             weights: Buffer::new(weight_bytes)?,
             input: Buffer::new(input_bytes)?,
             output: Buffer::new(output_bytes)?,
+            sampler: None,
             dense_q8_input: None,
             q8_attention_output: false,
             query_q8_input: None,

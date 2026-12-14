@@ -12,6 +12,7 @@ pub(super) fn render(
     images: Vec<String>,
     parser: Parser,
     effort: Option<u64>,
+    sampling: super::Requested,
 ) -> Result<Prompt, &'static str> {
     for message in messages.iter_mut() {
         if let Some(calls) = message["tool_calls"].as_array_mut() {
@@ -31,11 +32,18 @@ pub(super) fn render(
     if !tools.is_empty() {
         data["tools"] = Json::Array(tools);
     }
-    let request: ChatCompletionRequest =
+    let mut request: ChatCompletionRequest =
         serde_json::from_value(data).map_err(|_| "invalid recipe request")?;
+    sampling.apply(&mut request);
     let converted = request
         .convert(ConversionOptions::default())
         .map_err(|_| "recipe rejected conversation")?;
+    let options = converted.inference_options;
+    let mut sampling = sampling.resolve(
+        options.temperature.ok_or("missing recipe temperature")?,
+        options.top_p.ok_or("missing recipe top_p")?,
+    );
+    sampling.seed = options.seed;
     let rendered = DeepseekV41Encoding::new().render_conversation(&converted.conversation);
     if rendered.image_sources.len() != images.len() {
         return Err("image count mismatch");
@@ -82,6 +90,7 @@ pub(super) fn render(
         return Err("image count mismatch");
     }
     Ok(Prompt {
+        sampling,
         text,
         images,
         parser,
@@ -230,4 +239,47 @@ mod tests {
         let assistant = t.token_to_id("<｜Assistant｜>").unwrap();
         assert_eq!(ids.iter().filter(|&&id| id == assistant).count(), 1);
     }
+}
+
+#[test]
+fn sampling_modes_preserve_prompt_and_resolve_v41_options() {
+    use super::{Mode, Template};
+    let mut data = json!({"messages":[{"role":"user","content":"Hello"}],"seed":42,"temperature":0.25,"top_p":0.3,"top_k":15,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.25,"frequency_penalty":0.5});
+    let custom = Template::Recipe.render(data.clone()).unwrap();
+    let p = custom.sampling;
+    assert_eq!(
+        (p.seed, p.temperature, p.top_p, p.top_k, p.min_p),
+        (Some(42), 0.25, 0.3, 15, 0.05)
+    );
+    assert_eq!(
+        (
+            p.repetition_penalty,
+            p.presence_penalty,
+            p.frequency_penalty
+        ),
+        (1.1, 0.25, 0.5)
+    );
+    let greedy = Template::Recipe
+        .render_with_mode(data.clone(), Mode::Greedy)
+        .unwrap();
+    assert_eq!(custom.text, greedy.text);
+    assert!(greedy.sampling.is_greedy());
+    data["sampling_mode"] = json!("recipe");
+    let strict = Template::Recipe
+        .render_with_mode(data.clone(), Mode::Greedy)
+        .unwrap();
+    assert_eq!(custom.text, strict.text);
+    let p = strict.sampling;
+    assert_eq!(
+        (p.seed, p.temperature, p.top_p, p.top_k),
+        (Some(42), 1., 0.95, 0)
+    );
+    data["reasoning_effort"] = json!("none");
+    let p = Template::Recipe.render(data).unwrap().sampling;
+    assert_eq!((p.temperature, p.top_p), (0.25, 1.));
+    let p = Template::Recipe
+        .render(json!({"messages":[{"role":"user","content":"Hi"}]}))
+        .unwrap()
+        .sampling;
+    assert_eq!((p.temperature, p.top_p, p.seed), (1., 1., None));
 }

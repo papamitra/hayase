@@ -56,7 +56,7 @@ async fn run() -> Result<(), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
         println!(
-            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
+            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_SAMPLING_MODE (custom, recipe, greedy), HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
         );
         return Ok(());
     }

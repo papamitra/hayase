@@ -6,6 +6,8 @@ use std::{
 
 #[derive(serde::Deserialize)]
 pub struct Request {
+    #[serde(skip)]
+    pub sampling: crate::sampling::Sampling,
     pub request_id: Option<u64>,
     pub prompt: String,
     // Only the in-process renderer can mark control tokens.

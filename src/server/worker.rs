@@ -120,6 +120,7 @@ impl Session for Worker {
             });
             return Some((
                 Request {
+                    sampling: prompt.sampling,
                     request_id: Some(id),
                     prompt: prompt.text,
                     max_tokens: limit,

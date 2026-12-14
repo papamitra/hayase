@@ -77,7 +77,7 @@ python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jso
 
 ## ビルド
 
-Rust、Cargo、対象GPUの開発環境を用意し、リポジトリのルートで該当するコマンドを実行してください。
+Rust、Cargo、対象GPUの開発環境を用意し、リポジトリのルートで該当するコマンドを実行してください。 GPUビルドにはROCmのhipCUBまたはCUDAのCUBヘッダーが必要です。
 
 ```sh
 # R9700 with ROCm 10.1.0
@@ -109,11 +109,31 @@ R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを�
 接続元を制限する場合は `HAYASE_ALLOWED_IPS` に許可するIPアドレスをカンマ区切りで指定します。制限はヘルスチェックにも適用します。未設定時はすべての接続元を受け付けます。systemdの `Type=notify` では、モデルの準備が整うまで起動完了を待ちます。ヘルスチェックは文脈長 `context` と、処理中または待機中の依頼があるかを示す `busy` を返します。
 
 - 起動後は `GET /health` で確認できます。`GET /v1/models` と `POST /v1/chat/completions` には `Authorization: Bearer <HAYASE_API_KEYの値>` が必要です。
-- 同時推論は1件で、最大2件が待機できます。待ち時間が30秒を超えるとHTTP 429を返します。生成はgreedy固定です。`max_tokens` または `max_completion_tokens` は起動設定と文脈の残りの範囲で適用します。`stream: true` でSSEを返し、切断時に処理を中断します。
+- 同時推論は1件で、最大2件が待機できます。待ち時間が30秒を超えるとHTTP 429を返します。`max_tokens` または `max_completion_tokens` は起動設定と文脈の残りの範囲で適用します。`stream: true` でSSEを返し、切断時に処理を中断します。
 - 思考モードは既定で有効です。`reasoning_effort` を省略するか、`null` または `"auto"` を指定すると、強度はチャットテンプレートの既定値になります。直接回答を得るには `"none"` または `chat_template_kwargs.enable_thinking: false` を指定します。
 - 強度は `low`、`medium`、`high`、`max`（順に50、62、75、100）または1～100の整数で指定できます。思考は `reasoning_content`、回答は `content` に返します。関数ツールは `tool_choice` の `auto` と `none` に対応します。
 - 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
 - 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は24 MiBまで、画像は1枚10 MiBまで、最大16枚です。
+
+### サンプリング
+
+サーバーの既定は `HAYASE_SAMPLING_MODE` で変更できます。リクエストのトップレベルに `"sampling_mode": "custom"` などを指定すると、そのリクエストだけ切り替わります。CLIとベンチマークはgreedyのままです。
+
+| モード | トークンの選び方 |
+|---|---|
+| `custom`（API既定） | Thinking中もクライアントの指定を優先します。温度とtop_pの省略時はRecipeの既定値を使います。V4.1 Flashではどちらも1.0で、Jinjaでも同じです。 |
+| `recipe` | Recipeバックエンド専用。Thinking中の温度は1.0で、top_pの下限は0.95です。Thinking無効時は温度の指定を使い、top_pは1.0です。custom専用項目は無視します。 |
+| `greedy` | サンプリング指定を無視して最大スコアのトークンを選びます。従来の動作です。 |
+
+SillyTavernなどから送る設定例
+
+```json
+{"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.02, "seed": 42}
+```
+
+- `temperature` は0～2、`top_p` は0より大きく1以下です。customの温度0はペナルティ適用後の最大値を選びます。`seed` は0～2⁶³−1の整数です。省略時とcustomの−1では毎回乱数を初期化します。固定seedでも近似計算やキャッシュ状態で出力は変わり得ます。
+- customでは入力と生成に出現したトークンに `repetition_penalty`（0.01～100、既定1）を適用します。生成中の出現回数に応じて `frequency_penalty`、一度でも出現した場合は `presence_penalty`（各−2～2、既定0）を引きます。履歴はリクエストごとに初期化します。
+- GPUで上位 `top_k` 件（0、−1で無効）、最大確率に対する比率 `min_p`（0～1）、累積確率 `top_p` の順に絞って抽選します。top_kとmin_pはcustom専用で、既定は0です。DSparkの候補は本体の抽選結果と一致する間だけ採用します。設定によって採択率や生成速度が下がることがあります。
 
 ## SSDからのexpert読み出しを減らす
 

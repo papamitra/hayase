@@ -931,6 +931,9 @@ pub(in crate::models) fn run_session(
     if wmma_attention {
         tiled_attention = true;
     }
+    let sampler = serving
+        .then(|| crate::packed_gpu::Sampler::reserve(super::VOCAB))
+        .transpose()?;
     let mut engine = DeepSeek41::with_cache_budget(
         &model,
         WeightCacheBudget {
@@ -945,6 +948,7 @@ pub(in crate::models) fn run_session(
         context,
         fp16_index,
     )?;
+    engine.gpu.sampler = sampler;
     if cpu_expert && !gpu_residual {
         return Err("--cpu-expert requires --gpu-residual".into());
     }
@@ -1313,6 +1317,7 @@ pub(in crate::models) fn run_session(
         trace.emit("ready", Json::Object(ready))?;
     }
     let settings = GenerationSettings {
+        sampling: Default::default(),
         capacity,
         limit,
         eos,
@@ -1389,6 +1394,7 @@ pub(in crate::models) fn run_session(
                 }
                 BatchInput::Stream(job, cancelled) => {
                     engine.cancelled = cancelled;
+                    request.sampling = job.sampling;
                     let tokenizer = stream_tokenizer.as_ref().expect("stream tokenizer");
                     let legacy = |prompt: &mut Vec<u32>| {
                         tokenizer
@@ -1620,6 +1626,7 @@ fn cancellation_only_targets_the_named_request() {
 }
 
 struct GenerationSettings {
+    sampling: crate::sampling::Sampling,
     capacity: usize,
     limit: usize,
     eos: u32,
@@ -1656,6 +1663,7 @@ fn generate(
         tokenizer,
     } = input;
     let GenerationSettings {
+        sampling,
         capacity,
         limit,
         eos,
@@ -1666,6 +1674,7 @@ fn generate(
         draft_confidence,
         max_draft_backoff,
     } = *settings;
+    engine.gpu.start_sampling(sampling, &prompt)?;
     engine.gpu.gemm_calls = 0;
     engine.gpu.gemm_trials = 0;
     engine.gpu.cpu_routes = 0;
@@ -1713,7 +1722,7 @@ fn generate(
         }
     }
     let started = trace.as_ref().map(|_| Instant::now());
-    let mut token = engine.prefill_chunk_greedy(final_chunk)?;
+    let mut token = engine.prefill_chunk_pick(final_chunk)?;
     if final_chunk.len() > super::SLIDING_WINDOW
         && let Some(cache) = prefix.as_mut()
     {
@@ -1823,9 +1832,9 @@ fn generate(
             .filter(|_| from_dspark || !candidates.is_empty())
             .map(|_| Instant::now());
         let (tokens, count, phase, accepted_now) = if candidates.is_empty() {
-            (vec![engine.forward_greedy(token)?], 1, "decode", 0)
+            (vec![engine.forward_pick(token)?], 1, "decode", 0)
         } else {
-            let draft = engine.verify_greedy(token, candidates)?;
+            let draft = engine.verify_target(token, candidates)?;
             verification_rounds += 1;
             drafted += candidates.len();
             accepted += draft.accepted;

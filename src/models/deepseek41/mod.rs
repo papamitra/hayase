@@ -1591,13 +1591,13 @@ impl<'a> DeepSeek41<'a> {
         }
     }
 
-    fn forward_greedy(&mut self, token: u32) -> io::Result<u32> {
+    fn forward_pick(&mut self, token: u32) -> io::Result<u32> {
         if self.uses_gpu_residual() {
             self.run_residual_window(&[token], None)?;
-            return self.token_greedy(OutputHeadInput::Residual(0));
+            return self.pick_token(OutputHeadInput::Residual(0));
         }
         let state = self.forward_host(token)?;
-        self.token_greedy(OutputHeadInput::Streams(&state))
+        self.pick_token(OutputHeadInput::Streams(&state))
     }
 
     fn forward_host(&mut self, token: u32) -> io::Result<TokenState> {
@@ -1751,8 +1751,8 @@ impl<'a> DeepSeek41<'a> {
         })
     }
 
-    fn token_greedy(&mut self, input: OutputHeadInput<'_>) -> io::Result<u32> {
-        self.read_output_head(input, |gpu| gpu.greedy_output(None, VOCAB))
+    fn pick_token(&mut self, input: OutputHeadInput<'_>) -> io::Result<u32> {
+        self.read_output_head(input, |gpu| gpu.select_output(VOCAB, 0))
     }
 
     fn read_output_head<T>(

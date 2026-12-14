@@ -434,16 +434,16 @@ impl DeepSeek41<'_> {
         }
     }
 
-    pub(super) fn prefill_chunk_greedy(&mut self, tokens: &[u32]) -> io::Result<u32> {
+    pub(super) fn prefill_chunk_pick(&mut self, tokens: &[u32]) -> io::Result<u32> {
         if let [token] = tokens {
-            return self.forward_greedy(*token);
+            return self.forward_pick(*token);
         }
         if self.gpu_residual_prefill {
             self.run_residual_window(tokens, None)?;
-            return self.token_greedy(OutputHeadInput::Residual(tokens.len() - 1));
+            return self.pick_token(OutputHeadInput::Residual(tokens.len() - 1));
         }
         let states = self.run_prefill_chunk(tokens, None)?;
-        self.token_greedy(OutputHeadInput::Streams(
+        self.pick_token(OutputHeadInput::Streams(
             states.last().expect("validated prefill chunk"),
         ))
     }
@@ -451,16 +451,24 @@ impl DeepSeek41<'_> {
     /// Check candidate continuation tokens with the same greedy target used by forward.
     /// Candidates must exclude EOS. On success, the last returned token is still pending.
     pub fn verify_greedy(&mut self, token: u32, candidates: &[u32]) -> io::Result<VerifiedDraft> {
+        if self.gpu.sampling() {
+            return Err(io::Error::other("greedy verification during sampling"));
+        }
+        self.verify_target(token, candidates)
+    }
+
+    pub(super) fn verify_target(
+        &mut self,
+        token: u32,
+        candidates: &[u32],
+    ) -> io::Result<VerifiedDraft> {
         let residual = self.uses_gpu_residual();
         if candidates.is_empty()
             || candidates.len() >= self.prefill_capacity()
             || self.routing_counts.is_some()
             || (residual && candidates.len() >= self.gpu.residual_rows())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid greedy draft",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid draft"));
         }
         let start = self.history.len();
         let mut input = Vec::with_capacity(candidates.len() + 1);
@@ -523,19 +531,29 @@ impl DeepSeek41<'_> {
                             if let Some(profile) = &mut model.profile {
                                 profile.output_head_q8_1 += n as u64;
                             }
-                            model.gpu.greedy_projected_rows(VOCAB, &mut picks[..n])
+                            // Projection can be batched, but sampling must stop on
+                            // the first mismatch to keep RNG and penalties in sync.
+                            if model.gpu.sampling() {
+                                Ok(())
+                            } else {
+                                model.gpu.greedy_projected_rows(VOCAB, &mut picks[..n])
+                            }
                         },
                     )?;
                     self.verification_output_pairs += n / 2;
                 }
                 let target = if projected.contains(&i) {
-                    let token = picks[i - projected.start];
+                    let token = if self.gpu.sampling() {
+                        self.gpu.select_output(VOCAB, i - projected.start)?
+                    } else {
+                        picks[i - projected.start]
+                    };
                     if token as usize >= VOCAB {
                         return Err(io::Error::other("DS returned non-finite logits"));
                     }
                     token
                 } else {
-                    self.token_greedy(match &states {
+                    self.pick_token(match &states {
                         Some(host) => OutputHeadInput::Streams(&host[i]),
                         None => OutputHeadInput::Residual(i),
                     })?

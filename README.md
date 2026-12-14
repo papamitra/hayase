@@ -77,7 +77,7 @@ Both machines used an external expert profile with SHA-256 `2fe610def36128ecfb4e
 
 ## Build
 
-With Rust, Cargo, and the GPU toolkit installed, run the command for your GPU from the repository root.
+With Rust, Cargo, and the GPU toolkit installed, run the command for your GPU from the repository root. GPU builds require the hipCUB headers from ROCm or CUB from CUDA.
 
 ```sh
 # R9700 with ROCm 10.1.0
@@ -109,11 +109,31 @@ For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a
 Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to restrict all endpoints, including health checks. Without it, the listener accepts any peer. Under systemd, `Type=notify` waits for model readiness. The health response includes `context` and `busy` (running or queued work).
 
 - Check readiness with `GET /health`. Both `GET /v1/models` and `POST /v1/chat/completions` require `Authorization: Bearer <value of HAYASE_API_KEY>`.
-- One request runs at a time with room for two waiting requests. Waiting longer than 30 seconds for a worker returns HTTP 429. Generation is greedy. The server caps `max_tokens` or `max_completion_tokens` at the configured limit and remaining context. Set `stream: true` for SSE. Disconnecting cancels inference.
+- One request runs at a time with room for two waiting requests. Waiting longer than 30 seconds for a worker returns HTTP 429. The server caps `max_tokens` or `max_completion_tokens` at the configured limit and remaining context. Set `stream: true` for SSE. Disconnecting cancels inference.
 - Thinking is on by default. Omit `reasoning_effort` or set it to `null` or `"auto"` to use the chat template’s default effort. For direct answers set it to `"none"` or set `chat_template_kwargs.enable_thinking` to `false`.
 - Explicit effort levels are `low`, `medium`, `high`, `max` (50, 62, 75, 100) or an integer from 1 to 100. The server returns reasoning in `reasoning_content` and the answer in `content`. Function tools support `auto` and `none` for `tool_choice`.
 - Text requests in one process reuse identical token prefixes across sessions. The server keeps one checkpoint for system instructions and tool definitions before the first user turn, rounded down to a multiple of 128 tokens. See `usage.prompt_tokens_details.cached_tokens`. For SSE enable `stream_options.include_usage`. Pass `--no-reuse-prefix` to avoid sharing cached prefixes between users or to enable tracing.
 - Images require an external SVE1 encoder. Set `HAYASE_VISION_ENCODER`, `HAYASE_MMPROJ` and `HAYASE_VISION_MODEL` to the executable, projection weights and the same first model shard. Use Base64 JPEG, PNG or WebP data URLs in `image_url.url`. Limits are 24 MiB per body, 10 MiB per image and 16 images.
+
+### Sampling
+
+Set the server default with `HAYASE_SAMPLING_MODE`. A top-level request field such as `"sampling_mode": "custom"` overrides it for one request. The CLI and benchmarks remain greedy.
+
+| Mode | Token selection |
+|---|---|
+| `custom` (API default) | Explicit client values take precedence even during thinking. Omitted temperature and top_p follow Recipe defaults, both 1.0 for V4.1 Flash. Jinja uses the same defaults. |
+| `recipe` | Requires the Recipe backend. Thinking fixes temperature at 1.0 and floors top_p at 0.95. With thinking off, temperature follows the request and top_p is 1.0. Custom-only controls are ignored. |
+| `greedy` | Always selects the highest score and ignores sampling fields. This restores the previous behavior. |
+
+Example fields for a client such as SillyTavern
+
+```json
+{"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.02, "seed": 42}
+```
+
+- `temperature` ranges from 0 to 2 and `top_p` must be positive and at most 1. In custom mode, temperature zero selects the maximum after penalties. `seed` accepts integers from 0 through 2⁶³−1. Omit it or send −1 in custom mode for a fresh random seed. Approximate computation and cache state can change outputs even with a fixed seed.
+- Custom mode applies `repetition_penalty` (0.01–100, default 1) to tokens seen in the prompt or completion. It subtracts `frequency_penalty` per generated occurrence and `presence_penalty` once for any generated occurrence (both −2 to 2, default 0). Counts reset for every request.
+- The GPU filters by `top_k` (0 or −1 disables it), `min_p` relative to the highest probability (0–1), then cumulative `top_p` before drawing. Both top_k and min_p are custom-only and default to 0. DSpark accepts proposals only while they match target draws. Sampling can reduce acceptance and throughput.
 
 ## Optional disk expert pruning
 

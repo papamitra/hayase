@@ -9,11 +9,11 @@ esac
 out=${2:-"target/packed-$backend"}
 mkdir -p "$out"
 if [ "$backend" = hip ]; then
-    "${HIPCC:-hipcc}" -O3 -x hip --offload-arch=gfx1201 -shared -fPIC \
+    "${HIPCC:-hipcc}" -std=c++17 -O3 -x hip --offload-arch=gfx1201 -shared -fPIC \
         gpu/backend.cu -o "$out/libinference_packed_gpu.so"
 else
     cuda_root=${CUDA_HOME:-/usr/local/cuda}
-    "$cuda_root/bin/nvcc" -O3 -arch=sm_121 -shared -Xcompiler=-fPIC \
+    "$cuda_root/bin/nvcc" -std=c++17 -O3 -arch=sm_121 -shared -Xcompiler=-fPIC \
         "-Xlinker=-rpath" "-Xlinker=$cuda_root/lib64" \
         gpu/backend.cu -lcuda -o "$out/libinference_packed_gpu.so"
 fi

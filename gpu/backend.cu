@@ -13,6 +13,7 @@
 #define GPU_OUT_OF_MEMORY cudaErrorMemoryAllocation
 #endif
 
+#include "sampling.h"
 #include "quant-kernel.h"
 #include "attention-kernel.h"
 #include "expert-q8-kernel.h"

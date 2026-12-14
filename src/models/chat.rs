@@ -11,6 +11,7 @@ pub trait OutputParser: Send {
 }
 
 pub struct Prepared {
+    pub sampling: crate::sampling::Sampling,
     pub text: String,
     pub special_ranges: Option<Vec<Range<usize>>>,
     pub image_files: Vec<PathBuf>,

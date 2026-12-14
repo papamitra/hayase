@@ -41,7 +41,12 @@ fn to_json(value: minijinja::Value) -> Result<String, Error> {
 #[path = "chat_recipe.rs"]
 mod recipe;
 
+#[path = "chat_sampling.rs"]
+mod sampling;
+use sampling::{Mode, Requested};
+
 struct Adapter {
+    mode: Mode,
     template: Template,
     vision: Option<Vision>,
 }
@@ -60,7 +65,16 @@ pub(super) fn load() -> Result<Box<dyn ChatAdapter>, chat::Error> {
         Ok("recipe") => return Err("build with --features deepseek-recipe".into()),
         _ => return Err("invalid HAYASE_CHAT_BACKEND".into()),
     };
+    let mode = match std::env::var("HAYASE_SAMPLING_MODE") {
+        Ok(name) => Mode::parse(&name)?,
+        Err(std::env::VarError::NotPresent) => Mode::Custom,
+        Err(_) => return Err("invalid HAYASE_SAMPLING_MODE".into()),
+    };
+    if mode == Mode::Recipe && matches!(template, Template::Jinja(_)) {
+        return Err("recipe sampling requires recipe backend".into());
+    }
     Ok(Box::new(Adapter {
+        mode,
         template,
         vision: None,
     }))
@@ -72,7 +86,7 @@ impl ChatAdapter for Adapter {
     }
     fn prepare(&mut self, data: Json) -> Preparation<'_> {
         Box::pin(async move {
-            let mut prompt = self.template.render(data)?;
+            let mut prompt = self.template.render_with_mode(data, self.mode)?;
             // Cancellation must discard a child with an outstanding response.
             let mut vision = self.vision.take();
             let (files, image_files) = prompt
@@ -81,6 +95,7 @@ impl ChatAdapter for Adapter {
                 .map_err(|_| "Invalid image or unavailable vision encoder")?;
             self.vision = vision;
             Ok(Prepared {
+                sampling: prompt.sampling,
                 text: prompt.text,
                 special_ranges: prompt.special_ranges,
                 files,
@@ -97,6 +112,7 @@ enum Template {
     Recipe,
 }
 pub struct Prompt {
+    sampling: crate::sampling::Sampling,
     pub text: String,
     pub images: Vec<String>,
     special_ranges: Option<Vec<std::ops::Range<usize>>>,
@@ -117,7 +133,12 @@ impl Template {
         env.add_template_owned("chat", source)?;
         Ok(Self::Jinja(Box::new(env)))
     }
-    pub fn render(&self, mut data: Json) -> Result<Prompt, &'static str> {
+    #[cfg(test)]
+    pub fn render(&self, data: Json) -> Result<Prompt, &'static str> {
+        self.render_with_mode(data, Mode::Custom)
+    }
+    fn render_with_mode(&self, mut data: Json, default: Mode) -> Result<Prompt, &'static str> {
+        let sampling = Requested::parse(&data, default)?;
         // Auto leaves the budget to the chat template. Keep the parser in the
         // same mode as the generation prompt, including explicit opt-outs.
         let kwargs = &data["chat_template_kwargs"];
@@ -236,7 +257,14 @@ impl Template {
             Self::Jinja(env) => env,
             #[cfg(feature = "deepseek-recipe")]
             Self::Recipe => {
-                return recipe::render(std::mem::take(messages), tools, images, parser, effort);
+                return recipe::render(
+                    std::mem::take(messages),
+                    tools,
+                    images,
+                    parser,
+                    effort,
+                    sampling,
+                );
             }
         };
         let text = env
@@ -254,6 +282,7 @@ impl Template {
             return Err("image count mismatch");
         }
         Ok(Prompt {
+            sampling: sampling.jinja()?,
             text: text.to_owned(),
             images,
             special_ranges: None,
