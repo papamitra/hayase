@@ -104,6 +104,13 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
 }
 
 impl Selection {
+    fn update_visible(&mut self, layer: usize, position: usize, ratio: usize, scores: &[f32]) {
+        let visible = (position + 1) / ratio;
+        if visible > TOP {
+            self.update(layer, &scores[..visible]);
+        }
+    }
+
     fn update(&mut self, layer: usize, scores: &[f32]) {
         if layer == CANDIDATE {
             self.candidates.clear();
@@ -140,11 +147,7 @@ fn update_batch(
 ) {
     use rayon::prelude::*;
     let update = |i: usize, slot: &mut Selection, row: &[f32]| {
-        // Only rank keys committed through this query's position.
-        let visible = (start + i + 1) / ratio;
-        if visible > TOP {
-            slot.update(layer, &row[..visible]);
-        }
+        slot.update_visible(layer, start + i, ratio, row);
     };
     let n = scores.len() / count;
     if let Some(pool) = pool.filter(|_| n >= 8 && n <= slots.len() && count >= 1024) {
@@ -164,10 +167,60 @@ fn update_batch(
     }
 }
 
+// Keep GPU submissions on the inference thread. Workers can rank completed
+// query groups while the GPU projects and scores the next group.
+fn score_groups(
+    slots: &mut [Selection],
+    layer: usize,
+    positions: Range<usize>,
+    ratio: usize,
+    scores: &mut [f32],
+    pool: Option<&rayon::ThreadPool>,
+    mut project: impl FnMut(Range<usize>, &mut [f32]) -> io::Result<bool>,
+) -> io::Result<bool> {
+    use rayon::prelude::*;
+    let start = positions.start;
+    let n = positions.len();
+    let count = scores.len() / n;
+    let offset = start % slots.len();
+    // Up to 16K, one wide launch is cheaper than splitting the work.
+    let Some(pool) = pool.filter(|_| positions.end > 16384 && n >= 64 && offset + n <= slots.len())
+    else {
+        if !project(0..n, scores)? {
+            return Ok(false);
+        }
+        update_batch(slots, layer, start, ratio, scores, count, pool);
+        return Ok(true);
+    };
+    pool.in_place_scope(|scope| {
+        for (i, (group, output)) in slots[offset..offset + n]
+            .chunks_mut(32)
+            .zip(scores.chunks_mut(32 * count))
+            .enumerate()
+        {
+            let base = i * 32;
+            if !project(base..base + group.len(), output)? {
+                return Ok(false);
+            }
+            scope.spawn(move |_| {
+                group
+                    .par_iter_mut()
+                    .zip(output.par_chunks_exact(count))
+                    .enumerate()
+                    .for_each(|(j, (slot, row))| {
+                        slot.update_visible(layer, start + base + j, ratio, row);
+                    })
+            });
+        }
+        Ok(true)
+    })
+}
+
 pub(super) struct Index {
     keys: Vec<IndexKeys>,
     // Prefill visits layers before moving to the next chunk. Keep one selection per query.
     slots: Vec<Selection>,
+    scores: Vec<f32>,
 }
 impl Index {
     pub(super) fn reserve_queries(&mut self, width: usize) {
@@ -219,6 +272,7 @@ impl Index {
             .collect::<io::Result<_>>()?;
         Ok(Some(Self {
             keys,
+            scores: Vec::new(),
             slots: (0..CONTEXT).map(|_| Selection::default()).collect(),
         }))
     }
@@ -348,6 +402,57 @@ mod tests {
             );
         }
         assert!(slots[(start + 12) % slots.len()].rows.is_empty());
+    }
+
+    #[test]
+    fn grouped_scoring_preserves_causal_rows_and_block_masks() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        for (start, n, ratio) in [
+            (8192, 128, 2),
+            (16256, 128, 1),
+            (16384, 128, 2),
+            (16384, 96, 1),
+            (16464, 64, 1),
+            (4096, 32, 1),
+        ] {
+            let count = (start + n) / ratio;
+            let mut scores = vec![f32::NAN; count * n];
+            let slots = || (0..128).map(|_| Selection::default()).collect::<Vec<_>>();
+            let (mut expected, mut actual) = (slots(), slots());
+            for layer in [CANDIDATE, CANDIDATE + 4] {
+                let mut seen = 0;
+                assert!(
+                    score_groups(
+                        &mut actual,
+                        layer,
+                        start..start + n,
+                        ratio,
+                        &mut scores,
+                        Some(&pool),
+                        |range, output| {
+                            let grouped = start + n > 16384 && n >= 64 && start % 128 + n <= 128;
+                            assert_eq!(range.len(), if grouped { 32 } else { n });
+                            assert_eq!(range.start, seen);
+                            seen = range.end;
+                            for (i, x) in output.iter_mut().enumerate() {
+                                *x = ((range.start * count + i) * (layer + 3) % 1009) as f32;
+                            }
+                            Ok(true)
+                        }
+                    )
+                    .unwrap()
+                );
+                assert_eq!(seen, n);
+                update_batch(&mut expected, layer, start, ratio, &scores, count, None);
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert_eq!(a.rows, b.rows);
+                    assert_eq!(a.candidates, b.candidates);
+                }
+            }
+        }
     }
 
     #[test]
@@ -554,23 +659,35 @@ impl DeepSeek41<'_> {
         let phases: Vec<_> = (0..inputs.len())
             .map(|i| phase(i).map(|(sin, cos)| [sin, cos]))
             .collect();
-        let projected = self.index.as_ref().unwrap().keys[bank].projected_scores(
-            &mut self.gpu,
-            (
-                self.model,
-                [
-                    &block(layer, "indexer.attn_q_b.weight"),
-                    &block(layer, "indexer.proj.weight"),
-                ],
-            ),
-            inputs.clone(),
-            &low,
-            &phases,
-            count,
+        let index = self.index.as_mut().unwrap();
+        // Keep the high-water mark: each projection overwrites its entire slice.
+        let size = count * inputs.len();
+        if size > index.scores.len() {
+            index.scores.resize(size, 0.);
+        }
+        let pool = self.gpu.shared_cpu_workers();
+        let q_b = block(layer, "indexer.attn_q_b.weight");
+        let proj = block(layer, "indexer.proj.weight");
+        let n = inputs.len();
+        let projected = score_groups(
+            &mut index.slots,
+            layer,
+            start..start + n,
+            ratio,
+            &mut index.scores[..size],
+            pool.as_deref(),
+            |range, out| {
+                index.keys[bank].projected_scores(
+                    &mut self.gpu,
+                    (self.model, [&q_b, &proj]),
+                    inputs.start + range.start..inputs.start + range.end,
+                    &low[range.start * QUERY_RANK..range.end * QUERY_RANK],
+                    &phases[range],
+                    (out, count),
+                )
+            },
         )?;
-        let scores = if let Some(scores) = projected {
-            scores
-        } else {
+        if !projected {
             let mut q = self.index_matrix(
                 layer,
                 "indexer.attn_q_b.weight",
@@ -591,18 +708,22 @@ impl DeepSeek41<'_> {
                 DIM,
                 HEADS,
             )?;
-            self.index.as_ref().unwrap().keys[bank].score_batch(&mut self.gpu, &q, &w, count)?
-        };
-        let index = self.index.as_mut().unwrap();
-        update_batch(
-            &mut index.slots,
-            layer,
-            start,
-            ratio,
-            &scores,
-            count,
-            self.gpu.cpu_workers(),
-        );
+            let scores = self.index.as_ref().unwrap().keys[bank].score_batch(
+                &mut self.gpu,
+                &q,
+                &w,
+                count,
+            )?;
+            update_batch(
+                &mut self.index.as_mut().unwrap().slots,
+                layer,
+                start,
+                ratio,
+                &scores[..size],
+                count,
+                self.gpu.cpu_workers(),
+            );
+        }
         Ok(())
     }
 

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Long prompts on R9700.** Beyond 16,384 tokens, Hayase can rank attention candidates on the CPU while the GPU scores the next group of queries. It reuses the score buffer and keeps the same visible history and tie-breaking rules. No configuration changes are needed.
+
 - **Long context.** CPU index selection skips excluded blocks and avoids sorting block IDs. The selected attention rows and their order are unchanged.
 
 - **Long chat edits.** Hayase retains the preceding prefill batch alongside two nearby restore points. Editing an earlier turn can now reuse more of the unchanged conversation without an additional KV buffer.

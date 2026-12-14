@@ -1658,16 +1658,15 @@ mod tests {
                 let bank = IndexKeys::reserve(517, half)?;
                 bank.store_batch(&mut gpu, 0, &keys)?;
                 let expected = bank.score_batch(&mut gpu, &q, &w, 517)?;
-                let actual = bank
-                    .projected_scores(
-                        &mut gpu,
-                        (&model, ["gate", "up"]),
-                        1..1 + n,
-                        &low,
-                        &phases,
-                        517,
-                    )?
-                    .unwrap();
+                let mut actual = vec![f32::NAN; expected.len()];
+                assert!(bank.projected_scores(
+                    &mut gpu,
+                    (&model, ["gate", "up"]),
+                    1..1 + n,
+                    &low,
+                    &phases,
+                    (&mut actual, 517),
+                )?);
                 assert_eq!(actual.len(), expected.len());
                 assert!(
                     actual

@@ -1950,19 +1950,17 @@ impl IndexKeys {
         inputs: Range<usize>,
         low: &[f32],
         phases: &[[[f32; 2]; 32]],
-        rows: usize,
-    ) -> io::Result<Option<Vec<f32>>> {
-        if rows == 0 || rows > self.scores.bytes / 4 {
+        (scores, rows): (&mut [f32], usize),
+    ) -> io::Result<bool> {
+        if rows == 0 || rows > self.scores.bytes / 4 || scores.len() != inputs.len() * rows {
             return Err(io::Error::other("invalid sparse index length"));
         }
-        let n = inputs.len();
         let (model, names) = projections;
         if !gpu.project_index_queries(model, names, inputs, low, phases)? {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut scores = vec![0.; n * rows];
-        gpu.score_device_index(self.keys.address, &mut scores, rows, self.half)?;
-        Ok(Some(scores))
+        gpu.score_device_index(self.keys.address, scores, rows, self.half)?;
+        Ok(true)
     }
 
     pub(crate) fn score_batch(

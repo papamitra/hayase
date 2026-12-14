@@ -1099,6 +1099,10 @@ impl PackedMatvec {
         Ok(())
     }
 
+    pub(crate) fn shared_cpu_workers(&self) -> Option<Arc<rayon::ThreadPool>> {
+        self.cpu_worker_pool.clone()
+    }
+
     pub(crate) fn cpu_workers(&self) -> Option<&rayon::ThreadPool> {
         self.cpu_worker_pool.as_deref()
     }

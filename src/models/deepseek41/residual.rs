@@ -20,10 +20,10 @@ fn projection_ranges(rows: usize, window: usize) -> impl Iterator<Item = std::op
         .chain((full < rows).then_some(full..rows))
 }
 
-// Limit the temporary FP32 score matrix of a widened tile to 8 MiB.
-// Longer histories retain the original 32-query limit.
+// A 32-query tile already needs 32 MiB at 256K. Use the same bounded
+// score workspace for wider projections at shorter context lengths.
 fn index_tile(rows: usize, end: usize, capacity: usize) -> usize {
-    if rows <= capacity && rows * end <= 2 * 1024 * 1024 {
+    if rows <= capacity && rows * end <= 8 * 1024 * 1024 {
         rows
     } else {
         ORDERED_ROWS
@@ -33,7 +33,8 @@ fn index_tile(rows: usize, end: usize, capacity: usize) -> usize {
 #[test]
 fn index_tiles_keep_partial_groups_and_bound_score_storage() {
     assert_eq!(index_tile(128, 16384, 128), 128);
-    assert_eq!(index_tile(128, 16385, 128), 32);
+    assert_eq!(index_tile(128, 65536, 128), 128);
+    assert_eq!(index_tile(128, 65537, 128), 32);
     assert_eq!(index_tile(128, 7000, 64), 32);
     assert_eq!(index_tile(64, 32768, 64), 64);
     assert_eq!(index_tile(32, 262144, 128), 32);
