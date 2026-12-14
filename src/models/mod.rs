@@ -71,3 +71,42 @@ fn dispatch_legacy(
         _ => Ok(false),
     }
 }
+
+#[cfg(all(
+    feature = "model-deepseek41",
+    any(feature = "hip", feature = "cuda", feature = "server")
+))]
+#[path = "deepseek41/session.rs"]
+pub mod session;
+
+#[cfg(feature = "server")]
+#[path = "deepseek41/chat.rs"]
+pub mod chat;
+
+#[cfg(feature = "server")]
+pub fn serve(
+    args: Vec<OsString>,
+    session: &mut dyn session::Session,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(any(feature = "hip", feature = "cuda"))]
+    {
+        let config::Action::Run(argv) = config::resolve_for(args, true)? else {
+            return Err("expected a model configuration".into());
+        };
+        let mut flags = argv.into_iter();
+        if flags.next().as_deref() != Some(OsStr::new("--ds41-batch")) {
+            return Err("server requires batch mode".into());
+        }
+        deepseek41::cli::run_session(
+            flags,
+            deepseek41::cli::InputMode::Batch,
+            std::io::sink(),
+            Some(session),
+        )
+    }
+    #[cfg(not(any(feature = "hip", feature = "cuda")))]
+    {
+        let _ = (args, session);
+        Err("build hayase-server with --features server,cuda or server,hip".into())
+    }
+}

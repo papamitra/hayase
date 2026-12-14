@@ -105,7 +105,7 @@ pub(super) fn run(
             prompt: cut.ids[..PREFIX].to_vec(),
             text: None,
             tokenizer: None,
-            stream: false,
+            stream: None,
             prefix: None,
         };
         generate(

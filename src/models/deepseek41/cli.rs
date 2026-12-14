@@ -18,6 +18,7 @@ use super::{
     routing_profile,
 };
 use crate::gguf::{Gguf, Value};
+use crate::models::session::{Event, Request as StreamRequest, Session};
 use crate::packed_gpu::WeightCacheBudget;
 use serde_json::{Value as Json, json};
 use tokenizers::Tokenizer;
@@ -138,8 +139,18 @@ fn process_memory() -> Json {
 pub(in crate::models) fn run(
     args: impl Iterator<Item = OsString>,
     mode: InputMode,
-    mut output: impl Write,
+    output: impl Write,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_session(args, mode, output, None)
+}
+
+pub(in crate::models) fn run_session(
+    args: impl Iterator<Item = OsString>,
+    mode: InputMode,
+    mut output: impl Write,
+    mut session: Option<&mut dyn Session>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let serving = session.is_some();
     let mut args = args.peekable();
     let path = args.next().ok_or("pass the first DS GGUF shard")?;
     let limit = args.next().ok_or("pass the number of output tokens")?;
@@ -773,6 +784,9 @@ pub(in crate::models) fn run(
             );
         }
     }
+    if serving && (stream_tokenizer.is_none() || trace_content) {
+        return Err("server requires --stream-json TOKENIZER and disables trace-content".into());
+    }
     if reuse_prefix && (stream_tokenizer.is_none() || context <= 512 || profile || timing) {
         return Err("--reuse-prefix requires --stream-json, context >512 and no tracing".into());
     }
@@ -1251,18 +1265,50 @@ pub(in crate::models) fn run(
     }
     if mode == InputMode::Batch {
         let mut prefix = if reuse_prefix {
-            super::prefix::Prefix::reserve(&engine)
+            super::prefix::Prefix::reserve(&engine, serving)
         } else {
             None
         };
-        if stream_tokenizer.is_some() {
-            writeln!(output, "{}", json!({"ready": true, "context":context}))?;
-            output.flush()?;
+        let stream = stream_tokenizer.is_some();
+        let mut stdin = (!serving).then(|| batch_input(stream));
+        let mut index = 0;
+        if stream {
+            if let Some(worker) = session.as_deref_mut() {
+                worker.send(Event::Ready {
+                    ready: true,
+                    context,
+                });
+            } else {
+                writeln!(output, "{}", json!({"ready":true,"context":context}))?;
+                output.flush()?;
+            }
         }
-        for (index, input) in batch_input(stream_tokenizer.is_some()).enumerate() {
+        loop {
+            let input = if let Some(worker) = session.as_deref_mut() {
+                let Some((job, flag)) = worker.receive() else {
+                    break;
+                };
+                BatchInput::Stream(job, flag)
+            } else {
+                let Some(input) = stdin.as_mut().unwrap().next() else {
+                    break;
+                };
+                input?
+            };
+            index += 1;
+            let mut emit = |output: &mut dyn Write, event: Event<'_>| -> io::Result<()> {
+                if let Some(worker) = session.as_deref_mut() {
+                    worker.send(event);
+                } else {
+                    serde_json::to_writer(&mut *output, &event)?;
+                    writeln!(output)?;
+                    output.flush()?;
+                }
+                Ok(())
+            };
             let mut prompt = vec![bos];
             let mut request = GenerationSettings { ..settings };
-            match input? {
+            match input {
                 BatchInput::Invalid => {
                     writeln!(output, "{}", json!({"error":"invalid_request"}))?;
                     output.flush()?;
@@ -1271,39 +1317,62 @@ pub(in crate::models) fn run(
                 BatchInput::Stream(job, cancelled) => {
                     engine.cancelled = cancelled;
                     let tokenizer = stream_tokenizer.as_ref().expect("stream tokenizer");
-                    let encoding = tokenizer.encode(job.prompt, false)?;
+                    let encoding = match tokenizer.encode(job.prompt, false) {
+                        Ok(e) => e,
+                        Err(_) if serving => {
+                            emit(
+                                &mut output,
+                                Event::Error {
+                                    error: "invalid_prompt",
+                                },
+                            )?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     prompt.extend_from_slice(encoding.get_ids());
                     if prompt.len() >= context || job.max_tokens == 0 {
-                        writeln!(
-                            output,
-                            "{}",
-                            json!({"error":"invalid_length", "prompt_tokens":prompt.len()})
+                        emit(
+                            &mut output,
+                            Event::Length {
+                                error: "invalid_length",
+                                prompt_tokens: prompt.len(),
+                            },
                         )?;
-                        output.flush()?;
                         continue;
                     }
                     let Ok(images) = super::vision::load(&prompt, &job.image_files) else {
-                        writeln!(output, "{}", json!({"error":"invalid_images"}))?;
-                        output.flush()?;
+                        emit(
+                            &mut output,
+                            Event::Error {
+                                error: "invalid_images",
+                            },
+                        )?;
                         continue;
                     };
                     if let Some(cache) = prefix.as_mut() {
-                        cache.restore(&mut engine, &prompt, !images.is_empty())?;
+                        cache.restore(
+                            &mut engine,
+                            &prompt,
+                            !images.is_empty(),
+                            tokenizer.token_to_id("<｜User｜>"),
+                        )?;
                     } else {
                         engine.reset_sequence();
                     }
                     engine.images = images;
                     request.limit = limit.min(job.max_tokens).min(context - prompt.len());
-                    writeln!(
-                        output,
-                        "{}",
-                        json!({"prefill":prompt.len(),"reused":engine.history.len()})
+                    emit(
+                        &mut output,
+                        Event::Prefill {
+                            prefill: prompt.len(),
+                            reused: engine.history.len(),
+                        },
                     )?;
-                    output.flush()?;
                 }
                 BatchInput::Ids(line) => {
                     let ids: Vec<u32> = serde_json::from_str(&line).map_err(|_| {
-                        format!("expected a JSON array of token IDs on line {}", index + 1)
+                        format!("expected a JSON array of token IDs on line {}", index)
                     })?;
                     engine.reset_sequence();
                     prompt.extend(ids);
@@ -1313,7 +1382,7 @@ pub(in crate::models) fn run(
                 draft.reset();
             }
             if let Some(trace) = &mut trace {
-                trace.request = Some(index + 1);
+                trace.request = Some(index);
                 trace.started = Instant::now();
             }
             let result = generate(
@@ -1323,7 +1392,7 @@ pub(in crate::models) fn run(
                     prompt,
                     text: None,
                     tokenizer: stream_tokenizer.as_ref(),
-                    stream: stream_tokenizer.is_some(),
+                    stream: stream.then_some(&mut emit as &mut StreamFn),
                     prefix: prefix.as_mut(),
                 },
                 &request,
@@ -1344,7 +1413,13 @@ pub(in crate::models) fn run(
                 } else {
                     engine.reset_sequence();
                 }
-                writeln!(output, "{}", json!({"finish_reason":"cancelled"}))?;
+                if let Some(worker) = session.as_deref_mut() {
+                    worker.send(Event::Cancelled {
+                        finish_reason: "cancelled",
+                    });
+                } else {
+                    writeln!(output, "{}", json!({"finish_reason":"cancelled"}))?;
+                }
             }
             output.flush()?;
         }
@@ -1356,7 +1431,7 @@ pub(in crate::models) fn run(
                 prompt,
                 text: input_text.as_deref().and_then(|text| text.to_str()),
                 tokenizer: tokenizer.as_ref(),
-                stream: false,
+                stream: None,
                 prefix: None,
             },
             &settings,
@@ -1368,15 +1443,6 @@ pub(in crate::models) fn run(
         routing_profile::write(&model, Path::new(&path), counts)?;
     }
     Ok(())
-}
-
-#[derive(serde::Deserialize)]
-struct StreamRequest {
-    request_id: Option<u64>,
-    prompt: String,
-    max_tokens: usize,
-    #[serde(default)]
-    image_files: Vec<std::path::PathBuf>,
 }
 
 enum BatchInput {
@@ -1474,9 +1540,10 @@ struct GenerationSettings {
     max_draft_backoff: usize,
 }
 
+type StreamFn<'a> = dyn FnMut(&mut dyn Write, Event<'_>) -> io::Result<()> + 'a;
 struct GenerationInput<'a> {
     prefix: Option<&'a mut super::prefix::Prefix>,
-    stream: bool,
+    stream: Option<&'a mut StreamFn<'a>>,
     prompt: Vec<u32>,
     text: Option<&'a str>,
     tokenizer: Option<&'a Tokenizer>,
@@ -1492,7 +1559,7 @@ fn generate(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let GenerationInput {
         mut prefix,
-        stream,
+        mut stream,
         prompt,
         text,
         tokenizer,
@@ -1530,9 +1597,16 @@ fn generate(
         trace.read_bytes = process_read_bytes();
         trace.read_bytes
     });
-    let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, reused, capacity);
+    let split = prefix
+        .as_ref()
+        .map_or(reused, |p| p.split(reused, prompt_tokens));
+    let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, split, capacity);
     let mut prefill_ns = 0;
-    for chunk in preceding {
+    for chunk in prompt[reused..split]
+        .rchunks(capacity)
+        .rev()
+        .chain(preceding)
+    {
         let started = trace.as_ref().map(|_| Instant::now());
         engine.prefill_chunk(chunk, false)?;
         if let Some(cache) = prefix.as_mut() {
@@ -1583,15 +1657,16 @@ fn generate(
     let mut verification_ns = 0;
     let mut verification_rounds = 0;
     let decode_read_bytes = trace.as_ref().and_then(|_| process_read_bytes());
-    let mut decoder = tokenizer.filter(|_| stream).map(|t| t.decode_stream(true));
+    let mut decoder = tokenizer
+        .filter(|_| stream.is_some())
+        .map(|t| t.decode_stream(true));
     let mut send = |ids: &[u32]| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(decoder) = &mut decoder {
             for &id in ids {
                 if let Some(delta) = decoder.step(id)? {
-                    writeln!(output, "{}", json!({"delta": delta}))?;
+                    stream.as_mut().unwrap()(&mut output, Event::Delta { delta: &delta })?;
                 }
             }
-            output.flush()?;
         }
         Ok(())
     };
@@ -1696,17 +1771,17 @@ fn generate(
     let decode_storage_bytes =
         decode_read_bytes.and_then(|before| process_read_bytes()?.checked_sub(before));
     let output_text = tokenizer
+        .filter(|_| stream.is_none() || trace.as_ref().is_some_and(|t| t.content))
         .map(|tokenizer| tokenizer.decode(&generated, true))
         .transpose()?;
-    if stream {
-        writeln!(
-            output,
-            "{}",
-            json!({
-                "finish_reason": if token == eos { "stop" } else { "length" },
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": generated.len(),
-            })
+    if let Some(send) = stream {
+        send(
+            &mut output,
+            Event::Finish {
+                finish_reason: if token == eos { "stop" } else { "length" },
+                prompt_tokens,
+                completion_tokens: generated.len(),
+            },
         )?;
     } else {
         match &output_text {

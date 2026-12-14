@@ -219,6 +219,10 @@ pub(super) enum Action {
 }
 
 pub(super) fn resolve(args: Vec<OsString>) -> Result<Action> {
+    resolve_for(args, false)
+}
+
+pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
     let mut values = Settings::new();
     let mut overrides = Settings::new();
     let mut print = false;
@@ -299,6 +303,11 @@ pub(super) fn resolve(args: Vec<OsString>) -> Result<Action> {
         }
     }
     values.extend(overrides);
+    if server {
+        values
+            .entry("engine.reuse_prefix")
+            .or_insert(Value::Boolean(true));
+    }
     let disk = defaults(&mut values)?;
     if print {
         return display(values, disk);
@@ -509,6 +518,29 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn prefix_reuse_defaults_to_server_only() {
+        for (server, disable, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut args = vec![
+                "--config".into(),
+                "configs/gb10.toml".into(),
+                "--model".into(),
+                "test".into(),
+            ];
+            if disable {
+                args.push("--no-reuse-prefix".into());
+            }
+            let Action::Run(argv) = resolve_for(args, server).unwrap() else {
+                panic!("expected model invocation")
+            };
+            assert_eq!(argv.iter().any(|a| a == "--reuse-prefix"), expected);
+        }
     }
 
     #[test]

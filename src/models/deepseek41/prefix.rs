@@ -6,12 +6,22 @@ use std::io;
 pub(super) struct Prefix {
     latest: Snapshot,
     earlier: Option<Snapshot>,
+    system: Option<Snapshot>,
+    boundary: usize,
 }
 
 struct Snapshot {
     len: usize,
     local: Vec<u8>,
     features: Vec<f32>,
+}
+
+fn system_boundary(prompt: &[u32], user_token: Option<u32>) -> usize {
+    user_token
+        .and_then(|id| prompt.iter().position(|&t| t == id))
+        .unwrap_or(0)
+        / SLIDING_WINDOW
+        * SLIDING_WINDOW
 }
 
 fn extends_history(history: &[u32], prompt: &[u32]) -> bool {
@@ -82,17 +92,39 @@ impl Snapshot {
         })
     }
 
+    fn copy_from(&mut self, other: &Self) {
+        self.local.copy_from_slice(&other.local);
+        self.features.copy_from_slice(&other.features);
+        self.len = other.len;
+    }
+
     fn matches(&self, history: &[u32], prompt: &[u32]) -> bool {
         self.len > 0 && self.len < prompt.len() && history.get(..self.len) == prompt.get(..self.len)
     }
 }
 
 impl Prefix {
-    pub(super) fn reserve(engine: &DeepSeek41<'_>) -> Option<Self> {
+    pub(super) fn reserve(engine: &DeepSeek41<'_>, server: bool) -> Option<Self> {
         Some(Self {
             latest: Snapshot::reserve(engine)?,
             earlier: Snapshot::reserve(engine),
+            system: if server {
+                Snapshot::reserve(engine)
+            } else {
+                None
+            },
+            boundary: 0,
         })
+    }
+
+    // Split only on a cold request whose final checkpoint would overshoot
+    // the system prefix. A short user turn already fits in the local ring.
+    pub(super) fn split(&self, reused: usize, n: usize) -> usize {
+        if self.boundary > reused && n - self.boundary > SLIDING_WINDOW {
+            self.boundary
+        } else {
+            reused
+        }
     }
 
     pub(super) fn restore(
@@ -100,7 +132,19 @@ impl Prefix {
         engine: &mut DeepSeek41<'_>,
         prompt: &[u32],
         has_images: bool,
+        user_token: Option<u32>,
     ) -> io::Result<()> {
+        self.boundary = 0;
+        if let Some(system) = &mut self.system {
+            if !has_images && engine.images.is_empty() && system.matches(&engine.history, prompt) {
+                self.boundary = system.len;
+            } else {
+                system.len = 0;
+                if !has_images {
+                    self.boundary = system_boundary(prompt, user_token);
+                }
+            }
+        }
         // Committed tokens include the previous reply up to the last evaluated
         // position. The KV rings, half-groups and draft features are still live.
         if !has_images && engine.images.is_empty() && extends_history(&engine.history, prompt) {
@@ -108,6 +152,20 @@ impl Prefix {
             return Ok(());
         }
         if !has_images && engine.images.is_empty() {
+            if let Some(system) = &self.system
+                && system.len > 0
+                && !(self.latest.len >= system.len && self.latest.matches(&engine.history, prompt))
+                && !self
+                    .earlier
+                    .as_ref()
+                    .is_some_and(|s| s.len >= system.len && s.matches(&engine.history, prompt))
+            {
+                self.latest.copy_from(system);
+                if let Some(earlier) = &mut self.earlier {
+                    earlier.len = 0;
+                }
+                return self.rollback(engine);
+            }
             if self.latest.matches(&engine.history, prompt) {
                 return self.rollback(engine);
             }
@@ -162,7 +220,10 @@ impl Prefix {
         } else {
             engine.history.len()
         };
-        if !should_save(len, self.latest.len, prompt, capacity) || !engine.images.is_empty() {
+        if (!should_save(len, self.latest.len, prompt, capacity)
+            && !(len > self.latest.len && len == self.boundary))
+            || !engine.images.is_empty()
+        {
             return Ok(());
         }
         if let Some(earlier) = &mut self.earlier {
@@ -185,6 +246,11 @@ impl Prefix {
             earlier.len = len - SLIDING_WINDOW;
         }
         self.latest.len = len;
+        if self.boundary == len
+            && let Some(system) = &mut self.system
+        {
+            system.copy_from(&self.latest);
+        }
         Ok(())
     }
 }
@@ -192,6 +258,24 @@ impl Prefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn system_snapshot_requires_identical_tokens_before_user() {
+        let mut a = vec![7; 399];
+        a[280] = 9;
+        let mut b = a.clone();
+        b[281] = 3;
+        let s = Snapshot {
+            len: system_boundary(&a, Some(9)),
+            local: vec![],
+            features: vec![],
+        };
+        assert_eq!(s.len, 256);
+        assert!(s.matches(&a, &b));
+        b[17] = 4;
+        assert!(!s.matches(&a, &b));
+        assert_eq!(system_boundary(&a, None), 0);
+    }
+
     #[test]
     fn live_prefix_requires_an_exact_extension() {
         assert!(extends_history(&[1, 2], &[1, 2, 3]));

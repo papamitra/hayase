@@ -71,6 +71,27 @@ cargo build --locked --release --features cuda --target-dir target
 
 HIP版ではAMD製CPUの待ち時間を短縮するため、`HSA_ENABLE_MWAITX=0` を既定にしています。消費電力が増える場合があります。ROCrの省電力動作に戻すには、起動時に `HSA_ENABLE_MWAITX=1` を指定してください。
 
+## OpenAI互換のチャットAPI
+
+任意機能の `server` を有効にすると、`hayase-server` をビルドできます。GB10では、モデルの先頭シャード、公式の `tokenizer.json`、expert配置表、DSparkの重みのパスをそれぞれ `first_shard`、`tokenizer`、`profile`、`draft` に設定します。テンプレートには同じモデルの信頼できるローカルファイルを指定してください。
+
+```sh
+cargo build --locked --release --features cuda,server --bin hayase-server --target-dir target
+export HAYASE_CHAT_TEMPLATE=/path/to/chat_template.jinja
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+./target/release/hayase-server --config configs/gb10-fast.toml \
+  --model "$first_shard" --stream-json "$tokenizer" \
+  --expert-profile "$profile" --dspark "$draft"
+```
+
+R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを使う場合は `--expert-mirror` を追加します。既定の待受は `127.0.0.1:8091`、モデルIDは `hayase-deepseek-v4.1-flash-1017` です。`HAYASE_BIND` と `HAYASE_MODEL_ID` で変更できます。HTTPで通信するため、外部からの接続にはTLSを終端するプロキシなどを使ってください。
+
+- 起動後は `GET /health` で確認できます。`GET /v1/models` と `POST /v1/chat/completions` には `Authorization: Bearer <HAYASE_API_KEYの値>` が必要です。
+- 同時推論は1件で、最大2件が待機できます。生成はgreedy固定です。`max_tokens` または `max_completion_tokens` は起動設定と文脈の残りの範囲で適用します。`stream: true` でSSEを返し、切断時に処理を中断します。
+- 既定では思考モードは無効です。`reasoning_effort` に `low`、`medium`、`high`、`max`（順に50、62、75、100）または1～100の整数を指定すると、思考を `reasoning_content`、回答を `content` に分けます。関数ツールは `tool_choice` の `auto` と `none` に対応します。
+- 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
+- 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は20 MiBまで、画像は1枚10 MiBまで、最大16枚です。
+
 ## SSDからのexpert読み出しを減らす
 
 Q8のexpertキャッシュを使う場合、`--disk-keep 3 --disk-skip-below 0.15` で上位3件と寄与率15%以上の経路を残せます。キャッシュにないexpertを使うすべての位置で、順位が4位以下かつ寄与率が15%未満のときだけ読み出しを省きます。共有expertとキャッシュにあるexpertはすべて計算し、残した経路の重みは変えません。

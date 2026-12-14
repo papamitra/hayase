@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- The optional `server` feature adds `hayase-server` with OpenAI-compatible chat, SSE, function calls and separate reasoning and answer fields. It reuses matching system and tool prefixes across sessions and cancels inference on disconnect. Images require an external encoder. Existing CLI settings are unchanged.
+
 - GB10 now shares KV conversions across four attention heads per warp for full eight-query batches with 64 heads and 33–256 keys.
 
 - GB10 can process up to 36 cached expert uses in one Q8 batch during short requests and speculative verification. This reduces GPU launches while retaining the per-token summation order.

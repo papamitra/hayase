@@ -2,9 +2,16 @@
 name = "hayase"
 version = "0.2.3"
 edition = "2024"
+default-run = "hayase"
 license = "MIT"
 
+[[bin]]
+name = "hayase-server"
+path = "src/server/main.rs"
+required-features = ["server"]
+
 [features]
+server = ["model-deepseek41", "dep:axum", "dep:tokio", "dep:async-stream", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "serde_json/preserve_order"]
 default = ["model-deepseek41"]
 teacher-bench = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]
@@ -20,3 +27,11 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "display", "std", "serde"], optional = true }
+
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"], optional = true }
+async-stream = { version = "0.3", optional = true }
+minijinja = { version = "2", features = ["preserve_order", "loop_controls", "fuel"], optional = true }
+minijinja-contrib = { version = "2", features = ["pycompat"], optional = true }
+base64 = { version = "0.22", optional = true }
+tempfile = { version = "3", optional = true }

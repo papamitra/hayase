@@ -1,0 +1,374 @@
+//! DeepSeek V4.1 chat template, reasoning boundaries and DSML tool calls.
+use minijinja::{Environment, Error, ErrorKind, context};
+use serde::Serialize;
+use serde_json::{Value as Json, json};
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+};
+
+const BOS: &str = "<｜begin▁of▁sentence｜>";
+pub const IMAGE: &str = "<｜deepseek_image｜>";
+const OPEN: &str = "<｜DSML｜ calls>";
+const CLOSE: &str = "</｜DSML｜ calls>";
+const THINK_END: &str = "</think>";
+
+// Match the deployed Jinja filter's separators and unescaped Unicode.
+struct Spaced;
+impl serde_json::ser::Formatter for Spaced {
+    fn begin_array_value<W: Write + ?Sized>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+    fn begin_object_key<W: Write + ?Sized>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        self.begin_array_value(w, first)
+    }
+    fn begin_object_value<W: Write + ?Sized>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+fn to_json(value: minijinja::Value) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes, Spaced,
+        ))
+        .map_err(|_| Error::from(ErrorKind::InvalidOperation))?;
+    Ok(String::from_utf8(bytes).expect("JSON is UTF-8"))
+}
+
+pub struct Template(Environment<'static>);
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<String>,
+    pub parser: Parser,
+}
+
+impl Template {
+    pub fn new(source: String) -> Result<Self, Error> {
+        let mut env = Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_fuel(Some(5_000_000));
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |_: String| -> Result<String, Error> {
+            Err(ErrorKind::InvalidOperation.into())
+        });
+        env.add_filter("tojson", to_json);
+        env.add_template_owned("chat", source)?;
+        Ok(Self(env))
+    }
+    pub fn render(&self, mut data: Json) -> Result<Prompt, &'static str> {
+        let effort = match &data["reasoning_effort"] {
+            Json::Null => None,
+            Json::String(s) => Some(match s.as_str() {
+                "low" => 50,
+                "medium" => 62,
+                "high" => 75,
+                "max" => 100,
+                _ => return Err("invalid reasoning_effort"),
+            }),
+            v => Some(
+                v.as_u64()
+                    .filter(|x| (1..=100).contains(x))
+                    .ok_or("invalid reasoning_effort")?,
+            ),
+        };
+        let tools = match data["tool_choice"].as_str() {
+            Some("none") => vec![],
+            None | Some("auto")
+                if data["tool_choice"].is_null() || data["tool_choice"] == "auto" =>
+            {
+                match data.get_mut("tools").map(Json::take).unwrap_or_default() {
+                    Json::Null => vec![],
+                    Json::Array(a) => a,
+                    _ => return Err("invalid tools"),
+                }
+            }
+            _ => return Err("invalid tool_choice"),
+        };
+        let mut names = HashSet::new();
+        for t in &tools {
+            let name = t["function"]["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid function")?;
+            if t["type"] != "function" || !names.insert(name.to_owned()) {
+                return Err("invalid tool");
+            }
+        }
+        let messages = data
+            .get_mut("messages")
+            .and_then(Json::as_array_mut)
+            .ok_or("invalid messages")?;
+        if !matches!(
+            messages.last().and_then(|m| m["role"].as_str()),
+            Some("user" | "tool")
+        ) {
+            return Err("expected user or tool message");
+        }
+        let mut images = vec![];
+        for m in messages.iter_mut() {
+            match m["role"].as_str() {
+                Some("developer") => m["role"] = json!("system"),
+                Some("system" | "user" | "assistant" | "tool") => {}
+                _ => return Err("invalid role"),
+            }
+            if !m["tool_calls"].is_null() {
+                for call in m["tool_calls"].as_array_mut().ok_or("invalid calls")? {
+                    let args = call
+                        .pointer_mut("/function/arguments")
+                        .ok_or("missing arguments")?;
+                    if let Some(s) = args.as_str() {
+                        *args = serde_json::from_str(s).map_err(|_| "invalid arguments")?;
+                    }
+                    if !args.is_object() {
+                        return Err("expected argument object");
+                    }
+                }
+            }
+            match &m["content"] {
+                Json::String(_) => {}
+                Json::Null if m["tool_calls"].is_array() => {}
+                Json::Array(parts) => {
+                    for p in parts {
+                        match p["type"].as_str() {
+                            Some("text") if p["text"].is_string() => {}
+                            Some("image_url") if images.len() < 16 => images.push(
+                                p["image_url"]["url"]
+                                    .as_str()
+                                    .ok_or("invalid image")?
+                                    .to_owned(),
+                            ),
+                            _ => return Err("invalid content part"),
+                        }
+                    }
+                }
+                _ => return Err("invalid content"),
+            }
+        }
+        let text=self.0.get_template("chat").unwrap().render(context!{messages,tools,thinking_mode=>if effort.is_some(){"thinking"}else{"chat"},reasoning_effort=>effort,add_generation_prompt=>true}).map_err(|_|"template rejected request")?;
+        let text = text.strip_prefix(BOS).ok_or("expected BOS")?;
+        if text.matches(IMAGE).count() != images.len() {
+            return Err("image count mismatch");
+        }
+        Ok(Prompt {
+            text: text.to_owned(),
+            images,
+            parser: Parser {
+                thinking: effort.is_some(),
+                names,
+                tail: String::new(),
+            },
+        })
+    }
+}
+
+pub struct Parser {
+    thinking: bool,
+    names: HashSet<String>,
+    tail: String,
+}
+impl Parser {
+    pub fn push(&mut self, piece: &str, emit: &mut impl FnMut(&'static str, &str)) {
+        self.tail.push_str(piece);
+        loop {
+            let field = if self.thinking {
+                "reasoning_content"
+            } else {
+                "content"
+            };
+            let marker = if self.thinking { THINK_END } else { OPEN };
+            if !self.thinking && self.names.is_empty() {
+                emit(field, &self.tail);
+                self.tail.clear();
+                return;
+            }
+            if self.tail.starts_with(marker) && !self.thinking {
+                return;
+            }
+            if let Some(i) = self.tail.find(marker) {
+                if i > 0 {
+                    emit(field, &self.tail[..i]);
+                }
+                if !self.thinking {
+                    self.tail.drain(..i);
+                    return;
+                }
+                self.tail.drain(..i + marker.len());
+                self.thinking = false;
+                if self.tail.is_empty() {
+                    return;
+                }
+            } else {
+                let n = self
+                    .tail
+                    .rfind('<')
+                    .filter(|&i| marker.starts_with(&self.tail[i..]))
+                    .unwrap_or(self.tail.len());
+                if n > 0 {
+                    emit(field, &self.tail[..n]);
+                    self.tail.drain(..n);
+                }
+                return;
+            }
+        }
+    }
+    pub fn finish(&mut self, id: u64, emit: &mut impl FnMut(&'static str, &str)) -> Vec<Json> {
+        let tail = std::mem::take(&mut self.tail);
+        if !self.thinking
+            && let Some(calls) = calls(tail.trim(), &self.names, id)
+        {
+            return calls;
+        }
+        if !tail.is_empty() {
+            emit(
+                if self.thinking {
+                    "reasoning_content"
+                } else {
+                    "content"
+                },
+                &tail,
+            );
+        }
+        vec![]
+    }
+}
+fn calls(text: &str, names: &HashSet<String>, id: u64) -> Option<Vec<Json>> {
+    let mut rest = text.strip_prefix(OPEN)?.strip_suffix(CLOSE)?.trim();
+    let mut calls = vec![];
+    while !rest.is_empty() {
+        let (name, body) = rest
+            .strip_prefix("<｜DSML｜ invoke name=\"")?
+            .split_once("\">")?;
+        if !names.contains(name) {
+            return None;
+        }
+        let (mut params, next) = body.split_once("</｜DSML｜ invoke>")?;
+        rest = next.trim();
+        let mut args = serde_json::Map::new();
+        while !params.trim().is_empty() {
+            let (key, value) = params
+                .trim_start()
+                .strip_prefix("<｜DSML｜ parameter name=\"")?
+                .split_once("\" string=\"")?;
+            let (string, value) = value.split_once("\">")?;
+            let (value, next) = value.split_once("</｜DSML｜ parameter>")?;
+            params = next;
+            let val = match string {
+                "true" => json!(value),
+                "false" => serde_json::from_str(value).ok()?,
+                _ => return None,
+            };
+            if key.is_empty() || args.insert(key.to_owned(), val).is_some() {
+                return None;
+            }
+        }
+        calls.push(json!({"type":"function","id":format!("call_{id}_{}",calls.len()),"function":{"name":name,"arguments":Json::Object(args).to_string()}}));
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_markers_and_calls() {
+        let s = format!(
+            "考え</think>答え{OPEN}\n<｜DSML｜ invoke name=\"test\"><｜DSML｜ parameter name=\"x\" string=\"false\">42</｜DSML｜ parameter></｜DSML｜ invoke>{CLOSE}"
+        );
+        for i in s.char_indices().map(|p| p.0) {
+            let mut p = Parser {
+                thinking: true,
+                names: HashSet::from(["test".into()]),
+                tail: String::new(),
+            };
+            let (mut thinking, mut answer) = (String::new(), String::new());
+            let mut add = |field, v: &str| {
+                if field == "content" {
+                    answer.push_str(v)
+                } else {
+                    thinking.push_str(v)
+                }
+            };
+            p.push(&s[..i], &mut add);
+            p.push(&s[i..], &mut add);
+            let calls = p.finish(1, &mut add);
+            assert_eq!(calls[0]["function"]["arguments"], r#"{"x":42}"#);
+            assert_eq!(thinking, "考え");
+            assert_eq!(answer, "答え");
+        }
+    }
+    #[test]
+    fn invalid_tool_output_is_returned_as_text() {
+        for text in [
+            format!("a{OPEN}"),
+            format!("{OPEN}<｜DSML｜ invoke name=\"other\"></｜DSML｜ invoke>{CLOSE}"),
+        ] {
+            let mut parser = Parser {
+                thinking: false,
+                names: HashSet::from(["test".into()]),
+                tail: String::new(),
+            };
+            let mut result = String::new();
+            let mut add = |_: &str, s: &str| result.push_str(s);
+            parser.push(&text, &mut add);
+            assert!(parser.finish(1, &mut add).is_empty());
+            assert_eq!(text, result);
+        }
+    }
+
+    #[test]
+    fn render_modes() {
+        let t = Template::new(format!(
+            "{BOS}{{{{ thinking_mode }}}}:{{{{ reasoning_effort }}}}"
+        ))
+        .unwrap();
+        for (e, v) in [
+            (json!("low"), 50),
+            (json!("medium"), 62),
+            (json!("high"), 75),
+            (json!("max"), 100),
+            (json!(9), 9),
+        ] {
+            let p = t
+                .render(json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":e}))
+                .unwrap();
+            assert_eq!(p.text, format!("thinking:{v}"));
+        }
+        assert!(
+            t.render(json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":0}))
+                .is_err()
+        );
+    }
+    #[test]
+    fn reference_template() {
+        let Ok(dir) = std::env::var("HAYASE_TEST_TEMPLATE_DIR") else {
+            return;
+        };
+        let read =
+            |file: &str| std::fs::read_to_string(std::path::Path::new(&dir).join(file)).unwrap();
+        let template = Template::new(read("chat_template.jinja")).unwrap();
+        let tokenizer =
+            tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+                .unwrap();
+        for (i, line) in read("reference.jsonl").lines().enumerate() {
+            let case: Json = serde_json::from_str(line).unwrap();
+            let p = template.render(case["request"].clone()).unwrap();
+            let ids = |s: &str| tokenizer.encode(s, false).unwrap().get_ids().to_vec();
+            let expected = case["text"].as_str().unwrap();
+            let actual = format!("{BOS}{}", p.text);
+            assert!(
+                ids(expected) == ids(&actual),
+                "token mismatch case {i}, first byte {:?}",
+                expected
+                    .bytes()
+                    .zip(actual.bytes())
+                    .position(|(a, b)| a != b)
+            );
+        }
+    }
+}
+
+#[path = "chat_vision.rs"]
+mod vision;
+pub use vision::Vision;
