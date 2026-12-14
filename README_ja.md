@@ -100,7 +100,8 @@ R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを�
 
 - 起動後は `GET /health` で確認できます。`GET /v1/models` と `POST /v1/chat/completions` には `Authorization: Bearer <HAYASE_API_KEYの値>` が必要です。
 - 同時推論は1件で、最大2件が待機できます。待ち時間が30秒を超えるとHTTP 429を返します。生成はgreedy固定です。`max_tokens` または `max_completion_tokens` は起動設定と文脈の残りの範囲で適用します。`stream: true` でSSEを返し、切断時に処理を中断します。
-- 既定では思考モードは無効です。`reasoning_effort` に `low`、`medium`、`high`、`max`（順に50、62、75、100）または1～100の整数を指定すると、思考を `reasoning_content`、回答を `content` に分けます。関数ツールは `tool_choice` の `auto` と `none` に対応します。
+- 思考モードは既定で有効です。`reasoning_effort` を省略するか、`null` または `"auto"` を指定すると、強度はチャットテンプレートの既定値になります。直接回答を得るには `"none"` または `chat_template_kwargs.enable_thinking: false` を指定します。
+- 強度は `low`、`medium`、`high`、`max`（順に50、62、75、100）または1～100の整数で指定できます。思考は `reasoning_content`、回答は `content` に返します。関数ツールは `tool_choice` の `auto` と `none` に対応します。
 - 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
 - 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は24 MiBまで、画像は1枚10 MiBまで、最大16枚です。
 

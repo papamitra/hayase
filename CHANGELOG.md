@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Chat API.** Omitted or automatic reasoning effort now enables thinking, matching Abyss. This can increase latency and output token usage. Set `reasoning_effort` to `"none"` to keep direct answers.
+
 ## 0.3.0 (2026-12-14)
 
 - **Chat server.** Build with `server` for an OpenAI-compatible API with streaming, tool calls and cross-session system prompt reuse. Disconnects cancel generation. Image input requires an external encoder.

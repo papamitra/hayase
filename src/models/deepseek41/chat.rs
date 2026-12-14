@@ -58,20 +58,41 @@ impl Template {
         Ok(Self(env))
     }
     pub fn render(&self, mut data: Json) -> Result<Prompt, &'static str> {
-        let effort = match &data["reasoning_effort"] {
-            Json::Null => None,
-            Json::String(s) => Some(match s.as_str() {
-                "low" => 50,
-                "medium" => 62,
-                "high" => 75,
-                "max" => 100,
-                _ => return Err("invalid reasoning_effort"),
-            }),
-            v => Some(
-                v.as_u64()
-                    .filter(|x| (1..=100).contains(x))
-                    .ok_or("invalid reasoning_effort")?,
-            ),
+        // Auto leaves the budget to the chat template. Keep the parser in the
+        // same mode as the generation prompt, including explicit opt-outs.
+        let kwargs = &data["chat_template_kwargs"];
+        let requested = [
+            &kwargs["reasoning_effort"],
+            &data["reasoning_effort"],
+            &data["reasoning"]["effort"],
+        ]
+        .into_iter()
+        .find(|v| !v.is_null())
+        .unwrap_or(&Json::Null);
+        let (thinking, effort) = if kwargs["enable_thinking"] == false {
+            (false, None)
+        } else {
+            match requested {
+                Json::Null => (true, None),
+                Json::Bool(false) => (false, None),
+                Json::String(s) => match s.as_str() {
+                    "auto" | "" => (true, None),
+                    "none" | "off" | "minimal" | "disabled" | "false" => (false, None),
+                    "low" => (true, Some(50)),
+                    "medium" => (true, Some(62)),
+                    "high" => (true, Some(75)),
+                    "max" => (true, Some(100)),
+                    _ => return Err("invalid reasoning_effort"),
+                },
+                v => (
+                    true,
+                    Some(
+                        v.as_u64()
+                            .filter(|x| (1..=100).contains(x))
+                            .ok_or("invalid reasoning_effort")?,
+                    ),
+                ),
+            }
         };
         let tools = match data["tool_choice"].as_str() {
             Some("none") => vec![],
@@ -146,7 +167,17 @@ impl Template {
                 _ => return Err("invalid content"),
             }
         }
-        let text=self.0.get_template("chat").unwrap().render(context!{messages,tools,thinking_mode=>if effort.is_some(){"thinking"}else{"chat"},reasoning_effort=>effort,add_generation_prompt=>true}).map_err(|_|"template rejected request")?;
+        let text = self
+            .0
+            .get_template("chat")
+            .unwrap()
+            .render(context! {
+                messages, tools,
+                thinking_mode => if thinking { "thinking" } else { "chat" },
+                reasoning_effort => effort,
+                add_generation_prompt => true,
+            })
+            .map_err(|_| "template rejected request")?;
         let text = text.strip_prefix(BOS).ok_or("expected BOS")?;
         if text.matches(IMAGE).count() != images.len() {
             return Err("image count mismatch");
@@ -155,7 +186,7 @@ impl Template {
             text: text.to_owned(),
             images,
             parser: Parser {
-                thinking: effort.is_some(),
+                thinking,
                 names,
                 tail: String::new(),
             },
@@ -339,6 +370,32 @@ mod tests {
             t.render(json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":0}))
                 .is_err()
         );
+    }
+    #[test]
+    fn auto_uses_template_budget_and_respects_explicit_opt_out() {
+        let t = Template::new(format!("{BOS}{{{{ thinking_mode }}}}:{{{{ reasoning_effort if reasoning_effort is not none else 75 }}}}")).unwrap();
+        for (mut request, expected, thinking) in [
+            (json!({}), "thinking:75", true),
+            (json!({"include_reasoning":true}), "thinking:75", true),
+            (json!({"reasoning_effort":null}), "thinking:75", true),
+            (json!({"reasoning_effort":"auto"}), "thinking:75", true),
+            (
+                json!({"reasoning":{"effort":"medium"}}),
+                "thinking:62",
+                true,
+            ),
+            (json!({"reasoning_effort":"none"}), "chat:75", false),
+            (
+                json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}}),
+                "chat:75",
+                false,
+            ),
+        ] {
+            request["messages"] = json!([{"role":"user","content":"x"}]);
+            let p = t.render(request).unwrap();
+            assert_eq!(p.text, expected);
+            assert_eq!(p.parser.thinking, thinking);
+        }
     }
     #[test]
     fn reference_template() {
