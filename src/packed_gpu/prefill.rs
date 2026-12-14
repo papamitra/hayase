@@ -646,6 +646,9 @@ impl PackedMatvec {
         }
         let mut remaining_misses = misses.as_slice();
         let streaming = n >= 2048;
+        #[cfg(feature = "hip")]
+        let streaming = streaming
+            || (self.direct_shards.is_some() && n >= super::prefetch::DIRECT_PREFILL_ROWS);
         // Let the first SSD reads overlap the synchronous routing upload
         // and input packing. Only cache misses enter the reader, in demand order.
         if !remaining_misses.is_empty() {
@@ -833,7 +836,7 @@ impl PackedMatvec {
         let mixed = shared.is_some();
         let loading = !cache.is_resident(layer, id);
         // Long prompt groups benefit from the dedicated multi-row kernels.
-        let capacity = if input_tokens <= 6 && !loading {
+        let capacity = if input_tokens <= 6 && (!loading || cfg!(feature = "hip")) {
             capacity
         } else {
             capacity.min(MAX_EXPERT_BATCH)
@@ -841,7 +844,7 @@ impl PackedMatvec {
         let group_limit = if loading && !mixed {
             #[cfg(feature = "hip")]
             let slots = if self.host_experts.is_some() {
-                capacity
+                capacity.min(MAX_EXPERT_BATCH)
             } else {
                 0
             };
@@ -2194,6 +2197,7 @@ mod tests {
                 &[2, 2, 2],
                 &[1; MAX_Q8_BATCH],
                 &[3; MAX_Q8_BATCH / 3],
+                &[4; MAX_Q8_BATCH / 4],
             ] {
                 let mut pairs = Vec::new();
                 let mut first = 0;

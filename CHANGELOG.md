@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **R9700 inference.** With direct I/O and io_uring, prefill can read two queued experts together from 128 tokens onward. Short verification batches can process up to 24 Q8 routes per launch. No configuration changes are needed.
 - **Chat server.** The optional `deepseek-recipe` feature adds official DeepSeek V4.1 prompt rendering. Set `HAYASE_CHAT_BACKEND=recipe` to run without a Jinja file and treat literal special-token spellings in messages as ordinary text. Existing Jinja configurations continue to work.
 - **Chat sampling.** The API now defaults to `custom` and honors temperature and top_p even during thinking. Both default to 1.0. GPU sampling supports seed, top_k, min_p and repetition, frequency and presence penalties. Use `sampling_mode: recipe` on the Recipe backend for official temperature and top_p rules. Set `HAYASE_SAMPLING_MODE=greedy` to restore the previous behavior. The CLI stays greedy. GPU builds require hipCUB or CUB headers.
 - **R9700 balanced.** Recent routing history now guides expert cache eviction. Balanced uses 16,384-token chunks and a 22,080 MiB weight cache. With route history, ABL1 and DSpark enabled, prefill was 11.6% faster than the previous 8K configuration over two runs of three 16K prompts. SSD reads increased during generation and outputs can change. To restore the 0.3.1 defaults, use `--prefill-chunk 8192 --vram-cache-mib 24640 --no-route-history`.

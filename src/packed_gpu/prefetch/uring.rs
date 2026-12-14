@@ -16,7 +16,11 @@ use io_uring::{IoUring, opcode, types};
 use super::{ReadStats, Request, read_streaming};
 use crate::packed_gpu::aligned::{Alignment, Shards, reopen_direct};
 
-// One worker submits a batch of three reads and drains it before the
+// A direct prefill batch can contain two experts, each with three matrices.
+const MAX_READS: usize = 6;
+const RING_DEPTH: u32 = 8;
+
+// One worker submits a batch of reads and drains it before the
 // next batch. Only the speed estimate and probe counter span batches.
 struct Balance {
     speed: [f64; 2],
@@ -53,9 +57,9 @@ impl Balance {
 
 #[derive(Default)]
 struct Batch {
-    drives: [usize; 3],
+    drives: [usize; MAX_READS],
     pending: [usize; 2],
-    measured: [bool; 3],
+    measured: [bool; MAX_READS],
 }
 
 impl Batch {
@@ -193,11 +197,11 @@ impl Reader {
             .setup_single_issuer()
             .setup_defer_taskrun()
             .setup_r_disabled()
-            .build(4)
+            .build(RING_DEPTH)
         {
             Ok(ring) => (ring, true),
             Err(_) => (
-                IoUring::new(4).map_err(|e| {
+                IoUring::new(RING_DEPTH).map_err(|e| {
                     io::Error::new(e.kind(), format!("create expert io_uring: {e}"))
                 })?,
                 false,
@@ -291,7 +295,7 @@ impl Reader {
     fn activate(&mut self) -> io::Result<()> {
         if self.disabled {
             if self.ring.submitter().register_enable_rings().is_err() {
-                self.ring = IoUring::new(4)?;
+                self.ring = IoUring::new(RING_DEPTH)?;
                 self.fixed = false;
             }
             self.disabled = false;
@@ -308,23 +312,11 @@ impl Reader {
         request: Request,
     ) -> io::Result<(Request, io::Result<()>, ReadStats)> {
         self.activate()?;
-        let mut space = request.memory.bytes();
-        for part in &request.reads {
-            if part.shard >= files.len()
-                || part.bytes > space
-                || part.bytes > u32::MAX as usize
-                || part.offset.checked_add(part.bytes as u64).is_none()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid expert read range",
-                ));
-            }
-            space -= part.bytes;
+        if self.is_direct() {
+            let [result] = self.read_direct([request])?;
+            return Ok(result);
         }
-        if self.direct.is_some() {
-            return self.read_direct(request);
-        }
+        Self::validate(files, &request)?;
         let mut stats = ReadStats::default();
         let mut done = [0usize; 3];
         let request = ManuallyDrop::new(request);
@@ -367,80 +359,123 @@ impl Reader {
         Ok((request, result, stats))
     }
 
-    // Keep sector padding in the slot. DMA reads only the GGUF payload
-    // at each returned offset, without an extra host copy.
-    fn read_direct(
-        &mut self,
-        mut request: Request,
-    ) -> io::Result<(Request, io::Result<()>, ReadStats)> {
-        let d = self.direct.as_ref().expect("direct shard set");
-        let mut ranges = Vec::with_capacity(3);
-        let mut batch = Batch::default();
-        let mut offsets = [0; 3];
-        let mut cursor = 0;
-        let memory = request.memory.as_mut_slice();
-        for (i, part) in request.reads.iter().enumerate() {
-            let range = d.alignment[part.shard].range(part, &mut memory[cursor..])?;
-            let bytes = u32::try_from(range.bytes).map_err(io::Error::other)?;
-            offsets[i] = cursor + range.skip;
-            let ptr = memory.as_mut_ptr().wrapping_add(cursor + range.start);
-            cursor += range.start + range.bytes;
-            let (index, file) =
-                batch.select(i, part.shard, &d.files, &self.mirrors, &mut self.balance);
-            let entry = if self.fixed {
-                opcode::Read::new(types::Fixed(index as u32), ptr, bytes)
-            } else {
-                opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, bytes)
+    pub(super) fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    fn validate(files: &[File], request: &Request) -> io::Result<()> {
+        let mut space = request.memory.bytes();
+        for part in &request.reads {
+            if part.shard >= files.len()
+                || part.bytes > space
+                || part.bytes > u32::MAX as usize
+                || part.offset.checked_add(part.bytes as u64).is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid expert read range",
+                ));
             }
-            .offset(range.offset)
-            .build()
-            .user_data(i as u64);
-            ranges.push((range, entry));
+            space -= part.bytes;
         }
-        let request = ManuallyDrop::new(request);
+        Ok(())
+    }
+
+    // Keep sector padding in each slot. DMA reads only the GGUF payload.
+    // Complete the whole batch before releasing any of its memory.
+    pub(super) fn read_direct<const N: usize>(
+        &mut self,
+        mut requests: [Request; N],
+    ) -> io::Result<[(Request, io::Result<()>, ReadStats); N]> {
+        const {
+            assert!(N > 0 && N * 3 <= MAX_READS);
+        }
+        self.activate()?;
+        let d = self.direct.as_ref().expect("direct shard set");
+        let mut ranges = Vec::with_capacity(3 * N);
+        let mut batch = Batch::default();
+        let mut offsets = [[0; 3]; N];
+        for (request, offsets) in requests.iter_mut().zip(&mut offsets) {
+            Self::validate(&d.files, request)?;
+            let mut cursor = 0;
+            let memory = request.memory.as_mut_slice();
+            for (i, part) in request.reads.iter().enumerate() {
+                let range = d.alignment[part.shard].range(part, &mut memory[cursor..])?;
+                let bytes = u32::try_from(range.bytes).map_err(io::Error::other)?;
+                offsets[i] = cursor + range.skip;
+                let ptr = memory.as_mut_ptr().wrapping_add(cursor + range.start);
+                cursor += range.start + range.bytes;
+                let (index, file) = batch.select(
+                    ranges.len(),
+                    part.shard,
+                    &d.files,
+                    &self.mirrors,
+                    &mut self.balance,
+                );
+                let entry = if self.fixed {
+                    opcode::Read::new(types::Fixed(index as u32), ptr, bytes)
+                } else {
+                    opcode::Read::new(types::Fd(file.as_raw_fd()), ptr, bytes)
+                }
+                .offset(range.offset)
+                .build()
+                .user_data(ranges.len() as u64);
+                ranges.push((range, entry));
+            }
+        }
+        let requests = ManuallyDrop::new(requests);
         for (_, entry) in &ranges {
             // SAFETY: ranges are disjoint, bounds checked and owned until
             // all completions arrive. On transport failure retain the slot.
             unsafe { self.ring.submission().push(entry) }
                 .map_err(|_| io::Error::other("direct ring full"))?;
         }
-        let mut done = [0; 3];
-        batch.drain(&mut self.ring, &mut self.balance, &mut done, 3)?;
-        let mut stats = ReadStats {
-            offsets: Some(offsets),
-            reads: 3,
-            fixed_reads: if self.fixed { 3 } else { 0 },
-            ..Default::default()
-        };
-        let mut request = ManuallyDrop::into_inner(request);
-        for i in 0..3 {
-            if batch.drives[i] == 0 {
-                continue;
+        let mut results = [0; MAX_READS];
+        batch.drain(&mut self.ring, &mut self.balance, &mut results, 3 * N)?;
+        let mut requests = ManuallyDrop::into_inner(requests).into_iter();
+        Ok(std::array::from_fn(|j| {
+            let mut request = requests.next().expect("one result per request");
+            let offsets = offsets[j];
+            let ranges = &ranges[3 * j..3 * j + 3];
+            let done = &mut results[3 * j..3 * j + 3];
+            let mut stats = ReadStats {
+                offsets: Some(offsets),
+                reads: 3,
+                fixed_reads: if self.fixed { 3 } else { 0 },
+                ..Default::default()
+            };
+            for i in 0..3 {
+                if batch.drives[3 * j + i] == 0 {
+                    continue;
+                }
+                let range = &ranges[i].0;
+                let part = &request.reads[i];
+                if done[i] < 0 || range.checked_offset(done[i] as usize).is_err() {
+                    // All CQEs are in. Retry each failed matrix on its primary,
+                    // and stop scheduling new reads on this drive.
+                    self.mirrors.clear();
+                    let start = offsets[i] - range.skip + range.start;
+                    let target = &mut request.memory.as_mut_slice()[start..start + range.bytes];
+                    stats.fallback_bytes += part.bytes;
+                    done[i] = match d.files[part.shard].read_at(target, range.offset) {
+                        Ok(n) => n as i32,
+                        Err(e) => return (request, Err(e), stats),
+                    };
+                } else {
+                    stats.mirror_bytes += part.bytes;
+                }
             }
-            let range = &ranges[i].0;
-            let part = &request.reads[i];
-            if done[i] < 0 || range.checked_offset(done[i] as usize).is_err() {
-                // All CQEs are in. Retry each failed matrix on its primary,
-                // and stop scheduling new reads on this drive.
-                self.mirrors.clear();
-                let start = offsets[i] - range.skip + range.start;
-                let target = &mut request.memory.as_mut_slice()[start..start + range.bytes];
-                stats.fallback_bytes += part.bytes;
-                done[i] = match d.files[part.shard].read_at(target, range.offset) {
-                    Ok(n) => n as i32,
-                    Err(e) => return Ok((request, Err(e), stats)),
-                };
-            } else {
-                stats.mirror_bytes += part.bytes;
-            }
-        }
-        let result = ranges.iter().zip(done).try_for_each(|((range, _), n)| {
-            if n < 0 {
-                return Err(io::Error::from_raw_os_error(-n));
-            }
-            range.checked_offset(n as usize).map(|_| ())
-        });
-        Ok((request, result, stats))
+            let result = ranges
+                .iter()
+                .zip(done.iter().copied())
+                .try_for_each(|((range, _), n)| {
+                    if n < 0 {
+                        return Err(io::Error::from_raw_os_error(-n));
+                    }
+                    range.checked_offset(n as usize).map(|_| ())
+                });
+            (request, result, stats)
+        }))
     }
 
     fn batch(
@@ -523,7 +558,7 @@ impl Batch {
         &mut self,
         ring: &mut IoUring,
         balance: &mut Balance,
-        done: &mut [i32; 3],
+        done: &mut [i32],
         mut count: usize,
     ) -> io::Result<()> {
         let start = self.measured.contains(&true).then(std::time::Instant::now);
@@ -661,6 +696,56 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    #[ignore = "requires HIP and io_uring"]
+    fn paired_reads_preserve_slots_and_independent_errors() -> io::Result<()> {
+        let data: Vec<_> = (0..32768).map(|i| (i % 251) as u8).collect();
+        let files = [file("direct-pair", &data)?];
+        let shards = Arc::new(Shards {
+            files: vec![reopen_direct(&files[0])?],
+            alignment: vec![Alignment::query(&files[0])],
+            extra: 12288,
+        });
+        let mut reader = Reader::new(&files, None, Some(shards))?;
+        let make = |slot: usize| -> io::Result<Request> {
+            Ok(Request {
+                slot,
+                memory: PinnedMemory::new(65536)?,
+                reads: [17, 8203, 16399].map(|offset| RowRead {
+                    shard: 0,
+                    offset: offset + slot as u64 * 211,
+                    bytes: 4096,
+                }),
+                route: (1, slot),
+                profile: true,
+                parallel: None,
+                streaming: true,
+            })
+        };
+        for (i, (mut request, result, stats)) in reader
+            .read_direct([make(0)?, make(1)?])?
+            .into_iter()
+            .enumerate()
+        {
+            result?;
+            assert_eq!(request.slot, i);
+            assert_eq!(stats.reads, 3);
+            for (part, start) in request.reads.iter().zip(stats.offsets.unwrap()) {
+                let pos = part.offset as usize;
+                assert_eq!(
+                    &request.memory.as_mut_slice()[start..start + part.bytes],
+                    &data[pos..pos + part.bytes]
+                );
+            }
+        }
+        let mut short = make(1)?;
+        short.reads[2].offset = data.len() as u64;
+        let [(_, first, _), (_, second, _)] = reader.read_direct([make(0)?, short])?;
+        first?;
+        assert!(second.is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires HIP and io_uring"]
     fn direct_mirror_retries_short_reads_and_disables_replica() -> io::Result<()> {

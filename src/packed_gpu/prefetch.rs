@@ -49,8 +49,12 @@ const DMA_SLOTS: usize = 6;
 const WIDE_PENDING: usize = 32;
 const SLOT_COUNT: usize = DEFAULT_PENDING + 1;
 
-// Streaming is only selected for wide prefill. Partial allocations shorten
-// lookahead without changing decode or preventing a two-request pipeline.
+// O_DIRECT bypasses the page cache even for medium prompts, so a longer
+// queue can feed both drives without evicting cached pages.
+#[cfg(feature = "hip")]
+pub(super) const DIRECT_PREFILL_ROWS: usize = 128;
+
+// Partial allocations shorten lookahead but leave room for two decode reads.
 fn pending_limit(slots: usize, streaming: bool) -> usize {
     if streaming {
         slots
@@ -404,37 +408,64 @@ fn run_reader(
 ) {
     while let Ok(mut request) = requests.recv() {
         let started = request.profile.then(Instant::now);
-        let sizes = request.reads.each_ref().map(|part| part.bytes);
-        let (slot, route) = (request.slot, request.route);
-        let (memory, read, stats) = match &mut backend {
+        let reply = |request: Request, read: io::Result<()>, stats, ns| {
+            responses
+                .send(Ok(Response {
+                    slot: request.slot,
+                    memory: request.memory,
+                    read: read.map(|()| ns),
+                    route: request.route,
+                    sizes: request.reads.each_ref().map(|part| part.bytes),
+                    stats,
+                }))
+                .is_ok()
+        };
+        // Only take work already queued. Decode never waits for a partner.
+        #[cfg(feature = "hip")]
+        if request.streaming
+            && let Backend::Ring(reader) = &mut backend
+            && reader.is_direct()
+            && let Ok(next) = requests.try_recv()
+        {
+            match reader.read_direct([request, next]) {
+                Ok(results) => {
+                    // The per-expert read times are summed by the profiler.
+                    // Account for this shared interval only once.
+                    let ns = started.map_or(0, elapsed_ns) / 2;
+                    for (req, read, stats) in results {
+                        if !reply(req, read, stats, ns) {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = responses.send(Err(e));
+                    return;
+                }
+            }
+            continue;
+        }
+        let (request, read, stats) = match &mut backend {
             Backend::Threads => {
                 let read = read_expert(
                     files,
-                    request.reads,
+                    &request.reads,
                     request.memory.as_mut_slice(),
                     request.parallel.as_deref(),
                     request.streaming,
                 );
-                (request.memory, read, ReadStats::default())
+                (request, read, ReadStats::default())
             }
             #[cfg(feature = "hip")]
             Backend::Ring(reader) => match reader.read(files, request) {
-                Ok((request, result, stats)) => (request.memory, result, stats),
+                Ok(result) => result,
                 Err(e) => {
                     let _ = responses.send(Err(e));
                     break;
                 }
             },
         };
-        let response = Response {
-            slot,
-            memory,
-            read: read.map(|()| started.map_or(0, elapsed_ns)),
-            route,
-            sizes,
-            stats,
-        };
-        if responses.send(Ok(response)).is_err() {
+        if !reply(request, read, stats, started.map_or(0, elapsed_ns)) {
             break;
         }
     }
@@ -442,7 +473,7 @@ fn run_reader(
 
 fn read_expert(
     files: &[File],
-    [gate, up, down]: [RowRead; 3],
+    [gate, up, down]: &[RowRead; 3],
     packed: &mut [u8],
     parallel: Option<&rayon::ThreadPool>,
     streaming: bool,
@@ -450,7 +481,7 @@ fn read_expert(
     let (gate_target, rest) = packed.split_at_mut(gate.bytes);
     let (up_target, rest) = rest.split_at_mut(up.bytes);
     let down_target = &mut rest[..down.bytes];
-    let read = |part: RowRead, target: &mut [u8]| {
+    let read = |part: &RowRead, target: &mut [u8]| {
         let file = &files[part.shard];
         if streaming {
             read_streaming(file, target, part.offset)

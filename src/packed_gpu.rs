@@ -387,14 +387,11 @@ struct ExpertScratch {
     resident_batch: Option<ResidentBatch>,
 }
 
-// This count is also used for the by-value argument to the GPU kernels.
+// At most six distinct host transfers per submission.
 const MAX_EXPERT_BATCH: usize = 6;
-// Match MaxQ8Pairs. A full draft window has six positions with six routes each.
-const MAX_Q8_BATCH: usize = if cfg!(feature = "cuda") {
-    36
-} else {
-    MAX_EXPERT_BATCH
-};
+// Match MaxQ8Pairs. The HIP verification batch can cover four tokens
+// with six routes each. CUDA can cover all six positions.
+const MAX_Q8_BATCH: usize = if cfg!(feature = "cuda") { 36 } else { 24 };
 // Matches the short HIP projection specializations and LogitReduction::tokens.
 pub(crate) const MAX_OUTPUT_WINDOW: usize = 6;
 
@@ -984,7 +981,7 @@ impl PackedMatvec {
                     .as_mut()
                     .expect("routed cache")
                     .set_host_cache(host);
-                let wide = self.prefill_capacity() >= 2048;
+                let wide = self.prefill_capacity() >= prefetch::DIRECT_PREFILL_ROWS;
                 if let Some(reader) = self.prefetch.as_mut().filter(|p| p.io_uring) {
                     reader.preload_mirrors.clear();
                     reader.extend_for_dma(resident::host_available() / 16, wide);
@@ -1168,11 +1165,9 @@ impl PackedMatvec {
         else {
             return Ok(());
         };
-        let capacity = scratch.group_size.saturating_sub(1).min(MAX_EXPERT_BATCH);
-        if capacity < 2 || rows == 0 {
+        if scratch.group_size < 3 || rows == 0 {
             return Ok(());
         }
-        #[cfg(feature = "cuda")]
         let capacity = MAX_Q8_BATCH;
         let buffer = |values: usize| {
             capacity

@@ -4,6 +4,7 @@
 
 ## 未リリース
 
+- **R9700の推論**　O_DIRECTとio_uringを使う場合、128トークン以上の入力処理で待ち行列のexpertを2件ずつ読み出せるようにしました。短い候補列の検証では、Q8の経路を最大24件まとめて計算します。設定変更は不要です。
 - **チャットサーバー**　`deepseek-recipe` featureでDeepSeek V4.1の公式プロンプト変換を選べます。`HAYASE_CHAT_BACKEND=recipe` を指定するとJinjaファイルが不要になり、本文中の特殊トークン表記を通常の文字として扱います。既存のJinja設定はそのまま使えます。
 - **チャットの生成設定**　APIの既定をgreedyから `custom` に変更しました。温度とtop_pは省略時に各1.0となり、Thinking中も指定を反映します。GPUでseed、top_k、min_p、繰り返し・頻度・出現ペナルティを扱います。公式の温度とtop_pの規則にはRecipeバックエンドで `sampling_mode: recipe` を指定します。従来の動作に戻すには `HAYASE_SAMPLING_MODE=greedy` を設定してください。CLIの動作は変わりません。GPUのビルドにはhipCUBまたはCUBのヘッダーが必要です。
 - **R9700のbalanced**　履歴でキャッシュから外すexpertを選び、入力処理幅を16,384、重みキャッシュを22,080 MiBに変更しました。履歴とABL1、DSparkを有効にした16K入力3件の2回の比較で、入力速度が従来の8192幅から11.6%向上しました。生成時のSSD読み出しは増え、出力が変わることがあります。 0.3.1の既定に戻すには `--prefill-chunk 8192 --vram-cache-mib 24640 --no-route-history` を指定してください。

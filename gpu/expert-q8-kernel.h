@@ -623,7 +623,7 @@ __global__ void packed_iq_rows(const uint8_t* weights, const uint8_t* up,
 }
 
 #if defined(__HIP__)
-constexpr unsigned MaxQ8Pairs = 6;
+constexpr unsigned MaxQ8Pairs = 24;
 #else
 constexpr unsigned MaxQ8Pairs = 36;
 #endif
