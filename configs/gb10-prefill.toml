@@ -1,6 +1,8 @@
-# Experimental approximation for GB10. Supply the same paths as gb10-fast.
+# Experimental approximate prefill on GB10. Supply the same paths as gb10-fast.
 extends = "gb10-fast.toml"
 
 [engine]
-# Limit routed experts before disk filtering in prompt batches of 128+ tokens.
-prefill_experts = 4
+# Keep cached experts. Read an uncached expert if any prompt row ranks it
+# first or second, or gives it at least 20% of that row's routed weight.
+disk_keep = 2
+disk_skip_below = 0.20

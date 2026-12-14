@@ -637,7 +637,8 @@ mod tests {
         assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
         let prefill = printed(&["--config", "configs/gb10-prefill.toml", "--print-config"]);
         let mut expected = fast;
-        expected["engine"]["prefill_experts"] = Value::Integer(4);
+        expected["engine"]["disk_keep"] = Value::Integer(2);
+        expected["engine"]["disk_skip_below"] = Value::Float(0.20);
         assert_eq!(prefill, expected);
     }
 

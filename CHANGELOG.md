@@ -8,7 +8,7 @@
 
 - With `--warm-expert-cache`, DSpark now loads its experts at startup when the allocated cache fits all of them. This moves disk reads out of the first generation at the cost of additional startup work. Timing reports include the number of preloaded draft experts and separate storage reads for prompt processing and decoding.
 
-- The optional `configs/gb10-prefill.toml` preset limits prompt batches of 128 tokens or more to the four largest routed weights per position before disk filtering. This can change outputs. The existing GB10 presets keep their routing policies.
+- The optional `configs/gb10-prefill.toml` preset keeps cached experts and filters SSD reads in multi-token prompt batches by rank and weight share. On four public 1,920-token inputs, prefill rose from 110.47 to 135.96 tok/s versus `gb10-fast.toml`. Mean KL rose from 0.2648 to 0.2718 over 512 positions. Outputs can change.
 
 - GB10 shares Q8 and IQ expert weights across short batches, projects up to six output positions together and combines query and KV projections for selected draft lengths.
 
