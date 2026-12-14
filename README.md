@@ -19,19 +19,23 @@ We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts a
 
 ## Preset benchmarks
 
-Throughput is in tokens per second. The current R9700 balanced row uses route history. We measured the 0.3.1 default and classic once each. Other rows show 0.3.0 speeds and earlier KL measurements. A dash indicates an unmeasured value.
+Throughput is in tokens per second. Both R9700 balanced rows use the previous 8,192-token chunk size. We measured the 0.3.1 default and classic once each. Other rows show 0.3.0 speeds and earlier KL measurements. A dash indicates an unmeasured value.
 
 | GPU | Preset | PP4K | PP16K | Decode | Mean KL (nats/token) ↓ |
 |---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | 458.57 | — | 35.36 | 0.2635 |
-| R9700 | balanced with `--no-route-history` (0.3.1 default) | 453.32 | — | 35.87 | 0.2720 |
+| R9700 | balanced (8K chunks, route history) | 458.57 | — | 35.36 | 0.2635 |
+| R9700 | balanced, 8K chunks with `--no-route-history` (0.3.1 default) | 453.32 | — | 35.87 | 0.2720 |
 | R9700 | [`r9700-classic.toml`](configs/r9700-classic.toml) (0.3.0 default) | 324.96 | — | 42.33 | 0.3315 |
 | R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml) (default) | 40.56 | 41.94 | 7.86 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
 
-The R9700 default (`auto`, `r9700.toml` or `r9700-balanced.toml`) uses WMMA with all six routes for long prefill and keeps host-cached experts through rank four during decode. Choose classic for the previous decode behavior.
+The R9700 default (`auto`, [`r9700.toml`](configs/r9700.toml) or `r9700-balanced.toml`) uses WMMA with all six routes for long prefill and keeps host-cached experts through rank four during decode. Choose classic for the previous decode behavior.
+
+Balanced now processes up to 16,384 tokens per chunk and budgets 22,080 MiB of VRAM for cached weights. Use `--prefill-chunk 8192 --vram-cache-mib 24640` for the previous settings.
+
+In a separate R9700 test with ABL1 and DSpark enabled, we ran three 16K prompts twice with no KV reuse and 256 output tokens per prompt. PP16K rose from 559.38 to 624.24 tok/s and mean time to first token fell from 29.29 to 26.25 seconds. SSD reads during generation increased from 11.09 to 12.70 GiB per three prompts.
 
 - **PP4K and PP16K** measure prefill on synthetic conversations, Hayase Rust code and synthetic operations reports. At each length (4,096 or 16,384 tokens), we divide total input tokens across the three prompts by total prefill time, including computation of the first output token.
 - **Decode** uses greedy generation up to 256 tokens per 4K prompt. We divide actual output tokens by total generation time, excluding the first token and its computation for each prompt. The 16K runs stop after one token.
@@ -42,7 +46,7 @@ The GB10 default uses all six routes with DSpark and disk expert pruning disable
 <details>
 <summary>Reproduction and data sources</summary>
 
-Each preset ran in one process with one stream. Timings include SSD reads and exclude model loading and a 512-token warmup. Three 4K prompts contributed 765 decode tokens per preset. Current balanced uses the second speed run with settings equivalent to `r9700.toml --route-history` on eaf89a3. The 0.3.1 default and classic runs stopped after 4K on 58070a6. The other runs on 0.3.0 continued with three 16K prompts.
+Each preset ran in one process with one stream. Timings include SSD reads and exclude model loading and a 512-token warmup. Three 4K prompts contributed 765 decode tokens per preset. The 8K balanced row with route history uses the second speed run with settings equivalent to `r9700.toml --route-history` on eaf89a3. The 0.3.1 default and classic runs stopped after 4K on 58070a6. The other runs on 0.3.0 continued with three 16K prompts.
 
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins

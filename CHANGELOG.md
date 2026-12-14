@@ -5,7 +5,7 @@
 ## Unreleased
 
 - **Chat server.** The optional `deepseek-recipe` feature adds official DeepSeek V4.1 prompt rendering. Set `HAYASE_CHAT_BACKEND=recipe` to run without a Jinja file and treat literal special-token spellings in messages as ordinary text. Existing Jinja configurations continue to work.
-- **R9700 balanced.** Recent routing history now guides expert cache eviction. Across three 4K prompts, SSD reads during generation fell from 21.45 to 11.96 GiB and decode speed went from 35.97 to 35.36 tok/s. On 512 teacher positions, mean KL fell from 0.2720 to 0.2635 and top-1 matches fell from 435 to 432. Use `--no-route-history` to restore the previous behavior.
+- **R9700 balanced.** Recent routing history now guides expert cache eviction. Balanced uses 16,384-token chunks and a 22,080 MiB weight cache. With route history, ABL1 and DSpark enabled, prefill was 11.6% faster than the previous 8K configuration over two runs of three 16K prompts. SSD reads increased during generation and outputs can change. To restore the 0.3.1 defaults, use `--prefill-chunk 8192 --vram-cache-mib 24640 --no-route-history`.
 - **Experimental inference options.** Try expert read prediction, adaptive DSpark width, short IQ tiles on HIP, clustered long-context indexing or partial IQ loading. All five are off by default. Cache placement and batch boundaries can affect approximate presets. Clustered indexing and partial IQ loading change the computation. See the README for requirements and timing counters.
 
 ## 0.3.1 (2026-12-14)

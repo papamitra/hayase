@@ -3,9 +3,12 @@
 extends = "r9700-classic.toml"
 
 [engine]
+prefill_chunk = 16384
 host_tail_keep = 4
 
 [cache]
+# Leave room for the wider prefill buffers.
+vram_mib = 22080
 route_history = true
 
 [gpu]

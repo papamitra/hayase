@@ -824,15 +824,18 @@ mod tests {
     }
 
     #[test]
-    fn wide_prefill_is_explicit_and_bounded() {
+    fn wide_prefill_is_overridable_and_bounded() {
         let cfg = printed(&[
             "--print-config",
             "--config",
             "configs/r9700.toml",
             "--prefill-chunk",
-            "16384",
+            "8192",
+            "--vram-cache-mib",
+            "24640",
         ]);
-        assert_eq!(cfg["engine"]["prefill_chunk"].as_integer(), Some(16384));
+        assert_eq!(cfg["engine"]["prefill_chunk"].as_integer(), Some(8192));
+        assert_eq!(cfg["cache"]["vram_mib"].as_integer(), Some(24640));
         for size in ["0", "129", "8193", "12288", "32768"] {
             assert!(run(&["--print-config", "--prefill-chunk", size]).is_err());
         }
@@ -850,7 +853,7 @@ mod tests {
         ]);
         assert_eq!(r["engine"]["prefill_chunk"].as_integer(), Some(1024));
         assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
-        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(24640));
+        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(22080));
         let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
         assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(512));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
@@ -862,7 +865,11 @@ mod tests {
     #[test]
     fn r9700_defaults_to_balanced_and_preserves_other_presets() {
         let mut base = printed(&["--config", "configs/r9700-classic.toml", "--print-config"]);
+        assert_eq!(base["engine"]["prefill_chunk"].as_integer(), Some(8192));
+        assert_eq!(base["cache"]["vram_mib"].as_integer(), Some(24640));
         let mut balanced = base.clone();
+        balanced["engine"]["prefill_chunk"] = Value::Integer(16384);
+        balanced["cache"]["vram_mib"] = Value::Integer(22080);
         balanced["engine"]["host_tail_keep"] = Value::Integer(4);
         balanced["gpu"]["wmma_dense"] = Value::Boolean(true);
         balanced["gpu"]["wmma_experts"] = Value::Boolean(true);
