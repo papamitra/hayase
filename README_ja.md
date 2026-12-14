@@ -4,7 +4,7 @@
 
 HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験的なLLM推論エンジンです。
 
-**現在のHayaseは、ほぼ DeepSeek V4.1 Flash 1017 の `UD-IQ2_XXS`（GGUF）専用です。** 開発と実機検証はこの構成を中心に行っており、他のモデルや量子化形式での動作は保証していません。
+**現在のHayaseは、ほぼ DeepSeek V4.1 Flash 1017 の [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS)（GGUF）専用です。** 開発と実機検証はこの構成を中心に行っており、他のモデルや量子化形式での動作は保証していません。
 
 Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://github.com/zephel01/Abyss) と [Strata-DS](https://github.com/Jackwwg83/Strata-DS) の実装を参考にしています。
 
@@ -122,7 +122,7 @@ CUDAの既定では6件すべてを使います。HIPのQ8キャッシュ利用�
 
 ## 拒否抑制を使う
 
-`first_shard` にDeepSeek V4.1 Flash 1017の最初のGGUF分割ファイルを、`tokenizer_json` に公式トークナイザーのパスを設定してください。リポジトリのルートで次のコマンドを実行します。[公式トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
+[UD-IQ2_XXSの分割ファイル](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS)を6個すべて同じディレクトリに保存してください。`first_shard` にDeepSeek V4.1 Flash 1017の最初のGGUF分割ファイルを、`tokenizer_json` に公式トークナイザーのパスを設定してください。リポジトリのルートで次のコマンドを実行します。[公式トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
 
 ```sh
 ./target/release/hayase --ds41-text "$first_shard" 16 \

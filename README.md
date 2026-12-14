@@ -4,7 +4,7 @@
 
 Hayase is an experimental LLM inference engine written in Rust for Linux on amd64 (x86_64) and aarch64.
 
-**Model support is currently narrow.** Hayase is built and tested almost exclusively for DeepSeek V4.1 Flash 1017 in the `UD-IQ2_XXS` GGUF format. Other models and quantizations may not work.
+**Model support is currently narrow.** Hayase is built and tested almost exclusively for DeepSeek V4.1 Flash 1017 in the [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS) GGUF format. Other models and quantizations may not work.
 
 Hayase draws on [Abyss](https://github.com/zephel01/Abyss) and [Strata-DS](https://github.com/Jackwwg83/Strata-DS) for inference design and performance optimizations.
 
@@ -122,7 +122,7 @@ For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.tom
 
 ## Refusal suppression
 
-Set `first_shard` to the first DeepSeek V4.1 Flash 1017 GGUF shard and `tokenizer_json` to the official tokenizer file. Run the command from the repository root. [Official tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
+Download all six [UD-IQ2_XXS shards](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS) into the same directory. Set `first_shard` to the first DeepSeek V4.1 Flash 1017 GGUF shard and `tokenizer_json` to the official tokenizer file. Run the command from the repository root. [Official tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
 
 ```sh
 ./target/release/hayase --ds41-text "$first_shard" 16 \
