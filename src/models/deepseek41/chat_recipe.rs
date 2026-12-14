@@ -283,3 +283,23 @@ fn sampling_modes_preserve_prompt_and_resolve_v41_options() {
         .sampling;
     assert_eq!((p.temperature, p.top_p, p.seed), (1., 1., None));
 }
+
+#[test]
+fn default_and_recipe_produce_identical_seeded_inputs() {
+    use super::Template;
+    for effort in ["auto", "none"] {
+        let mut data = json!({
+            "messages":[{"role":"user","content":"Write a long dialogue between a gardener and a botanist about growing lavender in a small apartment."}],
+            "reasoning_effort":effort,
+            "seed":1234,
+            "max_tokens":24
+        });
+        let default = Template::Recipe.render(data.clone()).unwrap();
+        data["sampling_mode"] = json!("recipe");
+        let recipe = Template::Recipe.render(data).unwrap();
+        assert_eq!(default.sampling, recipe.sampling);
+        assert_eq!(default.sampling.seed, Some(1234));
+        assert_eq!(default.text, recipe.text);
+        assert_eq!(default.special_ranges, recipe.special_ranges);
+    }
+}

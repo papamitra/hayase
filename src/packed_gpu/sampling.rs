@@ -228,6 +228,23 @@ mod tests {
             gpu.select_output(N, 1)?,
             (0.8833108082136426 * N as f64) as u32
         );
+        // Identical logits must replay the same RNG stream regardless of
+        // the number of projected rows, including after a request reset.
+        let mut replay = |seed, batched| -> io::Result<Vec<u32>> {
+            gpu.start_sampling(
+                Sampling {
+                    seed: Some(seed),
+                    ..policy
+                },
+                &[],
+            )?;
+            (0..24)
+                .map(|i| gpu.select_output(N, if batched { i % 2 } else { 0 }))
+                .collect()
+        };
+        let baseline = replay(1234, false)?;
+        assert_ne!(baseline, replay(1235, false)?);
+        assert_eq!(baseline, replay(1234, true)?);
         scores[N - 2] = f32::NAN;
         gpu.upload_activation(gpu.output.address, &scores)?;
         assert!(gpu.select_output(N, 0).is_err());
