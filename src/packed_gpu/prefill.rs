@@ -1657,7 +1657,7 @@ mod tests {
             for half in [false, true] {
                 let bank = IndexKeys::reserve(517, half)?;
                 bank.store_batch(&mut gpu, 0, &keys)?;
-                let expected = bank.score_batch(&mut gpu, &q, &w, 517)?;
+                let expected = bank.score_batch(&mut gpu, &q, &w, 517.into())?;
                 let actual = bank
                     .projected_scores(
                         &mut gpu,
@@ -1665,7 +1665,7 @@ mod tests {
                         1..1 + n,
                         &low,
                         &phases,
-                        517,
+                        517.into(),
                     )?
                     .unwrap();
                 assert_eq!(actual.len(), expected.len());
@@ -2486,6 +2486,8 @@ unsafe extern "C" {
         batch: u32,
         half: bool,
         wmma: bool,
+        blocks: *const c_void,
+        visible: u32,
     ) -> i32;
 }
 
@@ -2670,7 +2672,7 @@ impl PackedMatvec {
         q: &[f32],
         w: &[f32],
         scores: &mut [f32],
-        rows: usize,
+        plan: super::IndexRows<'_>,
         half: bool,
     ) -> io::Result<()> {
         let n = q.len() / 4096;
@@ -2678,12 +2680,7 @@ impl PackedMatvec {
             .prefill
             .as_ref()
             .ok_or_else(|| io::Error::other("missing index score scratch"))?;
-        if n == 0
-            || q.len() != n * 4096
-            || w.len() != n * 32
-            || rows == 0
-            || scores.len() != n * rows
-        {
+        if n == 0 || q.len() != n * 4096 || w.len() != n * 32 || scores.len() != n * plan.count(n) {
             return Err(io::Error::other("invalid batched index scores"));
         }
         scratch.output.require("index queries", size_of_val(q))?;
@@ -2692,16 +2689,21 @@ impl PackedMatvec {
         let weights = scratch.input.address;
         self.upload_activation(query, q)?;
         self.upload_activation(weights, w)?;
-        self.score_device_index(keys, scores, rows, half)
+        self.score_device_index(keys, scores, plan, half, n)
     }
 
     pub(super) fn score_device_index(
         &mut self,
         keys: *const c_void,
         scores: &mut [f32],
-        rows: usize,
+        plan: super::IndexRows<'_>,
         half: bool,
+        n: usize,
     ) -> io::Result<()> {
+        let rows = plan.count(n);
+        if rows == 0 || scores.len() != rows * n {
+            return Err(io::Error::other("invalid index score layout"));
+        }
         let scratch = self
             .prefill
             .as_ref()
@@ -2712,8 +2714,25 @@ impl PackedMatvec {
         if batch == 0 {
             return Err(io::Error::other("index scores exceed scratch"));
         }
+        // Projection is complete. Store the block map after the 32 weights per query.
+        let offset = n * 32 * size_of::<f32>();
+        let map = plan.upload(
+            self,
+            n,
+            scratch.input.at(offset),
+            scratch.input.bytes - offset,
+        )?;
         for (i, chunk) in scores.chunks_mut(batch * rows).enumerate() {
             let first = i * batch * size_of::<f32>();
+            let queries = chunk.len() / rows;
+            let (blocks, visible) = if map.is_null() {
+                (map, 0)
+            } else {
+                (
+                    map.wrapping_byte_add(i * batch * (rows / 8) * size_of::<u32>()),
+                    (plan.visible - n + i * batch + queries) as u32,
+                )
+            };
             self.launch("batched index scores", |gpu| unsafe {
                 ds_gpu_index_scores(
                     keys,
@@ -2721,9 +2740,11 @@ impl PackedMatvec {
                     weights.wrapping_byte_add(first * 32),
                     dst,
                     rows as u32,
-                    (chunk.len() / rows) as u32,
+                    queries as u32,
                     half,
                     gpu.wmma_index,
+                    blocks,
+                    visible,
                 )
             })?;
             self.download_bytes(dst, chunk.as_mut_ptr().cast(), size_of_val(chunk))?;

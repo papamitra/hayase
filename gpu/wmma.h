@@ -149,12 +149,12 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
 }
 
 template<class T>
-__global__ void matrix_index(const T* keys, const float* q, const float* w, float* out, unsigned rows) {
+__global__ void matrix_index(const T* keys, const float* q, const float* w, float* out, unsigned rows, const unsigned* blocks, unsigned visible) {
     const unsigned t = threadIdx.x, col = t % 16, group = t / 32;
     const unsigned row = blockIdx.x * 16 + col, head = group * 16 + col;
     q += blockIdx.y * 4096 + head * 128;
     w += blockIdx.y * 32;
-    keys += min(rows - 1, row) * 128;
+    keys += index_key(min(rows - 1, row), rows, blocks, visible) * 128;
     Float8 acc{};
     for (unsigned k = (t / 16 % 2) * 8; k < 128; k += 16) {
         Half8 a, b, lo, rem;

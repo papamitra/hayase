@@ -40,6 +40,8 @@ unsafe extern "C" {
         rows: u32,
         half: bool,
         wmma: bool,
+        blocks: *const c_void,
+        visible: u32,
     ) -> i32;
     fn ds_gpu_projection_pair(
         kind: u32,
@@ -1290,6 +1292,53 @@ impl PackedMatvec {
     }
 }
 
+/// One sorted list of eight-key blocks per query, or an empty slice for dense scoring.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexRows<'a> {
+    pub(crate) visible: usize,
+    pub(crate) blocks: &'a [u32],
+}
+
+impl IndexRows<'_> {
+    pub(crate) fn count(self, queries: usize) -> usize {
+        if self.blocks.is_empty() {
+            self.visible
+        } else {
+            self.blocks.len() / queries * 8
+        }
+    }
+
+    pub(super) fn upload(
+        self,
+        gpu: &mut PackedMatvec,
+        queries: usize,
+        buffer: *mut c_void,
+        bytes: usize,
+    ) -> io::Result<*const c_void> {
+        if self.blocks.is_empty() {
+            return Ok(std::ptr::null());
+        }
+        if queries == 0
+            || queries > self.visible
+            || !self.blocks.len().is_multiple_of(queries)
+            || size_of_val(self.blocks) > bytes
+        {
+            return Err(io::Error::other("invalid index block map"));
+        }
+        gpu.upload_values(buffer, self.blocks)?;
+        Ok(buffer)
+    }
+}
+
+impl From<usize> for IndexRows<'_> {
+    fn from(visible: usize) -> Self {
+        Self {
+            visible,
+            blocks: &[],
+        }
+    }
+}
+
 /// Storage for 32-head sparse routing independent of the attention projections.
 pub(crate) struct IndexKeys {
     half: bool,
@@ -1321,8 +1370,11 @@ impl IndexKeys {
         q: &[f32],
         w: &[f32],
         out: &mut [f32],
+        plan: IndexRows<'_>,
     ) -> io::Result<()> {
-        if q.len() != 32 * 128
+        if plan.visible > self.scores.bytes / 4
+            || plan.count(1) != out.len()
+            || q.len() != 32 * 128
             || w.len() != 32
             || out.is_empty()
             || size_of_val(out) > self.scores.bytes
@@ -1333,6 +1385,12 @@ impl IndexKeys {
         gpu.output.require("sparse weights", size_of_val(w))?;
         gpu.upload_activation(gpu.input.address, q)?;
         gpu.upload_activation(gpu.output.address, w)?;
+        let map = plan.upload(
+            gpu,
+            1,
+            gpu.output.at(size_of_val(w)),
+            gpu.output.bytes - size_of_val(w),
+        )?;
         gpu.launch("score index keys", |gpu| unsafe {
             ds_gpu_rectified_dot_scores(
                 self.keys.address,
@@ -1342,6 +1400,8 @@ impl IndexKeys {
                 out.len() as u32,
                 self.half,
                 gpu.wmma_index,
+                map,
+                plan.visible as u32,
             )
         })?;
         gpu.download_bytes(
@@ -1364,6 +1424,67 @@ mod tests {
         assert_eq!(banks.buffer.bytes, (513 * 3 + 1027) * 1024);
         for i in 0..4 {
             assert_eq!(banks.bank(i)[1], banks.buffer.at(i * 513 * 1024));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn compact_index_matches_dense_scores() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4, 128 * 1024, 4096)?.with_expert_scratch(4096, 128, 3)?;
+        gpu.reserve_prefill(5, 4096, false)?;
+        let data = |n| {
+            (0..n)
+                .map(|i: usize| (i.wrapping_mul(100019) % 1031) as f32 / 515. - 1.)
+                .collect::<Vec<_>>()
+        };
+        let q = data(4096 * 5);
+        let w = data(32 * 5);
+        for half in [false, true] {
+            let bank = IndexKeys::reserve(262144, half)?;
+            bank.store_batch(&mut gpu, 0, &data(262144 * 128))?;
+            for matrix in [false, true] {
+                if matrix && !cfg!(feature = "hip") {
+                    continue;
+                }
+                gpu.wmma_index = matrix;
+                // Force multiple launches and distinct maps across a partial final block.
+                let n = 57343;
+                let blocks: Vec<u32> = (0..5)
+                    .flat_map(|i| (0..2047).map(move |b| b * 3 + i).chain([7167]))
+                    .collect();
+                let dense = bank.score_batch(&mut gpu, &q, &w, n.into())?;
+                let plan = IndexRows {
+                    visible: n,
+                    blocks: &blocks,
+                };
+                let compact = bank.score_batch(&mut gpu, &q, &w, plan)?;
+                for (i, &score) in compact.iter().enumerate() {
+                    let query = i / 16384;
+                    let key = blocks[i / 8] as usize * 8 + i % 8;
+                    assert_eq!(
+                        score.to_bits(),
+                        dense[query * n + key.min(n - 5 + query)].to_bits()
+                    );
+                }
+                for n in [16385, 32768, 131072, 262144] {
+                    let blocks: Vec<u32> = (0..2048)
+                        .map(|b| (b * ((n - 1) / 8) / 2047) as u32)
+                        .collect();
+                    let plan = IndexRows {
+                        visible: n,
+                        blocks: &blocks,
+                    };
+                    let mut dense = vec![0.; n];
+                    let mut compact = vec![0.; 16384];
+                    bank.scores(&mut gpu, &q[..4096], &w[..32], &mut dense, n.into())?;
+                    bank.scores(&mut gpu, &q[..4096], &w[..32], &mut compact, plan)?;
+                    for (i, &score) in compact.iter().enumerate() {
+                        let key = blocks[i / 8] as usize * 8 + i % 8;
+                        assert_eq!(score.to_bits(), dense[key.min(n - 1)].to_bits());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1393,7 +1514,7 @@ mod tests {
                     continue;
                 }
                 gpu.wmma_index = matrix;
-                let all = bank.score_batch(&mut gpu, &q, &w, 517)?;
+                let all = bank.score_batch(&mut gpu, &q, &w, 517.into())?;
                 for i in 0..5 {
                     let mut single = vec![0.; 513 + i];
                     bank.scores(
@@ -1401,6 +1522,7 @@ mod tests {
                         &q[i * 4096..(i + 1) * 4096],
                         &w[i * 32..(i + 1) * 32],
                         &mut single,
+                        (513 + i).into(),
                     )?;
                     for (a, b) in single.iter().zip(&all[i * 517..]) {
                         assert_eq!(a.to_bits(), b.to_bits());
@@ -1470,6 +1592,8 @@ mod tests {
                         5,
                         false,
                         false,
+                        std::ptr::null(),
+                        ROWS as u32,
                     ),
                 )?;
                 check(
@@ -1484,6 +1608,7 @@ mod tests {
                     &qs[i * 4096..(i + 1) * 4096],
                     &ws[i * 32..(i + 1) * 32],
                     &mut single,
+                    ROWS.into(),
                 )?;
                 assert_eq!(single, actual[i * ROWS..(i + 1) * ROWS]);
             }
@@ -1502,7 +1627,7 @@ mod tests {
             }
             for count in 1..=ROWS {
                 let mut actual = vec![0.; count];
-                keys.scores(&mut gpu, &queries, &weights, &mut actual)?;
+                keys.scores(&mut gpu, &queries, &weights, &mut actual, count.into())?;
                 assert_eq!(actual, &expected[..count]);
             }
         }
@@ -1518,7 +1643,7 @@ mod tests {
         let mut scores = vec![0.; N];
         keys.store(&mut gpu, 0, &[-1.; 128])?;
         keys.store(&mut gpu, N - 1, &[1.; 128])?;
-        keys.scores(&mut gpu, &[1.; 4096], &[1.; 32], &mut scores)?;
+        keys.scores(&mut gpu, &[1.; 4096], &[1.; 32], &mut scores, N.into())?;
         assert_eq!(scores[0], 0.);
         assert_eq!(scores[N - 1], 4096.);
         let src = KvBanks::reserve(N, 1, true, false)?;
@@ -1972,9 +2097,9 @@ impl IndexKeys {
         inputs: Range<usize>,
         low: &[f32],
         phases: &[[[f32; 2]; 32]],
-        rows: usize,
+        plan: IndexRows<'_>,
     ) -> io::Result<Option<Vec<f32>>> {
-        if rows == 0 || rows > self.scores.bytes / 4 {
+        if plan.visible == 0 || plan.visible > self.scores.bytes / 4 {
             return Err(io::Error::other("invalid sparse index length"));
         }
         let n = inputs.len();
@@ -1982,8 +2107,8 @@ impl IndexKeys {
         if !gpu.project_index_queries(model, names, inputs, low, phases)? {
             return Ok(None);
         }
-        let mut scores = vec![0.; n * rows];
-        gpu.score_device_index(self.keys.address, &mut scores, rows, self.half)?;
+        let mut scores = vec![0.; n * plan.count(n)];
+        gpu.score_device_index(self.keys.address, &mut scores, plan, self.half, n)?;
         Ok(Some(scores))
     }
 
@@ -1992,13 +2117,14 @@ impl IndexKeys {
         gpu: &mut PackedMatvec,
         q: &[f32],
         w: &[f32],
-        rows: usize,
+        plan: IndexRows<'_>,
     ) -> io::Result<Vec<f32>> {
-        if rows > self.scores.bytes / 4 {
+        if q.len() < 4096 || plan.visible == 0 || plan.visible > self.scores.bytes / 4 {
             return Err(io::Error::other("invalid sparse index length"));
         }
-        let mut output = vec![0.; q.len() / 4096 * rows];
-        gpu.score_index_queries(self.keys.address, q, w, &mut output, rows, self.half)?;
+        let n = q.len() / 4096;
+        let mut output = vec![0.; n * plan.count(n)];
+        gpu.score_index_queries(self.keys.address, q, w, &mut output, plan, self.half)?;
         Ok(output)
     }
 }
