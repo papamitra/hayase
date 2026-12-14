@@ -12,6 +12,7 @@ pub(super) struct Prefix {
 
 struct Snapshot {
     len: usize,
+    previous_window: bool,
     local: Vec<u8>,
     features: Vec<f32>,
 }
@@ -87,6 +88,7 @@ impl Snapshot {
         features.resize(count, 0.);
         Some(Self {
             len: 0,
+            previous_window: false,
             local,
             features,
         })
@@ -96,6 +98,29 @@ impl Snapshot {
         self.local.copy_from_slice(&other.local);
         self.features.copy_from_slice(&other.features);
         self.len = other.len;
+        self.previous_window = other.previous_window;
+    }
+
+    // One download holds both windows. Once rolled back, the older boundary
+    // cannot be moved back again without a new snapshot.
+    fn matched_len(&self, history: &[u32], prompt: &[u32]) -> usize {
+        if self.matches(history, prompt) {
+            return self.len;
+        }
+        if self.previous_window && self.len > SLIDING_WINDOW {
+            let len = self.len - SLIDING_WINDOW;
+            if len < prompt.len() && history.get(..len) == prompt.get(..len) {
+                return len;
+            }
+        }
+        0
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if self.len != len {
+            self.previous_window = false;
+            self.len = len;
+        }
     }
 
     fn matches(&self, history: &[u32], prompt: &[u32]) -> bool {
@@ -152,34 +177,40 @@ impl Prefix {
             return Ok(());
         }
         if !has_images && engine.images.is_empty() {
+            let history = &engine.history;
+            let latest = self.latest.matched_len(history, prompt);
+            let earlier = self
+                .earlier
+                .as_ref()
+                .map_or(0, |s| s.matched_len(history, prompt));
             if let Some(system) = &self.system
-                && system.len > 0
-                && !(self.latest.len >= system.len && self.latest.matches(&engine.history, prompt))
-                && !self
-                    .earlier
-                    .as_ref()
-                    .is_some_and(|s| s.len >= system.len && s.matches(&engine.history, prompt))
+                && system.len > latest.max(earlier)
             {
                 self.latest.copy_from(system);
                 if let Some(earlier) = &mut self.earlier {
-                    earlier.len = 0;
+                    earlier.truncate(0);
                 }
                 return self.rollback(engine);
             }
-            if self.latest.matches(&engine.history, prompt) {
-                return self.rollback(engine);
+            if earlier > latest
+                && let Some(old) = &mut self.earlier
+            {
+                std::mem::swap(&mut self.latest, old);
+                old.truncate(0);
             }
-            if let Some(earlier) = &mut self.earlier {
-                if earlier.matches(&engine.history, prompt) {
-                    std::mem::swap(&mut self.latest, earlier);
-                    earlier.len = 0;
-                    return self.rollback(engine);
+            if latest.max(earlier) > 0 {
+                self.latest.truncate(latest.max(earlier));
+                if let Some(old) = &mut self.earlier
+                    && old.len > self.latest.len
+                {
+                    old.truncate(0);
                 }
+                return self.rollback(engine);
             }
         }
-        self.latest.len = 0;
+        self.latest.truncate(0);
         if let Some(earlier) = &mut self.earlier {
-            earlier.len = 0;
+            earlier.truncate(0);
         }
         engine.reset_sequence();
         Ok(())
@@ -233,18 +264,11 @@ impl Prefix {
         if let Some(capture) = &engine.dspark_capture {
             self.latest.features.copy_from_slice(&capture.features);
         }
-        // Both local KV and DSpark retain at least two windows. The older checkpoint
-        // reads only the first one. Later slots are overwritten before use,
-        // and absolute compressed rows are truncated on rollback.
-        if let Some(earlier) = &mut self.earlier
-            && capacity > SLIDING_WINDOW
-            && len > earlier.len + SLIDING_WINDOW
-            && prompt - len <= SLIDING_WINDOW
-        {
-            earlier.local.copy_from_slice(&self.latest.local);
-            earlier.features.copy_from_slice(&self.latest.features);
-            earlier.len = len - SLIDING_WINDOW;
-        }
+        // The 384-row rings retain two windows before len and a partial
+        // tail. Keep the preceding batch in earlier for longer edits instead
+        // of overwriting it with a duplicate of the final rings.
+        self.latest.previous_window =
+            capacity > SLIDING_WINDOW && len > SLIDING_WINDOW && prompt - len <= SLIDING_WINDOW;
         self.latest.len = len;
         if self.boundary == len
             && let Some(system) = &mut self.system
@@ -266,6 +290,7 @@ mod tests {
         b[281] = 3;
         let s = Snapshot {
             len: system_boundary(&a, Some(9)),
+            previous_window: false,
             local: vec![],
             features: vec![],
         };
@@ -364,9 +389,38 @@ mod tests {
     }
 
     #[test]
+    fn long_edit_falls_back_to_previous_batch_without_losing_short_rollback() {
+        let history = vec![1; 56871];
+        let mut prompt = history.clone();
+        let mut end = Snapshot {
+            len: 56832,
+            previous_window: true,
+            local: vec![],
+            features: vec![],
+        };
+        let batch = Snapshot {
+            len: 49152,
+            previous_window: false,
+            local: vec![],
+            features: vec![],
+        };
+        assert_eq!(end.matched_len(&history, &prompt), 56832);
+        prompt[56800] = 2;
+        assert_eq!(end.matched_len(&history, &prompt), 56704);
+        prompt[55326] = 2;
+        assert_eq!(end.matched_len(&history, &prompt), 0);
+        assert_eq!(batch.matched_len(&history, &prompt), 49152);
+        end.truncate(56704);
+        assert_eq!(end.matched_len(&history, &history[..56704]), 0);
+        prompt[0] = 2;
+        assert_eq!(batch.matched_len(&history, &prompt), 0);
+    }
+
+    #[test]
     fn snapshot_requires_a_complete_exact_prefix_and_a_tail() {
         let s = Snapshot {
             len: 2,
+            previous_window: false,
             local: vec![],
             features: vec![],
         };
