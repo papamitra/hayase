@@ -35,9 +35,11 @@ fn rank(id: u32, score: f32) -> u64 {
     (u64::from(!(bits ^ sign)) << 32) | u64::from(id)
 }
 
+const BITMAP_ROWS: usize = 32768;
+
 // Emit the selected positions in time order without sorting or rescoring.
 fn ordered_positions(selected: &[u64], count: usize, rows: &mut Vec<u32>) {
-    let mut bits = [0u64; BLOCKS * BLOCK / 64];
+    let mut bits = [0u64; BITMAP_ROWS / 64];
     for &key in selected {
         let pos = key as u32 as usize;
         bits[pos / 64] |= 1 << (pos % 64);
@@ -61,12 +63,22 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
     let mut ranked: Vec<_> = if candidates.is_empty() {
         keys.collect()
     } else {
-        keys.filter(|&key| candidates[key as u32 as usize / BLOCK])
-            .collect()
+        let mut out = Vec::with_capacity(BLOCKS * BLOCK);
+        for (b, chunk) in scores.chunks(BLOCK).enumerate() {
+            if candidates[b] {
+                out.extend(
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &score)| rank((b * BLOCK + i) as u32, score)),
+                );
+            }
+        }
+        out
     };
     if ranked.len() > limit {
         let (selected, &mut cutoff, _) = ranked.select_nth_unstable(limit);
-        if limit == TOP && (1280..=BLOCKS * BLOCK).contains(&scores.len()) {
+        if limit == TOP && (1280..=BITMAP_ROWS).contains(&scores.len()) {
             return ordered_positions(selected, scores.len(), rows);
         }
         // For short unfiltered histories a linear scan beats sorting the
@@ -85,7 +97,10 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
     }
     rows.clear();
     rows.extend(ranked.iter().map(|&key| key as u32));
-    rows.sort_unstable();
+    // Block IDs only set bits in the candidate mask. Only attention rows need time order.
+    if limit == TOP {
+        rows.sort_unstable();
+    }
 }
 
 impl Selection {
@@ -280,7 +295,8 @@ mod tests {
     fn ranking_matches_total_order_and_earliest_ties() {
         let mut state = 1u32;
         for n in [
-            512, 513, 1024, 1279, 1280, 1281, 4096, 4097, 16383, 16384, 16385, 65536,
+            512, 513, 1024, 1279, 1280, 1281, 4096, 4097, 16383, 16384, 16385, 28435, 32768, 32769,
+            65536,
         ] {
             let mut rows = Vec::new();
             let scores: Vec<_> = (0..n)

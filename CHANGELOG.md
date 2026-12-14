@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Long context.** CPU index selection skips excluded blocks and avoids sorting block IDs. The selected attention rows and their order are unchanged.
+
 - **Long chat edits.** Hayase retains the preceding prefill batch alongside two nearby restore points. Editing an earlier turn can now reuse more of the unchanged conversation without an additional KV buffer.
 
 - **Comparison branch.** Restored full index scoring and the previous KV allocation. The expert cache budget returns to 24,640 MiB on R9700 and 97,100 MiB on GB10. Remove `cache.placement_base_mib` or `--placement-base-mib` from custom settings for this build.
