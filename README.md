@@ -21,10 +21,12 @@ We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts a
 
 Each preset was measured once on its respective system. R9700 results are from 2026-12-14 and GB10 results are from 2026-12-13. Each revision identifies both the engine and its TOML configuration. Linked presets may have changed since measurement.
 
+The table uses current preset names for historical results. To reproduce the R9700 measurements at `541cee65beca`, use that revision’s `r9700-fast.toml` for today’s default and `r9700.toml` for today’s fast preset.
+
 | GPU | Preset | Revision | Prefill (tok/s) | Decode (tok/s) | Tokens in decode | Mean KL (nats/token) ↓ |
 |---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml) (default) | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |

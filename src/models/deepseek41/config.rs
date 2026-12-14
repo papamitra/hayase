@@ -795,21 +795,29 @@ mod tests {
     }
 
     #[test]
-    fn balanced_r9700_adds_only_prefill_to_fast() {
-        let balanced = printed(&["--config", "configs/r9700.toml", "--print-config"]);
-        let mut fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
-        assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
-        assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
-        assert_eq!(fast["engine"]["host_tail_keep"].as_integer(), Some(2));
+    fn r9700_fast_changes_only_prefill_experts_and_wmma() {
+        let mut base = printed(&["--config", "configs/r9700.toml", "--print-config"]);
+        let fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
+        assert_eq!(base["engine"]["prefill_experts"].as_integer(), Some(6));
+        assert_eq!(base["gpu"]["wmma_dense"].as_bool(), Some(false));
+        assert_eq!(base["gpu"]["wmma_experts"].as_bool(), Some(false));
+        assert_eq!(base["engine"]["ssd_tail_keep"].as_integer(), Some(1));
+        assert_eq!(base["engine"]["host_tail_keep"].as_integer(), Some(2));
         assert_eq!(
-            fast["engine"]["ssd_skip_coverage_pct"].as_integer(),
+            base["engine"]["ssd_skip_coverage_pct"].as_integer(),
             Some(0)
         );
-        assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
-        fast["engine"]["prefill_experts"] = Value::Integer(4);
-        fast["gpu"]["wmma_dense"] = Value::Boolean(true);
-        fast["gpu"]["wmma_experts"] = Value::Boolean(true);
-        assert_eq!(balanced, fast);
+        assert_eq!(base["speculative"]["fast_verify"].as_bool(), Some(true));
+        let mut low_io = base.clone();
+        low_io["engine"]["ssd_skip_coverage_pct"] = Value::Integer(15);
+        assert_eq!(
+            low_io,
+            printed(&["--config", "configs/r9700-low-io.toml", "--print-config"])
+        );
+        base["engine"]["prefill_experts"] = Value::Integer(4);
+        base["gpu"]["wmma_dense"] = Value::Boolean(true);
+        base["gpu"]["wmma_experts"] = Value::Boolean(true);
+        assert_eq!(base, fast);
         let prefill = printed(&["--config", "configs/r9700-prefill.toml", "--print-config"]);
         assert_eq!(prefill["engine"]["prefill_experts"].as_integer(), Some(3));
         assert_eq!(prefill["engine"]["ssd_tail_keep"].as_integer(), Some(0));
@@ -819,8 +827,12 @@ mod tests {
     #[test]
     fn auto_selects_compiled_backend() {
         let auto = printed(&["--config", "auto", "--print-config"]);
-        let expected = if cfg!(feature = "cuda") { 512 } else { 8192 };
-        assert_eq!(auto["engine"]["prefill_chunk"].as_integer(), Some(expected));
+        let preset = if cfg!(feature = "cuda") {
+            "configs/gb10.toml"
+        } else {
+            "configs/r9700.toml"
+        };
+        assert_eq!(auto, printed(&["--config", preset, "--print-config"]));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- The R9700 default (`r9700.toml` and HIP `--config auto`) now uses six routed experts for long prefill. To keep the previous default, select `r9700-fast.toml` for four experts and WMMA. Users of the previous fast preset can switch to `r9700.toml`. The low-I/O preset is unchanged.
+
 - GB10 and R9700 presets raise the GPU weight cache limit by 384 MiB. With a routing profile, Hayase preserves the previous per-layer allocation and pinned experts, then adds replaceable slots. Cache-dependent pruning may change outputs.
 
 - DeepSeek V4.1 skips noncandidate blocks in four later index layers on long prompts and during generation, preserving the original ranking and tie order.

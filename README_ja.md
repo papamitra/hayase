@@ -21,10 +21,12 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 R9700は2026-12-14、GB10は2026-12-13に、各設定を1回ずつ計測しました。表のリビジョンはHayase本体とTOMLの両方を指します。リンク先の設定は計測後に変わっている場合があります。
 
+表では過去の計測結果を現在のプリセット名で示しています。R9700の計測を再現するときは、`541cee65beca` の `r9700-fast.toml` が現在の既定、同じ版の `r9700.toml` が現在のfastに対応します。
+
 | GPU | 設定 | リビジョン | Prefill (tok/s) | Decode (tok/s) | Decode対象トークン数 | 平均KL (nat/token) ↓ |
 |---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
