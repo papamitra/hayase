@@ -392,10 +392,29 @@ impl Heat {
         oldest
             .iter()
             .take(oldest.len() - oldest.len() / 4)
-            .min_by(|a, b| priority(a.2).total_cmp(&priority(b.2)))
-            .copied()
+            // Route weights are nonnegative. Score each candidate once and
+            // keep the oldest slot on ties.
+            .map(|&entry| (entry, priority(entry.2)))
+            .reduce(|best, next| if next.1 < best.1 { next } else { best })
+            .map(|(entry, _)| entry)
     }
 }
+#[test]
+fn history_eviction_respects_age_and_recency() {
+    let mut h = Heat::new(16);
+    let mut slots = BTreeSet::new();
+    assert_eq!(h.victim(&slots, &[]), None);
+    for age in 0..16 {
+        slots.insert((age as u64, age, 15 - age));
+    }
+    // Equal scores evict the oldest slot regardless of expert id.
+    assert_eq!(h.victim(&slots, &[]), Some((0, 0, 15)));
+    for id in 0..16 {
+        h.observe(id, id as f32 / 16.);
+    }
+    assert_eq!(h.victim(&slots, &[]).unwrap().2, 4);
+}
+
 #[test]
 fn history_preserves_hot_routes_and_forgets_them() {
     let mut h = Heat::new(3);
