@@ -1297,9 +1297,69 @@ impl PackedMatvec {
 pub(crate) struct IndexRows<'a> {
     pub(crate) visible: usize,
     pub(crate) blocks: &'a [u32],
+    device: Option<(&'a Buffer, usize)>,
 }
 
-impl IndexRows<'_> {
+/// The same queries revisit their candidate lists across several source layers.
+/// Compare the actual IDs, since an edited prefix may reuse a position.
+pub(crate) struct IndexMap {
+    buffer: Buffer,
+    shadow: Vec<u32>,
+}
+
+impl IndexMap {
+    pub(crate) fn reserve(entries: usize) -> io::Result<Self> {
+        Ok(Self {
+            buffer: Buffer::new(entries * size_of::<u32>())?,
+            shadow: vec![u32::MAX; entries],
+        })
+    }
+}
+
+impl<'a> IndexRows<'a> {
+    pub(crate) fn new(visible: usize, blocks: &'a [u32]) -> Self {
+        Self {
+            visible,
+            blocks,
+            device: None,
+        }
+    }
+
+    pub(crate) fn stage(
+        mut self,
+        gpu: &mut PackedMatvec,
+        map: &'a mut IndexMap,
+        first: usize,
+    ) -> io::Result<Self> {
+        let Some(dst) = map.shadow.get_mut(first..first + self.blocks.len()) else {
+            // A group crossing the ring boundary uses the per-launch scratch.
+            return Ok(self);
+        };
+        let offset = first * size_of::<u32>();
+        if dst != self.blocks {
+            dst.fill(u32::MAX);
+            gpu.upload_values(map.buffer.at(offset), self.blocks)?;
+            dst.copy_from_slice(self.blocks);
+        }
+        self.device = Some((&map.buffer, offset));
+        Ok(self)
+    }
+
+    pub(crate) fn group(self, queries: usize, range: Range<usize>) -> Self {
+        if self.blocks.is_empty() {
+            return self;
+        }
+        let width = self.blocks.len() / queries;
+        let start = range.start * width;
+        Self {
+            visible: self.visible - queries + range.end,
+            blocks: &self.blocks[start..range.end * width],
+            device: self
+                .device
+                .map(|(buffer, offset)| (buffer, offset + start * size_of::<u32>())),
+        }
+    }
+
     pub(crate) fn count(self, queries: usize) -> usize {
         if self.blocks.is_empty() {
             self.visible
@@ -1321,9 +1381,13 @@ impl IndexRows<'_> {
         if queries == 0
             || queries > self.visible
             || !self.blocks.len().is_multiple_of(queries)
-            || size_of_val(self.blocks) > bytes
+            || (self.device.is_none() && size_of_val(self.blocks) > bytes)
         {
             return Err(io::Error::other("invalid index block map"));
+        }
+        if let Some((storage, offset)) = self.device {
+            storage.require("index map", offset + size_of_val(self.blocks))?;
+            return Ok(storage.at(offset));
         }
         gpu.upload_values(buffer, self.blocks)?;
         Ok(buffer)
@@ -1335,6 +1399,7 @@ impl From<usize> for IndexRows<'_> {
         Self {
             visible,
             blocks: &[],
+            device: None,
         }
     }
 }
@@ -1454,11 +1519,21 @@ mod tests {
                     .flat_map(|i| (0..2047).map(move |b| b * 3 + i).chain([7167]))
                     .collect();
                 let dense = bank.score_batch(&mut gpu, &q, &w, n.into())?;
-                let plan = IndexRows {
-                    visible: n,
-                    blocks: &blocks,
-                };
+                let plan = IndexRows::new(n, &blocks);
                 let compact = bank.score_batch(&mut gpu, &q, &w, plan)?;
+                let mut cache = IndexMap::reserve(blocks.len() + 2048)?;
+                for offset in [0, 0, 2048, 0, 4096] {
+                    let staged = plan.stage(&mut gpu, &mut cache, offset)?;
+                    let actual = bank.score_batch(&mut gpu, &q, &w, staged)?;
+                    assert_eq!(actual, compact);
+                    let suffix = bank.score_batch(
+                        &mut gpu,
+                        &q[2 * 4096..],
+                        &w[2 * 32..],
+                        staged.group(5, 2..5),
+                    )?;
+                    assert_eq!(suffix, compact[2 * 16384..]);
+                }
                 for (i, &score) in compact.iter().enumerate() {
                     let query = i / 16384;
                     let key = blocks[i / 8] as usize * 8 + i % 8;
@@ -1471,10 +1546,7 @@ mod tests {
                     let blocks: Vec<u32> = (0..2048)
                         .map(|b| (b * ((n - 1) / 8) / 2047) as u32)
                         .collect();
-                    let plan = IndexRows {
-                        visible: n,
-                        blocks: &blocks,
-                    };
+                    let plan = IndexRows::new(n, &blocks);
                     let mut dense = vec![0.; n];
                     let mut compact = vec![0.; 16384];
                     bank.scores(&mut gpu, &q[..4096], &w[..32], &mut dense, n.into())?;

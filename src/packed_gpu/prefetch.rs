@@ -43,8 +43,31 @@ pub(super) struct ReadStats {
     pub(super) fallback_bytes: usize,
 }
 
-const MAX_PENDING: usize = 2;
-const SLOT_COUNT: usize = MAX_PENDING + 1;
+const DEFAULT_PENDING: usize = 2;
+// Keep the existing six slots for outstanding DMA when extending the read queue.
+const DMA_SLOTS: usize = 6;
+const WIDE_PENDING: usize = 32;
+const SLOT_COUNT: usize = DEFAULT_PENDING + 1;
+
+// Streaming is only selected for wide prefill. Partial allocations shorten
+// lookahead without changing decode or preventing a two-request pipeline.
+fn pending_limit(slots: usize, streaming: bool) -> usize {
+    if streaming {
+        slots
+            .saturating_sub(DMA_SLOTS)
+            .clamp(DEFAULT_PENDING, WIDE_PENDING)
+    } else {
+        DEFAULT_PENDING
+    }
+}
+
+#[test]
+fn read_ahead_preserves_decode_and_dma_headroom() {
+    for (slots, reads) in [(3, 2), (8, 2), (9, 3), (24, 18), (38, 32), (64, 32)] {
+        assert_eq!(pending_limit(slots, false), 2);
+        assert_eq!(pending_limit(slots, true), reads);
+    }
+}
 
 struct Request {
     slot: usize,
@@ -146,7 +169,7 @@ impl Prefetcher {
         let slots = (0..SLOT_COUNT)
             .map(|_| Slot::new(slot_bytes))
             .collect::<io::Result<Vec<_>>>()?;
-        let (send, receive) = mpsc::sync_channel(MAX_PENDING);
+        let (send, receive) = mpsc::sync_channel(WIDE_PENDING);
         let (done, responses) = mpsc::channel();
         #[cfg(feature = "hip")]
         let preload_mirrors = match &backend {
@@ -170,7 +193,7 @@ impl Prefetcher {
             worker: Some(worker),
             slots,
             head: 0,
-            pending: VecDeque::with_capacity(MAX_PENDING),
+            pending: VecDeque::with_capacity(WIDE_PENDING),
             slot_bytes,
         })
     }
@@ -180,10 +203,10 @@ impl Prefetcher {
     }
 
     #[cfg(feature = "hip")]
-    pub(super) fn extend_for_dma(&mut self, budget: usize) {
-        // The read queue remains two experts deep. Additional slots let
-        // DMA retain completed reads without forcing buffered I/O on wrap.
-        let extra = (budget / self.slot_bytes).min(8 - self.slots.len());
+    pub(super) fn extend_for_dma(&mut self, budget: usize, wide: bool) {
+        // Leave space for DMA to retain completed reads on wrap.
+        let target = DMA_SLOTS + if wide { WIDE_PENDING } else { DEFAULT_PENDING };
+        let extra = (budget / self.slot_bytes).min(target.saturating_sub(self.slots.len()));
         for _ in 0..extra {
             let Ok(slot) = Slot::new(self.slot_bytes) else {
                 break;
@@ -208,12 +231,12 @@ impl Prefetcher {
         self.pending.contains(&route)
     }
 
-    pub(super) fn queue_full(&self) -> bool {
-        self.pending.len() == MAX_PENDING
+    pub(super) fn queue_full(&self, streaming: bool) -> bool {
+        self.pending.len() >= pending_limit(self.slots.len(), streaming)
             || (!self.pending.is_empty() && self.pressure.as_ref().is_some_and(|p| p.limited))
     }
 
-    // Keep two reads queued while a third slot can still be feeding GPU DMA.
+    // A slot can still be feeding GPU DMA after its request has completed.
     pub(super) fn start(
         &mut self,
         route: (usize, usize),
@@ -222,7 +245,8 @@ impl Prefetcher {
         parallel: Option<Arc<rayon::ThreadPool>>,
         streaming: bool,
     ) -> io::Result<bool> {
-        if self.queue_full() || reads.iter().map(|part| part.bytes).sum::<usize>() > self.slot_bytes
+        if self.queue_full(streaming)
+            || reads.iter().map(|part| part.bytes).sum::<usize>() > self.slot_bytes
         {
             return Err(io::Error::other("invalid expert read-ahead request"));
         }
@@ -463,5 +487,51 @@ fn streaming_read_preserves_unaligned_bytes_and_reports_eof() -> io::Result<()> 
         read_streaming(&file, &mut out, 5001).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
+    Ok(())
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires the configured GPU"]
+fn wide_prefill_wraps_and_returns_to_decode_depth() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("hayase-lookahead-{}", std::process::id()));
+    let file = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    let data: Vec<u8> = (0..240).collect();
+    file.write_all_at(&data, 0)?;
+    let files = vec![file];
+    let backend = Backend::Ring(Box::new(uring::Reader::new(&files, None, None)?));
+    let mut reader = Prefetcher::new(files, 4096, backend)?;
+    reader.extend_for_dma(38 * 4096, true);
+    reader.pressure = None;
+    let mut id = 0;
+    for (streaming, depth) in [(true, 32), (false, 2), (true, 32), (false, 2)] {
+        for i in id..id + depth {
+            let reads = [0, 1, 2].map(|k| RowRead {
+                shard: 0,
+                offset: (3 * i + k) as u64,
+                bytes: 1,
+            });
+            assert!(!reader.queue_full(streaming));
+            assert!(reader.start((0, i), reads, false, None, streaming)?);
+        }
+        assert!(reader.queue_full(streaming));
+        for i in id..id + depth {
+            let item = reader.finish()?.unwrap();
+            assert_eq!(item.route, (0, i));
+            let bytes = reader.slots[item.slot]
+                .memory
+                .as_mut()
+                .unwrap()
+                .as_mut_slice();
+            assert_eq!(&bytes[..3], &data[3 * i..3 * i + 3]);
+        }
+        id += depth;
+        assert!(reader.finish()?.is_none());
+    }
     Ok(())
 }

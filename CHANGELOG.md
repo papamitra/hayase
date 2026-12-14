@@ -4,13 +4,13 @@
 
 ## Unreleased
 
-- **Long prompts on R9700.** Beyond 16,384 tokens, Hayase can rank attention candidates on the CPU while the GPU scores the next group of queries. It reuses the score buffer and keeps the same visible history and tie-breaking rules. No configuration changes are needed.
+- **Long prompts.** Upper layers score only shortlisted blocks and reuse their positions on the GPU. On R9700, the CPU can rank candidates while the GPU scores the next group beyond 16,384 tokens. The visible history and tie-breaking order stay the same.
 
-- **Long context.** CPU index selection skips excluded blocks and avoids sorting block IDs. The selected attention rows and their order are unchanged.
+- **R9700 storage.** When using direct I/O with a host expert cache, prefill batches of at least 2,048 tokens can queue up to 32 expert reads as memory permits. Decode keeps its two-read limit. No configuration changes are needed.
 
 - **Long chat edits.** Hayase retains the preceding prefill batch alongside two nearby restore points. Editing an earlier turn can now reuse more of the unchanged conversation without an additional KV buffer.
 
-- **Comparison branch.** Upper layers score only shortlisted blocks on long prompts. Compressed KV storage now follows the compression ratio of each source layer. The expert cache budget returns to 24,640 MiB on R9700 and 97,100 MiB on GB10. Remove `cache.placement_base_mib` or `--placement-base-mib` from custom settings for this build.
+- **Comparison branch.** Compressed KV storage now follows the compression ratio of each source layer. The expert cache budget returns to 24,640 MiB on R9700 and 97,100 MiB on GB10. Remove `cache.placement_base_mib` or `--placement-base-mib` from custom settings for this build.
 
 - **Chat API.** Omitted or automatic reasoning effort now enables thinking, matching Abyss. This can increase latency and output token usage. Set `reasoning_effort` to `"none"` to keep direct answers.
 

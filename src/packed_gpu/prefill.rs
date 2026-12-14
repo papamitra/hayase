@@ -635,10 +635,11 @@ impl PackedMatvec {
             }
         }
         let mut remaining_misses = misses.as_slice();
+        let streaming = n >= 2048;
         // Let the first SSD reads overlap the synchronous routing upload
         // and input packing. Only cache misses enter the reader, in demand order.
         if !remaining_misses.is_empty() {
-            self.start_expert_read(model, (remaining_misses, 0), n >= 2048)?;
+            self.start_expert_read(model, (remaining_misses, 0), streaming)?;
         }
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
@@ -654,11 +655,14 @@ impl PackedMatvec {
                 self.start_direct_reads(model, plan)?;
             }
             if !remaining_misses.is_empty()
-                && self.prefetch.as_ref().is_some_and(|p| !p.queue_full())
+                && self
+                    .prefetch
+                    .as_ref()
+                    .is_some_and(|p| !p.queue_full(streaming))
             {
                 // A wide pass can scan more weights than fit alongside the
                 // registered host cache. Keep short follow-ups cacheable.
-                self.start_expert_read(model, (remaining_misses, 0), n >= 2048)?;
+                self.start_expert_read(model, (remaining_misses, 0), streaming)?;
             }
             if next == 0
                 && overlap

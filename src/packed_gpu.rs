@@ -25,7 +25,8 @@ mod residual;
 mod routed;
 use attention::DeviceAttention;
 pub(crate) use attention::{
-    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys, IndexRows,
+    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys, IndexMap,
+    IndexRows,
 };
 use host_experts::HostExperts;
 use pipeline::Pipeline;
@@ -970,9 +971,10 @@ impl PackedMatvec {
                     .as_mut()
                     .expect("routed cache")
                     .set_host_cache(host);
+                let wide = self.prefill_capacity() >= 2048;
                 if let Some(reader) = self.prefetch.as_mut().filter(|p| p.io_uring) {
                     reader.preload_mirrors.clear();
-                    reader.extend_for_dma(resident::host_available() / 16);
+                    reader.extend_for_dma(resident::host_available() / 16, wide);
                 }
             }
         }
@@ -2943,7 +2945,7 @@ impl PackedMatvec {
             0
         };
         for (index, expert) in remaining.iter().enumerate().skip(start) {
-            if reader.queue_full() {
+            if reader.queue_full(streaming) {
                 break;
             }
             if early.checked_shr(index as u32).unwrap_or(0) & 1 != 0 {

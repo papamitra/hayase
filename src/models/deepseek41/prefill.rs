@@ -329,7 +329,7 @@ impl DeepSeek41<'_> {
             self.gpu.reserve_router_window(CONTEXT)?;
         }
         if let Some(index) = self.index.as_mut() {
-            index.reserve_queries(chunk);
+            index.reserve_queries(chunk, self.context)?;
         }
         self.gpu
             .reserve_prefill(chunk, DIM, self.expert_mode != ExpertMode::Fp32)?;

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     gguf::{Gguf, Value},
-    packed_gpu::{IndexInput, IndexKeys, IndexRows},
+    packed_gpu::{IndexInput, IndexKeys, IndexMap, IndexRows},
 };
 use std::{io, ops::Range};
 
@@ -246,13 +246,22 @@ pub(super) struct Index {
     keys: Vec<IndexKeys>,
     // Prefill visits layers before moving to the next chunk. Keep one selection per query.
     slots: Vec<Selection>,
+    map: Option<IndexMap>,
     scores: Vec<f32>,
 }
 impl Index {
-    pub(super) fn reserve_queries(&mut self, width: usize) {
+    pub(super) fn reserve_queries(&mut self, width: usize, context: usize) -> io::Result<()> {
         if width > self.slots.len() {
             self.slots.resize_with(width, Selection::default);
         }
+        if context > COMPACT_AFTER && width >= 64 && self.map.is_none() {
+            self.map = match IndexMap::reserve(width * BLOCKS) {
+                Ok(map) => Some(map),
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => None,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(())
     }
 
     pub(super) fn reserve(
@@ -299,6 +308,7 @@ impl Index {
         Ok(Some(Self {
             keys,
             scores: Vec::new(),
+            map: None,
             slots: (0..CONTEXT).map(|_| Selection::default()).collect(),
         }))
     }
@@ -366,7 +376,7 @@ impl DeepSeek41<'_> {
             } else {
                 &[]
             };
-            let plan = IndexRows { visible, blocks };
+            let plan = IndexRows::new(visible, blocks);
             let mut scores = vec![0.; plan.count(1)];
             index.keys[bank].scores(&mut self.gpu, &q, &w, &mut scores, plan)?;
             index.slots[slot].update_visible(layer, visible - 1, 1, &scores);
@@ -524,6 +534,50 @@ mod tests {
                     assert_eq!(a.candidates, b.candidates);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pipelined_shortlist_matches_dense_with_a_partial_group() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let start = COMPACT_AFTER;
+        let n = 73;
+        let mut slots: Vec<_> = (0..128).map(|_| Selection::default()).collect();
+        let dense: Vec<_> = (0..start + n).map(|i| ((i * 11) % 29) as f32).collect();
+        let mut expected = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 0..n {
+            let slot = &mut slots[(start + i) % 128];
+            slot.update(CANDIDATE, &dense[..=start + i]);
+            blocks.extend_from_slice(&slot.blocks);
+            slot.update(24, &dense[..=start + i]);
+            expected.push(std::mem::take(&mut slot.rows));
+        }
+        let mut compact = vec![f32::INFINITY; n * BLOCKS * BLOCK];
+        let ok = score_groups(
+            &mut slots,
+            24,
+            start..start + n,
+            1,
+            &mut compact,
+            Some(&pool),
+            |range, output| {
+                let lists = &blocks[range.start * BLOCKS..range.end * BLOCKS];
+                for (chunk, &b) in output.chunks_exact_mut(BLOCK).zip(lists) {
+                    let pos = b as usize * BLOCK;
+                    let take = (dense.len() - pos).min(BLOCK);
+                    chunk[..take].copy_from_slice(&dense[pos..pos + take]);
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        for (i, rows) in expected.iter().enumerate() {
+            assert_eq!(&slots[(start + i) % 128].rows, rows);
         }
     }
 
@@ -732,7 +786,6 @@ impl DeepSeek41<'_> {
             .map(|i| phase(i).map(|(sin, cos)| [sin, cos]))
             .collect();
         let index = self.index.as_mut().unwrap();
-        // Keep the high-water mark: each projection overwrites its entire slice.
         let n = inputs.len();
         let mut blocks = Vec::new();
         if layer > CANDIDATE && start >= COMPACT_AFTER {
@@ -746,11 +799,14 @@ impl DeepSeek41<'_> {
                 blocks.extend_from_slice(list);
             }
         }
-        let plan = IndexRows {
-            visible: count,
-            blocks: &blocks,
-        };
+        let mut plan = IndexRows::new(count, &blocks);
+        if !blocks.is_empty()
+            && let Some(map) = index.map.as_mut()
+        {
+            plan = plan.stage(&mut self.gpu, map, (start % index.slots.len()) * BLOCKS)?;
+        }
         let stride = plan.count(n);
+        // Each projection overwrites its entire slice. Keep the high-water mark.
         let size = stride * n;
         if size > index.scores.len() {
             index.scores.resize(size, 0.);
@@ -772,17 +828,7 @@ impl DeepSeek41<'_> {
                     inputs.start + range.start..inputs.start + range.end,
                     &low[range.start * QUERY_RANK..range.end * QUERY_RANK],
                     &phases[range.clone()],
-                    (
-                        out,
-                        if blocks.is_empty() {
-                            plan
-                        } else {
-                            IndexRows {
-                                visible: start + range.end,
-                                blocks: &blocks[range.start * BLOCKS..range.end * BLOCKS],
-                            }
-                        },
-                    ),
+                    (out, plan.group(n, range)),
                 )
             },
         )?;
@@ -807,8 +853,12 @@ impl DeepSeek41<'_> {
                 DIM,
                 HEADS,
             )?;
-            let scores =
-                self.index.as_ref().unwrap().keys[bank].score_batch(&mut self.gpu, &q, &w, plan)?;
+            let scores = self.index.as_ref().unwrap().keys[bank].score_batch(
+                &mut self.gpu,
+                &q,
+                &w,
+                IndexRows::new(count, &blocks),
+            )?;
             update_batch(
                 &mut self.index.as_mut().unwrap().slots,
                 layer,
