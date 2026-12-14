@@ -98,6 +98,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+DeepSeek V4.1のプロンプトを公式の [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) で組み立てるには、`cuda,deepseek-recipe` または `hip,deepseek-recipe` でビルドし、`HAYASE_CHAT_BACKEND=recipe` を設定します。Jinjaファイルは不要です。バックエンド未指定時は `HAYASE_CHAT_TEMPLATE` があれば従来のJinjaを使い、なければ組み込みのRecipeを使います。Recipeでは本文中の特殊トークンと同じ文字列を通常の文字として扱うため、入力ID列が変わる場合があります。推論と出力の解析は引き続きHayaseが行います。
+
 R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを使う場合は `--expert-mirror` を追加します。既定の待受は `127.0.0.1:8091`、モデルIDは `hayase-deepseek-v4.1-flash-1017` です。`HAYASE_BIND` と `HAYASE_MODEL_ID` で変更できます。HTTPで通信するため、外部からの接続にはTLSを終端するプロキシなどを使ってください。
 
 接続元を制限する場合は `HAYASE_ALLOWED_IPS` に許可するIPアドレスをカンマ区切りで指定します。制限はヘルスチェックにも適用します。未設定時はすべての接続元を受け付けます。systemdの `Type=notify` では、モデルの準備が整うまで起動完了を待ちます。ヘルスチェックは文脈長 `context` と、処理中または待機中の依頼があるかを示す `busy` を返します。

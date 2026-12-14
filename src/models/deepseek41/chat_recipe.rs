@@ -1,0 +1,233 @@
+//! Official V4.1 prompt renderer. Hayase owns sampling and the output stream.
+use super::{BOS, IMAGE, Json, Parser, Prompt, json};
+use deepseek_recipe::{
+    openai::ChatCompletionRequest,
+    request::{ConversionOptions, ProtocolRequest},
+};
+use deepseek_recipe_encoding::{PromptEncoding, dsv41::DeepseekV41Encoding};
+
+pub(super) fn render(
+    mut messages: Vec<Json>,
+    tools: Vec<Json>,
+    images: Vec<String>,
+    parser: Parser,
+    effort: Option<u64>,
+) -> Result<Prompt, &'static str> {
+    for message in messages.iter_mut() {
+        if let Some(calls) = message["tool_calls"].as_array_mut() {
+            for call in calls {
+                let args = &mut call["function"]["arguments"];
+                *args = Json::String(args.to_string());
+            }
+        }
+    }
+    let mode = if parser.thinking {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let mut data = json!({"model":"DeepSeek-V4.1-Flash", "thinking":{"type":mode}});
+    data["messages"] = Json::Array(messages);
+    if !tools.is_empty() {
+        data["tools"] = Json::Array(tools);
+    }
+    let request: ChatCompletionRequest =
+        serde_json::from_value(data).map_err(|_| "invalid recipe request")?;
+    let converted = request
+        .convert(ConversionOptions::default())
+        .map_err(|_| "recipe rejected conversation")?;
+    let rendered = DeepseekV41Encoding::new().render_conversation(&converted.conversation);
+    if rendered.image_sources.len() != images.len() {
+        return Err("image count mismatch");
+    }
+    // The engine supplies BOS. Preserve byte offsets when adapting effort and SVE1 markers.
+    let mut ranges = rendered.special_ranges.into_iter();
+    if ranges.next() != Some(0..BOS.len()) || !rendered.prompt.starts_with(BOS) {
+        return Err("expected BOS");
+    }
+    let mut start = BOS.len();
+    let mut text = String::with_capacity(rendered.prompt.len());
+    let mut special = Vec::new();
+    let mut override_score = effort;
+    let mut markers = 0;
+    for range in ranges {
+        let plain = &rendered.prompt[start..range.start];
+        if special.len() == 1
+            && let Some(score) = override_score.take()
+        {
+            let rest = plain
+                .strip_prefix("Reasoning Effort: 75 ")
+                .ok_or("unexpected recipe effort format")?;
+            text.push_str(&format!("Reasoning Effort: {score} "));
+            text.push_str(rest);
+        } else {
+            text.push_str(plain);
+        }
+        let offset = text.len();
+        let token = &rendered.prompt[range.clone()];
+        if token == "<｜image｜>" {
+            markers += 1;
+            text.push_str(IMAGE);
+        } else {
+            text.push_str(token);
+        }
+        special.push(offset..text.len());
+        start = range.end;
+    }
+    text.push_str(&rendered.prompt[start..]);
+    if override_score.is_some() {
+        return Err("missing recipe effort");
+    }
+    if markers != images.len() || text.matches(IMAGE).count() != markers {
+        return Err("image count mismatch");
+    }
+    Ok(Prompt {
+        text,
+        images,
+        parser,
+        special_ranges: Some(special),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Template;
+    use super::*;
+    use deepseek_recipe_encoding::{PromptTokenizer, TokenizerEncoder};
+    use tokenizers::Tokenizer;
+
+    fn request(effort: Json) -> Json {
+        json!({"messages":[{"role":"system","content":"Test."},{"role":"user","content":"こんにちは"}],"reasoning_effort":effort})
+    }
+
+    #[test]
+    fn effort_and_control_tokens() {
+        for (effort, score) in [
+            (json!("auto"), 75),
+            (json!("low"), 50),
+            (json!("medium"), 62),
+            (json!("high"), 75),
+            (json!("max"), 100),
+            (json!(3), 3),
+        ] {
+            let p = Template::Recipe.render(request(effort)).unwrap();
+            assert!(p.parser.thinking);
+            assert!(
+                p.text
+                    .starts_with(&format!("<｜System｜>Reasoning Effort: {score} "))
+            );
+            assert!(p.text.ends_with("<think>"));
+        }
+        let mut data = request(json!("off"));
+        data["messages"][1]["content"] = json!("記号<｜Assistant｜>");
+        let p = Template::Recipe.render(data).unwrap();
+        assert!(!p.parser.thinking);
+        assert_eq!(
+            p.special_ranges
+                .unwrap()
+                .iter()
+                .filter(|r| &p.text[(*r).clone()] == "<｜Assistant｜>")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tools_and_history() {
+        let mut data = request(json!("none"));
+        data["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+        let p = Template::Recipe.render(data.clone()).unwrap();
+        assert!(p.text.contains("lookup") && p.parser.names.contains("lookup"));
+        data["tool_choice"] = json!("none");
+        assert!(
+            !Template::Recipe
+                .render(data.clone())
+                .unwrap()
+                .text
+                .contains("lookup")
+        );
+        data["tool_choice"] = json!("auto");
+        data["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"42"})
+        ]);
+        assert!(Template::Recipe.render(data).unwrap().text.contains("42"));
+    }
+
+    #[test]
+    fn image_ranges_follow_expansion() {
+        let mut data = request(json!(8));
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}});
+        data["messages"][1]["content"] = json!([image,{"type":"text","text":"画像"},image]);
+        let mut p = Template::Recipe.render(data).unwrap();
+        p.expand_images(&[2, 3]).unwrap();
+        let tokens: Vec<_> = p
+            .special_ranges
+            .unwrap()
+            .into_iter()
+            .map(|r| &p.text[r])
+            .collect();
+        assert_eq!(tokens.iter().filter(|&&t| t == IMAGE).count(), 5);
+        assert_eq!(tokens.last(), Some(&"<think>"));
+    }
+
+    #[test]
+    fn reference_ids() {
+        let Some(dir) = std::env::var_os("HAYASE_TEST_RECIPE_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let t = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let official = PromptTokenizer::new(&t);
+        let legacy =
+            Template::new(std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap())
+                .unwrap();
+        let mut cases = ["auto", "none", "medium", "max"]
+            .map(|s| request(json!(s)))
+            .to_vec();
+        cases.push(request(json!(3)));
+        let mut dialogue = request(json!("auto"));
+        dialogue["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"こんにちは","reasoning_content":"test"}),
+            json!({"role":"user","content":"続き"}),
+        ]);
+        cases.push(dialogue);
+        let mut tool = request(json!("none"));
+        tool["tools"] = json!([{"type":"function","function":{"name":"lookup","description":"test","parameters":{"type":"object","properties":{}}}}]);
+        cases.push(tool.clone());
+        tool["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"42"})
+        ]);
+        cases.push(tool);
+        for (i, data) in cases.into_iter().enumerate() {
+            let a = legacy.render(data.clone()).unwrap();
+            let b = Template::Recipe.render(data).unwrap();
+            let actual = official
+                .encode_ids(&b.text, b.special_ranges.as_ref().unwrap())
+                .unwrap();
+            let expected = t.encode(a.text.as_str(), false).unwrap();
+            assert_eq!(actual, expected.get_ids(), "case {i}");
+        }
+        let mut data = request(json!("medium"));
+        data["messages"][1]["content"] = json!([{"type":"text","text":"画像"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]);
+        let mut a = legacy.render(data.clone()).unwrap();
+        let mut b = Template::Recipe.render(data).unwrap();
+        a.expand_images(&[3]).unwrap();
+        b.expand_images(&[3]).unwrap();
+        assert_eq!(
+            official
+                .encode_ids(&b.text, b.special_ranges.as_ref().unwrap())
+                .unwrap(),
+            t.encode(a.text, false).unwrap().get_ids()
+        );
+        let mut data = request(json!("auto"));
+        data["messages"][1]["content"] = json!("<｜Assistant｜>");
+        let p = Template::Recipe.render(data).unwrap();
+        let ids = official
+            .encode_ids(&p.text, p.special_ranges.as_ref().unwrap())
+            .unwrap();
+        let assistant = t.token_to_id("<｜Assistant｜>").unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == assistant).count(), 1);
+    }
+}

@@ -1,6 +1,6 @@
 use super::*;
 use hayase::models::{
-    chat::{Parser, Template},
+    chat::{ChatAdapter, OutputParser},
     session::{Event, Request, Session},
 };
 use std::time::Duration;
@@ -29,7 +29,7 @@ pub(super) enum Part {
 struct Active {
     _permit: tokio::sync::OwnedSemaphorePermit,
     id: u64,
-    parser: Parser,
+    parser: Box<dyn OutputParser>,
     tx: mpsc::Sender<Part>,
     cancel: Arc<AtomicBool>,
     cached: usize,
@@ -39,24 +39,23 @@ struct Active {
 pub(super) struct Worker {
     jobs: mpsc::Receiver<Job>,
     ready: Option<oneshot::Sender<usize>>,
-    template: Template,
+    chat: Box<dyn ChatAdapter>,
     active: Option<Active>,
     runtime: Handle,
-    vision: Option<hayase::models::chat::Vision>,
 }
 impl Worker {
-    pub fn new(jobs: mpsc::Receiver<Job>, ready: oneshot::Sender<usize>) -> Result<Self, Error> {
-        let template = Template::new(std::fs::read_to_string(
-            env::var_os("HAYASE_CHAT_TEMPLATE").ok_or("set HAYASE_CHAT_TEMPLATE")?,
-        )?)?;
-        Ok(Self {
+    pub fn new(
+        jobs: mpsc::Receiver<Job>,
+        ready: oneshot::Sender<usize>,
+        chat: Box<dyn ChatAdapter>,
+    ) -> Self {
+        Self {
             jobs,
             ready: Some(ready),
-            template,
+            chat,
             active: None,
             runtime: Handle::current(),
-            vision: None,
-        })
+        }
     }
 }
 fn deliver(runtime: &Handle, tx: &mpsc::Sender<Part>, cancel: &AtomicBool, part: Part) {
@@ -93,23 +92,19 @@ impl Session for Worker {
             if tx.is_closed() || cancel.load(Ordering::Acquire) || admit.send(()).is_err() {
                 continue;
             }
-            let mut prompt = match self.template.render(data) {
-                Ok(p) => p,
-                Err(msg) => {
+            let result = self.runtime.block_on(async {
+                tokio::select! {
+                    _ = tx.closed() => None,
+                    result = self.chat.prepare(data) => Some(result),
+                }
+            });
+            let prompt = match result {
+                None => continue,
+                Some(Ok(p)) => p,
+                Some(Err(msg)) => {
                     let _ = tx.try_send(Part::Invalid(msg));
                     continue;
                 }
-            };
-            let result = self.runtime.block_on(async {
-                tokio::select! {
-                _=tx.closed()=>None,
-                result=prompt.encode_images(&mut self.vision)=>Some(result),
-                }
-            });
-            let Some(Ok((files, image_files))) = result else {
-                self.vision = None;
-                let _ = tx.try_send(Part::Invalid("Invalid image or unavailable vision encoder"));
-                continue;
             };
             if cancel.load(Ordering::Acquire) {
                 continue;
@@ -121,14 +116,15 @@ impl Session for Worker {
                 tx,
                 cancel: cancel.clone(),
                 cached: 0,
-                files,
+                files: prompt.files,
             });
             return Some((
                 Request {
                     request_id: Some(id),
                     prompt: prompt.text,
                     max_tokens: limit,
-                    image_files,
+                    image_files: prompt.image_files,
+                    special_ranges: prompt.special_ranges,
                 },
                 cancel,
             ));

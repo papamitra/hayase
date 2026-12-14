@@ -1,4 +1,5 @@
 //! DeepSeek V4.1 chat template, reasoning boundaries and DSML tool calls.
+use super::chat::{self, ChatAdapter, Emit, OutputParser, Preparation, Prepared};
 use minijinja::{Environment, Error, ErrorKind, context};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
@@ -36,10 +37,69 @@ fn to_json(value: minijinja::Value) -> Result<String, Error> {
     Ok(String::from_utf8(bytes).expect("JSON is UTF-8"))
 }
 
-pub struct Template(Environment<'static>);
+#[cfg(feature = "deepseek-recipe")]
+#[path = "chat_recipe.rs"]
+mod recipe;
+
+struct Adapter {
+    template: Template,
+    vision: Option<Vision>,
+}
+
+pub(super) fn load() -> Result<Box<dyn ChatAdapter>, chat::Error> {
+    let path = std::env::var_os("HAYASE_CHAT_TEMPLATE");
+    let template = match std::env::var("HAYASE_CHAT_BACKEND").as_deref() {
+        #[cfg(feature = "deepseek-recipe")]
+        Ok("recipe") => Template::Recipe,
+        #[cfg(feature = "deepseek-recipe")]
+        Err(std::env::VarError::NotPresent) if path.is_none() => Template::Recipe,
+        Ok("jinja") | Err(std::env::VarError::NotPresent) => Template::new(
+            std::fs::read_to_string(path.ok_or("set HAYASE_CHAT_TEMPLATE")?)?,
+        )?,
+        #[cfg(not(feature = "deepseek-recipe"))]
+        Ok("recipe") => return Err("build with --features deepseek-recipe".into()),
+        _ => return Err("invalid HAYASE_CHAT_BACKEND".into()),
+    };
+    Ok(Box::new(Adapter {
+        template,
+        vision: None,
+    }))
+}
+
+impl ChatAdapter for Adapter {
+    fn default_model_id(&self) -> &'static str {
+        "hayase-deepseek-v4.1-flash-1017"
+    }
+    fn prepare(&mut self, data: Json) -> Preparation<'_> {
+        Box::pin(async move {
+            let mut prompt = self.template.render(data)?;
+            // Cancellation must discard a child with an outstanding response.
+            let mut vision = self.vision.take();
+            let (files, image_files) = prompt
+                .encode_images(&mut vision)
+                .await
+                .map_err(|_| "Invalid image or unavailable vision encoder")?;
+            self.vision = vision;
+            Ok(Prepared {
+                text: prompt.text,
+                special_ranges: prompt.special_ranges,
+                files,
+                image_files,
+                parser: Box::new(prompt.parser),
+            })
+        })
+    }
+}
+
+enum Template {
+    Jinja(Box<Environment<'static>>),
+    #[cfg(feature = "deepseek-recipe")]
+    Recipe,
+}
 pub struct Prompt {
     pub text: String,
     pub images: Vec<String>,
+    special_ranges: Option<Vec<std::ops::Range<usize>>>,
     pub parser: Parser,
 }
 
@@ -55,7 +115,7 @@ impl Template {
         });
         env.add_filter("tojson", to_json);
         env.add_template_owned("chat", source)?;
-        Ok(Self(env))
+        Ok(Self::Jinja(Box::new(env)))
     }
     pub fn render(&self, mut data: Json) -> Result<Prompt, &'static str> {
         // Auto leaves the budget to the chat template. Keep the parser in the
@@ -167,8 +227,19 @@ impl Template {
                 _ => return Err("invalid content"),
             }
         }
-        let text = self
-            .0
+        let parser = Parser {
+            thinking,
+            names,
+            tail: String::new(),
+        };
+        let env = match self {
+            Self::Jinja(env) => env,
+            #[cfg(feature = "deepseek-recipe")]
+            Self::Recipe => {
+                return recipe::render(std::mem::take(messages), tools, images, parser, effort);
+            }
+        };
+        let text = env
             .get_template("chat")
             .unwrap()
             .render(context! {
@@ -185,11 +256,8 @@ impl Template {
         Ok(Prompt {
             text: text.to_owned(),
             images,
-            parser: Parser {
-                thinking,
-                names,
-                tail: String::new(),
-            },
+            special_ranges: None,
+            parser,
         })
     }
 }
@@ -199,8 +267,8 @@ pub struct Parser {
     names: HashSet<String>,
     tail: String,
 }
-impl Parser {
-    pub fn push(&mut self, piece: &str, emit: &mut impl FnMut(&'static str, &str)) {
+impl OutputParser for Parser {
+    fn push(&mut self, piece: &str, emit: &mut Emit<'_>) {
         self.tail.push_str(piece);
         loop {
             let field = if self.thinking {
@@ -244,7 +312,7 @@ impl Parser {
             }
         }
     }
-    pub fn finish(&mut self, id: u64, emit: &mut impl FnMut(&'static str, &str)) -> Vec<Json> {
+    fn finish(&mut self, id: u64, emit: &mut Emit<'_>) -> Vec<Json> {
         let tail = std::mem::take(&mut self.tail);
         if !self.thinking
             && let Some(calls) = calls(tail.trim(), &self.names, id)

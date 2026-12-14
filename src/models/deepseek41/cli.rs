@@ -1342,6 +1342,8 @@ pub(in crate::models) fn run_session(
         };
         let stream = stream_tokenizer.is_some();
         let mut stdin = (!serving).then(|| batch_input(stream));
+        #[cfg(feature = "deepseek-recipe")]
+        let mut recipe_tokenizer = None;
         let mut index = 0;
         if stream {
             if let Some(worker) = session.as_deref_mut() {
@@ -1388,8 +1390,26 @@ pub(in crate::models) fn run_session(
                 BatchInput::Stream(job, cancelled) => {
                     engine.cancelled = cancelled;
                     let tokenizer = stream_tokenizer.as_ref().expect("stream tokenizer");
-                    let encoding = match tokenizer.encode(job.prompt, false) {
-                        Ok(e) => e,
+                    let legacy = |prompt: &mut Vec<u32>| {
+                        tokenizer
+                            .encode(job.prompt.as_str(), false)
+                            .map(|e| prompt.extend_from_slice(e.get_ids()))
+                    };
+                    #[cfg(feature = "deepseek-recipe")]
+                    let encoded = if let Some(ranges) = job.special_ranges.as_deref() {
+                        use deepseek_recipe_encoding::{PromptTokenizer, TokenizerEncoder};
+                        recipe_tokenizer
+                            .get_or_insert_with(|| PromptTokenizer::new(tokenizer))
+                            .encode_ids(&job.prompt, ranges)
+                            .map(|ids| prompt.extend(ids))
+                            .map_err(tokenizers::Error::from)
+                    } else {
+                        legacy(&mut prompt)
+                    };
+                    #[cfg(not(feature = "deepseek-recipe"))]
+                    let encoded = legacy(&mut prompt);
+                    match encoded {
+                        Ok(()) => {}
                         Err(_) if serving => {
                             emit(
                                 &mut output,
@@ -1401,7 +1421,6 @@ pub(in crate::models) fn run_session(
                         }
                         Err(e) => return Err(e),
                     };
-                    prompt.extend_from_slice(encoding.get_ids());
                     if prompt.len() >= context || job.max_tokens == 0 {
                         emit(
                             &mut output,

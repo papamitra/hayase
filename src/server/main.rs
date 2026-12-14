@@ -56,7 +56,7 @@ async fn run() -> Result<(), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
         println!(
-            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE, then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
+            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
         );
         return Ok(());
     }
@@ -65,8 +65,8 @@ async fn run() -> Result<(), Error> {
         return Err("invalid API key".into());
     }
     let bind = env::var("HAYASE_BIND").unwrap_or_else(|_| "127.0.0.1:8091".into());
-    let model =
-        env::var("HAYASE_MODEL_ID").unwrap_or_else(|_| "hayase-deepseek-v4.1-flash-1017".into());
+    let chat = hayase::models::chat::load()?;
+    let model = env::var("HAYASE_MODEL_ID").unwrap_or_else(|_| chat.default_model_id().into());
     let allow = env::var_os("HAYASE_ALLOWED_IPS");
     let allow = allow
         .as_ref()
@@ -75,7 +75,7 @@ async fn run() -> Result<(), Error> {
     let listener = service::Ingress::bind(&bind, allow).await?;
     let (jobs, rx) = mpsc::channel(CAPACITY - 1);
     let (ready, started) = oneshot::channel();
-    let mut worker = Worker::new(rx, ready)?;
+    let mut worker = Worker::new(rx, ready, chat);
     let (exit, mut stopped) = oneshot::channel();
     std::thread::Builder::new()
         .name("inference".into())

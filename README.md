@@ -98,6 +98,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+To render DeepSeek V4.1 prompts with the official [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), build with `cuda,deepseek-recipe` or `hip,deepseek-recipe` and set `HAYASE_CHAT_BACKEND=recipe`. No Jinja file is needed. With this build, leaving the backend unset selects Jinja when `HAYASE_CHAT_TEMPLATE` is present and Recipe otherwise. Recipe treats literal special-token spellings in message text as ordinary text, which can change input IDs. Hayase still runs inference and parses the output.
+
 For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a second SSD. The defaults are `127.0.0.1:8091` and model ID `hayase-deepseek-v4.1-flash-1017`. Override them with `HAYASE_BIND` and `HAYASE_MODEL_ID`. The listener uses HTTP. Use a TLS proxy for remote access.
 
 Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to restrict all endpoints, including health checks. Without it, the listener accepts any peer. Under systemd, `Type=notify` waits for model readiness. The health response includes `context` and `busy` (running or queued work).

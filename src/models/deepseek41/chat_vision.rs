@@ -72,8 +72,7 @@ impl Prompt {
         }
         let dir =
             tempfile::tempdir_in(env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))?;
-        let mut parts = self.text.split(IMAGE);
-        let mut text = parts.next().unwrap().to_owned();
+        let mut counts = Vec::new();
         let mut files = vec![];
         for (i, url) in self.images.iter().enumerate() {
             let (meta, encoded) = url.split_once(',').ok_or_else(invalid)?;
@@ -101,10 +100,35 @@ impl Prompt {
             })
             .await??;
             files.push(out);
+            counts.push(count);
+        }
+        self.expand_images(&counts)?;
+        Ok((Some(dir), files))
+    }
+
+    pub(super) fn expand_images(&mut self, counts: &[usize]) -> io::Result<()> {
+        let mut parts = self.text.split(IMAGE);
+        let mut text = parts.next().unwrap().to_owned();
+        for &count in counts {
             text.push_str(&IMAGE.repeat(count));
             text.push_str(parts.next().ok_or_else(invalid)?);
         }
+        if let Some(ranges) = self.special_ranges.take() {
+            let mut sizes = counts.iter();
+            let mut shifted = Vec::with_capacity(ranges.len());
+            let mut offset = 0;
+            for range in ranges {
+                shifted.push(range.start + offset..range.end + offset);
+                if &self.text[range.clone()] == IMAGE {
+                    for _ in 1..*sizes.next().ok_or_else(invalid)? {
+                        offset += IMAGE.len();
+                        shifted.push(range.start + offset..range.end + offset);
+                    }
+                }
+            }
+            self.special_ranges = Some(shifted);
+        }
         self.text = text;
-        Ok((Some(dir), files))
+        Ok(())
     }
 }

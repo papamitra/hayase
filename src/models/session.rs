@@ -8,6 +8,9 @@ use std::{
 pub struct Request {
     pub request_id: Option<u64>,
     pub prompt: String,
+    // Only the in-process renderer can mark control tokens.
+    #[serde(skip)]
+    pub special_ranges: Option<Vec<std::ops::Range<usize>>>,
     pub max_tokens: usize,
     #[serde(default)]
     pub image_files: Vec<PathBuf>,

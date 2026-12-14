@@ -155,3 +155,64 @@ async fn health_tracks_worker_even_after_disconnect() {
     drop(active);
     check(false).await;
 }
+
+// Exercise the real HTTP worker with no model, tokenizer or GPU dependency.
+#[tokio::test]
+async fn worker_uses_injected_chat_adapter() {
+    use hayase::models::{
+        chat::{ChatAdapter, Emit, OutputParser, Preparation, Prepared},
+        session::{Event as ModelEvent, Session},
+    };
+    struct Echo;
+    impl ChatAdapter for Echo {
+        fn default_model_id(&self) -> &'static str {
+            "test"
+        }
+        fn prepare(&mut self, data: Value) -> Preparation<'_> {
+            Box::pin(async move {
+                let text = data["messages"][0]["content"]
+                    .as_str()
+                    .ok_or("missing text")?;
+                Ok(Prepared {
+                    text: format!("!{text}!"),
+                    special_ranges: Some(vec![0..1, text.len() + 1..text.len() + 2]),
+                    files: None,
+                    image_files: vec![],
+                    parser: Box::new(Echo),
+                })
+            })
+        }
+    }
+    impl OutputParser for Echo {
+        fn push(&mut self, piece: &str, emit: &mut Emit<'_>) {
+            emit("content", piece);
+        }
+        fn finish(&mut self, _: u64, emit: &mut Emit<'_>) -> Vec<Value> {
+            emit("content", "!");
+            vec![]
+        }
+    }
+    let (addr, rx) = start().await;
+    let (ready, _) = oneshot::channel();
+    let mut worker = Worker::new(rx, ready, Box::new(Echo));
+    let stream = send(addr, "test", false).await;
+    let task = tokio::task::spawn_blocking(move || {
+        let (req, _) = worker.receive().unwrap();
+        assert_eq!(req.prompt, "!test!");
+        assert_eq!(req.special_ranges, Some(vec![0..1, 5..6]));
+        worker.send(ModelEvent::Prefill {
+            prefill: 2,
+            reused: 1,
+        });
+        worker.send(ModelEvent::Delta { delta: "echo" });
+        worker.send(ModelEvent::Finish {
+            finish_reason: "stop",
+            prompt_tokens: 3,
+            completion_tokens: 1,
+        });
+    });
+    let body = read(stream).await;
+    task.await.unwrap();
+    assert!(body.contains(r#""content":"echo!""#));
+    assert!(body.contains(r#""cached_tokens":1"#));
+}

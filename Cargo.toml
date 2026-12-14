@@ -11,7 +11,8 @@ path = "src/server/main.rs"
 required-features = ["server"]
 
 [features]
-server = ["model-deepseek41", "dep:axum", "dep:tokio", "dep:async-stream", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "serde_json/preserve_order"]
+deepseek-recipe = ["model-deepseek41", "server", "dep:deepseek-recipe", "dep:deepseek-recipe-encoding"]
+server = ["dep:serde", "dep:serde_json", "dep:axum", "dep:tokio", "dep:async-stream", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "serde_json/preserve_order"]
 default = ["model-deepseek41"]
 teacher-bench = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]
@@ -20,6 +21,8 @@ packed-gguf = ["dep:rayon", "dep:serde"]
 model-deepseek41 = ["packed-gguf", "dep:serde_json", "dep:toml"]
 
 [dependencies]
+deepseek-recipe = { version = "0.2.0", optional = true }
+deepseek-recipe-encoding = { version = "0.2.0", optional = true }
 io-uring = { version = "0.7.17", optional = true }
 libc = { version = "0.2", optional = true }
 rayon = { version = "1.12", optional = true }

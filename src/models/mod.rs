@@ -72,23 +72,25 @@ fn dispatch_legacy(
     }
 }
 
-#[cfg(all(
-    feature = "model-deepseek41",
-    any(feature = "hip", feature = "cuda", feature = "server")
+#[cfg(any(
+    feature = "server",
+    all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda"))
 ))]
-#[path = "deepseek41/session.rs"]
 pub mod session;
 
 #[cfg(feature = "server")]
-#[path = "deepseek41/chat.rs"]
 pub mod chat;
+
+#[cfg(all(feature = "server", feature = "model-deepseek41"))]
+#[path = "deepseek41/chat.rs"]
+mod ds41_chat;
 
 #[cfg(feature = "server")]
 pub fn serve(
     args: Vec<OsString>,
     session: &mut dyn session::Session,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    #[cfg(any(feature = "hip", feature = "cuda"))]
+    #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
     {
         let config::Action::Run(argv) = config::resolve_for(args, true)? else {
             return Err("expected a model configuration".into());
@@ -104,7 +106,7 @@ pub fn serve(
             Some(session),
         )
     }
-    #[cfg(not(any(feature = "hip", feature = "cuda")))]
+    #[cfg(not(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda"))))]
     {
         let _ = (args, session);
         Err("build hayase-server with --features server,cuda or server,hip".into())
