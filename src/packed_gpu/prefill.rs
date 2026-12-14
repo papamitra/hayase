@@ -1705,6 +1705,57 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn cache_growth_preserves_base_slots_and_pins() -> io::Result<()> {
+        use crate::packed_gpu::{
+            ExpertLayerPlacement, RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT,
+        };
+        let model = q8_fixture("grow-cache")?;
+        let names = [["gate", "up", "down"]; 2];
+        let stride = 3 * (32usize * 34).next_multiple_of(ALIGNMENT);
+        let counts = [vec![99, 80, 60, 50, 40, 1], vec![95, 81, 65, 55, 45, 35]];
+        let placement = [
+            ExpertLayerPlacement {
+                slots: 3,
+                pinned_experts: vec![5],
+            },
+            ExpertLayerPlacement {
+                slots: 3,
+                pinned_experts: vec![0],
+            },
+        ];
+        for explicit in [false, true] {
+            let profile = RoutedCacheProfile {
+                counts: Some(&counts),
+                placement: explicit.then_some(&placement),
+                placement_base: Some(6 * stride),
+                ..Default::default()
+            };
+            let mut cache = RoutedWeights::new(&model, &names, profile, 9 * stride - 1)?.unwrap();
+            assert_eq!(cache.capacity(), 8);
+            assert_eq!(cache.uses_profile_placement(), explicit);
+            let mut pinned = Vec::new();
+            cache.preload(&model, &names, profile, |expert, _| {
+                pinned.push(expert.routed.unwrap());
+                Ok(())
+            })?;
+            assert_eq!(pinned, vec![(0, if explicit { 5 } else { 0 }), (1, 0)]);
+            for layer in 0..2 {
+                for id in 1..=4 {
+                    let claim = cache.claim(layer, id).unwrap();
+                    cache.complete(claim, true);
+                }
+                assert!(cache.is_resident(layer, pinned[layer].1));
+                assert!(cache.is_resident(layer, 2));
+            }
+            let smaller = RoutedWeights::new(&model, &names, profile, 5 * stride)?.unwrap();
+            assert_eq!(smaller.capacity(), 5);
+            assert!(!smaller.uses_profile_placement());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn unranked_warmup_requires_room_for_every_expert() -> io::Result<()> {
         use crate::packed_gpu::{RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT};
         let model = q8_fixture("warm-all")?;

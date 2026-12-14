@@ -171,6 +171,7 @@ pub(in crate::models) fn run_session(
     let mut teacher_dir = None;
     let mut trace_content = false;
     let mut cache_limit = None;
+    let mut placement_base = None;
     let mut vram_headroom = None;
     let mut host_cache_limit = 0;
     let mut host_expert_file_pages = false;
@@ -247,6 +248,7 @@ pub(in crate::models) fn run_session(
             || (cfg!(feature = "teacher-bench") && arg == "--teacher-dir")
             || arg == "--uncensor"
             || arg == "--vram-cache-mib"
+            || arg == "--placement-base-mib"
             || arg == "--vram-headroom-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--host-expert-file-pages"
@@ -571,6 +573,7 @@ pub(in crate::models) fn run_session(
         } else if arg == "--wave32-matvec" || arg == "--no-wave32-matvec" {
             wave32_matvec = Some(arg == "--wave32-matvec");
         } else if arg == "--vram-cache-mib"
+            || arg == "--placement-base-mib"
             || arg == "--vram-headroom-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--dspark-cache-mib"
@@ -586,6 +589,8 @@ pub(in crate::models) fn run_session(
                 .ok_or_else(|| format!("{option} is too large"))?;
             if arg == "--vram-cache-mib" {
                 cache_limit = Some(bytes);
+            } else if arg == "--placement-base-mib" {
+                placement_base = Some(bytes);
             } else if arg == "--vram-headroom-mib" {
                 if mib < 256 {
                     return Err("--vram-headroom-mib requires at least 256 MiB".into());
@@ -895,6 +900,8 @@ pub(in crate::models) fn run_session(
         .as_ref()
         .map_or_else(Default::default, routing_profile::Profile::cache_profile);
     cache_profile.warm = warm_expert_cache;
+    cache_profile.placement_base =
+        placement_base.filter(|&base| base > 0 && cache_limit.is_some_and(|cap| base < cap));
     #[cfg(feature = "cuda")]
     if warm_expert_cache && draft_weights.is_some() {
         use crate::packed_gpu::WarmPolicy;
@@ -1148,6 +1155,7 @@ pub(in crate::models) fn run_session(
             "staging_buffer_bytes": engine.gpu.staging_buffer_bytes(),
             "resident_weight_bytes": engine.gpu.resident_weight_bytes(),
             "routed_cache_bytes": engine.gpu.routed_cache_bytes(),
+            "routed_cache_slots": engine.gpu.routed_cache_slots(),
             "expert_placement_applied": engine.gpu.expert_placement_applied(),
             "vram_headroom_bytes": vram_headroom,
             "preloaded_experts": engine.gpu.preloaded_experts(),

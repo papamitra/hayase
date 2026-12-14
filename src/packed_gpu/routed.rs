@@ -30,6 +30,7 @@ pub(crate) enum WarmPolicy {
 pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) counts: Option<&'a [Vec<u32>]>,
     pub(crate) placement: Option<&'a [ExpertLayerPlacement]>,
+    pub(crate) placement_base: Option<usize>,
     pub(crate) warm: bool,
     #[cfg(feature = "cuda")]
     pub(crate) warm_policy: WarmPolicy,
@@ -127,32 +128,52 @@ fn capacities(layouts: &[Layout], counts: Option<&[Vec<u32>]>, budget: usize) ->
         }
     }
     if let Some(counts) = counts {
-        let ranks = counts
-            .iter()
-            .map(|layer| {
-                let mut values = layer.clone();
-                values.sort_unstable_by_key(|&count| Reverse(count));
-                values
-            })
-            .collect::<Vec<_>>();
-        while let Some(layer) = layouts
-            .iter()
-            .enumerate()
-            .filter(|&(i, layout)| sizes[i] < layout.experts && layout.stride <= remaining)
-            .max_by_key(|&(i, layout)| {
-                (
-                    u128::from(ranks[i][sizes[i]]) * (1 << 30) / layout.stride as u128,
-                    Reverse(sizes[i]),
-                    Reverse(i),
-                )
-            })
-            .map(|(i, _)| i)
-        {
-            sizes[layer] += 1;
-            remaining -= layouts[layer].stride;
-        }
+        grow_ranked(layouts, counts, None, &mut sizes, remaining);
     }
     sizes
+}
+
+// The next unrepresented expert estimates the hits saved by one more slot.
+fn grow_ranked(
+    layouts: &[Layout],
+    counts: &[Vec<u32>],
+    placement: Option<&[ExpertLayerPlacement]>,
+    sizes: &mut [usize],
+    mut remaining: usize,
+) -> usize {
+    let initial = remaining;
+    let ranks = counts
+        .iter()
+        .enumerate()
+        .map(|(i, layer)| {
+            let mut values = layer.clone();
+            // Pinned IDs already occupy slots regardless of their frequency.
+            if let Some(plan) = placement {
+                for &id in &plan[i].pinned_experts {
+                    values[id] = u32::MAX;
+                }
+            }
+            values.sort_unstable_by_key(|&count| Reverse(count));
+            values
+        })
+        .collect::<Vec<_>>();
+    while let Some(layer) = layouts
+        .iter()
+        .enumerate()
+        .filter(|&(i, layout)| sizes[i] < layout.experts && layout.stride <= remaining)
+        .max_by_key(|&(i, layout)| {
+            (
+                u128::from(ranks[i][sizes[i]]) * (1 << 30) / layout.stride as u128,
+                Reverse(sizes[i]),
+                Reverse(i),
+            )
+        })
+        .map(|(i, _)| i)
+    {
+        sizes[layer] += 1;
+        remaining -= layouts[layer].stride;
+    }
+    initial - remaining
 }
 
 fn placement_bytes(layouts: &[Layout], placement: &[ExpertLayerPlacement]) -> io::Result<usize> {
@@ -219,6 +240,7 @@ struct Layer {
     prior_min_routes: usize,
     start: usize,
     layout: Layout,
+    base_slots: usize,
     slots: usize,
     by_expert: Vec<Option<(usize, Option<u64>)>>,
     free: Vec<(usize, u64)>,
@@ -403,8 +425,12 @@ impl RoutedWeights {
             .map(|layout| layout.stride)
             .max()
             .unwrap_or(0);
-        let (memory, sizes, applied) = loop {
-            let mut sizes = capacities(&layouts, counts, budget);
+        let (memory, sizes, base_sizes, applied) = loop {
+            let base = profile
+                .placement_base
+                .filter(|&b| counts.is_some() && b > 0 && b < budget)
+                .unwrap_or(budget);
+            let mut sizes = capacities(&layouts, counts, base);
             let default_bytes = layouts
                 .iter()
                 .zip(&sizes)
@@ -412,18 +438,32 @@ impl RoutedWeights {
                 .sum();
             let applied = planned
                 .filter(|&(_, bytes)| fits_placement_budget(bytes, default_bytes, largest_slot));
-            let bytes = if let Some((placement, bytes)) = applied {
+            let mut bytes = if let Some((placement, bytes)) = applied {
                 sizes = placement.iter().map(|layer| layer.slots).collect();
                 bytes
             } else {
                 default_bytes
             };
+            let base_sizes = sizes.clone();
+            if base < budget
+                && let Some(counts) = counts
+            {
+                bytes += grow_ranked(
+                    &layouts,
+                    counts,
+                    applied.map(|(p, _)| p),
+                    &mut sizes,
+                    budget - bytes,
+                );
+            }
             if bytes == 0 {
                 return Ok(None);
             }
             match Buffer::new(bytes) {
-                Ok(buffer) => break (buffer, sizes, applied.map(|(placement, _)| placement)),
-                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => budget = bytes / 2,
+                Ok(buffer) => break (buffer, sizes, base_sizes, applied.is_some()),
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                    budget = if base < budget { base } else { bytes / 2 }
+                }
                 Err(error) => return Err(error),
             }
         };
@@ -431,7 +471,8 @@ impl RoutedWeights {
         let layers = layouts
             .into_iter()
             .zip(sizes)
-            .map(|(layout, slots)| {
+            .zip(base_sizes)
+            .map(|((layout, slots), base_slots)| {
                 let offset = start;
                 start += slots * layout.stride;
                 Layer {
@@ -442,6 +483,7 @@ impl RoutedWeights {
                     start: offset,
                     by_expert: vec![None; layout.experts],
                     layout,
+                    base_slots,
                     slots,
                     free: (0..slots).rev().map(|slot| (slot, 0)).collect(),
                     #[cfg(feature = "hip")]
@@ -457,7 +499,7 @@ impl RoutedWeights {
             completed_clock: 0,
             preloaded: 0,
             windows: None,
-            profile_placement: applied.is_some(),
+            profile_placement: applied,
         };
         Ok(Some(cache))
     }
@@ -487,7 +529,7 @@ impl RoutedWeights {
             let mut experts = if let Some(placement) = placement {
                 placement[i].pinned_experts.clone()
             } else {
-                let fixed = profile.default_fixed_slots(self.layers[i].slots);
+                let fixed = profile.default_fixed_slots(self.layers[i].base_slots);
                 let mut experts = counts
                     .filter(|_| fixed > 0)
                     .map_or_else(Vec::new, |counts| ranked_experts(&counts[i]));
@@ -817,6 +859,46 @@ mod tests {
     }
 
     #[test]
+    fn growth_ranks_uncovered_experts_per_byte_and_respects_limits() {
+        let layout = |stride| Layout {
+            offsets: [0; 3],
+            sizes: [1; 3],
+            stride,
+            experts: 4,
+        };
+        let layouts = [layout(20), layout(10)];
+        let counts = [vec![100, 90, 80, 1], vec![100, 85, 43, 5]];
+        let placement = [
+            ExpertLayerPlacement {
+                slots: 2,
+                pinned_experts: vec![3],
+            },
+            ExpertLayerPlacement {
+                slots: 2,
+                pinned_experts: vec![],
+            },
+        ];
+        let mut sizes = [2, 2];
+        assert_eq!(grow_ranked(&layouts, &counts, None, &mut sizes, 20), 20);
+        assert_eq!(sizes, [2, 4]);
+        let mut sizes = [2, 2];
+        assert_eq!(
+            grow_ranked(&layouts, &counts, Some(&placement), &mut sizes, 20),
+            20
+        );
+        assert_eq!(sizes, [3, 2]);
+        assert_eq!(
+            grow_ranked(&layouts, &counts, Some(&placement), &mut sizes, 9),
+            0
+        );
+        assert_eq!(
+            grow_ranked(&layouts, &counts, Some(&placement), &mut sizes, 100),
+            40
+        );
+        assert_eq!(sizes, [4, 4]);
+    }
+
+    #[test]
     fn calibrated_placement_requires_valid_geometry_and_matching_budget() {
         let layouts = [Layout {
             offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
@@ -861,6 +943,7 @@ mod tests {
                     stride: 3 * ALIGNMENT,
                     experts: 3,
                 },
+                base_slots: 2,
                 slots: 2,
                 by_expert: vec![None; 3],
                 free: vec![(1, 0), (0, 0)],

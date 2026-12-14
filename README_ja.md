@@ -94,6 +94,12 @@ R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを�
 - 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
 - 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は24 MiBまで、画像は1枚10 MiBまで、最大16枚です。
 
+## GPUのexpertキャッシュ
+
+expertプロファイルを使うときは、従来の重みキャッシュ上限を `cache.placement_base_mib`（`--placement-base-mib`）、新しい上限を `cache.vram_mib`（`--vram-cache-mib`）に指定します。各層の従来の枠数と固定expertを維持し、枠に収まらない次のexpertを1バイトあたりの利用回数で比較します。追加枠はすべて入れ替え可能です。メモリの確保に失敗した場合は従来の上限で再試行し、必要に応じてさらに縮小します。
+
+文脈長262,144のプリセットでは、FP16のKVキャッシュで節約した384 MiBを重みに回します。従来の上限に戻すにはGB10で `--vram-cache-mib 97100`、R9700で `--vram-cache-mib 24640` を指定します。`--placement-base-mib 0` を指定すると全容量で配置を計算し直します。確保した枠数は `--timing` の `routed_cache_slots` で確認できます。
+
 ## SSDからのexpert読み出しを減らす
 
 Q8のexpertキャッシュを使う場合、`--disk-keep 3 --disk-skip-below 0.15` で上位3件と寄与率15%以上の経路を残せます。キャッシュにないexpertを使うすべての位置で、順位が4位以下かつ寄与率が15%未満のときだけ読み出しを省きます。共有expertとキャッシュにあるexpertはすべて計算し、残した経路の重みは変えません。

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- GB10 and R9700 presets raise the GPU weight cache limit by 384 MiB. With a routing profile, Hayase preserves the previous per-layer allocation and pinned experts, then adds replaceable slots. Cache-dependent pruning may change outputs.
+
 - DeepSeek V4.1 skips noncandidate blocks in four later index layers on long prompts and during generation, preserving the original ranking and tie order.
 
 - DeepSeek V4.1 sizes compressed KV banks by compression ratio, saving 384 MiB of GPU memory at a 262,144-token context with FP16 KV.

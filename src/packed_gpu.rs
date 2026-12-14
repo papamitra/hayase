@@ -736,6 +736,10 @@ impl PackedMatvec {
         let bytes = cache_budget(budget.headroom)?.min(budget.limit.unwrap_or(usize::MAX));
         self.resident = ResidentWeights::load(model, resident, bytes, round_bf16)?;
         let remaining = bytes.saturating_sub(self.resident_weight_bytes());
+        let mut profile = profile;
+        profile.placement_base = profile
+            .placement_base
+            .and_then(|base| base.checked_sub(self.resident_weight_bytes()));
         let mut cache = RoutedWeights::new(model, routed, profile, remaining)?;
         #[cfg(feature = "cuda")]
         if let Some(threads) = budget.direct_threads {
