@@ -39,7 +39,7 @@ fn index_tiles_keep_partial_groups_and_bound_score_storage() {
     assert_eq!(index_tile(64, 32768, 64), 64);
     assert_eq!(index_tile(32, 262144, 128), 32);
     for start in [0, 1, 512, 1023, 16384, 65536] {
-        for n in [1, 31, 32, 33, 127, 128, 129, 7001, 8192] {
+        for n in [1, 31, 32, 33, 127, 128, 129, 7001, 8192, 16384] {
             let mut next = 0;
             for range in projection_ranges(n, 128) {
                 let tile = index_tile(range.len(), start + range.end, 128);
@@ -57,7 +57,9 @@ fn index_tiles_keep_partial_groups_and_bound_score_storage() {
 
 #[test]
 fn wider_projections_keep_the_same_fallback_tiles() {
-    for n in [1, 16, 31, 32, 33, 63, 96, 127, 128, 129, 7000, 7001, 8192] {
+    for n in [
+        1, 16, 31, 32, 33, 63, 96, 127, 128, 129, 7000, 7001, 8192, 16384,
+    ] {
         let original = projection_ranges(n, ORDERED_ROWS).collect::<Vec<_>>();
         let mut tiles = Vec::new();
         for range in projection_ranges(n, 128) {
@@ -80,7 +82,7 @@ fn upper_cut(rows: usize, layer: usize) -> usize {
 
 #[test]
 fn shrinking_suffix_preserves_all_dependencies() {
-    for original in [32, 512, 640, 1024, 2048, 2925, 7000, 8192] {
+    for original in [32, 512, 640, 1024, 2048, 2925, 7000, 8192, 16384] {
         let mut n = original;
         for layer in 21..LAYERS {
             let cut = upper_cut(n, layer);

@@ -165,7 +165,10 @@ impl DeepSeek41<'_> {
     pub(super) fn warm_engram<T>(&mut self, start: usize, run: impl FnOnce(&mut Self) -> T) -> T {
         use std::sync::atomic::{AtomicBool, Ordering};
         let n = self.history.len() - start;
-        if !(512..=8192).contains(&n) || !self.q8_engram || self.gpu.row_reader().is_none() {
+        if !(512..=crate::models::config::MAX_PREFILL_CHUNK).contains(&n)
+            || !self.q8_engram
+            || self.gpu.row_reader().is_none()
+        {
             return run(self);
         }
         let model = self.model;

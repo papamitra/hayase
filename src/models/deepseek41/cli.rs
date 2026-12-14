@@ -429,13 +429,11 @@ pub(in crate::models) fn run_session(
             prefill_chunk = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
-                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096 or 8192")?
+                .ok_or("--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096, 8192 or 16384")?
                 .parse()?;
-            if !(1..=CONTEXT).contains(&prefill_chunk)
-                && !matches!(prefill_chunk, 256 | 512 | 1024 | 2048 | 4096 | 8192)
-            {
+            if !crate::models::config::valid_prefill_chunk(prefill_chunk) {
                 return Err(
-                    "--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096 or 8192"
+                    "--prefill-chunk requires an integer from 1 to 128, 256, 512, 1024, 2048, 4096, 8192 or 16384"
                         .into(),
                 );
             }

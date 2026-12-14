@@ -1511,6 +1511,57 @@ mod tests {
         check_ahead(true)
     }
 
+    // Seven contributions per token cross 65535 slots in a single 16K pass.
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn wide_expert_slots_match_two_half_batches() -> io::Result<()> {
+        let model = q8_fixture("wide")?;
+        let mut gpu = PackedMatvec::new(4096, 32, 32)?.with_expert_scratch(32, 4096, 7)?;
+        gpu.reserve_prefill(16384, 32, true)?;
+        let input = (0..16384 * 32)
+            .map(|i| ((i * 13 % 113) as f32 - 55.) / 127.)
+            .collect::<Vec<_>>();
+        let mut run = |input: &[f32]| {
+            let n = input.len() / 32;
+            let uses = (0..7)
+                .flat_map(|slot| {
+                    (0..n).map(move |i| PrefillUse {
+                        token: i as u32,
+                        slot: (i * 7 + slot) as u32,
+                        scale: 0.25,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let experts = (0usize..7)
+                .map(|i| PrefillExpert {
+                    expert: Expert {
+                        sources: ["gate", "up", "down"].map(|name| (name, (i % 6 * 32) as u64)),
+                        routed: i.checked_sub(1).map(|id| (0, id)),
+                        scale: 1.,
+                    },
+                    uses: i * n..(i + 1) * n,
+                })
+                .collect::<Vec<_>>();
+            gpu.sum_prefill_experts(
+                &model,
+                ExpertInputs::Host(input),
+                &uses,
+                &experts,
+                None,
+                None,
+            )
+        };
+        let full = run(&input)?;
+        assert!(full.iter().any(|&v| v != 0.));
+        for (part, expected) in input
+            .chunks_exact(8192 * 32)
+            .zip(full.chunks_exact(8192 * 32))
+        {
+            assert_eq!(run(part)?, expected);
+        }
+        Ok(())
+    }
+
     fn q8_fixture(tag: &str) -> io::Result<Gguf> {
         q8_fixture_with_rows(tag, 32)
     }

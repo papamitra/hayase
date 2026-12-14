@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Prefill batch size.** Set `--prefill-chunk 16384` to process up to 16,384 prompt tokens in one pass. The larger workspace may require a smaller VRAM weight cache. Batch size can affect generated text. Defaults are unchanged.
+
 - **Long prompts.** Upper layers score only shortlisted blocks and reuse their positions on the GPU. On R9700, the CPU can rank candidates while the GPU scores the next group beyond 16,384 tokens. The visible history and tie-breaking order stay the same.
 
 - **R9700 storage.** When using direct I/O with a host expert cache, prefill batches of at least 2,048 tokens can queue up to 32 expert reads as memory permits. Decode keeps its two-read limit. No configuration changes are needed.

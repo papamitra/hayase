@@ -17,6 +17,10 @@ enum Kind {
 use Kind::*;
 const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
 pub(super) const DEFAULT_TAIL_SKIP_W: f64 = if cfg!(feature = "hip") { 0.02 } else { 0.0 };
+pub(super) const MAX_PREFILL_CHUNK: usize = 16384;
+pub(super) fn valid_prefill_chunk(n: usize) -> bool {
+    (1..=128).contains(&n) || (n <= MAX_PREFILL_CHUNK && n.is_power_of_two())
+}
 const OFF: Kind = Switch(false);
 const ON: Kind = Switch(true);
 
@@ -34,7 +38,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.dspark", "dspark", Text),
     ("engine.max_tokens", "max-tokens", Number(1, 262144)),
     ("engine.context", "context", Number(128, 262144)),
-    ("engine.prefill_chunk", "prefill-chunk", Number(1, 8192)),
+    (
+        "engine.prefill_chunk",
+        "prefill-chunk",
+        Number(1, MAX_PREFILL_CHUNK as i64),
+    ),
     ("engine.reuse_prefix", "reuse-prefix", OFF),
     ("engine.timing", "timing", OFF),
     ("engine.trace", "trace", OFF),
@@ -142,7 +150,7 @@ fn set(values: &mut Settings, key: &'static str, kind: Kind, value: Value) -> Re
         Number(lo, hi) => value.as_integer().is_some_and(|v| {
             (lo..=hi).contains(&v)
                 && match key {
-                    "engine.prefill_chunk" => v <= 128 || (v as u64).is_power_of_two(),
+                    "engine.prefill_chunk" => valid_prefill_chunk(v as usize),
                     "cache.vram_headroom_mib" => v >= 256,
                     _ => true,
                 }
@@ -761,6 +769,21 @@ mod tests {
         );
         for bad in ["-0.1", "0.16", "NaN"] {
             assert!(run(&["--print-config", "--tail-skip-w", bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_prefill_is_explicit_and_bounded() {
+        let cfg = printed(&[
+            "--print-config",
+            "--config",
+            "configs/r9700.toml",
+            "--prefill-chunk",
+            "16384",
+        ]);
+        assert_eq!(cfg["engine"]["prefill_chunk"].as_integer(), Some(16384));
+        for size in ["0", "129", "8193", "12288", "32768"] {
+            assert!(run(&["--print-config", "--prefill-chunk", size]).is_err());
         }
     }
 

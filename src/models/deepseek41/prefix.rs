@@ -340,6 +340,16 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_k_prompt_fits_one_pass() {
+        let ids = vec![0; 16385];
+        for (len, count, tail) in [(16383, 0, 16383), (16384, 0, 16384), (16385, 1, 1)] {
+            let (full, last) = prefill_parts(&ids[..len], 0, 16384);
+            assert_eq!(full.count(), count);
+            assert_eq!(last.len(), tail);
+        }
+    }
+
+    #[test]
     fn wide_pass_includes_the_previous_checkpoint_window() {
         let ids = [0; 7000];
         for reused in [0, 128, 6656, 6784] {
