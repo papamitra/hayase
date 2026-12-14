@@ -86,11 +86,13 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a second SSD. The defaults are `127.0.0.1:8091` and model ID `hayase-deepseek-v4.1-flash-1017`. Override them with `HAYASE_BIND` and `HAYASE_MODEL_ID`. The listener uses HTTP. Use a TLS proxy for remote access.
 
+Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to restrict all endpoints, including health checks. Without it, the listener accepts any peer. Under systemd, `Type=notify` waits for model readiness. The health response includes `context` and `busy` (running or queued work).
+
 - Check readiness with `GET /health`. Both `GET /v1/models` and `POST /v1/chat/completions` require `Authorization: Bearer <value of HAYASE_API_KEY>`.
-- One request runs at a time with room for two waiting requests. Generation is greedy. The server caps `max_tokens` or `max_completion_tokens` at the configured limit and remaining context. Set `stream: true` for SSE. Disconnecting cancels inference.
+- One request runs at a time with room for two waiting requests. Waiting longer than 30 seconds for a worker returns HTTP 429. Generation is greedy. The server caps `max_tokens` or `max_completion_tokens` at the configured limit and remaining context. Set `stream: true` for SSE. Disconnecting cancels inference.
 - Thinking defaults to off. Set `reasoning_effort` to `low`, `medium`, `high`, `max` (50, 62, 75, 100) or an integer from 1 to 100 to receive separate `reasoning_content` and `content`. Function tools support `auto` and `none` for `tool_choice`.
 - Text requests in one process reuse identical token prefixes across sessions. The server keeps one checkpoint for system instructions and tool definitions before the first user turn, rounded down to a multiple of 128 tokens. See `usage.prompt_tokens_details.cached_tokens`. For SSE enable `stream_options.include_usage`. Pass `--no-reuse-prefix` to avoid sharing cached prefixes between users or to enable tracing.
-- Images require an external SVE1 encoder. Set `HAYASE_VISION_ENCODER`, `HAYASE_MMPROJ` and `HAYASE_VISION_MODEL` to the executable, projection weights and the same first model shard. Use Base64 JPEG, PNG or WebP data URLs in `image_url.url`. Limits are 20 MiB per body, 10 MiB per image and 16 images.
+- Images require an external SVE1 encoder. Set `HAYASE_VISION_ENCODER`, `HAYASE_MMPROJ` and `HAYASE_VISION_MODEL` to the executable, projection weights and the same first model shard. Use Base64 JPEG, PNG or WebP data URLs in `image_url.url`. Limits are 24 MiB per body, 10 MiB per image and 16 images.
 
 ## Optional disk expert pruning
 

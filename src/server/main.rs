@@ -1,5 +1,7 @@
 //! Single-worker OpenAI-compatible server. No HTTP request bodies are logged.
+mod service;
 mod worker;
+use axum::serve::Listener;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
@@ -30,6 +32,8 @@ struct Api {
     jobs: mpsc::Sender<Job>,
     model: Arc<str>,
     auth: Arc<str>,
+    context: usize,
+    activity: Arc<tokio::sync::Semaphore>,
 }
 
 fn main() -> Result<(), Error> {
@@ -52,7 +56,7 @@ async fn run() -> Result<(), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
         println!(
-            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE, then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_BIND (127.0.0.1:8091), HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
+            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE, then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
         );
         return Ok(());
     }
@@ -63,7 +67,13 @@ async fn run() -> Result<(), Error> {
     let bind = env::var("HAYASE_BIND").unwrap_or_else(|_| "127.0.0.1:8091".into());
     let model =
         env::var("HAYASE_MODEL_ID").unwrap_or_else(|_| "hayase-deepseek-v4.1-flash-1017".into());
-    let (jobs, rx) = mpsc::channel(2);
+    let allow = env::var_os("HAYASE_ALLOWED_IPS");
+    let allow = allow
+        .as_ref()
+        .map(|s| s.to_str().ok_or("invalid HAYASE_ALLOWED_IPS"))
+        .transpose()?;
+    let listener = service::Ingress::bind(&bind, allow).await?;
+    let (jobs, rx) = mpsc::channel(CAPACITY - 1);
     let (ready, started) = oneshot::channel();
     let mut worker = Worker::new(rx, ready)?;
     let (exit, mut stopped) = oneshot::channel();
@@ -73,17 +83,21 @@ async fn run() -> Result<(), Error> {
             let result = hayase::models::serve(args, &mut worker);
             let _ = exit.send(result);
         })?;
-    tokio::select! {
+    let context = tokio::select! {
         result = &mut stopped => return result?,
         ready = started => ready?,
-    }
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    };
     eprintln!("Hayase listening on {}", listener.local_addr()?);
     let app = router(Api {
         jobs,
+        context,
+        activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
         model: model.into(),
         auth: format!("Bearer {key}").into(),
     });
+    if let Some(path) = env::var_os("NOTIFY_SOCKET") {
+        service::ready(&path)?;
+    }
     tokio::select! {
         result = &mut stopped => result?,
         result = axum::serve(listener,app) => Ok(result?),
@@ -95,9 +109,15 @@ fn router(state: Api) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
-        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
-        .layer(DefaultBodyLimit::max(20 << 20))
+        .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(24 << 20))
         .with_state(state)
+}
+const CAPACITY: usize = 3;
+async fn health(State(api): State<Api>) -> Json<Value> {
+    Json(
+        json!({"status":"ok","busy":api.activity.available_permits()<CAPACITY,"context":api.context}),
+    )
 }
 fn error(status: StatusCode, message: &str) -> Response {
     let kind = match status {
@@ -172,7 +192,13 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
     let base = json!({"id":format!("chatcmpl-{created}-{id}"),"created":created,"model":&*api.model,"object":if stream{"chat.completion.chunk"}else{"chat.completion"}});
     let guard = Cancel(Arc::default());
     let (tx, mut rx) = mpsc::channel(32);
+    let Ok(permit) = api.activity.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Queue full");
+    };
+    let (admit, waiting) = oneshot::channel();
     let job = Job {
+        admit,
+        permit,
         id,
         data,
         limit,
@@ -186,6 +212,12 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
             }
             _ => error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
         };
+    }
+    // Bound queue time only. Tokenization, vision, and prefill can take longer.
+    match tokio::time::timeout(std::time::Duration::from_secs(30), waiting).await {
+        Ok(Ok(())) => (),
+        Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
+        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "Queue timeout"),
     }
     match rx.recv().await {
         Some(Part::Started) => {}

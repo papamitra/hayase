@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- The server supports systemd readiness notifications, optional IP restrictions and health checks reporting context size and busy state. Waiting requests time out after 30 seconds with HTTP 429.
+
 - The optional `server` feature adds `hayase-server` with OpenAI-compatible chat, SSE, function calls and separate reasoning and answer fields. It reuses matching system and tool prefixes across sessions and cancels inference on disconnect. Images require an external encoder. Existing CLI settings are unchanged.
 
 - GB10 now shares KV conversions across four attention heads per warp for full eight-query batches with 64 heads and 33–256 keys.

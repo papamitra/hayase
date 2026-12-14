@@ -12,6 +12,8 @@ async fn start() -> (SocketAddr, mpsc::Receiver<Job>) {
     let addr = listener.local_addr().unwrap();
     let router = router(Api {
         jobs,
+        context: 262144,
+        activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
         model: "test".into(),
         auth: "Bearer test".into(),
     });
@@ -53,6 +55,7 @@ async fn auth_and_responses() {
     for stream in [false, true] {
         let s = send(addr, "test", stream).await;
         let job = next(&mut rx).await;
+        job.admit.send(()).unwrap();
         for part in [
             Part::Started,
             Part::Text("reasoning_content", "thinking".into()),
@@ -87,6 +90,7 @@ async fn disconnect_before_and_after_headers() {
         let mut s = send(addr, "test", stream).await;
         let job = next(&mut rx).await;
         if started {
+            job.admit.send(()).unwrap();
             job.tx.send(Part::Started).await.unwrap();
         }
         if stream {
@@ -124,4 +128,30 @@ async fn queue_is_bounded() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn health_tracks_worker_even_after_disconnect() {
+    let (addr, mut rx) = start().await;
+    let check = |busy| async move {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let response = read(socket).await;
+        let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body, json!({"status":"ok","context":262144,"busy":busy}));
+    };
+    check(false).await;
+    let request = send(addr, "test", false).await;
+    let active = next(&mut rx).await;
+    check(true).await;
+    drop(request);
+    timeout(Duration::from_secs(3), active.tx.closed())
+        .await
+        .unwrap();
+    check(true).await;
+    drop(active);
+    check(false).await;
 }

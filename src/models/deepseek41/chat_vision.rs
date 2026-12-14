@@ -18,6 +18,7 @@ impl Vision {
     async fn start() -> io::Result<Self> {
         let mut child = Command::new(env::var_os("HAYASE_VISION_ENCODER").ok_or_else(invalid)?)
             .env_remove("HAYASE_API_KEY")
+            .env_remove("NOTIFY_SOCKET")
             .arg("--mmproj")
             .arg(env::var_os("HAYASE_MMPROJ").ok_or_else(invalid)?)
             .arg("--model")
@@ -69,7 +70,8 @@ impl Prompt {
         if self.images.is_empty() {
             return Ok((None, vec![]));
         }
-        let dir = tempfile::tempdir_in("/tmp")?;
+        let dir =
+            tempfile::tempdir_in(env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))?;
         let mut parts = self.text.split(IMAGE);
         let mut text = parts.next().unwrap().to_owned();
         let mut files = vec![];

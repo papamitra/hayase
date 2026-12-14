@@ -7,6 +7,8 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 pub(super) struct Job {
+    pub admit: oneshot::Sender<()>,
+    pub permit: tokio::sync::OwnedSemaphorePermit,
     pub id: u64,
     pub data: Value,
     pub limit: usize,
@@ -25,6 +27,7 @@ pub(super) enum Part {
 }
 
 struct Active {
+    _permit: tokio::sync::OwnedSemaphorePermit,
     id: u64,
     parser: Parser,
     tx: mpsc::Sender<Part>,
@@ -35,14 +38,14 @@ struct Active {
 }
 pub(super) struct Worker {
     jobs: mpsc::Receiver<Job>,
-    ready: Option<oneshot::Sender<()>>,
+    ready: Option<oneshot::Sender<usize>>,
     template: Template,
     active: Option<Active>,
     runtime: Handle,
     vision: Option<hayase::models::chat::Vision>,
 }
 impl Worker {
-    pub fn new(jobs: mpsc::Receiver<Job>, ready: oneshot::Sender<()>) -> Result<Self, Error> {
+    pub fn new(jobs: mpsc::Receiver<Job>, ready: oneshot::Sender<usize>) -> Result<Self, Error> {
         let template = Template::new(std::fs::read_to_string(
             env::var_os("HAYASE_CHAT_TEMPLATE").ok_or("set HAYASE_CHAT_TEMPLATE")?,
         )?)?;
@@ -78,6 +81,8 @@ impl Session for Worker {
     fn receive(&mut self) -> Option<(Request, Arc<AtomicBool>)> {
         self.active = None;
         while let Some(Job {
+            admit,
+            permit,
             id,
             data,
             limit,
@@ -85,7 +90,7 @@ impl Session for Worker {
             cancel,
         }) = self.jobs.blocking_recv()
         {
-            if tx.is_closed() || cancel.load(Ordering::Acquire) {
+            if tx.is_closed() || cancel.load(Ordering::Acquire) || admit.send(()).is_err() {
                 continue;
             }
             let mut prompt = match self.template.render(data) {
@@ -110,6 +115,7 @@ impl Session for Worker {
                 continue;
             }
             self.active = Some(Active {
+                _permit: permit,
                 id,
                 parser: prompt.parser,
                 tx,
@@ -130,9 +136,9 @@ impl Session for Worker {
         None
     }
     fn send(&mut self, event: Event<'_>) {
-        if let Event::Ready { .. } = event {
+        if let Event::Ready { context, .. } = event {
             if let Some(ready) = self.ready.take() {
-                let _ = ready.send(());
+                let _ = ready.send(context);
             }
             return;
         }
