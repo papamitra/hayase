@@ -25,7 +25,7 @@ mod residual;
 mod routed;
 use attention::DeviceAttention;
 pub(crate) use attention::{
-    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys,
+    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys, IndexRows,
 };
 use host_experts::HostExperts;
 use pipeline::Pipeline;
@@ -3368,6 +3368,10 @@ impl PackedMatvec {
     }
 
     fn upload_activation(&mut self, destination: *mut c_void, input: &[f32]) -> io::Result<()> {
+        self.upload_values(destination, input)
+    }
+
+    fn upload_values<T: Copy>(&mut self, destination: *mut c_void, input: &[T]) -> io::Result<()> {
         let input_bytes = size_of_val(input);
         let upload_started = self.profile.is_some().then(Instant::now);
         check("upload activation", unsafe {

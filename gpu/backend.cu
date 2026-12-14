@@ -21,6 +21,14 @@
 #include "../cuda/q8-window.cuh"
 #endif
 #include "tiled-attention-kernel.h"
+// The compact grid contains sorted eight-key blocks for each query.
+// Clamp padding in a partial block to that query's last committed key.
+__device__ inline unsigned index_key(unsigned row, unsigned rows,
+                                     const unsigned* blocks, unsigned visible) {
+    if (!blocks) return row;
+    unsigned block = blocks[blockIdx.y * (rows / 8) + row / 8];
+    return min(block * 8 + row % 8, visible - gridDim.y + blockIdx.y);
+}
 #include "wmma.h"
 #include "residual-kernel.h"
 
@@ -1727,7 +1735,7 @@ extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* v
 // Each group of four lanes scores one 128-wide query head against a shared key.
 #if defined(__HIP__)
 __global__ void rectified_dot_scores(const float* keys, const float* query,
-    const float* weights, float* scores) {
+    const float* weights, float* scores, const unsigned* blocks, unsigned visible) {
     query += blockIdx.y * 4096;
     weights += blockIdx.y * 32;
     scores += blockIdx.y * gridDim.x;
@@ -1736,7 +1744,7 @@ __global__ void rectified_dot_scores(const float* keys, const float* query,
     float sum = 0;
     for (unsigned j = t % 4; j < 32; j += 4) {
         float4 q = reinterpret_cast<const float4*>(query)[h * 32 + j];
-        float4 k = reinterpret_cast<const float4*>(keys)[blockIdx.x * 32 + j];
+        float4 k = reinterpret_cast<const float4*>(keys)[index_key(blockIdx.x, gridDim.x, blocks, visible) * 32 + j];
         sum += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
     }
     partial[t] = sum;
@@ -1774,7 +1782,7 @@ extern "C" int ds_gpu_store_half(__half* dst, const float* src, unsigned n) {
 
 template<class T>
 __global__ void batched_dot_scores(const T* keys, const float* query,
-                                    const float* weights, float* scores, unsigned rows) {
+                                    const float* weights, float* scores, unsigned rows, const unsigned* blocks, unsigned visible) {
     query += blockIdx.y * 4096;
     weights += blockIdx.y * 32;
     scores += size_t(blockIdx.y) * rows;
@@ -1787,7 +1795,7 @@ __global__ void batched_dot_scores(const T* keys, const float* query,
 #pragma unroll
         for (unsigned i = 0; i < IndexBatch; ++i) {
             // Keep all lanes participating in shuffles on the final partial block.
-            const unsigned row = min(first + i, rows - 1);
+            const unsigned row = index_key(min(first + i, rows - 1), rows, blocks, visible);
             const T* p = keys + row * 128 + j * 4;
             float4 k = make_float4(float(p[0]),float(p[1]),float(p[2]),float(p[3]));
             sums[i] += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
@@ -1838,17 +1846,17 @@ extern "C" int ds_gpu_rotate_index_queries(float* queries, const float* phases, 
     return RUNTIME(GetLastError)();
 }
 
-extern "C" int ds_gpu_index_scores(const float*,const float*,const float*,float*,unsigned,unsigned,bool,bool);
+extern "C" int ds_gpu_index_scores(const float*,const float*,const float*,float*,unsigned,unsigned,bool,bool,const unsigned*,unsigned);
 
 extern "C" int ds_gpu_rectified_dot_scores(const float* keys, const float* query,
-    const float* weights, float* scores, unsigned rows, bool half_keys, bool matrix) {
-    if (half_keys || matrix) return ds_gpu_index_scores(keys,query,weights,scores,rows,1,half_keys,matrix);
+    const float* weights, float* scores, unsigned rows, bool half_keys, bool matrix, const unsigned* map, unsigned visible) {
+    if (half_keys || matrix) return ds_gpu_index_scores(keys,query,weights,scores,rows,1,half_keys,matrix,map,visible);
     if (!rows) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
-    rectified_dot_scores<<<rows, 128>>>(keys, query, weights, scores);
+    rectified_dot_scores<<<rows, 128>>>(keys, query, weights, scores, map, visible);
 #else
     const unsigned blocks = (rows - 1) / IndexBatch + 1;
-    batched_dot_scores<<<blocks, 128>>>(keys, query, weights, scores, rows);
+    batched_dot_scores<<<blocks, 128>>>(keys, query, weights, scores, rows, map, visible);
 #endif
     return RUNTIME(GetLastError)();
 }
@@ -1916,17 +1924,17 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
 }
 
 extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const float* w,
-    float* output, unsigned rows, unsigned batch, bool half_keys, bool matrix) {
+    float* output, unsigned rows, unsigned batch, bool half_keys, bool matrix, const unsigned* map, unsigned visible) {
     if (!rows || !batch || batch > 65535) return RUNTIME(ErrorInvalidValue);
     const dim3 grid((rows - 1) / IndexBatch + 1, batch);
     auto launch = [&](auto* ptr) {
 #if defined(__HIP__)
         if (matrix) {
-            matrix_index<<<dim3((rows+15)/16,batch),64>>>(ptr,q,w,output,rows);
+            matrix_index<<<dim3((rows+15)/16,batch),64>>>(ptr,q,w,output,rows,map,visible);
             return;
         }
 #endif
-        batched_dot_scores<<<grid, 128>>>(ptr, q, w, output, rows);
+        batched_dot_scores<<<grid, 128>>>(ptr, q, w, output, rows, map, visible);
     };
     if (half_keys) launch(reinterpret_cast<const __half*>(keys));
     else launch(keys);

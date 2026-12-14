@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     gguf::{Gguf, Value},
-    packed_gpu::{IndexInput, IndexKeys},
+    packed_gpu::{IndexInput, IndexKeys, IndexRows},
 };
 use std::{io, ops::Range};
 
@@ -13,6 +13,13 @@ const SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 const CANDIDATE: usize = 20;
 const BLOCK: usize = 8;
 const BLOCKS: usize = 2048;
+// On HIP the extra map upload costs more than the saved scalar work
+// close to the candidate cutoff. Keep that region dense.
+const COMPACT_AFTER: usize = if cfg!(feature = "hip") {
+    24 * 1024
+} else {
+    BLOCKS * BLOCK
+};
 const TOP: usize = 512;
 const HEADS: usize = 32;
 const WIDTH: usize = 128;
@@ -24,6 +31,7 @@ pub(super) fn source(layer: usize) -> bool {
 #[derive(Default)]
 struct Selection {
     candidates: Vec<bool>,
+    blocks: Vec<u32>,
     rows: Vec<u32>,
 }
 
@@ -106,7 +114,16 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
 impl Selection {
     fn update_visible(&mut self, layer: usize, position: usize, ratio: usize, scores: &[f32]) {
         let visible = (position + 1) / ratio;
-        if visible > TOP {
+        if visible > scores.len() {
+            // Compact rows follow the original time order. Discard any padding
+            // only if the partial block actually survived the cutoff.
+            let last = *self.blocks.last().unwrap() as usize * BLOCK;
+            let valid = scores.len() - BLOCK + (visible - last).min(BLOCK);
+            best(&scores[..valid], &[], TOP, &mut self.rows);
+            for row in &mut self.rows {
+                *row = self.blocks[*row as usize / BLOCK] * BLOCK as u32 + *row % BLOCK as u32;
+            }
+        } else if visible > TOP {
             self.update(layer, &scores[..visible]);
         }
     }
@@ -114,6 +131,7 @@ impl Selection {
     fn update(&mut self, layer: usize, scores: &[f32]) {
         if layer == CANDIDATE {
             self.candidates.clear();
+            self.blocks.clear();
             if scores.len() > BLOCKS * BLOCK {
                 let mut blocks: Vec<_> = scores
                     .chunks(BLOCK)
@@ -124,6 +142,14 @@ impl Selection {
                 best(&blocks, &[], BLOCKS, &mut self.rows);
                 for &i in &self.rows {
                     self.candidates[i as usize] = true;
+                }
+                if scores.len() > COMPACT_AFTER {
+                    self.blocks.extend(
+                        self.candidates
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &yes)| yes.then_some(i as u32)),
+                    );
                 }
             }
         }
@@ -332,11 +358,18 @@ impl DeepSeek41<'_> {
             for head in q.chunks_exact_mut(WIDTH) {
                 rotary(head, &phases);
             }
-            let mut scores = vec![0.; visible];
+
             let bank = self.bank(layer);
             let index = self.index.as_mut().unwrap();
-            index.keys[bank].scores(&mut self.gpu, &q, &w, &mut scores)?;
-            index.slots[slot].update(layer, &scores);
+            let blocks = if layer > CANDIDATE && visible > COMPACT_AFTER {
+                &index.slots[slot].blocks[..]
+            } else {
+                &[]
+            };
+            let plan = IndexRows { visible, blocks };
+            let mut scores = vec![0.; plan.count(1)];
+            index.keys[bank].scores(&mut self.gpu, &q, &w, &mut scores, plan)?;
+            index.slots[slot].update_visible(layer, visible - 1, 1, &scores);
         }
         Ok(Some(self.index.as_ref().unwrap().slots[slot].rows.clone()))
     }
@@ -345,6 +378,45 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_selection_matches_dense_filter_with_ties_and_padding() {
+        let mut slot = Selection::default();
+        for n in [
+            COMPACT_AFTER + 1,
+            COMPACT_AFTER + 7,
+            COMPACT_AFTER + 8,
+            65535,
+            262144,
+        ] {
+            for tied in [false, true] {
+                let source: Vec<_> = (0..n)
+                    .map(|i| {
+                        if tied {
+                            f32::INFINITY
+                        } else {
+                            ((i * 37) % 311) as f32
+                        }
+                    })
+                    .collect();
+                slot.update(CANDIDATE, &source);
+                let scores: Vec<_> = (0..n).map(|i| ((i * 7) % 19) as f32).collect();
+                let compact: Vec<_> = slot
+                    .blocks
+                    .iter()
+                    .flat_map(|&b| {
+                        let start = b as usize * BLOCK;
+                        (start..start + BLOCK)
+                            .map(|i| scores.get(i).copied().unwrap_or(f32::INFINITY))
+                    })
+                    .collect();
+                slot.update(24, &scores);
+                let expected = slot.rows.clone();
+                slot.update_visible(24, n - 1, 1, &compact);
+                assert_eq!(slot.rows, expected);
+            }
+        }
+    }
+
     #[test]
     fn ranking_matches_total_order_and_earliest_ties() {
         let mut state = 1u32;
@@ -661,14 +733,31 @@ impl DeepSeek41<'_> {
             .collect();
         let index = self.index.as_mut().unwrap();
         // Keep the high-water mark: each projection overwrites its entire slice.
-        let size = count * inputs.len();
+        let n = inputs.len();
+        let mut blocks = Vec::new();
+        if layer > CANDIDATE && start >= COMPACT_AFTER {
+            blocks.reserve(n * BLOCKS);
+            for i in 0..n {
+                let list = &index.slots[(start + i) % index.slots.len()].blocks;
+                if list.len() != BLOCKS {
+                    blocks.clear();
+                    break;
+                }
+                blocks.extend_from_slice(list);
+            }
+        }
+        let plan = IndexRows {
+            visible: count,
+            blocks: &blocks,
+        };
+        let stride = plan.count(n);
+        let size = stride * n;
         if size > index.scores.len() {
             index.scores.resize(size, 0.);
         }
         let pool = self.gpu.shared_cpu_workers();
         let q_b = block(layer, "indexer.attn_q_b.weight");
         let proj = block(layer, "indexer.proj.weight");
-        let n = inputs.len();
         let projected = score_groups(
             &mut index.slots,
             layer,
@@ -682,8 +771,18 @@ impl DeepSeek41<'_> {
                     (self.model, [&q_b, &proj]),
                     inputs.start + range.start..inputs.start + range.end,
                     &low[range.start * QUERY_RANK..range.end * QUERY_RANK],
-                    &phases[range],
-                    (out, count),
+                    &phases[range.clone()],
+                    (
+                        out,
+                        if blocks.is_empty() {
+                            plan
+                        } else {
+                            IndexRows {
+                                visible: start + range.end,
+                                blocks: &blocks[range.start * BLOCKS..range.end * BLOCKS],
+                            }
+                        },
+                    ),
                 )
             },
         )?;
@@ -708,19 +807,15 @@ impl DeepSeek41<'_> {
                 DIM,
                 HEADS,
             )?;
-            let scores = self.index.as_ref().unwrap().keys[bank].score_batch(
-                &mut self.gpu,
-                &q,
-                &w,
-                count,
-            )?;
+            let scores =
+                self.index.as_ref().unwrap().keys[bank].score_batch(&mut self.gpu, &q, &w, plan)?;
             update_batch(
                 &mut self.index.as_mut().unwrap().slots,
                 layer,
                 start,
                 ratio,
                 &scores[..size],
-                count,
+                stride,
                 self.gpu.cpu_workers(),
             );
         }

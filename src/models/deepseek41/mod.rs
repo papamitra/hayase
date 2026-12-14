@@ -985,6 +985,17 @@ impl<'a> DeepSeek41<'a> {
                     .flatten(),
             });
         }
+        // Small dense banks share the local transposed key stride.
+        let capacities: Vec<_> = sources
+            .iter()
+            .map(|&layer| {
+                if self.index.is_some() {
+                    self.context / self.ratios[layer] as usize
+                } else {
+                    self.context
+                }
+            })
+            .collect();
         self.gpu.reserve_attention(
             self.model,
             AttentionGeometry {
@@ -994,10 +1005,10 @@ impl<'a> DeepSeek41<'a> {
                 rows: self.context,
                 local_window: SLIDING_WINDOW,
                 grouped_output: (GROUPS, OUT_RANK),
-                compressed_banks: sources.len(),
                 half_kv,
             },
             &layers,
+            &capacities,
         )?;
         Ok(self)
     }
