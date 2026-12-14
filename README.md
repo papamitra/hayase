@@ -19,27 +19,37 @@ We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts a
 
 ## Preset benchmarks
 
-Each preset was measured once on its respective system. R9700 results are from 2026-12-14 and GB10 results are from 2026-12-13. Each revision identifies both the engine and its TOML configuration. Linked presets may have changed since measurement.
+Throughput in tokens per second, measured once per preset with Hayase 0.3.0. The KL column shows earlier measurements for reference.
 
-The table uses current preset names for historical results. To reproduce the R9700 measurements at `541cee65beca`, use that revision’s `r9700-fast.toml` for today’s default and `r9700.toml` for today’s fast preset.
+| GPU | Preset | PP4K | PP16K | Decode | Prior mean KL (nats/token) ↓ |
+|---|---|---:|---:|---:|---:|
+| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | 322.64 | 403.83 | 42.23 | 0.3315 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
+| GB10 | [`gb10.toml`](configs/gb10.toml) (default) | 40.56 | 41.94 | 7.86 | 0.2341 |
+| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
 
-| GPU | Preset | Revision | Prefill (tok/s) | Decode (tok/s) | Tokens in decode | Mean KL (nats/token) ↓ |
-|---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
-| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
-| GB10 | [`gb10.toml`](configs/gb10.toml) (default) | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
-| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
-
-**Hayase baseline** — `gb10.toml` uses all six routes with DSpark and disk expert pruning disabled. Its mean KL of **0.2341** includes effects from quantization, Hayase arithmetic and caching. On R9700, `r9700-direct.toml` enables pruning of disk-only experts below 2% routing weight.
-
-- **Speed** uses four public 1,920-token prefixes and greedy generation capped at 128 tokens each. Rates divide total tokens by total time per phase. Model loading is excluded. Prefill includes computation of the first token. Early EOS changes the number of tokens in decode.
+- **PP4K and PP16K** measure prefill on synthetic conversations, Hayase Rust code and synthetic operations reports. At each length (4,096 or 16,384 tokens), we divide total input tokens across the three prompts by total prefill time, including computation of the first output token.
+- **Decode** uses greedy generation up to 256 tokens per 4K prompt. We divide actual output tokens by total generation time, excluding the first token and its computation for each prompt. The 16K runs stop after one token.
 - **KL** uses [brandonmusic's teacher logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362) from the [official DeepSeek weights](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170). A separate pass feeds the published continuation tokens and averages full-vocabulary KL(teacher ‖ Hayase) over 128 positions per input, 512 in total. Lower values indicate closer distributions. This measures neither task accuracy nor DSpark verification quality.
+
+The GB10 default uses all six routes with DSpark and disk expert pruning disabled. On R9700, `r9700-direct.toml` skips disk-only experts below 2% routing weight.
 
 <details>
 <summary>Reproduction and data sources</summary>
 
-Measured commits were `541cee65beca6df58b402600f6077c7b53ae2530` for R9700 and `f1c55e453b741447437b7c365addf512bf518eae` for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
+Run from the root of the 0.3.0 checkout. Each preset uses one stream. We exclude model loading and a 512-token warmup, then run the three 4K prompts followed by the three 16K prompts. Timing includes SSD reads. Each preset contributed 765 decode tokens (3 × 255).
+
+```sh
+cargo build --locked --release --features hip,server --target-dir target --bins
+python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
+  --config configs/r9700.toml --model "$first_shard" \
+  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
+```
+
+For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
+
+KL uses four public 1,920-token prefixes. On R9700, use the historical `r9700-fast.toml` for today's default and the historical `r9700.toml` for today's fast preset. The KL measurements used `541cee65beca6df58b402600f6077c7b53ae2530` for R9700 and `f1c55e453b741447437b7c365addf512bf518eae` for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
@@ -50,8 +60,6 @@ python3 tools/teacher_bench.py --fetch target/teacher
   >target/scores.jsonl 2>target/timing.jsonl
 python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jsonl
 ```
-
-For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
 
 Both machines used an external expert profile with SHA-256 `2fe610def36128ecfb4e250d8d886b9586e86abcdf4c0b834f5bb3b148af72f5`. The script fetches and verifies the published logits (MIT) by SHA-256. Upstream terms apply to the inputs.
 

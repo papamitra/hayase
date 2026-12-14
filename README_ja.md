@@ -19,27 +19,37 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 ## プリセット別の速度とKL
 
-R9700は2026-12-14、GB10は2026-12-13に、各設定を1回ずつ計測しました。表のリビジョンはHayase本体とTOMLの両方を指します。リンク先の設定は計測後に変わっている場合があります。
+Hayase 0.3.0で各設定を1回ずつ計測しました。速度の単位はtok/sです。平均KLには以前の計測値を参考として掲載しています。
 
-表では過去の計測結果を現在のプリセット名で示しています。R9700の計測を再現するときは、`541cee65beca` の `r9700-fast.toml` が現在の既定、同じ版の `r9700.toml` が現在のfastに対応します。
+| GPU | 設定 | PP4K | PP16K | Decode | 過去の平均KL (nat/token) ↓ |
+|---|---|---:|---:|---:|---:|
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | 322.64 | 403.83 | 42.23 | 0.3315 |
+| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
+| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
+| GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | 40.56 | 41.94 | 7.86 | 0.2341 |
+| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
 
-| GPU | 設定 | リビジョン | Prefill (tok/s) | Decode (tok/s) | Decode対象トークン数 | 平均KL (nat/token) ↓ |
-|---|---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | `541cee65beca` | 187.13 | 39.56 | 412 | 0.3315 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | `541cee65beca` | 282.25 | 38.83 | 412 | 0.3761 |
-| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | `541cee65beca` | 183.31 | 16.20 | 412 | 0.2271 |
-| GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | `f1c55e453b74` | 31.68 | 7.77 | 355 | 0.2341 |
-| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | `f1c55e453b74` | 83.70 | 17.45 | 393 | 0.3655 |
-
-**Hayaseでの比較基準**　`gb10.toml` は6経路すべてを使い、DSparkとSSD上のexpertの省略を無効にした設定です。この条件での平均KLは **0.2341** でした。量子化に加えてHayaseの演算やキャッシュの影響も含みます。R9700の `r9700-direct.toml` では、SSD上の寄与率2%未満のexpertを省略する設定が有効です。
-
-- **速度**　公開入力4件を各1,920トークンで区切り、greedyで最大128トークンずつ生成しました。各段階の総トークン数を合計処理時間で割っています。モデル読み込みを除き、最初の1トークンの計算はprefillに含めます。EOSで早く終了するため生成長は一定ではありません。
+- **PP4K・PP16K**　合成の会話、HayaseのRustコード、合成の業務報告をそれぞれ4,096トークンと16,384トークンで処理しました。入力長ごとに3件の総入力トークン数を、最初の1トークンを計算するまでの合計時間で割りました。
+- **Decode**　4Kの各入力に対してgreedyで最大256トークンを生成しました。最初の1トークンを除いた実際の生成数を、その生成にかかった合計時間で割りました。16Kでは最初の1トークンで終了します。
 - **KL**　[brandonmusicの公開logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362)（[DeepSeek公式重み](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170)で算出）を参照し、別の計測で各入力の続き128位置を公開トークン列に固定しました。全語彙で求めた KL(参照 ‖ Hayase) の512位置平均です。小さいほど参照分布に近く、タスクの正答率とは異なります。DSparkの候補検証はKL計測に含みません。
+
+GB10の既定は6経路すべてを使い、DSparkとSSD上のexpertの省略を無効にしています。R9700の `r9700-direct.toml` はSSD上だけにある寄与率2%未満のexpertを省きます。
 
 <details>
 <summary>計測手順とデータの出典</summary>
 
-計測時のコミットはR9700が `541cee65beca6df58b402600f6077c7b53ae2530`、GB10が `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
+リポジトリの0.3.0で、各設定を1プロセス、1ストリームで実行しました。モデルの読み込みと512トークンのウォームアップを計測から除き、4Kの3件、16Kの3件の順に処理します。SSDからの読み出し時間を含みます。どの設定でもDecodeの対象は765トークン（3件 × 255）です。
+
+```sh
+cargo build --locked --release --features hip,server --target-dir target --bins
+python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
+  --config configs/r9700.toml --model "$first_shard" \
+  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
+```
+
+GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
+
+KLの計測では公開入力4件を各1,920トークンで区切りました。R9700の当時の `r9700-fast.toml` が現在の既定、当時の `r9700.toml` が現在のfastに対応します。 KL計測時のコミットはR9700が `541cee65beca6df58b402600f6077c7b53ae2530`、GB10が `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
@@ -50,8 +60,6 @@ python3 tools/teacher_bench.py --fetch target/teacher
   >target/scores.jsonl 2>target/timing.jsonl
 python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jsonl
 ```
-
-GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
 
 共通の外部expertプロファイルのSHA-256は `2fe610def36128ecfb4e250d8d886b9586e86abcdf4c0b834f5bb3b148af72f5` です。公開logits（MIT）はスクリプトで取得し、SHA-256を検証します。元の入力データには各配布元の条件が適用されます。
 
