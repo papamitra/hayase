@@ -534,6 +534,9 @@ impl DeepSeek41<'_> {
                 }
             }
             self.check_cancelled()?;
+            if n >= super::prefill::LOOKAHEAD_MIN && self.lookahead.is_some() {
+                self.predict_layer_reads(layer, n)?;
+            }
             if let Some(module) = self.engram.layers.iter().position(|&l| l == layer as u64) {
                 self.measure(
                     |p| &mut p.engram_ns,

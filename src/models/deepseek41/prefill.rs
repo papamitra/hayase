@@ -8,6 +8,46 @@ use super::{
     ranked_router_choices,
 };
 
+pub(super) const LOOKAHEAD_MIN: usize = if cfg!(feature = "cuda") { 512 } else { 2048 };
+pub(super) struct Lookahead(Vec<Vec<f32>>);
+impl Lookahead {
+    fn new(counts: &[Vec<u32>]) -> Self {
+        Self(
+            counts
+                .iter()
+                .map(|row| {
+                    let total = row.iter().map(|&n| u64::from(n)).sum::<u64>().max(1);
+                    row.iter()
+                        .map(|&n| n as f32 * TOP_EXPERTS as f32 / total as f32)
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+    fn predict(&self, layer: usize, id: usize, n: usize) -> bool {
+        self.0[layer][id] * n as f32 >= 2.
+    }
+    fn observe(&mut self, layer: usize, rows: usize, uses: impl Iterator<Item = (usize, usize)>) {
+        let freq = &mut self.0[layer];
+        for v in freq.iter_mut() {
+            *v *= 0.25;
+        }
+        for (id, n) in uses {
+            freq[id] += 0.75 * n as f32 / rows as f32;
+        }
+    }
+}
+#[test]
+fn prompt_prediction_ages_unseen_routes() {
+    let mut state = Lookahead::new(&[vec![100, 0]]);
+    assert!(state.predict(0, 0, 2048));
+    assert!(!state.predict(0, 1, 2048));
+    for _ in 0..8 {
+        state.observe(0, 2048, [(1, 8)].into_iter());
+    }
+    assert!(!state.predict(0, 0, 2048));
+    assert!(state.predict(0, 1, 2048));
+}
 #[derive(Default)]
 pub(super) struct VerifyTimes {
     samples: [u128; 6],
@@ -853,6 +893,24 @@ impl DeepSeek41<'_> {
         })
     }
 
+    pub(super) fn enable_lookahead(&mut self, counts: Option<&[Vec<u32>]>) -> io::Result<()> {
+        self.lookahead = Some(Lookahead::new(counts.ok_or_else(|| {
+            io::Error::other("layer lookahead requires an expert profile")
+        })?));
+        Ok(())
+    }
+    // Launch reads before this layer's attention. No GPU cache claims until
+    // the router confirms the demand. Submission follows expert_plan order.
+    pub(super) fn predict_layer_reads(&mut self, layer: usize, n: usize) -> io::Result<()> {
+        let names = LayerExperts::new(layer);
+        let state = self.lookahead.as_ref().unwrap();
+        let plan = (0..EXPERTS)
+            .filter(|&id| state.predict(layer, id, n) && !self.gpu.has_cached_expert((layer, id)))
+            .take(8)
+            .map(|id| names.expert(Some(id), 1.))
+            .collect::<Vec<_>>();
+        self.gpu.look_ahead(self.model, &plan)
+    }
     pub(super) fn residual_moe(
         &mut self,
         layer: usize,
@@ -987,6 +1045,18 @@ impl DeepSeek41<'_> {
             );
         }
         let (mut uses, mut experts) = expert_plan(&names, entries);
+        if tokens >= LOOKAHEAD_MIN
+            && !verification
+            && let Some(state) = &mut self.lookahead
+        {
+            state.observe(
+                layer,
+                tokens,
+                experts
+                    .iter()
+                    .filter_map(|e| Some((e.expert.routed?.1, e.uses.len()))),
+            );
+        }
         let omitted = tokens * routes - uses.len();
         if omitted != 0 {
             // GPU reduction requires the full stride. No expert references

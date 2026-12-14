@@ -87,6 +87,7 @@ unsafe extern "C" {
         scratch: *mut c_void,
         scratch_bytes: usize,
         wmma: bool,
+        reuse: bool,
     ) -> i32;
     fn ds_gpu_batched_expert_q8(
         kind: u32,
@@ -575,6 +576,7 @@ impl PackedMatvec {
         // Each expert writes its own slots. Execution order can change while
         // the final sum still follows each token's router order.
         let recent = self.routed.as_mut().is_some_and(|cache| {
+            cache.observe_routes(experts, uses, n);
             cache.record_window(experts.iter().filter_map(|work| work.expert.routed))
         });
         // A single residual token can submit the RAM copies before shared
@@ -608,7 +610,7 @@ impl PackedMatvec {
             && self.parallel_weight_reads
             && self.host_experts.is_none()
         {
-            let mut plan = (0..experts.len()).map(|i| &experts[group_at(i)]);
+            let mut plan = (0..experts.len()).map(|i| &experts[group_at(i)].expert);
             self.start_direct_reads(model, &mut plan)?;
             Some(plan)
         } else {
@@ -625,13 +627,21 @@ impl PackedMatvec {
         {
             for i in 0..experts.len() {
                 let e = &experts[group_at(i)].expert;
-                if e.routed.is_some_and(|route| !self.has_cached_expert(route)) {
+                if e.routed
+                    .is_some_and(|route| !self.has_cached_expert(route) && !self.tiered(route))
+                {
                     misses.push(Expert {
                         sources: e.sources,
                         routed: e.routed,
                         scale: e.scale,
                     });
                 }
+            }
+        }
+        if let Some(reader) = self.prefetch.as_mut() {
+            let drop_count = reader.predictions_to_drop(&misses);
+            for _ in 0..drop_count {
+                self.finish_expert_read()?;
             }
         }
         let mut remaining_misses = misses.as_slice();
@@ -699,6 +709,15 @@ impl PackedMatvec {
             if count == 0 || count > n || work.uses.end > uses.len() {
                 return Err(io::Error::other("invalid prefill expert uses"));
             }
+            let mass = if work.expert.routed.is_some_and(|r| self.tiered(r)) {
+                uses[work.uses.clone()]
+                    .iter()
+                    .map(|u| u.scale.abs())
+                    .sum::<f32>()
+                    / n as f32
+            } else {
+                0.
+            };
             let uses = buffers
                 .uses
                 .cast::<PrefillUse>()
@@ -710,7 +729,13 @@ impl PackedMatvec {
             {
                 remaining_misses = &remaining_misses[1..];
             }
-            self.run_prefill_expert(model, &work.expert, WorkBuffers { uses, ..buffers }, count)?;
+            self.run_prefill_expert(
+                model,
+                &work.expert,
+                WorkBuffers { uses, ..buffers },
+                count,
+                mass,
+            )?;
             if group == 0 {
                 match &edit_shared {
                     Some(SharedExpertEdit::Host(edit)) => {
@@ -855,7 +880,7 @@ impl PackedMatvec {
                                 .is_some_and(|host| host.contains(route));
                             // HIP batches transfers from pinned host memory.
                             // CUDA batches SSD reads only for host misses.
-                            !resident && host_hit == cfg!(feature = "hip")
+                            !resident && host_hit == cfg!(feature = "hip") && !self.tiered(route)
                         } else {
                             resident
                         }
@@ -964,7 +989,7 @@ impl PackedMatvec {
             let gate_result = (|| {
                 #[cfg(feature = "hip")]
                 if let Some((expert, strength)) = shared {
-                    self.run_prefill_expert(model, expert, buffers, 1)?;
+                    self.run_prefill_expert(model, expert, buffers, 1, 1.)?;
                     self.remove_residual_directions(contributions, 1, dim * uses.len(), strength)?;
                     if split {
                         self.host_experts
@@ -1106,6 +1131,7 @@ impl PackedMatvec {
         expert: &Expert<'_>,
         buffers: WorkBuffers,
         count: usize,
+        mass: f32,
     ) -> io::Result<()> {
         let ready = if expert.routed.is_some()
             && self
@@ -1124,8 +1150,16 @@ impl PackedMatvec {
         if let Some(claim) = claim {
             self.record_expert_claim(claim);
         }
+        let mut retain = true;
         let result = (|| {
             let mut available = claim;
+            if let Some(slot) = available.as_mut()
+                && !slot.hit
+                && self.tiered(slot.route())
+            {
+                retain = self.iq_tier.as_mut().unwrap().upload(*slot, mass)?;
+                slot.hit = true;
+            }
             if let (Some(ready), Some(slot)) = (ready, available.as_mut())
                 && !slot.hit
                 && slot.route() == ready.route
@@ -1168,7 +1202,9 @@ impl PackedMatvec {
             self.run_prefill_matrices(model, expert.sources, available, buffers, count)
         })();
         if let (Some(claim), Some(cache)) = (claim, &mut self.routed) {
-            cache.complete(claim, result.is_ok());
+            // A base-only claim is transient. Never advertise a reduced
+            // precision matrix as a full cache hit in a subsequent window.
+            cache.complete(claim, retain && result.is_ok());
         }
         result
     }
@@ -1237,6 +1273,7 @@ impl PackedMatvec {
                         if down { up } else { std::ptr::null_mut() },
                         up_bytes,
                         gpu.wmma_experts,
+                        gpu.iq_reuse,
                     )
                 })?;
                 self.record_q8_expert_products(u64::from(count));
@@ -1324,6 +1361,7 @@ impl PackedMatvec {
                     buffers.up,
                     buffers.up_bytes,
                     gpu.wmma_experts,
+                    gpu.iq_reuse,
                 )
             })?;
             self.record_q8_expert_products(2 * u64::from(count));
@@ -1921,6 +1959,13 @@ mod tests {
                     None,
                 )
             };
+            if ahead && !preload {
+                gpu.look_ahead(
+                    &model,
+                    &[groups[1].expert.clone(), groups[2].expert.clone()],
+                )?;
+                assert_eq!(gpu.predictions, 2);
+            }
             let first = pass(&mut gpu)?;
             let stats = gpu.take_profile();
             if ahead {
@@ -2418,6 +2463,7 @@ mod tests {
                                         scratch.address,
                                         scratch.bytes,
                                         wmma,
+                                        width == n,
                                     ),
                                 )?;
                             }

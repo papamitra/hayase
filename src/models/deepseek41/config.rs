@@ -63,6 +63,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
     ("cache.vram_mib", "vram-cache-mib", MIB),
     ("cache.vram_headroom_mib", "vram-headroom-mib", MIB),
+    ("cache.adaptive_iq_mib", "adaptive-iq-mib", MIB),
     ("cache.host_expert_mib", "host-expert-cache-mib", MIB),
     (
         "cache.host_expert_file_pages",
@@ -116,6 +117,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ),
     ("speculative.auto_verify", "auto-verify", OFF),
     ("speculative.fast_verify", "fast-verify", OFF),
+    ("speculative.cost_draft", "cost-draft", OFF),
+    ("cache.route_history", "route-history", OFF),
+    ("io.layer_lookahead", "layer-lookahead", OFF),
+    ("gpu.iq_reuse", "iq-reuse", OFF),
+    ("engine.cluster_index", "cluster-index", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
     ("gpu.wmma_experts", "wmma-experts", OFF),
     ("gpu.wmma_dense", "wmma-dense", OFF),
@@ -526,6 +532,43 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn research_options_are_opt_in() {
+        for file in ["configs/r9700.toml", "configs/gb10-fast.toml"] {
+            let base = printed(&["--config", file, "--print-config"]);
+            let enabled = printed(&[
+                "--config",
+                file,
+                "--print-config",
+                "--route-history",
+                "--layer-lookahead",
+                "--iq-reuse",
+                "--cluster-index",
+                "--cost-draft",
+                "--adaptive-iq-mib",
+                "512",
+            ]);
+            for (section, key) in [
+                ("engine", "cluster_index"),
+                ("io", "layer_lookahead"),
+                ("speculative", "cost_draft"),
+                ("cache", "route_history"),
+                ("gpu", "iq_reuse"),
+            ] {
+                assert_ne!(base[section].get(key).and_then(Value::as_bool), Some(true));
+                assert_eq!(enabled[section][key].as_bool(), Some(true));
+            }
+            assert_eq!(
+                base["cache"]
+                    .get("adaptive_iq_mib")
+                    .and_then(Value::as_integer)
+                    .unwrap_or_default(),
+                0
+            );
+            assert_eq!(enabled["cache"]["adaptive_iq_mib"].as_integer(), Some(512));
+        }
     }
 
     #[test]

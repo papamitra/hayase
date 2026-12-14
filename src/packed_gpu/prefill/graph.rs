@@ -195,6 +195,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     std::ptr::null_mut(),
                     0,
                     false,
+                    false,
                 ),
             )?;
             check(
@@ -216,6 +217,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     true,
                     std::ptr::null_mut(),
                     0,
+                    false,
                     false,
                 ),
             )?;

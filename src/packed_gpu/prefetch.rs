@@ -150,6 +150,7 @@ impl Drop for Slot {
 }
 
 pub(super) struct Prefetcher {
+    predicting: bool,
     requests: Option<SyncSender<Request>>,
     responses: Receiver<io::Result<Response>>,
     pub(super) io_uring: bool,
@@ -192,6 +193,7 @@ impl Prefetcher {
             },
             worker: Some(worker),
             slots,
+            predicting: false,
             head: 0,
             pending: VecDeque::with_capacity(WIDE_PENDING),
             slot_bytes,
@@ -219,6 +221,24 @@ impl Prefetcher {
         slot_bytes > 0 && slot_bytes <= host_budget / SLOT_COUNT
     }
 
+    pub(super) fn mark_predicted(&mut self) -> usize {
+        self.predicting = !self.pending.is_empty();
+        self.pending.len()
+    }
+
+    pub(super) fn predictions_to_drop(&mut self, misses: &[super::Expert<'_>]) -> usize {
+        if !std::mem::take(&mut self.predicting) {
+            return 0;
+        }
+        // Only keep an ordered suffix that will be consumed in order.
+        let mut demand = misses.iter().rev();
+        for (i, route) in self.pending.iter().enumerate().rev() {
+            if !demand.any(|e| e.routed == Some(*route)) {
+                return i + 1;
+            }
+        }
+        0
+    }
     pub(super) fn next_route(&self) -> Option<(usize, usize)> {
         self.pending.front().copied()
     }

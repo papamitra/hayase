@@ -120,6 +120,21 @@ With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-ski
 
 For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.toml`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To reproduce the earlier four-route experiment, use `--config configs/gb10-fast.toml --prefill-experts 4`.
 
+## Experimental inference options
+
+All six options default to off. Use one at a time when benchmarking. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
+
+| CLI | TOML key | Behavior |
+| --- | --- | --- |
+| `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
+| `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
+| `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |
+| `--iq-reuse` | `gpu.iq_reuse` | Reuse packed weights across short groups of rows on HIP. |
+| `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
+| `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |
+
+With `--timing`, `predicted_expert_reads` counts submissions, including misses. `prefill_expert_wait_ns` and `decode_expert_wait_ns` measure CPU time waiting in the HIP read-ahead or CUDA direct reader. They exclude other I/O such as IQ refinements. `iq_base_uses`, `iq_upgrades` and `iq_refinement_bytes` count approximate loads, full loads and logical refinement bytes per request. `draft_width_counts` counts timed DSpark trials by proposal cap.
+
 ## Refusal suppression
 
 Download all six [UD-IQ2_XXS shards](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS) into the same directory. Set `first_shard` to the first DeepSeek V4.1 Flash 1017 GGUF shard and `tokenizer_json` to the official tokenizer file. Run the command from the repository root. [Official tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)

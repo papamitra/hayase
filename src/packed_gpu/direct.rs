@@ -1,7 +1,7 @@
 //! Read the three matrices of a missing expert concurrently on GB10.
 //! Bypass the page cache so a second copy does not compete with CUDA for RAM.
 use super::{
-    Claim, Expert, PackedMatvec, PrefillExpert,
+    Claim, Expert, PackedMatvec,
     aligned::{Alignment, read},
     pipeline::{PinnedBuffer, PinnedMemory, Pipeline},
     resident::host_available,
@@ -35,8 +35,9 @@ impl Pending {
         claim: Claim,
         stream: Option<*mut c_void>,
         stats: Option<&mut crate::profile::GpuProfile>,
+        timed: &mut Option<u64>,
     ) -> io::Result<()> {
-        let start = stats.is_some().then(Instant::now);
+        let start = (stats.is_some() || timed.is_some()).then(Instant::now);
         let mut enqueue_ns = 0;
         let mut status = Ok(());
         let mut count = 0;
@@ -58,6 +59,9 @@ impl Pending {
         status?;
         if count != 3 {
             return Err(io::Error::other("incomplete direct read"));
+        }
+        if let (Some(total), Some(t)) = (timed, start) {
+            *total += elapsed_ns(t).saturating_sub(enqueue_ns);
         }
         if let (Some(p), Some(t)) = (stats, start) {
             let bytes = claim.sizes.iter().sum::<usize>();
@@ -86,6 +90,7 @@ pub(super) struct DirectReader {
     alignment: Vec<Alignment>,
     files: Arc<[File]>,
     pending: VecDeque<Pending>,
+    predicted: bool,
     slots: Vec<[PinnedBuffer; 3]>,
     batch_size: usize,
     capacities: [usize; 3],
@@ -107,8 +112,18 @@ impl DirectReader {
         self.ring.is_none()
     }
 
+    pub(super) fn mark_predicted(&mut self) -> usize {
+        self.predicted = !self.pending.is_empty();
+        self.pending.len()
+    }
+
     pub(super) fn drain(&mut self) {
-        for pending in self.pending.drain(..) {
+        self.predicted = false;
+        self.discard_after(0);
+    }
+
+    fn discard_after(&mut self, keep: usize) {
+        for pending in self.pending.drain(keep..) {
             for (i, mem, _) in pending.parts {
                 self.slots[pending.slot][i].return_from_read(mem);
             }
@@ -195,6 +210,7 @@ impl PackedMatvec {
             in_flight: false,
             alignment,
             files: files.into(),
+            predicted: false,
             pending: VecDeque::with_capacity(slots.len()),
             batch_size: count.min(slots.len()),
             slots,
@@ -203,18 +219,56 @@ impl PackedMatvec {
         Ok(())
     }
 
-    // Routing is final. Read into the existing host slots while the shared
+    pub(crate) fn validate_direct_prediction(&self) -> io::Result<()> {
+        if !self.direct.as_ref().is_some_and(DirectReader::can_prefetch)
+            || !self.parallel_weight_reads
+            || self.host_experts.is_some()
+        {
+            return Err(io::Error::other(
+                "--layer-lookahead requires parallel CUDA direct reads without fixed buffers or host cache",
+            ));
+        }
+        Ok(())
+    }
+    // Read into the existing host slots while the shared
     // and resident experts run. Do not evict anything until the ordinary claim.
     pub(super) fn start_direct_reads<'a>(
         &mut self,
         model: &Gguf,
-        experts: &mut impl Iterator<Item = &'a PrefillExpert<'a>>,
+        experts: &mut (impl Iterator<Item = &'a Expert<'a>> + Clone),
     ) -> io::Result<()> {
         let (Some(reader), Some(cache), Some(pool)) =
             (&mut self.direct, &self.routed, &self.cpu_worker_pool)
         else {
             return Ok(());
         };
+        if std::mem::take(&mut reader.predicted) {
+            // Only consume an exact prefix. A mismatch may otherwise force a
+            // synchronous fallback for all remaining slots in this batch.
+            let mut actual = experts.clone();
+            let mut keep = 0;
+            for p in &reader.pending {
+                if actual.find_map(|e| {
+                    let r = e.routed?;
+                    if self.iq_tier.as_ref().is_some_and(|t| t.contains(r)) {
+                        return None;
+                    }
+                    cache.missing_sizes(r.0, r.1).map(|_| r)
+                }) != Some(p.route)
+                {
+                    break;
+                }
+                keep += 1;
+                *experts = actual.clone();
+            }
+            if keep < reader.pending.len() {
+                let started = self.read_wait_ns.map(|_| Instant::now());
+                reader.discard_after(keep);
+                if let (Some(total), Some(t)) = (&mut self.read_wait_ns, started) {
+                    *total += elapsed_ns(t);
+                }
+            }
+        }
         // Leave spare slots for refills so a new read need not wait on
         // the upload just submitted. Use all slots if memory is tight.
         let limit = reader
@@ -224,9 +278,12 @@ impl PackedMatvec {
         while reader.pending.len() < limit
             && let Some(work) = experts.next()
         {
-            let Some(route @ (layer, id)) = work.expert.routed else {
+            let Some(route @ (layer, id)) = work.routed else {
                 continue;
             };
+            if self.iq_tier.as_ref().is_some_and(|t| t.contains(route)) {
+                continue;
+            }
             let Some(sizes) = cache.missing_sizes(layer, id) else {
                 continue;
             };
@@ -238,7 +295,7 @@ impl PackedMatvec {
                 .map_or(0, |p| (p.slot + 1) % reader.slots.len());
             let (tx, parts) = mpsc::channel();
             reader.pending.push_back(Pending { route, slot, parts });
-            for (i, (name, row)) in work.expert.sources.iter().enumerate() {
+            for (i, (name, row)) in work.sources.iter().enumerate() {
                 let part = model.row_read(name, *row, sizes[i])?;
                 let start = self.profile.is_some().then(Instant::now);
                 let mut mem = reader.slots[slot][i].take_for_read()?;
@@ -305,6 +362,7 @@ impl PackedMatvec {
                 *claim,
                 stream,
                 self.profile.as_mut().map(|p| &mut p.stats),
+                &mut self.read_wait_ns,
             )?;
             batch.next();
         }
@@ -335,7 +393,7 @@ impl PackedMatvec {
         if let (Some(p), Some(t)) = (&mut self.profile, started) {
             p.stats.pinned_buffer_wait_ns += elapsed_ns(t);
         }
-        let started = self.profile.is_some().then(Instant::now);
+        let started = (self.profile.is_some() || self.read_wait_ns.is_some()).then(Instant::now);
         let files = &reader.files;
         let alignment = &reader.alignment;
         let pool = self
@@ -424,6 +482,9 @@ impl PackedMatvec {
                 let offset = read(files, &part, target.buffer(), alignment[part.shard])?;
                 submit(index, target, offset)?;
             }
+        }
+        if let (Some(total), Some(t)) = (&mut self.read_wait_ns, started) {
+            *total += elapsed_ns(t).saturating_sub(enqueue_ns);
         }
         if let (Some(p), Some(t)) = (&mut self.profile, started) {
             p.stats.weight_read_ns += elapsed_ns(t).saturating_sub(enqueue_ns);
@@ -648,7 +709,7 @@ mod tests {
                 if !ring {
                     // Abandon a plan after dispatch, before any cache claims. A
                     // subsequent request must have all host buffers available.
-                    let mut plan = groups.iter().cycle().take(20);
+                    let mut plan = groups.iter().map(|g| &g.expert).cycle().take(20);
                     gpu.start_direct_reads(&model, &mut plan)?;
                     let reader = gpu.direct.as_mut().unwrap();
                     assert_eq!(reader.pending.len(), reader.slots.len().min(12));
@@ -718,6 +779,14 @@ mod tests {
                 Arc::get_mut(&mut gpu.direct.as_mut().unwrap().files).unwrap()[0] = full;
                 assert!((0..6).all(|id| !gpu.routed.as_ref().unwrap().is_resident(0, id)));
                 gpu.take_profile();
+            }
+            if !ring && rows == 2 && !preload && threads >= 6 {
+                let second = if threads == 6 { 2 } else { 3 };
+                gpu.look_ahead(
+                    &model,
+                    &[groups[1].expert.clone(), groups[second].expert.clone()],
+                )?;
+                assert_eq!(gpu.predictions, 2);
             }
             let first = pass(&mut gpu)?;
             let stats = gpu.take_profile();

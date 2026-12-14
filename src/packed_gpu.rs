@@ -8,6 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod adaptive_iq;
 mod aligned;
 mod attention;
 mod cpu_expert;
@@ -491,6 +492,9 @@ pub struct PackedMatvec {
     pub(crate) gemm_trials: usize,
     pub(crate) cpu_expert: bool,
     pub(crate) cpu_routes: usize,
+    iq_tier: Option<adaptive_iq::Tier>,
+    pub(crate) predictions: usize,
+    pub(crate) read_wait_ns: Option<u64>,
     prefetch: Option<Prefetcher>,
     #[cfg(feature = "hip")]
     gather: Option<crate::gguf::gather::Gather>,
@@ -519,6 +523,7 @@ pub struct PackedMatvec {
     query_norms: Option<QueryNorms>,
     attention: Option<DeviceAttention>,
     residual: Option<residual::DeviceResidual>,
+    pub(crate) iq_reuse: bool,
     pub(crate) wmma_experts: bool,
     pub(crate) wmma_dense: bool,
     pub(crate) wmma_index: bool,
@@ -547,6 +552,9 @@ impl PackedMatvec {
         let input_bytes = float_bytes(input_columns)?;
         let output_bytes = float_bytes(output_values)?;
         Ok(Self {
+            iq_tier: None,
+            predictions: 0,
+            read_wait_ns: None,
             prefetch: None,
             #[cfg(feature = "hip")]
             gather: None,
@@ -580,6 +588,7 @@ impl PackedMatvec {
             query_norms: None,
             attention: None,
             residual: None,
+            iq_reuse: false,
             wmma_experts: false,
             wmma_dense: false,
             wmma_index: false,
@@ -2916,6 +2925,29 @@ impl PackedMatvec {
         result
     }
 
+    pub(crate) fn enable_route_history(&mut self) -> io::Result<()> {
+        self.routed
+            .as_mut()
+            .ok_or_else(|| io::Error::other("route history requires a routed cache"))?
+            .enable_history();
+        Ok(())
+    }
+    pub(crate) fn look_ahead(&mut self, model: &Gguf, plan: &[Expert<'_>]) -> io::Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(reader) = &mut self.direct {
+            reader.drain();
+            self.start_direct_reads(model, &mut plan.iter())?;
+            self.predictions += self.direct.as_mut().unwrap().mark_predicted();
+            return Ok(());
+        }
+        // A cancelled window may have left unconsumed predictions.
+        while self.finish_expert_read()?.is_some() {}
+        self.start_expert_read(model, (plan, 0), true)?;
+        if let Some(reader) = &mut self.prefetch {
+            self.predictions += reader.mark_predicted();
+        }
+        Ok(())
+    }
     fn start_expert_read(
         &mut self,
         model: &Gguf,
@@ -2954,7 +2986,11 @@ impl PackedMatvec {
             let Some((layer, id)) = expert.routed else {
                 continue;
             };
-            if reader.has_route((layer, id))
+            if self
+                .iq_tier
+                .as_ref()
+                .is_some_and(|t| t.contains((layer, id)))
+                || reader.has_route((layer, id))
                 || self
                     .host_experts
                     .as_ref()
@@ -2988,8 +3024,11 @@ impl PackedMatvec {
         let Some(reader) = &mut self.prefetch else {
             return Ok(None);
         };
-        let started = self.profile.is_some().then(Instant::now);
+        let started = (self.profile.is_some() || self.read_wait_ns.is_some()).then(Instant::now);
         let ready = reader.finish()?;
+        if let (Some(total), Some(start)) = (&mut self.read_wait_ns, started) {
+            *total += elapsed_ns(start);
+        }
         if let (Some(ready), Some(profile), Some(started)) = (&ready, &mut self.profile, started) {
             let bytes = ready.sizes.iter().sum::<usize>();
             profile.stats.expert_read_ahead_bytes += bytes;

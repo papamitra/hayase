@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod draft_cost;
 #[cfg(feature = "teacher-bench")]
 mod teacher;
 use super::dspark;
@@ -172,6 +173,7 @@ pub(in crate::models) fn run_session(
     let mut trace_content = false;
     let mut cache_limit = None;
     let mut vram_headroom = None;
+    let mut adaptive_iq = 0;
     let mut host_cache_limit = 0;
     let mut host_expert_file_pages = false;
     let mut placements = None;
@@ -213,6 +215,11 @@ pub(in crate::models) fn run_session(
     let mut dspark_resident_only = false;
     let mut auto_verify = false;
     let mut fast_verify = false;
+    let mut cost_draft = false;
+    let mut route_history = false;
+    let mut layer_lookahead = false;
+    let mut iq_reuse = false;
+    let mut cluster_index = false;
     let mut prompt_skip = false;
     let mut wmma_experts = false;
     let mut wmma_dense = false;
@@ -248,6 +255,7 @@ pub(in crate::models) fn run_session(
             || arg == "--uncensor"
             || arg == "--vram-cache-mib"
             || arg == "--vram-headroom-mib"
+            || arg == "--adaptive-iq-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--host-expert-file-pages"
             || arg == "--expert-profile"
@@ -297,6 +305,11 @@ pub(in crate::models) fn run_session(
             || arg == "--dspark-resident-only"
             || arg == "--auto-verify"
             || arg == "--fast-verify"
+            || arg == "--cost-draft"
+            || arg == "--route-history"
+            || arg == "--layer-lookahead"
+            || arg == "--iq-reuse"
+            || arg == "--cluster-index"
             || arg == "--prompt-skip"
             || arg == "--wmma-experts"
             || arg == "--wmma-dense"
@@ -510,6 +523,16 @@ pub(in crate::models) fn run_session(
             auto_verify = true;
         } else if arg == "--fast-verify" {
             fast_verify = true;
+        } else if arg == "--cost-draft" {
+            cost_draft = true;
+        } else if arg == "--route-history" {
+            route_history = true;
+        } else if arg == "--layer-lookahead" {
+            layer_lookahead = true;
+        } else if arg == "--iq-reuse" {
+            iq_reuse = true;
+        } else if arg == "--cluster-index" {
+            cluster_index = true;
         } else if arg == "--prompt-skip" {
             prompt_skip = true;
         } else if arg == "--wmma-experts" {
@@ -570,6 +593,7 @@ pub(in crate::models) fn run_session(
             wave32_matvec = Some(arg == "--wave32-matvec");
         } else if arg == "--vram-cache-mib"
             || arg == "--vram-headroom-mib"
+            || arg == "--adaptive-iq-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--dspark-cache-mib"
             || arg == "--dspark-host-cache-mib"
@@ -593,6 +617,8 @@ pub(in crate::models) fn run_session(
                 draft_cache = Some(bytes);
             } else if arg == "--dspark-host-cache-mib" {
                 draft_host_cache = Some(bytes);
+            } else if arg == "--adaptive-iq-mib" {
+                adaptive_iq = bytes;
             } else {
                 host_cache_limit = bytes;
             }
@@ -929,12 +955,38 @@ pub(in crate::models) fn run_session(
         return Err("auto expert GEMM requires gfx1201".into());
     }
     engine.gpu.cpu_expert = cpu_expert;
+    if iq_reuse && !cfg!(feature = "hip") {
+        return Err("IQ reuse requires HIP".into());
+    }
+    engine.gpu.iq_reuse = iq_reuse;
     engine.gpu.wmma_experts = wmma_experts;
     engine.gpu.wmma_dense = wmma_dense;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
     engine.fast_verify = fast_verify;
     engine.auto_verify = auto_verify;
+    if cost_draft && draft_weights.is_none() {
+        return Err("--cost-draft requires --dspark".into());
+    }
+    if route_history {
+        engine.gpu.enable_route_history()?;
+    }
+    if layer_lookahead {
+        if !gpu_residual || prefill_chunk < super::prefill::LOOKAHEAD_MIN {
+            return Err("--layer-lookahead requires GPU residuals and prefill width >= 2048 (HIP) or 512 (CUDA)".into());
+        }
+        if cfg!(feature = "hip") && (!io_uring || !expert_read_ahead) {
+            return Err("--layer-lookahead requires HIP io-uring and expert read ahead".into());
+        }
+        engine.enable_lookahead(cache_profile.counts)?;
+    }
+    if cluster_index {
+        engine
+            .index
+            .as_mut()
+            .ok_or("cluster index requires long context")?
+            .enable_clusters();
+    }
     engine.prompt_skip = prompt_skip;
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
@@ -981,6 +1033,10 @@ pub(in crate::models) fn run_session(
     }
     if let Some(threads) = weight_read_threads {
         engine = engine.with_weight_read_threads(threads)?;
+    }
+    #[cfg(feature = "cuda")]
+    if layer_lookahead {
+        engine.gpu.validate_direct_prediction()?;
     }
     if parallel_attention {
         engine = engine.with_parallel_attention()?;
@@ -1119,6 +1175,17 @@ pub(in crate::models) fn run_session(
             host_expert_file_pages,
         )?;
     }
+    if adaptive_iq > 0 {
+        let profile = placements
+            .as_ref()
+            .ok_or("adaptive IQ needs an expert profile")?;
+        engine.gpu.enable_iq_tier(
+            engine.model,
+            &super::expert_tensor_names(),
+            profile.host_counts(),
+            adaptive_iq,
+        )?;
+    }
     if let Some(trace) = &mut trace {
         if trace.detail {
             engine.enable_profile()?;
@@ -1201,6 +1268,11 @@ pub(in crate::models) fn run_session(
             "dspark_resident_only": dspark_resident_only,
             "auto_verify": auto_verify,
             "fast_verify": fast_verify,
+            "cost_draft": cost_draft,
+            "route_history": route_history,
+            "layer_lookahead": layer_lookahead,
+            "iq_reuse": iq_reuse,
+            "cluster_index": cluster_index,
             "prompt_skip": prompt_skip,
             "wmma_experts": wmma_experts,
             "wmma_dense": wmma_dense,
@@ -1246,6 +1318,7 @@ pub(in crate::models) fn run_session(
         eos,
         adaptive_ngram,
         ngram_draft,
+        cost_draft,
         dspark_width,
         draft_confidence,
         max_draft_backoff,
@@ -1533,6 +1606,7 @@ struct GenerationSettings {
     eos: u32,
     adaptive_ngram: bool,
     ngram_draft: usize,
+    cost_draft: bool,
     dspark_width: usize,
     draft_confidence: f32,
     max_draft_backoff: usize,
@@ -1568,6 +1642,7 @@ fn generate(
         eos,
         adaptive_ngram,
         ngram_draft,
+        cost_draft,
         dspark_width,
         draft_confidence,
         max_draft_backoff,
@@ -1583,6 +1658,8 @@ fn generate(
         )
         .into());
     }
+    engine.gpu.predictions = 0;
+    let tier_before = engine.gpu.iq_stats();
     let skipped_before = engine.skipped_disk_routes;
     let reused = engine.history.len();
     engine.validate_tokens(&prompt[reused..])?;
@@ -1591,6 +1668,7 @@ fn generate(
     if let Some(trace) = trace.as_ref().filter(|trace| trace.content) {
         trace.emit("input", json!({"text": text, "token_ids": prompt}))?;
     }
+    engine.gpu.read_wait_ns = trace.as_ref().map(|_| 0);
     let prefill_read_bytes = trace.as_mut().and_then(|trace| {
         trace.read_bytes = process_read_bytes();
         trace.read_bytes
@@ -1650,10 +1728,13 @@ fn generate(
     let mut dspark_delay = 0;
     let mut next_dspark = 0;
     let mut dspark_ns = 0;
+    let mut costs = draft_cost::Controller::new(dspark_width);
     let mut dspark_by_width = [DraftTiming::default(); dspark::BLOCK + 1];
     let mut dspark_commit_ns = 0;
     let mut verification_ns = 0;
     let mut verification_rounds = 0;
+    let prefill_wait = engine.gpu.read_wait_ns;
+    engine.gpu.read_wait_ns = prefill_wait.map(|_| 0);
     let decode_read_bytes = trace.as_ref().and_then(|_| process_read_bytes());
     let mut decoder = tokenizer
         .filter(|_| stream.is_some())
@@ -1690,6 +1771,12 @@ fn generate(
         let wants_dspark = !from_ngram && remaining != 0 && drafter.is_some();
         let from_dspark = wants_dspark && position >= next_dspark;
         dspark_skipped += usize::from(wants_dspark && !from_dspark);
+        let measured = (from_dspark && cost_draft && remaining >= dspark_width).then(Instant::now);
+        let width = if measured.is_some() {
+            costs.width()
+        } else {
+            remaining.min(dspark_width)
+        };
         let mut proposed = Vec::new();
         let candidates: &[u32] = if let Some(draft) = drafter.as_mut().filter(|_| from_dspark) {
             let started = trace.as_ref().map(|_| Instant::now());
@@ -1698,7 +1785,7 @@ fn generate(
             dspark_commit_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
             proposed.extend(
                 draft
-                    .propose(engine, token, remaining.min(dspark_width), draft_confidence)?
+                    .propose(engine, token, width, draft_confidence)?
                     .iter()
                     .map(|candidate| candidate.token)
                     .take_while(|&id| id != eos),
@@ -1730,6 +1817,9 @@ fn generate(
             }
             (draft.tokens, candidates.len() + 1, "verify", draft.accepted)
         };
+        if let Some(t) = measured {
+            costs.record(width, t.elapsed().as_secs_f64(), tokens.len());
+        }
         if let Some(start) = target_start {
             let elapsed = start.elapsed().as_nanos() as u64;
             if !candidates.is_empty() {
@@ -1795,6 +1885,10 @@ fn generate(
             )?;
         }
         let mut summary = json!({
+            "predicted_expert_reads": engine.gpu.predictions,
+            "iq_base_uses": engine.gpu.iq_stats()[0] - tier_before[0],
+            "iq_upgrades": engine.gpu.iq_stats()[1] - tier_before[1],
+            "iq_refinement_bytes": engine.gpu.iq_stats()[2] - tier_before[2],
             "first_token_ns": first_token_ns,
             "prefill_ns": prefill_ns,
             "decode_ns": decode_ns,
@@ -1817,6 +1911,8 @@ fn generate(
             "verification_ns": verification_ns,
             "gemm_calls":engine.gpu.gemm_calls,"gemm_trials":engine.gpu.gemm_trials,"cpu_routes":engine.gpu.cpu_routes, "verification_rounds": verification_rounds, "batch_verifications":engine.batch_verifications,"upper_rows_skipped":engine.upper_rows_skipped,
             "verification_output_pairs": engine.verification_output_pairs,
+            "prefill_expert_wait_ns": prefill_wait,
+            "decode_expert_wait_ns": engine.gpu.read_wait_ns,
             "prefill_storage_read_bytes": prefill_storage_bytes,
             "decode_storage_read_bytes": decode_storage_bytes,
             "finish_reason": if token == eos { "eos" } else { "limit" },
@@ -1826,6 +1922,9 @@ fn generate(
             summary["output_limit"] = json!(limit);
         }
         if drafter.is_some() {
+            if cost_draft {
+                summary["draft_width_counts"] = json!(costs.rounds);
+            }
             summary["dspark_by_width"] = json!(dspark_by_width);
         }
         trace.emit("summary", summary)?;

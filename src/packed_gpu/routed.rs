@@ -340,6 +340,7 @@ pub(super) struct RoutedWeights {
     clock: u64,
     completed_clock: u64,
     preloaded: usize,
+    history: Option<Vec<Heat>>,
     windows: Option<Vec<LayerWindows>>,
     profile_placement: bool,
 }
@@ -358,7 +359,91 @@ fn host_victim(
         .copied()
 }
 
+// Separate prompt frequency from recent decode demand. A full prompt sweep
+// through nearly every expert must not count as hundreds of decode hits.
+struct Heat {
+    scores: Vec<f32>,
+    last: Vec<u64>,
+    tick: u64,
+}
+impl Heat {
+    fn new(n: usize) -> Self {
+        Self {
+            scores: vec![0.; n],
+            last: vec![0; n],
+            tick: 0,
+        }
+    }
+    fn score(&self, id: usize) -> f32 {
+        self.scores[id] / (1. + (self.tick - self.last[id]) as f32 * 0.125)
+    }
+    fn observe(&mut self, id: usize, mass: f32) {
+        self.scores[id] = self.score(id) * 0.875 + mass;
+        self.last[id] = self.tick;
+    }
+    fn victim(
+        &self,
+        oldest: &BTreeSet<(u64, usize, usize)>,
+        host: &[bool],
+    ) -> Option<(u64, usize, usize)> {
+        // Keep the newest quarter protected, even after a phase change.
+        let priority =
+            |id: usize| (self.score(id) + 0.03) * if host.get(id) == Some(&true) { 1. } else { 3. };
+        oldest
+            .iter()
+            .take(oldest.len() - oldest.len() / 4)
+            .min_by(|a, b| priority(a.2).total_cmp(&priority(b.2)))
+            .copied()
+    }
+}
+#[test]
+fn history_preserves_hot_routes_and_forgets_them() {
+    let mut h = Heat::new(3);
+    let slots = BTreeSet::from([(1, 0, 0), (2, 1, 1), (3, 2, 2)]);
+    h.observe(0, 1.);
+    h.observe(1, 0.2);
+    h.observe(2, 0.3);
+    assert_eq!(h.victim(&slots, &[]).unwrap().2, 1);
+    assert_eq!(h.victim(&slots, &[false, false, true]).unwrap().2, 2);
+    h.tick += 100;
+    h.observe(1, 0.3);
+    h.observe(2, 0.4);
+    assert_eq!(h.victim(&slots, &[]).unwrap().2, 0);
+}
 impl RoutedWeights {
+    pub(super) fn enable_history(&mut self) {
+        self.history = Some(
+            self.layers
+                .iter()
+                .map(|bank| Heat::new(bank.layout.experts))
+                .collect(),
+        );
+    }
+    pub(super) fn observe_routes(
+        &mut self,
+        experts: &[super::PrefillExpert<'_>],
+        uses: &[super::PrefillUse],
+        rows: usize,
+    ) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        let mut started = false;
+        for work in experts {
+            if let Some((l, id)) = work.expert.routed {
+                let h = &mut history[l];
+                if !started {
+                    h.tick += 1;
+                    started = true;
+                }
+                if let Some(group) = uses.get(work.uses.clone()) {
+                    let sum: f32 = group.iter().map(|u| u.scale.abs()).sum();
+                    h.observe(id, sum / rows.max(1) as f32);
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "hip")]
     pub(super) fn set_host_cache(&mut self, cache: &super::host_experts::HostExperts) {
         for (layer, bank) in self.layers.iter_mut().enumerate() {
@@ -456,6 +541,7 @@ impl RoutedWeights {
             clock: 0,
             completed_clock: 0,
             preloaded: 0,
+            history: None,
             windows: None,
             profile_placement: applied.is_some(),
         };
@@ -665,19 +751,27 @@ impl RoutedWeights {
         } else if let Some((slot, age)) = bank.free.pop() {
             (slot, false, age)
         } else {
-            let victim @ (age, slot, evicted) = match &self.windows {
-                #[cfg(feature = "cuda")]
-                Some(windows)
-                    if !bank.prior.is_empty() && windows[layer].routes >= bank.prior_min_routes =>
-                {
-                    windows[layer].warm_victim(&bank.oldest, &bank.prior)
-                }
-                Some(windows) => windows[layer].victim(&bank.oldest),
+            let victim @ (age, slot, evicted) = if let Some(h) = &self.history {
                 #[cfg(feature = "hip")]
-                None if !bank.host.is_empty() => {
-                    host_victim(&bank.oldest, &bank.host).or_else(|| bank.oldest.first().copied())
+                let host = &bank.host[..];
+                #[cfg(feature = "cuda")]
+                let host = &[][..];
+                h[layer].victim(&bank.oldest, host)
+            } else {
+                match &self.windows {
+                    #[cfg(feature = "cuda")]
+                    Some(windows)
+                        if !bank.prior.is_empty()
+                            && windows[layer].routes >= bank.prior_min_routes =>
+                    {
+                        windows[layer].warm_victim(&bank.oldest, &bank.prior)
+                    }
+                    Some(windows) => windows[layer].victim(&bank.oldest),
+                    #[cfg(feature = "hip")]
+                    None if !bank.host.is_empty() => host_victim(&bank.oldest, &bank.host)
+                        .or_else(|| bank.oldest.first().copied()),
+                    None => bank.oldest.first().copied(),
                 }
-                None => bank.oldest.first().copied(),
             }?;
             if pending.iter().flatten().any(|claim| claim.slot == slot) {
                 return None;
@@ -871,6 +965,7 @@ mod tests {
             clock: 0,
             completed_clock: 0,
             preloaded: 0,
+            history: None,
             windows: None,
             profile_placement: false,
         };

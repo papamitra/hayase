@@ -1,5 +1,6 @@
 // The shared kernel only depends on GPU language primitives; this file selects the runtime.
 #include <cstring>
+#include <type_traits>
 #if defined(__HIP__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -1057,7 +1058,7 @@ static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
-    void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false) {
+    void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false, bool reuse = false) {
 #if defined(__HIP__)
     if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
         // The per-16 scales in IQ2_XS and IQ2_S require twice as many
@@ -1160,6 +1161,26 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                 packed_iq_rows<Kind, Bytes, false, 6, true><<<grid, Threads>>>(
                     codes, nullptr, input, output, uses, rows, columns, tokens, down);
             }
+            return;
+        }
+        // On gfx1201 a three-position tail or 5-6 positions otherwise
+        // reread the same packed blocks. Fuse the gate/up pairs and keep
+        // the same lane order for every dot product.
+        if (reuse && (tokens == 3 || tokens == 5 || tokens == 6 ||
+                      (tokens >= 9 && tokens <= 12))) {
+            auto tile = [&](auto width) {
+                constexpr unsigned T = decltype(width)::value;
+                if (up) {
+                    constexpr unsigned R = PackedRows<Kind, true, T>;
+                    submit(packed_iq_rows<Kind, Bytes, true, T>, dim3((blocks + R - 1) / R));
+                } else {
+                    constexpr unsigned R = PackedRows<Kind, false, T>;
+                    submit(packed_iq_rows<Kind, Bytes, false, T>, dim3((blocks + R - 1) / R));
+                }
+            };
+            if (tokens == 3) tile(std::integral_constant<unsigned, 3>{});
+            else if (tokens <= 6) tile(std::integral_constant<unsigned, 6>{});
+            else tile(std::integral_constant<unsigned, 12>{});
             return;
         }
         const bool use_eight = tokens == 7 || tokens == 8 || tokens >= 13;
@@ -1302,7 +1323,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
 
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
-    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes, bool wmma) {
+    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes, bool wmma, bool reuse) {
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
@@ -1312,7 +1333,7 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, launch, wmma); \
+        dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, launch, wmma, reuse); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);

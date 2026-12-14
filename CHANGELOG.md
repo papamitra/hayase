@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Experimental inference options.** Try expert read prediction, history-based eviction, adaptive DSpark width, short IQ tiles on HIP, clustered long-context indexing or partial IQ loading. All six are off by default. Cache placement and batch boundaries can affect approximate presets. Clustered indexing and partial IQ loading change the computation. See the README for requirements and timing counters.
+
 ## 0.3.1 (2026-12-14)
 
 - **R9700 default.** `auto` and `r9700.toml` now select balanced. Long prefill uses WMMA with all six routes. Decode keeps host-cached experts through rank four. Across three 4K prompts, prefill rose from 325 to 453 tok/s and decode fell from 42.33 to 35.87 tok/s. Mean KL over 512 public teacher positions fell from 0.3315 to 0.2720. Select `r9700-classic.toml` for the previous default. Fast and low-io retain their settings.

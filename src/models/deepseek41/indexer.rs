@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{io, ops::Range};
 
+mod clusters;
 const SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 const CANDIDATE: usize = 20;
 const BLOCK: usize = 8;
@@ -243,6 +244,7 @@ fn score_groups(
 }
 
 pub(super) struct Index {
+    clusters: Option<clusters::Lists>,
     keys: Vec<IndexKeys>,
     // Prefill visits layers before moving to the next chunk. Keep one selection per query.
     slots: Vec<Selection>,
@@ -250,6 +252,20 @@ pub(super) struct Index {
     scores: Vec<f32>,
 }
 impl Index {
+    pub(super) fn enable_clusters(&mut self) {
+        self.clusters = Some(clusters::Lists::new());
+    }
+    fn refine(&mut self, layer: usize, start: usize, n: usize) {
+        if layer == CANDIDATE
+            && let Some(clusters) = &self.clusters
+        {
+            let width = self.slots.len();
+            for i in start..start + n {
+                clusters.refine(i + 1, &mut self.slots[i % width]);
+            }
+        }
+    }
+
     pub(super) fn reserve_queries(&mut self, width: usize, context: usize) -> io::Result<()> {
         if width > self.slots.len() {
             self.slots.resize_with(width, Selection::default);
@@ -308,6 +324,7 @@ impl Index {
         Ok(Some(Self {
             keys,
             scores: Vec::new(),
+            clusters: None,
             map: None,
             slots: (0..CONTEXT).map(|_| Selection::default()).collect(),
         }))
@@ -334,6 +351,11 @@ impl DeepSeek41<'_> {
         let mut key = self.matrix(&block(layer, "indexer.attn_k.weight"), 0, latent, WIDTH)?;
         self.norm(&block(layer, "indexer.k_norm.weight"), &mut key)?;
         rotary(&mut key, &rotary_sin_cos(position + 1 - ratio, true, false));
+        if layer == CANDIDATE
+            && let Some(lists) = &mut self.index.as_mut().unwrap().clusters
+        {
+            lists.store(position, &key);
+        }
         self.index.as_ref().unwrap().keys[self.bank(layer)].store(
             &mut self.gpu,
             position / ratio,
@@ -380,6 +402,7 @@ impl DeepSeek41<'_> {
             let mut scores = vec![0.; plan.count(1)];
             index.keys[bank].scores(&mut self.gpu, &q, &w, &mut scores, plan)?;
             index.slots[slot].update_visible(layer, visible - 1, 1, &scores);
+            index.refine(layer, position, 1);
         }
         Ok(Some(self.index.as_ref().unwrap().slots[slot].rows.clone()))
     }
@@ -743,6 +766,11 @@ impl DeepSeek41<'_> {
                 apply_rms(&norm, key);
                 rotary(key, key_phase(i));
             }
+            if layer == CANDIDATE
+                && let Some(lists) = &mut self.index.as_mut().unwrap().clusters
+            {
+                lists.store(start, &keys);
+            }
             self.index.as_ref().unwrap().keys[self.bank(layer)].store_batch(
                 &mut self.gpu,
                 start / ratio,
@@ -789,10 +817,15 @@ impl DeepSeek41<'_> {
         let n = inputs.len();
         let mut blocks = Vec::new();
         if layer > CANDIDATE && start >= COMPACT_AFTER {
-            blocks.reserve(n * BLOCKS);
+            let width = if index.clusters.is_some() {
+                clusters::PROBES
+            } else {
+                BLOCKS
+            };
+            blocks.reserve(n * width);
             for i in 0..n {
                 let list = &index.slots[(start + i) % index.slots.len()].blocks;
-                if list.len() != BLOCKS {
+                if list.len() != width {
                     blocks.clear();
                     break;
                 }
@@ -869,6 +902,7 @@ impl DeepSeek41<'_> {
                 self.gpu.cpu_workers(),
             );
         }
+        self.index.as_mut().unwrap().refine(layer, start, n);
         Ok(())
     }
 
