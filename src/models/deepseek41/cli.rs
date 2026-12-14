@@ -1136,20 +1136,23 @@ pub(in crate::models) fn run_session(
             engine = engine.with_paired_gpu_attention()?;
             #[cfg(feature = "hip")]
             if prefill_chunk > CONTEXT {
-                let width = if wmma_dense {
-                    super::residual::PROJECTION_ROWS
-                } else {
-                    super::residual::ORDERED_ROWS
-                };
-                if let Err(e) = engine.gpu.reserve_attention_window(width, false) {
-                    if width == super::residual::ORDERED_ROWS
-                        || e.kind() != io::ErrorKind::OutOfMemory
+                // Prefer wider projections for 16K prompts. Retry the smaller
+                // workspaces before giving up on machines with less free VRAM.
+                for width in super::residual::PROJECTION_WINDOWS {
+                    if (width > 128 && prefill_chunk < 16384)
+                        || (width > super::residual::ORDERED_ROWS && !wmma_dense)
                     {
-                        return Err(e.into());
+                        continue;
                     }
-                    engine
-                        .gpu
-                        .reserve_attention_window(super::residual::ORDERED_ROWS, false)?;
+                    if let Err(e) = engine.gpu.reserve_attention_window(width, false) {
+                        if width == super::residual::ORDERED_ROWS
+                            || e.kind() != io::ErrorKind::OutOfMemory
+                        {
+                            return Err(e.into());
+                        }
+                    } else {
+                        break;
+                    }
                 }
             }
         }

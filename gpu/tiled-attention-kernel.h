@@ -40,7 +40,7 @@ __device__ __forceinline__ float attention_xor(float x, unsigned distance) {
     return q8_xor(x, distance);
 }
 
-template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, typename Selection>
+template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, bool Full = false, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
@@ -55,7 +55,7 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
     const unsigned wave = threadIdx.x / Q8Width;
     const unsigned head = blockIdx.x * Waves * HeadsPerWave + wave;
     const unsigned first = blockIdx.y * KeysPerTile;
-    const unsigned rows = min(KeysPerTile, all_rows - first);
+    const unsigned rows = Full ? KeysPerTile : min(KeysPerTile, all_rows - first);
 #pragma unroll
     for (unsigned j = wave; j < KeysPerTile; j += Waves) {
         if (j >= rows) continue;
@@ -117,13 +117,15 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
         }
     }
     float2 sums[HeadsPerWave][Pairs]{};
-#pragma unroll 2
-    for (unsigned j = 0; j < rows; ++j) {
+    auto accumulate = [&](unsigned j) {
         float w[HeadsPerWave];
 #pragma unroll
         for (unsigned h = 0; h < HeadsPerWave; ++h) {
 #if defined(__HIP__)
-            w[h] = __shfl(weight[h], j, Q8Width);
+            if constexpr (Full)
+                w[h] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(weight[h]), j));
+            else
+                w[h] = __shfl(weight[h], j, Q8Width);
 #else
             w[h] = __shfl_sync(0xffffffffu, weight[h], j, Q8Width);
 #endif
@@ -137,6 +139,14 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
                 sums[h][i].y = fmaf(w[h], v.y, sums[h][i].y);
             }
         }
+    };
+    if constexpr (Full) {
+        // One scalar broadcast per key. Keep the value FMA order unchanged.
+#pragma unroll
+        for (unsigned j = 0; j < KeysPerTile; ++j) accumulate(j);
+    } else {
+#pragma unroll 2
+        for (unsigned j = 0; j < rows; ++j) accumulate(j);
     }
 #pragma unroll
     for (unsigned h = 0; h < HeadsPerWave; ++h) {
@@ -234,7 +244,7 @@ struct TileResults {
     unsigned tiles[QueryBatch];
 };
 
-template <unsigned HeadsPerWave, unsigned Block = AttentionThreads>
+template <unsigned HeadsPerWave, unsigned Block = AttentionThreads, bool Full = false>
 __global__ void score_queries(float* partials, const float* query, const __half2* raw,
                               const __half2* extra, unsigned heads, float scale,
 #if defined(__HIP__)
@@ -245,7 +255,7 @@ __global__ void score_queries(float* partials, const float* query, const __half2
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
-    score_tile<HeadsPerWave, true, Block>(partials + i * gridDim.y * heads * PartialStride,
+    score_tile<HeadsPerWave, true, Block, Full>(partials + i * gridDim.y * heads * PartialStride,
                   query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
                   heads, p.rows, p.total, p.forward, scale, p.slots);
 }

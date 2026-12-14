@@ -727,7 +727,13 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     // the extra independent blocks of the two-head kernel instead.
     unsigned active_tiles = 0;
     for (unsigned i = 0; i < count; ++i) active_tiles += results.tiles[i];
-    if (heads == 64 && active_tiles >= 64) {
+    // Use scalar broadcasts only for a full batch of complete tiles.
+    bool full = heads == 64 && count == QueryBatch && tiles == 640 / KeysPerTile;
+    for (unsigned i = 0; i < count; ++i) full &= batch.row[i].total == 640;
+    if (full) {
+        score_queries<4, AttentionThreads, true><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
+            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+    } else if (heads == 64 && active_tiles >= 64) {
         score_queries<4><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
     } else
@@ -1838,6 +1844,43 @@ __global__ void batched_dot_scores(const T* keys, const float* query,
     }
 }
 
+#if defined(__HIP__)
+// Keep a key in four lanes while walking all 32 heads in order. Each
+// group reads the same query, and writes just one score without LDS.
+__global__ void score_long_index(const float* keys, const float* query,
+                                 const float* weights, float* scores, unsigned rows,
+                                 const unsigned* blocks, unsigned visible) {
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned row = t / 4, lane = t % 4;
+    if (row >= rows) return;
+    const unsigned index = index_key(row, rows, blocks, visible);
+    const auto* src = reinterpret_cast<const float4*>(keys) + index * 32 + lane;
+    const auto* q = reinterpret_cast<const float4*>(query) + blockIdx.y * 1024 + lane;
+    float4 key[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) key[i] = src[4 * i];
+    float score = 0;
+#pragma unroll 4
+    for (unsigned h = 0; h < 32; ++h) {
+        float dot = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const float4 a = q[h * 32 + i * 4], b = key[i];
+            dot += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+        }
+        dot += attention_xor<true>(dot, 1);
+        dot += attention_xor<true>(dot, 2);
+        // The original kernel rounds the weighted head before storing
+        // it to shared memory. Do not fuse that product into the sum.
+        {
+#pragma clang fp contract(off)
+            score += fmaxf(0.f, dot) * weights[blockIdx.y * 32 + h];
+        }
+    }
+    if (!lane) scores[blockIdx.y * rows + row] = score;
+}
+#endif
+
 // One wave per index head. The final 64 features use the same rotary
 // pairs as full attention, with separately rounded multiplies.
 __global__ void rotate_index_queries(float2* queries, const RotaryPairs* phases) {
@@ -1948,6 +1991,13 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
 extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const float* w,
     float* output, unsigned rows, unsigned batch, bool half_keys, bool matrix, const unsigned* map, unsigned visible) {
     if (!rows || !batch || batch > 65535) return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
+    if (!half_keys && !matrix && rows >= 4096 && batch >= 8) {
+        score_long_index<<<dim3((rows + 31) / 32, batch), 128>>>(
+            keys, q, w, output, rows, map, visible);
+        return hipGetLastError();
+    }
+#endif
     const dim3 grid((rows - 1) / IndexBatch + 1, batch);
     auto launch = [&](auto* ptr) {
 #if defined(__HIP__)

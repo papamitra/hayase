@@ -38,10 +38,14 @@ struct Selection {
 
 // Unsigned ascending order matches descending f32::total_cmp (including
 // signed zero and NaNs), then the earliest position for equal scores.
-fn rank(id: u32, score: f32) -> u64 {
+fn score_key(score: f32) -> u32 {
     let bits = score.to_bits();
     let sign = ((bits as i32 >> 31) as u32) | 0x8000_0000;
-    (u64::from(!(bits ^ sign)) << 32) | u64::from(id)
+    !(bits ^ sign)
+}
+
+fn rank(id: u32, score: f32) -> u64 {
+    (u64::from(score_key(score)) << 32) | u64::from(id)
 }
 
 const BITMAP_ROWS: usize = 32768;
@@ -64,12 +68,48 @@ fn ordered_positions(selected: &[u64], count: usize, rows: &mut Vec<u32>) {
     }
 }
 
+// Use a sample only to choose a cutoff. Every score at or above it
+// participates, with the original position as the tie breaker. If the
+// sample was too optimistic, rank the entire row instead.
+fn shortlist(scores: &[f32]) -> Option<Vec<u64>> {
+    const SAMPLE: usize = 512;
+    if scores.len() < 8192 {
+        return None;
+    }
+    let stride = scores.len() / SAMPLE;
+    let mut sample: [u32; SAMPLE] = std::array::from_fn(|i| score_key(scores[i * stride]));
+    // Aim for 50% slack to keep a fallback uncommon even on a skewed row.
+    let cutoff = *sample.select_nth_unstable((TOP + TOP / 2) / stride).1;
+    let mut keys = Vec::with_capacity(TOP * 2);
+    let mut chunks = scores.chunks_exact(16);
+    for (group, chunk) in chunks.by_ref().enumerate() {
+        let mut bits = 0u32;
+        for (j, &score) in chunk.iter().enumerate() {
+            bits |= u32::from(score_key(score) <= cutoff) << j;
+        }
+        while bits != 0 {
+            let j = bits.trailing_zeros() as usize;
+            keys.push(rank((group * 16 + j) as u32, chunk[j]));
+            bits &= bits - 1;
+        }
+    }
+    let tail = chunks.remainder();
+    for (i, &score) in tail.iter().enumerate() {
+        if score_key(score) <= cutoff {
+            keys.push(rank((scores.len() - tail.len() + i) as u32, score));
+        }
+    }
+    (keys.len() >= TOP).then_some(keys)
+}
+
 fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) {
     let keys = scores
         .iter()
         .enumerate()
         .map(|(i, &score)| rank(i as u32, score));
-    let mut ranked: Vec<_> = if candidates.is_empty() {
+    let mut ranked: Vec<_> = if candidates.is_empty() && limit == TOP {
+        shortlist(scores).unwrap_or_else(|| keys.collect())
+    } else if candidates.is_empty() {
         keys.collect()
     } else {
         let mut out = Vec::with_capacity(BLOCKS * BLOCK);
@@ -448,6 +488,23 @@ mod tests {
                 assert_eq!(slot.rows, expected);
             }
         }
+    }
+
+    #[test]
+    fn shortlist_checks_unsampled_rows_and_falls_back_on_biased_samples() {
+        let mut rows = Vec::new();
+        let mut scores = vec![0.; 8199];
+        for i in (0..8192).step_by(16) {
+            scores[i] = i as f32;
+        }
+        scores[8198] = 1e5;
+        assert!(shortlist(&scores).is_none());
+        best(&scores, &[], TOP, &mut rows);
+        assert_eq!(rows[TOP - 1], 8198);
+        scores.fill(0.);
+        scores[8198] = 1.;
+        best(&scores, &[], TOP, &mut rows);
+        assert_eq!(rows, (0..511).chain([8198]).collect::<Vec<_>>());
     }
 
     #[test]

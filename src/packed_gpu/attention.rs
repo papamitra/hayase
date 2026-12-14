@@ -388,7 +388,8 @@ impl PackedMatvec {
         capacity: usize,
         tensor_prefill: bool,
     ) -> io::Result<()> {
-        if !(2..=128).contains(&capacity) {
+        let max = if cfg!(feature = "hip") { 512 } else { 128 };
+        if !(2..=max).contains(&capacity) {
             return Err(io::Error::other("invalid attention window capacity"));
         }
         if let Some(state) = &mut self.attention {
@@ -1489,6 +1490,55 @@ mod tests {
         assert_eq!(banks.buffer.bytes, (513 * 3 + 1027) * 1024);
         for i in 0..4 {
             assert_eq!(banks.bank(i)[1], banks.buffer.at(i * 513 * 1024));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn long_index_preserves_weighted_head_rounding() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4, 128 * 1024, 4096)?.with_expert_scratch(4096, 128, 7)?;
+        gpu.reserve_prefill(16, 4096, false)?;
+        let mut seed = 17u32;
+        let mut data = |n| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed as i32) as f32 / i32::MAX as f32
+                })
+                .collect::<Vec<_>>()
+        };
+        let n = 28035;
+        let bank = IndexKeys::reserve(n, false)?;
+        bank.store_batch(&mut gpu, 0, &data(n * 128))?;
+        let q = data(8 * 4096);
+        let w = data(8 * 32);
+        let dense = bank.score_batch(&mut gpu, &q, &w, n.into())?;
+        // Four queries per call force the original reduction.
+        for i in [0, 4] {
+            let reference = bank.score_batch(
+                &mut gpu,
+                &q[i * 4096..(i + 4) * 4096],
+                &w[i * 32..(i + 4) * 32],
+                n.into(),
+            )?;
+            assert!(
+                reference
+                    .iter()
+                    .zip(&dense[i * n..])
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let blocks: Vec<u32> = (0..8).flat_map(|_| (0..2047).chain([3504])).collect();
+        let compact = bank.score_batch(&mut gpu, &q, &w, IndexRows::new(n, &blocks))?;
+        for (i, &score) in compact.iter().enumerate() {
+            let row = i / 16384;
+            let key = blocks[i / 8] as usize * 8 + i % 8;
+            assert_eq!(
+                score.to_bits(),
+                dense[row * n + key.min(n - 8 + row)].to_bits()
+            );
         }
         Ok(())
     }

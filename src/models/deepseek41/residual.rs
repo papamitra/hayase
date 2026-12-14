@@ -8,7 +8,7 @@ use super::{
 // Keep compression, upper-layer cuts and the final partial tile aligned.
 pub(super) const ORDERED_ROWS: usize = 32;
 #[cfg(feature = "hip")]
-pub(super) const PROJECTION_ROWS: usize = 128;
+pub(super) const PROJECTION_WINDOWS: [usize; 3] = [512, 128, ORDERED_ROWS];
 
 // Appending a partial tile can switch a complete WMMA projection to
 // the scalar path. Keep that tail in a separate launch.
@@ -23,6 +23,8 @@ fn projection_ranges(rows: usize, window: usize) -> impl Iterator<Item = std::op
 // A 32-query tile already needs 32 MiB at 256K. Use the same bounded
 // score workspace for wider projections at shorter context lengths.
 fn index_tile(rows: usize, end: usize, capacity: usize) -> usize {
+    // Keep the indexer's batching independent of the wider dense projections.
+    let rows = rows.min(128);
     if rows <= capacity && rows * end <= 8 * 1024 * 1024 {
         rows
     } else {
@@ -32,6 +34,8 @@ fn index_tile(rows: usize, end: usize, capacity: usize) -> usize {
 
 #[test]
 fn index_tiles_keep_partial_groups_and_bound_score_storage() {
+    assert_eq!(index_tile(512, 65536, 512), 128);
+    assert_eq!(index_tile(512, 65537, 512), 32);
     assert_eq!(index_tile(128, 16384, 128), 128);
     assert_eq!(index_tile(128, 65536, 128), 128);
     assert_eq!(index_tile(128, 65537, 128), 32);
@@ -41,7 +45,7 @@ fn index_tiles_keep_partial_groups_and_bound_score_storage() {
     for start in [0, 1, 512, 1023, 16384, 65536] {
         for n in [1, 31, 32, 33, 127, 128, 129, 7001, 8192, 16384] {
             let mut next = 0;
-            for range in projection_ranges(n, 128) {
+            for range in projection_ranges(n, 512) {
                 let tile = index_tile(range.len(), start + range.end, 128);
                 for base in range.clone().step_by(tile) {
                     let end = range.end.min(base + tile);
@@ -558,10 +562,11 @@ impl DeepSeek41<'_> {
                         .map_or(0., |e| e.strength(layer, Output::Attention));
                     let window = ORDERED_ROWS;
                     #[cfg(feature = "hip")]
-                    let window = if model.gpu.wmma_dense
-                        && model.gpu.supports_projection_batch(layer, PROJECTION_ROWS)
-                    {
-                        PROJECTION_ROWS
+                    let window = if model.gpu.wmma_dense {
+                        PROJECTION_WINDOWS
+                            .into_iter()
+                            .find(|&size| model.gpu.supports_projection_batch(layer, size))
+                            .unwrap_or(window)
                     } else {
                         window
                     };

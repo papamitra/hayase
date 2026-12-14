@@ -4,6 +4,7 @@
 
 ## 未リリース
 
+- **長文入力**　DeepSeek V4.1のAttention索引で、全スコアを確認しながら順位付けの対象を絞ります。R9700ではFP32の索引キーを複数のヘッドで使い回し、バッチが埋まる場合にAttentionの重みを一括配信します。prefill幅16Kで固定行列のWMMAが有効なら、空き容量に応じて射影を128位置から512位置に広げます。追加のVRAMは約118 MiBで、設定変更は不要です。
 - **R9700の推論**　O_DIRECTとio_uringを使う場合、128トークン以上の入力処理で待ち行列のexpertを2件ずつ読み出せるようにしました。短い候補列の検証では、Q8の経路を最大24件まとめて計算します。設定変更は不要です。
 - **チャットサーバー**　`deepseek-recipe` featureでDeepSeek V4.1の公式プロンプト変換を選べます。`HAYASE_CHAT_BACKEND=recipe` を指定するとJinjaファイルが不要になり、本文中の特殊トークン表記を通常の文字として扱います。既存のJinja設定はそのまま使えます。
 - **チャットの生成設定**　APIの既定をgreedyから `custom` に変更しました。温度とtop_pは省略時に各1.0となり、Thinking中も指定を反映します。GPUでseed、top_k、min_p、繰り返し・頻度・出現ペナルティを扱います。公式の温度とtop_pの規則にはRecipeバックエンドで `sampling_mode: recipe` を指定します。従来の動作に戻すには `HAYASE_SAMPLING_MODE=greedy` を設定してください。CLIの動作は変わりません。GPUのビルドにはhipCUBまたはCUBのヘッダーが必要です。

@@ -632,6 +632,8 @@ mod tests {
         }
         #[cfg(feature = "cuda")]
         check_tile_windows(64, [0, 1, 31, 32, 33, 63, 96, 128])?;
+        #[cfg(feature = "hip")]
+        check_tile_windows(64, [512; MAX_KV_STORE_ROWS])?;
         check_batched_tiles(64)?;
         check_batched_tiles(16)
     }
@@ -1088,7 +1090,8 @@ mod tests {
         check_hip_projection::<32>(17)?;
         check_hip_projection::<32>(5120)?;
         check_hip_projection::<64>(1024)?;
-        check_hip_projection::<128>(1024)
+        check_hip_projection::<128>(1024)?;
+        check_hip_projection::<512>(1024)
     }
 
     #[cfg(feature = "hip")]
