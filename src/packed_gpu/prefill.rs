@@ -575,10 +575,10 @@ impl PackedMatvec {
         }
         // Each expert writes its own slots. Execution order can change while
         // the final sum still follows each token's router order.
-        let recent = self.routed.as_mut().is_some_and(|cache| {
-            cache.observe_routes(experts, uses, n);
-            cache.record_window(experts.iter().filter_map(|work| work.expert.routed))
-        });
+        let recent = self
+            .routed
+            .as_mut()
+            .is_some_and(|cache| cache.observe_routes(experts, uses, n));
         // A single residual token can submit the RAM copies before shared
         // work. Keep the final reduction in the original router slot order.
         let batch_q8 = buffers.q8.is_some() && self.resident_expert_batch_bytes() != 0;

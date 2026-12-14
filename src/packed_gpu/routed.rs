@@ -6,7 +6,11 @@ use crate::gguf::Gguf;
 
 use super::{Buffer, resident::ALIGNMENT};
 
-const RECENT_WINDOWS: u64 = u8::BITS as u64;
+mod eviction;
+use eviction::Eviction;
+
+// Ordered by last use, then slot and expert id.
+type SlotEntry = (u64, usize, usize);
 #[cfg(feature = "cuda")]
 const STARTUP_FRACTION_DENOMINATOR: usize = 5;
 
@@ -224,94 +228,25 @@ struct Layer {
     free: Vec<(usize, u64)>,
     #[cfg(feature = "hip")]
     host: Vec<bool>,
-    oldest: BTreeSet<(u64, usize, usize)>,
+    oldest: BTreeSet<SlotEntry>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ExpertUse {
-    window: u64,
-    mask: u8,
-}
-
-impl ExpertUse {
-    fn recent(self, window: u64) -> u8 {
-        let age = window - self.window;
-        if age < RECENT_WINDOWS {
-            self.mask << age
-        } else {
-            0
-        }
-    }
-}
-
-struct LayerWindows {
-    current: u64,
-    #[cfg(feature = "cuda")]
-    routes: usize,
-    uses: Vec<ExpertUse>,
-}
-
-impl LayerWindows {
-    fn record(&mut self, first: usize, remaining: impl Iterator<Item = usize>) {
-        self.current += 1;
-        #[cfg(feature = "cuda")]
-        {
-            self.routes = 0;
-        }
-        for expert in std::iter::once(first).chain(remaining) {
-            let usage = &mut self.uses[expert];
+impl Layer {
+    fn new(layout: Layout, slots: usize, start: usize) -> Self {
+        Self {
             #[cfg(feature = "cuda")]
-            if usage.window != self.current {
-                self.routes += 1;
-            }
-            *usage = ExpertUse {
-                window: self.current,
-                mask: usage.recent(self.current) | 1,
-            };
+            prior: Vec::new(),
+            #[cfg(feature = "cuda")]
+            prior_min_routes: 0,
+            start,
+            by_expert: vec![None; layout.experts],
+            layout,
+            slots,
+            free: (0..slots).rev().map(|slot| (slot, 0)).collect(),
+            #[cfg(feature = "hip")]
+            host: Vec::new(),
+            oldest: BTreeSet::new(),
         }
-    }
-
-    #[cfg(feature = "cuda")]
-    fn warm_victim(
-        &self,
-        oldest: &BTreeSet<(u64, usize, usize)>,
-        prior: &[u8],
-    ) -> Option<(u64, usize, usize)> {
-        // Recent use protects bursts. An unused expert loses priority over
-        // time even if it was frequent in the warmup profile. Retain LRU ties.
-        let mut victim = None;
-        // Halve the profile contribution after 32 unused routing windows.
-        const HALF_WEIGHT_AGE: f64 = 32.0;
-        let mut lowest = f64::INFINITY;
-        for &entry @ (_, _, id) in oldest {
-            let usage = self.uses[id];
-            let hits = usage.recent(self.current).count_ones();
-            let age = self.current - usage.window;
-            let score = f64::from(u32::from(prior[id]) + 8 * hits) / (HALF_WEIGHT_AGE + age as f64);
-            if score < lowest {
-                victim = Some(entry);
-                lowest = score;
-            }
-        }
-        victim
-    }
-
-    fn victim(&self, oldest: &BTreeSet<(u64, usize, usize)>) -> Option<(u64, usize, usize)> {
-        // Scan from the oldest slot so LRU breaks ties. Stop at the first
-        // expert absent from the recent windows.
-        let mut victim = None;
-        let mut lowest = u32::MAX;
-        for &(age, slot, expert) in oldest.iter() {
-            let count = self.uses[expert].recent(self.current).count_ones();
-            if count < lowest {
-                victim = Some((age, slot, expert));
-                lowest = count;
-                if count == 0 {
-                    break;
-                }
-            }
-        }
-        victim
     }
 }
 
@@ -340,127 +275,26 @@ pub(super) struct RoutedWeights {
     clock: u64,
     completed_clock: u64,
     preloaded: usize,
-    history: Option<Vec<Heat>>,
-    windows: Option<Vec<LayerWindows>>,
+    eviction: Eviction,
     profile_placement: bool,
 }
 
-#[cfg(feature = "hip")]
-fn host_victim(
-    oldest: &BTreeSet<(u64, usize, usize)>,
-    host: &[bool],
-) -> Option<(u64, usize, usize)> {
-    // Only search the older half. Even cheap host hits get a recent-use
-    // window, and disk-only weights cannot monopolize every slot.
-    oldest
-        .iter()
-        .take(oldest.len() / 2)
-        .find(|&&(_, _, id)| host[id])
-        .copied()
-}
-
-// Separate prompt frequency from recent decode demand. A full prompt sweep
-// through nearly every expert must not count as hundreds of decode hits.
-struct Heat {
-    scores: Vec<f32>,
-    last: Vec<u64>,
-    tick: u64,
-}
-impl Heat {
-    fn new(n: usize) -> Self {
-        Self {
-            scores: vec![0.; n],
-            last: vec![0; n],
-            tick: 0,
-        }
-    }
-    fn score(&self, id: usize) -> f32 {
-        self.scores[id] / (1. + (self.tick - self.last[id]) as f32 * 0.125)
-    }
-    fn observe(&mut self, id: usize, mass: f32) {
-        self.scores[id] = self.score(id) * 0.875 + mass;
-        self.last[id] = self.tick;
-    }
-    fn victim(
-        &self,
-        oldest: &BTreeSet<(u64, usize, usize)>,
-        host: &[bool],
-    ) -> Option<(u64, usize, usize)> {
-        // Keep the newest quarter protected, even after a phase change.
-        let priority =
-            |id: usize| (self.score(id) + 0.03) * if host.get(id) == Some(&true) { 1. } else { 3. };
-        oldest
-            .iter()
-            .take(oldest.len() - oldest.len() / 4)
-            // Route weights are nonnegative. Score each candidate once and
-            // keep the oldest slot on ties.
-            .map(|&entry| (entry, priority(entry.2)))
-            .reduce(|best, next| if next.1 < best.1 { next } else { best })
-            .map(|(entry, _)| entry)
-    }
-}
-#[test]
-fn history_eviction_respects_age_and_recency() {
-    let mut h = Heat::new(16);
-    let mut slots = BTreeSet::new();
-    assert_eq!(h.victim(&slots, &[]), None);
-    for age in 0..16 {
-        slots.insert((age as u64, age, 15 - age));
-    }
-    // Equal scores evict the oldest slot regardless of expert id.
-    assert_eq!(h.victim(&slots, &[]), Some((0, 0, 15)));
-    for id in 0..16 {
-        h.observe(id, id as f32 / 16.);
-    }
-    assert_eq!(h.victim(&slots, &[]).unwrap().2, 4);
-}
-
-#[test]
-fn history_preserves_hot_routes_and_forgets_them() {
-    let mut h = Heat::new(3);
-    let slots = BTreeSet::from([(1, 0, 0), (2, 1, 1), (3, 2, 2)]);
-    h.observe(0, 1.);
-    h.observe(1, 0.2);
-    h.observe(2, 0.3);
-    assert_eq!(h.victim(&slots, &[]).unwrap().2, 1);
-    assert_eq!(h.victim(&slots, &[false, false, true]).unwrap().2, 2);
-    h.tick += 100;
-    h.observe(1, 0.3);
-    h.observe(2, 0.4);
-    assert_eq!(h.victim(&slots, &[]).unwrap().2, 0);
-}
 impl RoutedWeights {
     pub(super) fn enable_history(&mut self) {
-        self.history = Some(
-            self.layers
-                .iter()
-                .map(|bank| Heat::new(bank.layout.experts))
-                .collect(),
-        );
+        self.eviction.enable_history(&self.layers);
     }
+
+    pub(super) fn enable_recent_windows(&mut self) {
+        self.eviction.enable_recent_windows(&self.layers);
+    }
+
     pub(super) fn observe_routes(
         &mut self,
         experts: &[super::PrefillExpert<'_>],
         uses: &[super::PrefillUse],
         rows: usize,
-    ) {
-        let Some(history) = &mut self.history else {
-            return;
-        };
-        let mut started = false;
-        for work in experts {
-            if let Some((l, id)) = work.expert.routed {
-                let h = &mut history[l];
-                if !started {
-                    h.tick += 1;
-                    started = true;
-                }
-                if let Some(group) = uses.get(work.uses.clone()) {
-                    let sum: f32 = group.iter().map(|u| u.scale.abs()).sum();
-                    h.observe(id, sum / rows.max(1) as f32);
-                }
-            }
-        }
+    ) -> bool {
+        self.eviction.record(experts, uses, rows)
     }
 
     #[cfg(feature = "hip")]
@@ -538,20 +372,7 @@ impl RoutedWeights {
             .map(|(layout, slots)| {
                 let offset = start;
                 start += slots * layout.stride;
-                Layer {
-                    #[cfg(feature = "cuda")]
-                    prior: Vec::new(),
-                    #[cfg(feature = "cuda")]
-                    prior_min_routes: 0,
-                    start: offset,
-                    by_expert: vec![None; layout.experts],
-                    layout,
-                    slots,
-                    free: (0..slots).rev().map(|slot| (slot, 0)).collect(),
-                    #[cfg(feature = "hip")]
-                    host: Vec::new(),
-                    oldest: BTreeSet::new(),
-                }
+                Layer::new(layout, slots, offset)
             })
             .collect();
         let cache = Self {
@@ -560,8 +381,7 @@ impl RoutedWeights {
             clock: 0,
             completed_clock: 0,
             preloaded: 0,
-            history: None,
-            windows: None,
+            eviction: Eviction::default(),
             profile_placement: applied.is_some(),
         };
         Ok(Some(cache))
@@ -670,39 +490,6 @@ impl RoutedWeights {
         self.completed_clock = self.clock;
     }
 
-    pub(super) fn enable_recent_windows(&mut self) {
-        self.windows.get_or_insert_with(|| {
-            self.layers
-                .iter()
-                .map(|layer| LayerWindows {
-                    current: 0,
-                    #[cfg(feature = "cuda")]
-                    routes: 0,
-                    uses: vec![ExpertUse::default(); layer.layout.experts],
-                })
-                .collect()
-        });
-    }
-
-    pub(super) fn record_window(
-        &mut self,
-        mut routes: impl Iterator<Item = (usize, usize)>,
-    ) -> bool {
-        let Some(windows) = &mut self.windows else {
-            return false;
-        };
-        if let Some((layer, first)) = routes.next() {
-            windows[layer].record(
-                first,
-                routes.map(|(other, expert)| {
-                    debug_assert_eq!(other, layer);
-                    expert
-                }),
-            );
-        }
-        true
-    }
-
     #[cfg(feature = "cuda")]
     pub(super) fn matrix_capacities(&self) -> [usize; 3] {
         std::array::from_fn(|i| {
@@ -770,28 +557,8 @@ impl RoutedWeights {
         } else if let Some((slot, age)) = bank.free.pop() {
             (slot, false, age)
         } else {
-            let victim @ (age, slot, evicted) = if let Some(h) = &self.history {
-                #[cfg(feature = "hip")]
-                let host = &bank.host[..];
-                #[cfg(feature = "cuda")]
-                let host = &[][..];
-                h[layer].victim(&bank.oldest, host)
-            } else {
-                match &self.windows {
-                    #[cfg(feature = "cuda")]
-                    Some(windows)
-                        if !bank.prior.is_empty()
-                            && windows[layer].routes >= bank.prior_min_routes =>
-                    {
-                        windows[layer].warm_victim(&bank.oldest, &bank.prior)
-                    }
-                    Some(windows) => windows[layer].victim(&bank.oldest),
-                    #[cfg(feature = "hip")]
-                    None if !bank.host.is_empty() => host_victim(&bank.oldest, &bank.host)
-                        .or_else(|| bank.oldest.first().copied()),
-                    None => bank.oldest.first().copied(),
-                }
-            }?;
+            let victim @ (age, slot, evicted) = self.eviction.victim(layer, bank)?;
+            // A batch must yield before overwriting a slot it still uses.
             if pending.iter().flatten().any(|claim| claim.slot == slot) {
                 return None;
             }
@@ -842,19 +609,6 @@ impl RoutedWeights {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "hip")]
-    #[test]
-    fn prefer_host_victims_without_sacrificing_recent_slots() {
-        let slots = BTreeSet::from([(1, 3, 2), (2, 2, 0), (3, 1, 3), (4, 0, 1)]);
-        assert_eq!(
-            host_victim(&slots, &[true, true, false, false]),
-            Some((2, 2, 0))
-        );
-        assert_eq!(host_victim(&slots, &[false, true, false, true]), None);
-        assert_eq!(host_victim(&slots, &[true; 4]), Some((1, 3, 2)));
-        assert_eq!(host_victim(&BTreeSet::new(), &[]), None);
-    }
-
     #[cfg(feature = "cuda")]
     #[test]
     fn unplanned_warm_profiles_limit_fixed_slots() {
@@ -878,20 +632,6 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn session_counts_distinct_routes_in_only_the_current_window() {
-        let mut windows = LayerWindows {
-            current: 0,
-            routes: 0,
-            uses: vec![ExpertUse::default(); 5],
-        };
-        windows.record(0, [1, 2, 2, 0, 3].into_iter());
-        assert_eq!(windows.routes, 4);
-        windows.record(2, [2].into_iter());
-        assert_eq!(windows.routes, 1);
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
     fn warm_priority_is_relative_to_the_replaceable_experts() {
         assert!(warm_prior(&[0, 0], 0).is_empty());
         assert_eq!(warm_prior(&[0, 1, 2, 3, 8], 3), [1, 3, 5, 7, 7]);
@@ -900,33 +640,6 @@ mod tests {
             warm_prior(&[0, unit, unit * 2, u32::MAX], u32::MAX),
             [1, 3, 5, 7]
         );
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn warm_priority_yields_to_recent_use_and_decays_when_idle() {
-        let mut windows = LayerWindows {
-            current: 0,
-            routes: 0,
-            uses: vec![ExpertUse::default(); 3],
-        };
-        let slots = BTreeSet::from([(1, 0, 0), (2, 1, 1)]);
-        let victim = |w: &LayerWindows| w.warm_victim(&slots, &[7, 4, 1]).unwrap().2;
-        assert_eq!(victim(&windows), 1);
-        assert_eq!(windows.warm_victim(&slots, &[1, 1, 1]), Some((1, 0, 0)));
-        windows.record(1, std::iter::empty());
-        assert_eq!(victim(&windows), 0);
-        for _ in 0..RECENT_WINDOWS {
-            windows.record(2, std::iter::empty());
-        }
-        assert_eq!(victim(&windows), 1);
-        for _ in 0..64 {
-            windows.record(1, std::iter::empty());
-        }
-        for _ in 0..RECENT_WINDOWS {
-            windows.record(2, std::iter::empty());
-        }
-        assert_eq!(victim(&windows), 0);
     }
 
     #[test]
@@ -962,30 +675,20 @@ mod tests {
     fn expert_batch_yields_before_reusing_its_own_slot() -> io::Result<()> {
         let mut cache = RoutedWeights {
             memory: Buffer::new(2 * 3 * ALIGNMENT)?,
-            layers: vec![Layer {
-                #[cfg(feature = "cuda")]
-                prior: Vec::new(),
-                #[cfg(feature = "cuda")]
-                prior_min_routes: 0,
-                start: 0,
-                layout: Layout {
+            layers: vec![Layer::new(
+                Layout {
                     offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
                     sizes: [ALIGNMENT; 3],
                     stride: 3 * ALIGNMENT,
                     experts: 3,
                 },
-                slots: 2,
-                by_expert: vec![None; 3],
-                free: vec![(1, 0), (0, 0)],
-                #[cfg(feature = "hip")]
-                host: Vec::new(),
-                oldest: BTreeSet::new(),
-            }],
+                2,
+                0,
+            )],
             clock: 0,
             completed_clock: 0,
             preloaded: 0,
-            history: None,
-            windows: None,
+            eviction: Eviction::default(),
             profile_placement: false,
         };
         let first = cache.claim(0, 0).expect("first slot is free");
@@ -1037,38 +740,5 @@ mod tests {
         assert_eq!((next.first_cold_experts, next.repeat_cold_experts), (1, 1));
         assert_eq!(next.repeat_cold_expert_bytes, 56);
         Ok(())
-    }
-
-    #[test]
-    fn evicts_least_used_expert_and_expires_old_windows() {
-        let mut windows = LayerWindows {
-            current: 0,
-            #[cfg(feature = "cuda")]
-            routes: 0,
-            uses: vec![ExpertUse::default(); 3],
-        };
-        windows.record(0, [1].into_iter());
-        windows.record(0, std::iter::empty());
-        windows.record(0, [2].into_iter());
-        windows.record(2, std::iter::empty());
-        let mut oldest = BTreeSet::from([(1, 0, 0), (2, 1, 1), (3, 2, 2)]);
-        assert_eq!(windows.victim(&oldest), Some((2, 1, 1)));
-        oldest.remove(&(2, 1, 1));
-
-        for _ in 4..RECENT_WINDOWS {
-            windows.record(2, std::iter::empty());
-        }
-        assert_eq!(
-            windows.uses[1].recent(windows.current),
-            1 << (RECENT_WINDOWS - 1)
-        );
-        windows.record(2, std::iter::empty());
-        assert_eq!(windows.uses[1].recent(windows.current), 0);
-        oldest.insert((4, 1, 1));
-        assert_eq!(windows.victim(&oldest), Some((4, 1, 1)));
-        oldest.remove(&(4, 1, 1));
-
-        windows.record(0, std::iter::empty());
-        assert_eq!(windows.victim(&oldest), Some((1, 0, 0)));
     }
 }
