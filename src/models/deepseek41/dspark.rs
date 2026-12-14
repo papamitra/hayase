@@ -469,10 +469,10 @@ impl DraftCheckpoint {
                 rows: context + BLOCK,
                 local_window: SLIDING_WINDOW,
                 grouped_output: (GROUPS, OUT_RANK),
+                compressed_banks: 0,
                 half_kv: true,
             },
             &definitions,
-            &[],
         )?;
         gpu.reserve_attention_block(BLOCK)?;
         // The scalar block path can still run if there is no room for the pair scratch.

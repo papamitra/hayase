@@ -25,7 +25,7 @@ mod residual;
 mod routed;
 use attention::DeviceAttention;
 pub(crate) use attention::{
-    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys, IndexRows,
+    AttentionGeometry, AttentionLayer, AttentionStep, DeviceRotaryPhases, IndexKeys,
 };
 use host_experts::HostExperts;
 use pipeline::Pipeline;
@@ -736,10 +736,6 @@ impl PackedMatvec {
         let bytes = cache_budget(budget.headroom)?.min(budget.limit.unwrap_or(usize::MAX));
         self.resident = ResidentWeights::load(model, resident, bytes, round_bf16)?;
         let remaining = bytes.saturating_sub(self.resident_weight_bytes());
-        let mut profile = profile;
-        profile.placement_base = profile
-            .placement_base
-            .and_then(|base| base.checked_sub(self.resident_weight_bytes()));
         let mut cache = RoutedWeights::new(model, routed, profile, remaining)?;
         #[cfg(feature = "cuda")]
         if let Some(threads) = budget.direct_threads {
@@ -3368,10 +3364,6 @@ impl PackedMatvec {
     }
 
     fn upload_activation(&mut self, destination: *mut c_void, input: &[f32]) -> io::Result<()> {
-        self.upload_values(destination, input)
-    }
-
-    fn upload_values<T: Copy>(&mut self, destination: *mut c_void, input: &[T]) -> io::Result<()> {
         let input_bytes = size_of_val(input);
         let upload_started = self.profile.is_some().then(Instant::now);
         check("upload activation", unsafe {

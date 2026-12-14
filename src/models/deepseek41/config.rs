@@ -54,7 +54,6 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.disk_skip_below", "disk-skip-below", Fraction(1.0)),
     ("engine.legacy_expert_q8", "legacy-expert-q8", OFF),
     ("cache.vram_mib", "vram-cache-mib", MIB),
-    ("cache.placement_base_mib", "placement-base-mib", MIB),
     ("cache.vram_headroom_mib", "vram-headroom-mib", MIB),
     ("cache.host_expert_mib", "host-expert-cache-mib", MIB),
     (
@@ -777,16 +776,8 @@ mod tests {
         ]);
         assert_eq!(r["engine"]["prefill_chunk"].as_integer(), Some(1024));
         assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
-        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(25024));
+        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(24640));
         let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
-        for preset in [&r, &g] {
-            let cache = &preset["cache"];
-            assert_eq!(
-                cache["vram_mib"].as_integer().unwrap()
-                    - cache["placement_base_mib"].as_integer().unwrap(),
-                384
-            );
-        }
         assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(512));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
         assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));

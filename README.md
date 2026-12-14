@@ -105,12 +105,6 @@ Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to res
 - Text requests in one process reuse identical token prefixes across sessions. The server keeps one checkpoint for system instructions and tool definitions before the first user turn, rounded down to a multiple of 128 tokens. See `usage.prompt_tokens_details.cached_tokens`. For SSE enable `stream_options.include_usage`. Pass `--no-reuse-prefix` to avoid sharing cached prefixes between users or to enable tracing.
 - Images require an external SVE1 encoder. Set `HAYASE_VISION_ENCODER`, `HAYASE_MMPROJ` and `HAYASE_VISION_MODEL` to the executable, projection weights and the same first model shard. Use Base64 JPEG, PNG or WebP data URLs in `image_url.url`. Limits are 24 MiB per body, 10 MiB per image and 16 images.
 
-## GPU expert cache
-
-With an expert profile, set `cache.placement_base_mib` (`--placement-base-mib`) to the previous weight budget and `cache.vram_mib` (`--vram-cache-mib`) to the new limit. Hayase keeps the original slots and pins, then ranks the next uncovered expert in each layer by profiled uses per byte. Extra slots are replaceable. If allocation fails, it retries at the base budget before shrinking further.
-
-The 262,144-token presets redirect the 384 MiB saved by FP16 KV to weights. To restore the previous limit, pass `--vram-cache-mib 97100` on GB10 or `--vram-cache-mib 24640` on R9700. Set `--placement-base-mib 0` to recalculate placement for the full budget. `--timing` reports the allocated slot count in `routed_cache_slots`.
-
 ## Optional disk expert pruning
 
 With a routed Q8 cache, `--disk-keep 3 --disk-skip-below 0.15` protects the top three routes and any route carrying at least 15% of the normalized weight. Hayase skips an uncached expert only if all uses in the current batch fall below both thresholds. Shared experts and cached experts are retained. The remaining weights keep their original scale.

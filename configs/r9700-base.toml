@@ -6,9 +6,7 @@ extends = "common.toml"
 prefill_chunk = 8192
 
 [cache]
-# Keep the original expert placement and reuse 384 MiB saved by compressed KV.
-vram_mib = 25024
-placement_base_mib = 24640
+vram_mib = 24640
 vram_headroom_mib = 1024
 # Requires paths.expert_profile (or --expert-profile).
 host_expert_mib = 100352
