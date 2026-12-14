@@ -809,8 +809,15 @@ mod tests {
     }
 
     #[test]
-    fn r9700_fast_changes_only_prefill_experts_and_wmma() {
-        let mut base = printed(&["--config", "configs/r9700.toml", "--print-config"]);
+    fn r9700_defaults_to_balanced_and_preserves_other_presets() {
+        let mut base = printed(&["--config", "configs/r9700-classic.toml", "--print-config"]);
+        let mut balanced = base.clone();
+        balanced["engine"]["host_tail_keep"] = Value::Integer(4);
+        balanced["gpu"]["wmma_dense"] = Value::Boolean(true);
+        balanced["gpu"]["wmma_experts"] = Value::Boolean(true);
+        for path in ["configs/r9700.toml", "configs/r9700-balanced.toml"] {
+            assert_eq!(balanced, printed(&["--config", path, "--print-config"]));
+        }
         let fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
         assert_eq!(base["engine"]["prefill_experts"].as_integer(), Some(6));
         assert_eq!(base["gpu"]["wmma_dense"].as_bool(), Some(false));

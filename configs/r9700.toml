@@ -1,18 +1,10 @@
-# R9700 default. Keep six routed experts during long prefill. Decode is approximate.
-# Supply paths.model, paths.expert_profile, paths.expert_mirror, paths.dspark
-# and paths.uncensor separately to reproduce the dual-SSD ABL1 setup.
-extends = "r9700-direct.toml"
+# Keep all six routed experts during long prefill. WMMA can change rounding.
+# Decode remains approximate. Retain more host-cached routes than r9700-classic.
+extends = "r9700-classic.toml"
 
 [engine]
-prompt_skip = true
-ssd_tail_keep = 1
-host_tail_keep = 2
+host_tail_keep = 4
 
-[speculative]
-fast_verify = true
-dspark_cache_mib = 1241
-dspark_host_cache_mib = 4300
-dspark_width = 4
-dspark_confidence = 0.45
-dspark_backoff = 0
-dspark_resident_only = false
+[gpu]
+wmma_dense = true
+wmma_experts = true

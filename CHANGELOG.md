@@ -4,19 +4,12 @@
 
 ## Unreleased
 
-- **R9700 balanced preset.** `configs/r9700-balanced.toml` keeps all six routed experts during long prefill and enables WMMA. During decode it retains more routes from host RAM. This improved agreement with the teacher and sped up prefill in our tests, with slower decode than the default. The preset is opt-in.
+## 0.3.1 (2026-12-14)
 
-- **Prefill batch size.** Set `--prefill-chunk 16384` to process up to 16,384 prompt tokens in one pass. The larger workspace may require a smaller VRAM weight cache. Batch size can affect generated text. Defaults are unchanged.
-
-- **Long prompts.** Upper layers score only shortlisted blocks and reuse their positions on the GPU. On R9700, the CPU can rank candidates while the GPU scores the next group beyond 16,384 tokens. The visible history and tie-breaking order stay the same.
-
-- **R9700 storage.** When using direct I/O with a host expert cache, prefill batches of at least 2,048 tokens can queue up to 32 expert reads as memory permits. Decode keeps its two-read limit. No configuration changes are needed.
-
-- **Long chat edits.** Hayase retains the preceding prefill batch alongside two nearby restore points. Editing an earlier turn can now reuse more of the unchanged conversation without an additional KV buffer.
-
-- **Comparison branch.** Compressed KV storage now follows the compression ratio of each source layer. The expert cache budget returns to 24,640 MiB on R9700 and 97,100 MiB on GB10. Remove `cache.placement_base_mib` or `--placement-base-mib` from custom settings for this build.
-
-- **Chat API.** Omitted or automatic reasoning effort now enables thinking, matching Abyss. This can increase latency and output token usage. Set `reasoning_effort` to `"none"` to keep direct answers.
+- **R9700 default.** `auto` and `r9700.toml` now select balanced. Long prefill uses WMMA with all six routes. Decode keeps host-cached experts through rank four. Across three 4K prompts, prefill rose from 325 to 453 tok/s and decode fell from 42.33 to 35.87 tok/s. Mean KL over 512 public teacher positions fell from 0.3315 to 0.2720. Select `r9700-classic.toml` for the previous default. Fast and low-io retain their settings.
+- **Long prompts and chat edits.** Hayase scores fewer index candidates, reads further ahead from SSD on R9700 and retains the preceding prefill batch for reuse after edits. The new `--prefill-chunk 16384` option may require a smaller VRAM weight cache and can change generated text.
+- **Memory settings.** Compressed KV storage now follows each layer’s compression ratio. Remove `cache.placement_base_mib` and `--placement-base-mib` from custom settings.
+- **Chat API.** Omitted or automatic reasoning effort now enables thinking, which can increase latency and output token usage. Set `reasoning_effort` to `"none"` for direct answers.
 
 ## 0.3.0 (2026-12-14)
 

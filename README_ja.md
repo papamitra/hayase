@@ -19,15 +19,18 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 ## プリセット別の速度とKL
 
-Hayase 0.3.0で各設定を1回ずつ計測しました。速度の単位はtok/sです。平均KLには以前の計測値を参考として掲載しています。
+速度の単位はtok/sです。R9700の既定とclassicは0.3.1向けの比較で各1回計測しました。ほかの行は0.3.0の速度と過去のKLです。— は未計測です。
 
-| GPU | 設定 | PP4K | PP16K | Decode | 過去の平均KL (nat/token) ↓ |
+| GPU | 設定 | PP4K | PP16K | Decode | 平均KL (nat/token) ↓ |
 |---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | 322.64 | 403.83 | 42.23 | 0.3315 |
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | 453.32 | — | 35.87 | 0.2720 |
+| R9700 | [`r9700-classic.toml`](configs/r9700-classic.toml)（0.3.0の既定） | 324.96 | — | 42.33 | 0.3315 |
 | R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
 | GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | 40.56 | 41.94 | 7.86 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
+
+R9700の既定（`auto`、`r9700.toml`、`r9700-balanced.toml`）は長文入力で6経路を維持し、WMMAを使います。生成時はRAM上のexpertを上位4件まで残します。従来の生成速度を優先する場合はclassicを選べます。
 
 - **PP4K・PP16K**　合成の会話、HayaseのRustコード、合成の業務報告をそれぞれ4,096トークンと16,384トークンで処理しました。入力長ごとに3件の総入力トークン数を、最初の1トークンを計算するまでの合計時間で割りました。
 - **Decode**　4Kの各入力に対してgreedyで最大256トークンを生成しました。最初の1トークンを除いた実際の生成数を、その生成にかかった合計時間で割りました。16Kでは最初の1トークンで終了します。
@@ -38,7 +41,7 @@ GB10の既定は6経路すべてを使い、DSparkとSSD上のexpertの省略を
 <details>
 <summary>計測手順とデータの出典</summary>
 
-リポジトリの0.3.0で、各設定を1プロセス、1ストリームで実行しました。モデルの読み込みと512トークンのウォームアップを計測から除き、4Kの3件、16Kの3件の順に処理します。SSDからの読み出し時間を含みます。どの設定でもDecodeの対象は765トークン（3件 × 255）です。
+各設定を1プロセス、1ストリームで計測しました。モデル読み込みと512トークンのウォームアップを除き、SSD読み出しを含みます。4K入力3件のDecodeは計765トークンです。R9700の既定とclassicは 58070a6 で4Kまで測定し、ほかの行は0.3.0で続けて16K入力3件も測定しました。
 
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins
@@ -47,9 +50,9 @@ python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
   --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
 ```
 
-GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
+GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`, `r9700-classic.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
 
-KLの計測では公開入力4件を各1,920トークンで区切りました。R9700の当時の `r9700-fast.toml` が現在の既定、当時の `r9700.toml` が現在のfastに対応します。 KL計測時のコミットはR9700が `541cee65beca6df58b402600f6077c7b53ae2530`、GB10が `f1c55e453b741447437b7c365addf512bf518eae` です。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
+KLは公開入力4件の各1,920トークンを使いました。58070a6 で既定を再現するには当時の `r9700.toml` に `--host-tail-keep 4 --wmma-dense --wmma-experts` を追加します。classicは当時の既定です。ほかのR9700のKLは 541cee6（現在のfastは当時の `r9700.toml`）、GB10は f1c55e4 で測定しました。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
