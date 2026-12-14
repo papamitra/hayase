@@ -721,6 +721,14 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
         score_queries<4><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
     } else
+#else
+    // For full query batches with short KV histories, share each half2
+    // conversion across four heads while retaining 16 heads per block.
+    if (heads == 64 && count == QueryBatch && tiles >= 2 && tiles <= 8) {
+        constexpr unsigned block = 128;
+        score_queries<4, block><<<dim3(heads / (4 * (block / Q8Width)), tiles, count), block>>>(
+            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+    } else
 #endif
     if (heads % (2 * waves) == 0) {
         score_queries<2><<<dim3(heads / (2 * waves), tiles, count), AttentionThreads>>>(

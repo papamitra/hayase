@@ -40,13 +40,14 @@ __device__ __forceinline__ float attention_xor(float x, unsigned distance) {
     return q8_xor(x, distance);
 }
 
-template <unsigned HeadsPerWave = 1, bool Batched = false, typename Selection>
+template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
                                unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
     // Multiple heads share each KV conversion only for complete blocks.
     // All waves cooperate on the KV load, including those in a partial block.
-    constexpr unsigned Waves = AttentionThreads / Q8Width;
+    static_assert(Block % Q8Width == 0);
+    constexpr unsigned Waves = Block / Q8Width;
     constexpr unsigned Pairs = AttentionPairs / Q8Width;
     static_assert(AttentionPairs % Q8Width == 0 && KeysPerTile <= Q8Width);
     __shared__ __half2 keys[KeysPerTile][AttentionPairs];
@@ -233,7 +234,7 @@ struct TileResults {
     unsigned tiles[QueryBatch];
 };
 
-template <unsigned HeadsPerWave>
+template <unsigned HeadsPerWave, unsigned Block = AttentionThreads>
 __global__ void score_queries(float* partials, const float* query, const __half2* raw,
                               const __half2* extra, unsigned heads, float scale,
 #if defined(__HIP__)
@@ -244,7 +245,7 @@ __global__ void score_queries(float* partials, const float* query, const __half2
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
-    score_tile<HeadsPerWave, true>(partials + i * gridDim.y * heads * PartialStride,
+    score_tile<HeadsPerWave, true, Block>(partials + i * gridDim.y * heads * PartialStride,
                   query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
                   heads, p.rows, p.total, p.forward, scale, p.slots);
 }

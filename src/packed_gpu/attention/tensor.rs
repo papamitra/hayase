@@ -630,11 +630,17 @@ mod tests {
         for heads in [4, 8, 12, 20] {
             check_batched_tiles(heads)?;
         }
+        #[cfg(feature = "cuda")]
+        check_tile_windows(64, [0, 1, 31, 32, 33, 63, 96, 128])?;
         check_batched_tiles(64)?;
         check_batched_tiles(16)
     }
 
     fn check_batched_tiles(heads: usize) -> io::Result<()> {
+        check_tile_windows(heads, [0, 15, 16, 17, 223, 224, 511, 512])
+    }
+
+    fn check_tile_windows(heads: usize, compressed: [u32; MAX_KV_STORE_ROWS]) -> io::Result<()> {
         const B: usize = MAX_KV_STORE_ROWS;
         let n = heads * WIDTH;
         let mut gpu = PackedMatvec::new(4, B * n, B * n)?;
@@ -666,7 +672,7 @@ mod tests {
                 },
                 start: ((RING - 3 + i) % RING) as u32,
                 rows: 128,
-                compressed: [0, 15, 16, 17, 223, 224, 511, 512][i],
+                compressed: compressed[i],
             };
             check("score single window", unsafe {
                 ds_gpu_attention_tiled(
