@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 balanced preset.** `configs/r9700-balanced.toml` keeps all six routed experts during long prefill and enables WMMA. During decode it retains more routes from host RAM. This improved agreement with the teacher and sped up prefill in our tests, with slower decode than the default. The preset is opt-in.
+
 - **Prefill batch size.** Set `--prefill-chunk 16384` to process up to 16,384 prompt tokens in one pass. The larger workspace may require a smaller VRAM weight cache. Batch size can affect generated text. Defaults are unchanged.
 
 - **Long prompts.** Upper layers score only shortlisted blocks and reuse their positions on the GPU. On R9700, the CPU can rank candidates while the GPU scores the next group beyond 16,384 tokens. The visible history and tie-breaking order stay the same.
