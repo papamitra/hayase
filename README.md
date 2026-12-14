@@ -19,11 +19,12 @@ We tested DeepSeek V4.1 Flash 1017 (GGUF, `UD-IQ2_XXS`) with synthetic prompts a
 
 ## Preset benchmarks
 
-Throughput is in tokens per second. We measured the R9700 default and classic once each for the 0.3.1 comparison. Other rows show 0.3.0 speeds and earlier KL measurements. A dash indicates an unmeasured value.
+Throughput is in tokens per second. The current R9700 balanced row uses route history. We measured the 0.3.1 default and classic once each. Other rows show 0.3.0 speeds and earlier KL measurements. A dash indicates an unmeasured value.
 
 | GPU | Preset | PP4K | PP16K | Decode | Mean KL (nats/token) ↓ |
 |---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | 453.32 | — | 35.87 | 0.2720 |
+| R9700 | [`r9700.toml`](configs/r9700.toml) (default) | 458.57 | — | 35.36 | 0.2635 |
+| R9700 | balanced with `--no-route-history` (0.3.1 default) | 453.32 | — | 35.87 | 0.2720 |
 | R9700 | [`r9700-classic.toml`](configs/r9700-classic.toml) (0.3.0 default) | 324.96 | — | 42.33 | 0.3315 |
 | R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
@@ -41,7 +42,7 @@ The GB10 default uses all six routes with DSpark and disk expert pruning disable
 <details>
 <summary>Reproduction and data sources</summary>
 
-Each preset ran in one process with one stream. Timings include SSD reads and exclude model loading and a 512-token warmup. Three 4K prompts contributed 765 decode tokens per preset. The R9700 default and classic runs stopped after 4K on 58070a6. The other runs on 0.3.0 continued with three 16K prompts.
+Each preset ran in one process with one stream. Timings include SSD reads and exclude model loading and a 512-token warmup. Three 4K prompts contributed 765 decode tokens per preset. Current balanced uses the second speed run with settings equivalent to `r9700.toml --route-history` on eaf89a3. The 0.3.1 default and classic runs stopped after 4K on 58070a6. The other runs on 0.3.0 continued with three 16K prompts.
 
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins
@@ -52,7 +53,7 @@ python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
 
 For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700.toml`, `r9700-classic.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
 
-KL uses four public 1,920-token prefixes. On 58070a6, add `--host-tail-keep 4 --wmma-dense --wmma-experts` to that revision’s `r9700.toml` to reproduce the new default. Classic uses that revision’s default. Other KL results used 541cee6 for R9700 (today’s fast was then `r9700.toml`) and f1c55e4 for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
+KL uses four public 1,920-token prefixes. On 58070a6, add `--host-tail-keep 4 --wmma-dense --wmma-experts` to that revision’s `r9700.toml` to reproduce the 0.3.1 default. Classic uses that revision’s default. Other KL results used 541cee6 for R9700 (today’s fast was then `r9700.toml`) and f1c55e4 for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
@@ -120,9 +121,9 @@ With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-ski
 
 For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.toml`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To reproduce the earlier four-route experiment, use `--config configs/gb10-fast.toml --prefill-experts 4`.
 
-## Experimental inference options
+## Expert cache and experimental inference options
 
-All six options default to off. Use one at a time when benchmarking. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
+Only R9700 balanced enables route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other five options are off in every preset. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
 
 | CLI | TOML key | Behavior |
 | --- | --- | --- |

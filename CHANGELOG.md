@@ -4,7 +4,8 @@
 
 ## Unreleased
 
-- **Experimental inference options.** Try expert read prediction, history-based eviction, adaptive DSpark width, short IQ tiles on HIP, clustered long-context indexing or partial IQ loading. All six are off by default. Cache placement and batch boundaries can affect approximate presets. Clustered indexing and partial IQ loading change the computation. See the README for requirements and timing counters.
+- **R9700 balanced.** Recent routing history now guides expert cache eviction. Across three 4K prompts, SSD reads during generation fell from 21.45 to 11.96 GiB and decode speed went from 35.97 to 35.36 tok/s. On 512 teacher positions, mean KL fell from 0.2720 to 0.2635 and top-1 matches fell from 435 to 432. Use `--no-route-history` to restore the previous behavior.
+- **Experimental inference options.** Try expert read prediction, adaptive DSpark width, short IQ tiles on HIP, clustered long-context indexing or partial IQ loading. All five are off by default. Cache placement and batch boundaries can affect approximate presets. Clustered indexing and partial IQ loading change the computation. See the README for requirements and timing counters.
 
 ## 0.3.1 (2026-12-14)
 

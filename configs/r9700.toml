@@ -5,6 +5,9 @@ extends = "r9700-classic.toml"
 [engine]
 host_tail_keep = 4
 
+[cache]
+route_history = true
+
 [gpu]
 wmma_dense = true
 wmma_experts = true

@@ -535,9 +535,17 @@ mod tests {
     }
 
     #[test]
-    fn research_options_are_opt_in() {
-        for file in ["configs/r9700.toml", "configs/gb10-fast.toml"] {
+    fn only_r9700_balanced_enables_route_history() {
+        for file in [
+            "configs/r9700.toml",
+            "configs/gb10.toml",
+            "configs/gb10-fast.toml",
+        ] {
             let base = printed(&["--config", file, "--print-config"]);
+            assert_eq!(
+                base["cache"]["route_history"].as_bool(),
+                Some(file == "configs/r9700.toml")
+            );
             let enabled = printed(&[
                 "--config",
                 file,
@@ -554,7 +562,6 @@ mod tests {
                 ("engine", "cluster_index"),
                 ("io", "layer_lookahead"),
                 ("speculative", "cost_draft"),
-                ("cache", "route_history"),
                 ("gpu", "iq_reuse"),
             ] {
                 assert_ne!(base[section].get(key).and_then(Value::as_bool), Some(true));
@@ -567,6 +574,7 @@ mod tests {
                     .unwrap_or_default(),
                 0
             );
+            assert_eq!(enabled["cache"]["route_history"].as_bool(), Some(true));
             assert_eq!(enabled["cache"]["adaptive_iq_mib"].as_integer(), Some(512));
         }
     }
@@ -858,7 +866,14 @@ mod tests {
         balanced["engine"]["host_tail_keep"] = Value::Integer(4);
         balanced["gpu"]["wmma_dense"] = Value::Boolean(true);
         balanced["gpu"]["wmma_experts"] = Value::Boolean(true);
+        assert_eq!(base["cache"]["route_history"].as_bool(), Some(false));
+        let previous = balanced.clone();
+        balanced["cache"]["route_history"] = Value::Boolean(true);
         for path in ["configs/r9700.toml", "configs/r9700-balanced.toml"] {
+            assert_eq!(
+                previous,
+                printed(&["--config", path, "--no-route-history", "--print-config"])
+            );
             assert_eq!(balanced, printed(&["--config", path, "--print-config"]));
         }
         let fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);

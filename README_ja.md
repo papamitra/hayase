@@ -19,11 +19,12 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 ## プリセット別の速度とKL
 
-速度の単位はtok/sです。R9700の既定とclassicは0.3.1向けの比較で各1回計測しました。ほかの行は0.3.0の速度と過去のKLです。— は未計測です。
+速度の単位はtok/sです。R9700のbalancedは履歴キャッシュ有効時の実測です。0.3.1の既定とclassicは各1回計測しました。ほかの行は0.3.0の速度と過去のKLです。— は未計測です。
 
 | GPU | 設定 | PP4K | PP16K | Decode | 平均KL (nat/token) ↓ |
 |---|---|---:|---:|---:|---:|
-| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | 453.32 | — | 35.87 | 0.2720 |
+| R9700 | [`r9700.toml`](configs/r9700.toml)（既定） | 458.57 | — | 35.36 | 0.2635 |
+| R9700 | balanced、`--no-route-history`（0.3.1の既定） | 453.32 | — | 35.87 | 0.2720 |
 | R9700 | [`r9700-classic.toml`](configs/r9700-classic.toml)（0.3.0の既定） | 324.96 | — | 42.33 | 0.3315 |
 | R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
 | R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
@@ -41,7 +42,7 @@ GB10の既定は6経路すべてを使い、DSparkとSSD上のexpertの省略を
 <details>
 <summary>計測手順とデータの出典</summary>
 
-各設定を1プロセス、1ストリームで計測しました。モデル読み込みと512トークンのウォームアップを除き、SSD読み出しを含みます。4K入力3件のDecodeは計765トークンです。R9700の既定とclassicは 58070a6 で4Kまで測定し、ほかの行は0.3.0で続けて16K入力3件も測定しました。
+各設定を1プロセス、1ストリームで計測しました。モデル読み込みと512トークンのウォームアップを除き、SSD読み出しを含みます。4K入力3件のDecodeは計765トークンです。R9700の現行balancedは eaf89a3 の `r9700.toml` に `--route-history` を追加した条件で、速度は2回目の値です。0.3.1の既定とclassicは 58070a6 で4Kまで測定し、ほかの行は0.3.0で続けて16K入力3件も測定しました。
 
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins
@@ -52,7 +53,7 @@ python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
 
 GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`, `r9700-classic.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
 
-KLは公開入力4件の各1,920トークンを使いました。58070a6 で既定を再現するには当時の `r9700.toml` に `--host-tail-keep 4 --wmma-dense --wmma-experts` を追加します。classicは当時の既定です。ほかのR9700のKLは 541cee6（現在のfastは当時の `r9700.toml`）、GB10は f1c55e4 で測定しました。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
+KLは公開入力4件の各1,920トークンを使いました。58070a6 で0.3.1の既定を再現するには当時の `r9700.toml` に `--host-tail-keep 4 --wmma-dense --wmma-experts` を追加します。classicは当時の既定です。ほかのR9700のKLは 541cee6（現在のfastは当時の `r9700.toml`）、GB10は f1c55e4 で測定しました。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
@@ -120,9 +121,9 @@ CUDAの既定では6件すべてを使います。HIPのQ8キャッシュ利用�
 
 入力処理を速めるには `configs/gb10-prefill.toml` を選べます。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10-fast.toml` と同じです。以前の4経路版は `--config configs/gb10-fast.toml --prefill-experts 4` で再現できます。
 
-## 実験用の推論設定
+## expertキャッシュと実験用の推論設定
 
-6項目とも既定では無効です。比較するときは1項目ずつ有効にしてください。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
+R9700のbalancedだけが履歴キャッシュを既定で使います。`--no-route-history` またはTOMLの `[cache]` で `route_history = false` を指定すると0.3.1の置換方式に戻せます。ほかの5項目は全プリセットで無効です。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
 
 | CLI | TOMLキー | 動作 |
 | --- | --- | --- |
