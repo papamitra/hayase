@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 long prompts.** The optional `configs/r9700-long.toml` preset skips upper layers in eligible intermediate text batches while keeping all six prefill routes in computed layers. It also changes which experts are read from disk during decode and verification. Approximate output and edit latency can change. Defaults are unchanged.
+
 - **Server compatibility.** Set `HAYASE_MODEL_ALIAS` to accept a previous model ID during a model switch. Responses still identify the active model. No alias is accepted by default.
 
 - **DeepSeek V4.1 diagnostics.** Timing and trace output now identify Flash 1017 and 1214 by GGUF version. Other or missing versions use the generic Flash label. The start event follows a successful GGUF open.

@@ -599,16 +599,17 @@ mod tests {
     }
 
     #[test]
-    fn only_r9700_balanced_enables_route_history() {
+    fn balanced_and_long_enable_route_history() {
         for file in [
             "configs/r9700.toml",
+            "configs/r9700-long.toml",
             "configs/gb10.toml",
             "configs/gb10-fast.toml",
         ] {
             let base = printed(&["--config", file, "--print-config"]);
             assert_eq!(
                 base["cache"]["route_history"].as_bool(),
-                Some(file == "configs/r9700.toml")
+                Some(file.starts_with("configs/r9700"))
             );
             let enabled = printed(&[
                 "--config",
@@ -924,6 +925,18 @@ mod tests {
         assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));
         assert!(!g["io"]["io_uring"].as_bool().unwrap());
         assert!(r["io"]["io_uring"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn long_text_keeps_balanced_geometry_and_full_prefill_routes() {
+        let mut expected = printed(&["--config", "configs/r9700.toml", "--print-config"]);
+        expected["engine"]["skip_interior"] = Value::Boolean(true);
+        expected["engine"]["ssd_tail_keep"] = Value::Integer(2);
+        expected["engine"]["ssd_skip_coverage_pct"] = Value::Integer(60);
+        let long = printed(&["--config", "configs/r9700-long.toml", "--print-config"]);
+        assert_eq!(long, expected);
+        assert_eq!(long["engine"]["prefill_experts"].as_integer(), Some(6));
+        assert_eq!(long["engine"]["disk_keep"].as_integer(), Some(6));
     }
 
     #[test]

@@ -151,7 +151,9 @@ For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.tom
 
 ## Expert cache and experimental inference options
 
-Only R9700 balanced enables route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The remaining options are off in every preset. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
+For long text on R9700, pass `--config configs/r9700-long.toml` with the same model, profile and draft paths as balanced. It enables `--skip-interior` without moving chunk boundaries. A prompt that fits in one chunk cannot benefit from this skip. During decode and verification, eligible local experts covering at least 60% of the routed weight allow all disk reads for that position to be skipped. Below that threshold, disk-only experts through rank two are eligible. Batched verification can share experts across positions.
+
+R9700 balanced and long enable route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other options below are off in all presets except for `--skip-interior` in long. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
 
 | CLI | TOML key | Behavior |
 | --- | --- | --- |
