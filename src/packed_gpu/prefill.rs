@@ -2402,13 +2402,26 @@ mod tests {
         let output = Buffer::new(ROWS * MAX * 4)?;
         let routes = Buffer::new(MAX * size_of::<PrefillUse>())?;
         let scratch = Buffer::new(ROWS * COLS * 3)?;
-        for (kind, bytes) in [(8, 34), (16, 66), (17, 74), (18, 98), (19, 50), (22, 82)] {
+        for (kind, bytes) in [
+            (8, 34),
+            (10, 84),
+            (16, 66),
+            (17, 74),
+            (18, 98),
+            (19, 50),
+            (22, 82),
+        ] {
             let elements = if kind == 8 { 32 } else { 256 };
             let mut weights = vec![0u8; ROWS * (COLS / elements) * bytes * 2];
             for (i, block) in weights.chunks_exact_mut(bytes).enumerate() {
                 block[..2].copy_from_slice(&0x1800u16.to_le_bytes());
                 for (j, b) in block[2..].iter_mut().enumerate() {
                     *b = (i * 73 + j * 31) as u8;
+                }
+            }
+            if kind == 10 {
+                for block in weights.chunks_exact_mut(bytes) {
+                    block[80..].copy_from_slice(&[19, 20, 17, 19]);
                 }
             }
             let matrices = upload(&weights)?;
@@ -2492,7 +2505,7 @@ mod tests {
                     }
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
-                    if wmma {
+                    if wmma && kind != 10 {
                         if down && n >= 32 {
                             assert_eq!(got, run(16)?, "tiled down kind={kind} n={n}");
                         }

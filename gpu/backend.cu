@@ -1067,6 +1067,13 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
     void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false, bool reuse = false) {
 #if defined(__HIP__)
+    if constexpr (Kind == 10) {
+        if (down && tokens >= 8 && rows % 4 == 0) {
+            const dim3 grid((tokens - 1) / 8 + 1, (rows / 4 - 1) / Q8Waves + 1);
+            tiled_q2_down<<<grid, Threads>>>(weights, input, output, uses, rows, columns, tokens);
+            return;
+        }
+    }
     if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
         // The per-16 scales in IQ2_XS and IQ2_S require twice as many
         // FP32 rescalings. Prefer the expanded path for larger groups.

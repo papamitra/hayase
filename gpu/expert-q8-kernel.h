@@ -447,6 +447,52 @@ __device__ __forceinline__ float scatter_sum(float (&v)[Count], unsigned lane) {
     return v[0];
 }
 
+#if defined(__HIP__)
+// Share each Q2_K scale/minimum across eight tokens and the Q8 byte sum
+// across four outputs. Preserve the pair kernel's FMA order per lane.
+__global__ void tiled_q2_down(const uint8_t* weights, const ExpertQ8Block* inputs,
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens) {
+    constexpr unsigned Rows = 4, Tile = 8;
+    const unsigned row = (blockIdx.y * Q8Waves + threadIdx.x / Q8Width) * Rows;
+    if (row >= rows) return;
+    const unsigned first = blockIdx.x * Tile;
+    const unsigned lane = threadIdx.x % Q8Width;
+    float sums[Rows * Tile]{};
+    for (unsigned base = 0; base < columns / 256; ++base) {
+        uint32_t a[Rows], b[Rows];
+        float scale[Rows], minimum[Rows];
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            const auto* block = weights + (uint64_t(row + r) * (columns / 256) + base) * 84;
+            const unsigned sm = block[lane / 2];
+            const auto* p = block + 16 + lane / 16 * 32 + lane % 4 * 8;
+            const unsigned shift = (lane / 4 % 4) * 2;
+            a[r] = (le(p, 4) >> shift) & 0x03030303;
+            b[r] = (le(p + 4, 4) >> shift) & 0x03030303;
+            scale[r] = half_value(block + 80) * (sm & 15);
+            minimum[r] = half_value(block + 82) * (sm >> 4);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Tile; ++i) {
+            const auto& x = inputs[uint64_t(min(first + i, tokens - 1)) * (columns / 32) + base * 8 + lane / 4];
+            const auto lo = x.values[lane % 4 * 2], hi = x.values[lane % 4 * 2 + 1];
+            const int total = dot_four_bytes(0x01010101, hi, dot_four_bytes(0x01010101, lo, 0));
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const int dot = dot_four_bytes(b[r], hi, dot_four_bytes(a[r], lo, 0));
+                auto& sum = sums[r * Tile + i];
+                sum = fmaf(x.scale, scale[r] * dot - minimum[r] * total, sum);
+            }
+        }
+    }
+    static_assert(Rows * Tile == Q8Width);
+    float v = scatter_sum<1>(sums, lane);
+    const unsigned pos = first + lane % Tile;
+    if (pos < tokens)
+        output[uint64_t(uses[pos].slot) * rows + row + lane / Tile] = v;
+}
+#endif
+
 // Keep the lane assignment and FMA order identical with either layout.
 template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
