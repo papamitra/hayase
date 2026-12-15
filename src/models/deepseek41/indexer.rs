@@ -68,6 +68,34 @@ fn ordered_positions(selected: &[u64], count: usize, rows: &mut Vec<u32>) {
     }
 }
 
+// Build one 64-position bitmap per cache-line group. The unsigned
+// comparison is equivalent to score_key(x) <= cutoff, even for NaNs.
+#[cfg(all(feature = "hip", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+fn shortlist_wide(scores: &[f32], cutoff: u32, keys: &mut Vec<u64>) -> usize {
+    use std::arch::x86_64::*;
+    let mut chunks = scores.chunks_exact(64);
+    for (group, chunk) in chunks.by_ref().enumerate() {
+        let mask = |i| {
+            // The four unaligned loads each read 16 elements of this full chunk.
+            let raw = unsafe { _mm512_loadu_si512(chunk.as_ptr().add(i).cast()) };
+            let sign = _mm512_or_si512(_mm512_srai_epi32::<31>(raw), _mm512_set1_epi32(i32::MIN));
+            let ordered = _mm512_xor_si512(raw, sign);
+            u64::from(_mm512_cmpge_epu32_mask(
+                ordered,
+                _mm512_set1_epi32(!cutoff as i32),
+            ))
+        };
+        let mut bits = mask(0) | (mask(16) << 16) | (mask(32) << 32) | (mask(48) << 48);
+        while bits != 0 {
+            let j = bits.trailing_zeros() as usize;
+            keys.push(rank((group * 64 + j) as u32, chunk[j]));
+            bits &= bits - 1;
+        }
+    }
+    scores.len() - chunks.remainder().len()
+}
+
 // Use a sample only to choose a cutoff. Every score at or above it
 // participates, with the original position as the tie breaker. If the
 // sample was too optimistic, rank the entire row instead.
@@ -81,6 +109,25 @@ fn shortlist(scores: &[f32]) -> Option<Vec<u64>> {
     // Aim for 50% slack to keep a fallback uncommon even on a skewed row.
     let cutoff = *sample.select_nth_unstable((TOP + TOP / 2) / stride).1;
     let mut keys = Vec::with_capacity(TOP * 2);
+    #[cfg(all(feature = "hip", target_arch = "x86_64"))]
+    let scanned = if is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F was checked on this CPU.
+        unsafe { shortlist_wide(scores, cutoff, &mut keys) }
+    } else {
+        shortlist_portable(scores, cutoff, &mut keys)
+    };
+    #[cfg(not(all(feature = "hip", target_arch = "x86_64")))]
+    let scanned = shortlist_portable(scores, cutoff, &mut keys);
+    let tail = &scores[scanned..];
+    for (i, &score) in tail.iter().enumerate() {
+        if score_key(score) <= cutoff {
+            keys.push(rank((scores.len() - tail.len() + i) as u32, score));
+        }
+    }
+    (keys.len() >= TOP).then_some(keys)
+}
+
+fn shortlist_portable(scores: &[f32], cutoff: u32, keys: &mut Vec<u64>) -> usize {
     let mut chunks = scores.chunks_exact(16);
     for (group, chunk) in chunks.by_ref().enumerate() {
         let mut bits = 0u32;
@@ -93,13 +140,7 @@ fn shortlist(scores: &[f32]) -> Option<Vec<u64>> {
             bits &= bits - 1;
         }
     }
-    let tail = chunks.remainder();
-    for (i, &score) in tail.iter().enumerate() {
-        if score_key(score) <= cutoff {
-            keys.push(rank((scores.len() - tail.len() + i) as u32, score));
-        }
-    }
-    (keys.len() >= TOP).then_some(keys)
+    scores.len() - chunks.remainder().len()
 }
 
 fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) {
@@ -486,6 +527,47 @@ mod tests {
                 let expected = slot.rows.clone();
                 slot.update_visible(24, n - 1, 1, &compact);
                 assert_eq!(slot.rows, expected);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "hip", target_arch = "x86_64"))]
+    #[test]
+    fn wide_cutoff_matches_every_portable_candidate() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut seed = 1u32;
+        let data: Vec<_> = (0..16448)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match i % 11 {
+                    0 => 0.,
+                    1 => -0.,
+                    2 => f32::NAN,
+                    3 => -f32::NAN,
+                    _ => f32::from_bits(seed),
+                }
+            })
+            .collect();
+        for n in [8192, 8193, 8208, 8239, 8255, 16384, 16447] {
+            let row = &data[..n];
+            for cutoff in [
+                0,
+                1,
+                score_key(0.),
+                score_key(-0.),
+                score_key(f32::NAN),
+                score_key(1.25),
+                u32::MAX,
+            ] {
+                let mut actual = Vec::new();
+                // SAFETY: checked above.
+                let scanned = unsafe { shortlist_wide(row, cutoff, &mut actual) };
+                assert_eq!(scanned, n / 64 * 64);
+                let mut expected = Vec::new();
+                shortlist_portable(&row[..scanned], cutoff, &mut expected);
+                assert_eq!(actual, expected);
             }
         }
     }

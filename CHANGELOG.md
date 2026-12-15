@@ -6,6 +6,8 @@
 
 - **R9700 long prompts.** For Q8 prefill batches of at least 512 tokens with GPU residuals, GPU routing and all six routes enabled, Hayase now counts routes on the GPU and reads the selections back in one or two transfers per layer. The shared expert runs while the CPU prepares the other experts. Near ties, weight normalization and the final sum retain their previous arithmetic.
 
+- **Attention indexing.** On x86-64 HIP systems with AVX-512F, Hayase checks 64 scores at a time when shortlisting rows from long attention histories. The cutoff, handling of ties and order of selected rows are unchanged. Other CPUs keep the portable implementation.
+
 ## 0.3.2 (2026-12-15)
 
 - **DeepSeek V4.1 Flash 1214.** The README now covers 1214 setup and omits the previous preset benchmarks. A dedicated 1214 refusal suppression vector is available with `--uncensor assets/abl/v41-1214-mrfakename.abl`. The 1017 vector keeps its original path. Timing and trace events identify both revisions from GGUF metadata.
