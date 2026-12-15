@@ -2387,7 +2387,7 @@ mod tests {
         check_expert_rows::<13>(false)?;
         check_expert_rows::<16>(false)?;
         #[cfg(feature = "hip")]
-        check_expert_rows::<32>(true)?;
+        check_expert_rows::<64>(true)?;
         Ok(())
     }
     fn check_expert_rows<const ROWS: usize>(wmma: bool) -> io::Result<()> {
@@ -2430,8 +2430,8 @@ mod tests {
             let matrices = upload(&weights)?;
             for n in [
                 3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20, 21, 24, 25, 32, 33, 40,
-                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 256, 257, 383,
-                384, 385, 1024, MAX,
+                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 191, 192, 193, 256,
+                257, 383, 384, 385, 1024, MAX,
             ] {
                 if n > 97 && (!wmma || n > 193 && !matches!(kind, 8 | 16 | 17 | 19 | 22)) {
                     continue;

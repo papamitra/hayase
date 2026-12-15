@@ -1099,8 +1099,9 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         if constexpr (Kind == 16 || Kind == 19 || fine) {
             // Reuse the idle up buffer for expanded weights and padded inputs.
             // The fine formats use eight-element dots for large down batches.
-            const bool eligible = fine ? (down && tokens >= 384) : (up && tokens >= 256);
-            if (wmma && eligible && rows % 16 == 0 && columns % 256 == 0 && scratch) {
+            constexpr unsigned tile_rows = fine ? 32 : 16;
+            const bool eligible = fine ? (down && tokens > 128) : (up && tokens >= 256);
+            if (wmma && eligible && rows % tile_rows == 0 && columns % 256 == 0 && scratch) {
                 constexpr unsigned projections = fine ? 1 : 2;
                 const unsigned groups = columns / 8;
                 const uint64_t needed = (uint64_t(projections) * rows + ((uint64_t(tokens) + 15) / 16) * 16) * groups;
@@ -1112,7 +1113,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                         weights, up, decoded, groups, count);
                     pack_ordered_inputs<fine><<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
                         input, packed, uses, groups, tokens * groups);
-                    ordered_expert<fine><<<dim3(rows / 16, (tokens + 15) / 16), 512>>>(
+                    ordered_expert<fine><<<dim3(rows / tile_rows, (tokens + 15) / 16), 512>>>(
                         decoded, packed, output, uses, rows, groups, tokens);
                     return;
                 }

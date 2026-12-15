@@ -118,9 +118,11 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                               const PrefillExpertUse* uses, unsigned rows, unsigned groups, unsigned tokens) {
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned col = lane % 16, half_wave = lane / 16;
-    const unsigned row = blockIdx.x * 16 + col, token = min(blockIdx.y * 16 + col, tokens - 1);
+    // Share one input across gate and up, or two adjacent down tiles.
+    const unsigned row = blockIdx.x * (Down ? 32 : 16) + col;
+    const unsigned token = min(blockIdx.y * 16 + col, tokens - 1);
     constexpr unsigned Projections = Down ? 1 : 2;
-    float sums[2][Projections][8]{};
+    float sums[2][2][8]{};
     for (unsigned base = wave; base < groups; base += 32) {
         const unsigned k = base + half_wave * 16;
         const auto x = input[ordered_group(token, k, groups)];
@@ -129,8 +131,8 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
             const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
             const float scales = __shfl(x.scale, h * 16 + (lane + half_wave * 8) % 16, 32);
 #pragma unroll
-            for (unsigned p = 0; p < Projections; ++p) {
-                const auto w = weights[p * rows * groups + ordered_group(row, k, groups)];
+            for (unsigned p = 0; p < 2; ++p) {
+                const auto w = weights[ordered_group(row + p * (Down ? 16 : rows), k, groups)];
                 const Packed8 b{int(w.low), int(w.high)};
                 const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
                 const float weight_scale = __shfl(w.scale, h * 16 + col, 32);
@@ -143,27 +145,29 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
             }
         }
     }
-    __shared__ float partial[Projections][16][8][32];
+    __shared__ float partial[2][16][8][32];
 #pragma unroll
-    for (unsigned p = 0; p < Projections; ++p)
+    for (unsigned p = 0; p < 2; ++p)
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i)
             partial[p][wave][i][lane] = sums[0][p][i] + sums[1][p][i];
     __syncthreads();
-    const unsigned pos = blockIdx.y * 16 + wave + half_wave * 8;
-    if (wave >= 8 || pos >= tokens) return;
+    // Eight waves reduce each output tile. Gate and up share an output.
+    const unsigned tile = wave / 8;
+    const unsigned pos = blockIdx.y * 16 + wave % 8 + half_wave * 8;
+    if ((!Down && tile != 0) || pos >= tokens) return;
     float v[Projections][16];
 #pragma unroll
     for (unsigned p = 0; p < Projections; ++p) {
 #pragma unroll
-        for (unsigned j = 0; j < 16; ++j) v[p][j] = partial[p][j][wave][lane];
+        for (unsigned j = 0; j < 16; ++j) v[p][j] = partial[Down ? tile : p][j][wave % 8][lane];
 #pragma unroll
         for (unsigned d = 8; d; d /= 2)
 #pragma unroll
             for (unsigned j = 0; j < d; ++j) v[p][j] += v[p][j + d];
     }
     if constexpr (Down)
-        output[size_t(uses[pos].slot) * rows + row] = v[0][0];
+        output[size_t(uses[pos].slot) * rows + row + tile * 16] = v[0][0];
     else
         output[size_t(pos) * rows + row] = expert_activation(v[0][0], v[1][0], uses[pos].scale);
 }
