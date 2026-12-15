@@ -113,6 +113,34 @@ __global__ void pack_ordered_inputs(const ExpertQ8Block* input, ExpertWeightGrou
     dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], scale};
 }
 
+template<bool Down, unsigned Columns>
+__device__ __forceinline__ void finish_ordered_expert(const float partial[2][Columns][8][32],
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned row, unsigned first, unsigned tokens) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned half_wave = lane / 16;
+    __syncthreads();
+    const unsigned pos = first + wave + half_wave * 8;
+    if (wave >= 8 || pos >= tokens) return;
+    float result[2];
+#pragma unroll
+    for (unsigned p = 0; p < 2; ++p) {
+        float v[Columns];
+#pragma unroll
+        for (unsigned j = 0; j < Columns; ++j) v[j] = partial[p][j][wave][lane];
+#pragma unroll
+        for (unsigned d = Columns / 2; d; d /= 2)
+#pragma unroll
+            for (unsigned j = 0; j < d; ++j) v[j] += v[j + d];
+        result[p] = v[0];
+    }
+    if constexpr (Down) {
+        output[size_t(uses[pos].slot) * rows + row] = result[0];
+        output[size_t(uses[pos].slot) * rows + row + 16] = result[1];
+    } else {
+        output[size_t(pos) * rows + row] = expert_activation(result[0], result[1], uses[pos].scale);
+    }
+}
+
 // Adjacent eight-element groups share both Q8 and IQ scales. Each
 // half-wave supplies one group. Mask one half of the input per WMMA to
 // preserve separate integer dots and the expanded kernel's FP32 order.
@@ -175,27 +203,55 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                 if constexpr (Down) v += sums[1][h][p][i];
                 partial[p][wave * 2 + h][i][lane] = v;
             }
-    __syncthreads();
-    const unsigned pos = blockIdx.x * 16 + wave + half_wave * 8;
-    if (wave >= 8 || pos >= tokens) return;
-    float result[2];
+    finish_ordered_expert<Down, Columns>(partial, output, uses, rows, row, blockIdx.x * 16, tokens);
+}
+
+// IQ1_S and IQ2_XXS share a scale across four consecutive eight-byte
+// dots. Assign eight waves per projection and keep those four dots
+// separate until the original 32-column reduction.
+__global__ void ordered_gate32(const ExpertWeightGroup* __restrict__ weights,
+                             const ExpertWeightGroup* __restrict__ input, float* output,
+                             const PrefillExpertUse* uses, unsigned rows, unsigned groups, unsigned tokens) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned col = lane % 16, half_wave = lane / 16;
+    const unsigned row = (blockIdx.y * 2 + blockIdx.x % 2) * 16 + col;
+    const unsigned first = (blockIdx.x / 2) * 16;
+    const unsigned projection = wave / 8, slice = wave % 8;
+    float sums[4][8]{};
+    // Use the exact biased integer conversion described in ordered_expert.
+    constexpr float Bias = 0x1.8p23f;
+    const Dot8 initial = Dot8{} + __float_as_int(Bias);
+    for (unsigned step = 0; step < groups; step += 32) {
+        const unsigned k = step + slice * 4 + half_wave;
+        const auto* x = input + ordered_group(first + col, k, groups);
+        const auto* w = weights + ordered_group(row + projection * rows, k, groups);
 #pragma unroll
-    for (unsigned p = 0; p < 2; ++p) {
-        float v[Columns];
+        for (unsigned pair = 0; pair < 2; ++pair) {
+            // Two groups apart in the packed layout of 16 rows.
+            const auto a = x[pair * 32];
+            const auto b = w[pair * 32];
 #pragma unroll
-        for (unsigned j = 0; j < Columns; ++j) v[j] = partial[p][j][wave][lane];
+            for (unsigned h = 0; h < 2; ++h) {
+                const Packed8 av = half_wave == h ? Packed8{int(a.low), int(a.high)} : Packed8{};
+                const Packed8 bv{int(b.low), int(b.high)};
+                const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, av, true, bv, initial, false);
 #pragma unroll
-        for (unsigned d = Columns / 2; d; d /= 2)
-#pragma unroll
-            for (unsigned j = 0; j < d; ++j) v[j] += v[j + d];
-        result[p] = v[0];
+                for (unsigned i = 0; i < 8; ++i) {
+                    const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x->scale),
+                        i * 0x11111111u, i * 0x11111111u, false, false));
+                    float& sum = sums[pair * 2 + h][i];
+                    sum = fmaf(__int_as_float(dot[i]) - Bias, scale * w->scale, sum);
+                }
+            }
+        }
     }
-    if constexpr (Down) {
-        output[size_t(uses[pos].slot) * rows + row] = result[0];
-        output[size_t(uses[pos].slot) * rows + row + 16] = result[1];
-    } else {
-        output[size_t(pos) * rows + row] = expert_activation(result[0], result[1], uses[pos].scale);
-    }
+    __shared__ float partial[2][32][8][32];
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i)
+            partial[projection][slice * 4 + j][i][lane] = sums[j][i];
+    finish_ordered_expert<false, 32>(partial, output, uses, rows, row, first, tokens);
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.

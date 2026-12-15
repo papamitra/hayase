@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 expert prefill.** The Q8 WMMA path for IQ1_S and IQ2_XXS now reuses one scale across four eight-element dot products in fused gate/up projections. This speeds up batches with at least 129 positions per expert and a row count divisible by 32 while preserving the FP32 summation order.
+
 - **R9700 long prompts.** For Q8 prefill batches of at least 512 tokens with GPU residuals, GPU routing and all six routes enabled, Hayase now counts routes on the GPU and reads the selections back in one or two transfers per layer. The shared expert runs while the CPU prepares the other experts. Near ties, weight normalization and the final sum retain their previous arithmetic.
 
 - **Attention indexing.** On x86-64 HIP systems with AVX-512F, Hayase checks 64 scores at a time when shortlisting rows from long attention histories. The cutoff, handling of ties and order of selected rows are unchanged. Other CPUs keep the portable implementation.

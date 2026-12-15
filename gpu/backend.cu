@@ -1119,6 +1119,14 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                         ordered_expert<true><<<grid, 256>>>(decoded, packed, output, uses, rows, groups, tokens);
                     } else {
                         pack_ordered_inputs<false><<<input_grid, 128>>>(input, packed, uses, groups, tokens);
+                        if constexpr (Kind == 16 || Kind == 19) {
+                            // Schedule two adjacent 16-row tiles per input tile.
+                            if (rows % 32 == 0) {
+                                ordered_gate32<<<dim3(grid.x * 2, grid.y / 2), 512>>>(
+                                    decoded, packed, output, uses, rows, groups, tokens);
+                                return;
+                            }
+                        }
                         ordered_expert<false><<<grid, 512>>>(decoded, packed, output, uses, rows, groups, tokens);
                     }
                     return;
