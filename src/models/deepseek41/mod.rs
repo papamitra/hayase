@@ -1200,22 +1200,33 @@ impl<'a> DeepSeek41<'a> {
     }
 
     fn engram_gate(streams: &mut [f32], projected: &[f32], gate_weights: &[f32]) {
-        let value = &projected[STREAMS * DIM..];
-        let weights = gate_weights.chunks_exact(DIM);
-        for (i, (stream, weight)) in streams.chunks_exact_mut(DIM).zip(weights).enumerate() {
-            let key = &projected[i * DIM..(i + 1) * DIM];
-            // Interleave the three independent sums without changing the order
-            // of additions within any one of them.
-            let (mut dot, mut stream_sq, mut key_sq) = (-0.0_f32, -0.0_f32, -0.0_f32);
-            for ((&x, &k), &w) in stream.iter().zip(key).zip(weight) {
-                dot += x * w * k;
-                stream_sq += x * x;
-                key_sq += k * k;
+        const { assert!(STREAMS.is_multiple_of(2)) };
+        let (keys, value) = projected.split_at(STREAMS * DIM);
+        let streams = streams.as_chunks_mut::<DIM>().0;
+        let keys = keys.as_chunks::<DIM>().0;
+        let weights = gate_weights.as_chunks::<DIM>().0;
+        // Advance two streams together. Each of the six independent FP32
+        // reductions still traverses the embedding in its original order.
+        let mut dot = [-0.0f32; STREAMS];
+        let mut stream_sq = [-0.0f32; STREAMS];
+        let mut key_sq = [-0.0f32; STREAMS];
+        for base in (0..STREAMS).step_by(2) {
+            for j in 0..DIM {
+                for i in base..base + 2 {
+                    let x = streams[i][j];
+                    let k = keys[i][j];
+                    dot[i] += x * weights[i][j] * k;
+                    stream_sq[i] += x * x;
+                    key_sq[i] += k * k;
+                }
             }
-            let dot =
-                dot * inverse_rms_from_sum(stream_sq, DIM) * inverse_rms_from_sum(key_sq, DIM)
-                    / (DIM as f32).sqrt();
-            let gate = sigmoid(dot.abs().max(1e-6).sqrt().copysign(dot));
+        }
+        for (i, stream) in streams.iter_mut().enumerate() {
+            let v = dot[i]
+                * inverse_rms_from_sum(stream_sq[i], DIM)
+                * inverse_rms_from_sum(key_sq[i], DIM)
+                / (DIM as f32).sqrt();
+            let gate = sigmoid(v.abs().max(1e-6).sqrt().copysign(v));
             for (dst, src) in stream.iter_mut().zip(value) {
                 *dst += gate * src;
             }
