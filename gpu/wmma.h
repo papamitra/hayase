@@ -90,22 +90,27 @@ __device__ __forceinline__ unsigned ordered_group(unsigned row, unsigned k, unsi
 template<unsigned Kind, unsigned Bytes>
 __global__ void pack_ordered_weights(const uint8_t* weights, const uint8_t* up, ExpertWeightGroup* dst,
                                   unsigned groups, unsigned count) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned offset = i < count ? 0 : count;
-    const unsigned j = i - offset;
+    // Map each half-wave to consecutive destinations instead of scattering
+    // the expanded weights of a single row across the entire tile.
+    const unsigned row = blockIdx.y * 16 + threadIdx.x % 16;
+    const unsigned k = blockIdx.x * 8 + threadIdx.x / 16;
+    const unsigned offset = blockIdx.z * count;
     const auto* src = offset ? up : weights;
-    dst[offset + ordered_group(j / groups, j % groups, groups)] =
-        expert_weight_group<Kind>(src + (j / 32) * Bytes, j % 32);
+    dst[offset + ordered_group(row, k, groups)] =
+        expert_weight_group<Kind>(src + ((row * groups + k) / 32) * Bytes, k % 32);
 }
 
 template<bool Down>
 __global__ void pack_ordered_inputs(const ExpertQ8Block* input, ExpertWeightGroup* dst,
-                                 const PrefillExpertUse* uses, unsigned groups, unsigned count) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const unsigned row = i / groups, k = i % groups;
-    const auto& x = input[size_t(Down ? row : uses[row].token) * (groups / 4) + k / 4];
-    dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], x.scale};
+                                   const PrefillExpertUse* uses, unsigned groups, unsigned tokens) {
+    const unsigned row = blockIdx.y * 16 + threadIdx.x % 16;
+    const unsigned k = blockIdx.x * 8 + threadIdx.x / 16;
+    const unsigned src = min(row, tokens - 1);
+    const auto& x = input[size_t(Down ? src : uses[src].token) * (groups / 4) + k / 4];
+    // Odd groups feed the upper half-wave, which accumulates tokens 8..15.
+    // Rotate only their scales once here, including the padded last tile.
+    const float scale = __shfl_xor(x.scale, (k & 1) * 8, 32);
+    dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], scale};
 }
 
 // Adjacent eight-element groups share both Q8 and IQ scales. Each
@@ -118,8 +123,8 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned col = lane % 16, half_wave = lane / 16;
     // Share one input across gate and up, or two adjacent down tiles.
-    const unsigned row = blockIdx.x * (Down ? 32 : 16) + col;
-    const unsigned token = min(blockIdx.y * 16 + col, tokens - 1);
+    const unsigned row = blockIdx.y * (Down ? 32 : 16) + col;
+    const unsigned token = blockIdx.x * 16 + col;
     // Gate/up uses 16 waves. Down uses eight waves, combining k and k+16
     // in registers before writing the remaining reduction tree to LDS.
     constexpr unsigned Pairs = Down ? 2 : 1;
@@ -130,7 +135,6 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
         for (unsigned pair = 0; pair < Pairs; ++pair) {
             const unsigned k = base + pair * 16 + half_wave;
             const auto x = input[ordered_group(token, k, groups)];
-            const float scales = __shfl(x.scale, (lane + half_wave * 8) % 16, 32);
 #pragma unroll
             for (unsigned h = 0; h < 2; ++h) {
                 const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
@@ -141,7 +145,7 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                     const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
 #pragma unroll
                     for (unsigned i = 0; i < 8; ++i) {
-                        const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(scales),
+                        const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x.scale),
                             i * 0x11111111u, i * 0x11111111u, false, false));
                         float& sum = sums[pair][h][p][i];
                         sum = fmaf(float(dot[i]), scale * w.scale, sum);
@@ -162,7 +166,7 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                 partial[p][wave * 2 + h][i][lane] = v;
             }
     __syncthreads();
-    const unsigned pos = blockIdx.y * 16 + wave + half_wave * 8;
+    const unsigned pos = blockIdx.x * 16 + wave + half_wave * 8;
     if (wave >= 8 || pos >= tokens) return;
     float result[2];
 #pragma unroll

@@ -1110,15 +1110,16 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     const unsigned count = rows * groups;
                     auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
                     auto* packed = decoded + projections * count;
-                    pack_ordered_weights<Kind, Bytes><<<projections * count / Threads, Threads>>>(
-                        weights, up, decoded, groups, count);
-                    const unsigned blocks = (tokens * groups + Threads - 1) / Threads;
-                    const dim3 grid(rows / tile_rows, (tokens + 15) / 16);
+                    // Each 128-thread pack block writes 16 rows of eight groups.
+                    const dim3 weight_grid(groups / 8, rows / 16, projections);
+                    const dim3 input_grid(groups / 8, (tokens + 15) / 16);
+                    pack_ordered_weights<Kind, Bytes><<<weight_grid, 128>>>(weights, up, decoded, groups, count);
+                    const dim3 grid(input_grid.y, rows / tile_rows);
                     if (down) {
-                        pack_ordered_inputs<true><<<blocks, Threads>>>(input, packed, uses, groups, tokens * groups);
+                        pack_ordered_inputs<true><<<input_grid, 128>>>(input, packed, uses, groups, tokens);
                         ordered_expert<true><<<grid, 256>>>(decoded, packed, output, uses, rows, groups, tokens);
                     } else {
-                        pack_ordered_inputs<false><<<blocks, Threads>>>(input, packed, uses, groups, tokens * groups);
+                        pack_ordered_inputs<false><<<input_grid, 128>>>(input, packed, uses, groups, tokens);
                         ordered_expert<false><<<grid, 512>>>(decoded, packed, output, uses, rows, groups, tokens);
                     }
                     return;
