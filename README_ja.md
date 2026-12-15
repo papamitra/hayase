@@ -4,76 +4,18 @@
 
 HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験的なLLM推論エンジンです。
 
-**現在のHayaseは、ほぼ DeepSeek V4.1 Flash 1017 の [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS)（GGUF）専用です。** 開発と実機検証はこの構成を中心に行っており、他のモデルや量子化形式での動作は保証していません。
+**対応モデル**　DeepSeek V4.1 Flash 1214 の [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS)（GGUF）に対応します。ほかの量子化形式での動作は保証していません。
 
 Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://github.com/zephel01/Abyss) と [Strata-DS](https://github.com/Jackwwg83/Strata-DS) の実装を参考にしています。
 
 ## 実機テスト環境
 
-両機種で DeepSeek V4.1 Flash 1017（GGUF、`UD-IQ2_XXS`）を使い、合成入力と公開データで推論をテストしました。
+1214の実モデルによる推論はR9700で確認しました。
 
 | ハードウェア | OS | メモリ | ストレージ | バックエンド |
 |---|---|---|---|---|
 | AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS（x86_64） | RAM 128 GB + VRAM 32 GB | NVMe SSD 2台 | HIP（`gfx1201`） |
 | NVIDIA GB10 | Ubuntu 24.04.5 LTS（aarch64） | 統合メモリ 128 GB | NVMe SSD 1台 | CUDA 13.0（`sm_121`） |
-
-## プリセット別の速度とKL
-
-速度の単位はtok/sです。表のR9700のbalancedはどちらも旧設定の8192幅です。0.3.1の既定とclassicは各1回計測しました。ほかの行は0.3.0の速度と過去のKLです。— は未計測です。
-
-| GPU | 設定 | PP4K | PP16K | Decode | 平均KL (nat/token) ↓ |
-|---|---|---:|---:|---:|---:|
-| R9700 | balanced（8K幅、履歴あり） | 458.57 | — | 35.36 | 0.2635 |
-| R9700 | balanced、8K幅、`--no-route-history`（0.3.1の既定） | 453.32 | — | 35.87 | 0.2720 |
-| R9700 | [`r9700-classic.toml`](configs/r9700-classic.toml)（0.3.0の既定） | 324.96 | — | 42.33 | 0.3315 |
-| R9700 | [`r9700-fast.toml`](configs/r9700-fast.toml) | 503.33 | 653.38 | 41.54 | 0.3761 |
-| R9700 | [`r9700-direct.toml`](configs/r9700-direct.toml) | 236.54 | 253.74 | 16.11 | 0.2271 |
-| GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | 40.56 | 41.94 | 7.86 | 0.2341 |
-| GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
-
-R9700の既定はlong（`auto`、[`r9700.toml`](configs/r9700.toml)、[`r9700-long.toml`](configs/r9700-long.toml)）です。長文の中間区間で再構築できる上層計算を省き、計算する層はWMMAで6経路を維持します。従来の設定は `--config configs/r9700-balanced.toml` で選べます。表のbalancedの数値はlongには適用されません。
-
-longとbalancedは入力を最大16,384トークンずつ処理し、重みキャッシュに22,080 MiBのVRAMを割り当てます。balancedで従来の幅と容量に戻すには `--prefill-chunk 8192 --vram-cache-mib 24640` を指定します。
-
-別途、R9700でABL1とDSparkを有効にし、16K入力3件をKV再利用なしで各256トークン生成する試験を2回行いました。新設定でPP16Kは559.38から624.24 tok/sに上がり、平均初トークン時間は29.29秒から26.25秒に短縮しました。生成中のSSD読み出しは3件合計で11.09から12.70 GiBに増えました。
-
-- **PP4K・PP16K**　合成の会話、HayaseのRustコード、合成の業務報告をそれぞれ4,096トークンと16,384トークンで処理しました。入力長ごとに3件の総入力トークン数を、最初の1トークンを計算するまでの合計時間で割りました。
-- **Decode**　4Kの各入力に対してgreedyで最大256トークンを生成しました。最初の1トークンを除いた実際の生成数を、その生成にかかった合計時間で割りました。16Kでは最初の1トークンで終了します。
-- **KL**　[brandonmusicの公開logits](https://huggingface.co/datasets/brandonmusic/DeepSeek-V4.1-Flash-1017-Teacher-Logits/tree/68379d81e1d7c4fd7569b8499adc3ff7c7179362)（[DeepSeek公式重み](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170)で算出）を参照し、別の計測で各入力の続き128位置を公開トークン列に固定しました。全語彙で求めた KL(参照 ‖ Hayase) の512位置平均です。小さいほど参照分布に近く、タスクの正答率とは異なります。DSparkの候補検証はKL計測に含みません。
-
-GB10の既定は6経路すべてを使い、DSparkとSSD上のexpertの省略を無効にしています。R9700の `r9700-direct.toml` はSSD上だけにある寄与率2%未満のexpertを省きます。
-
-<details>
-<summary>計測手順とデータの出典</summary>
-
-各設定を1プロセス、1ストリームで計測しました。モデル読み込みと512トークンのウォームアップを除き、SSD読み出しを含みます。4K入力3件のDecodeは計765トークンです。R9700の8192幅の履歴ありのbalancedは eaf89a3 の `r9700.toml` に `--route-history` を追加した条件で、速度は2回目の値です。0.3.1の既定とclassicは 58070a6 で4Kまで測定し、ほかの行は0.3.0で続けて16K入力3件も測定しました。
-
-```sh
-cargo build --locked --release --features hip,server --target-dir target --bins
-python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
-  --config configs/r9700-balanced.toml --model "$first_shard" \
-  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
-```
-
-GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700-balanced.toml`, `r9700-classic.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
-
-KLは公開入力4件の各1,920トークンを使いました。58070a6 で0.3.1の既定を再現するには当時の `r9700.toml` に `--host-tail-keep 4 --wmma-dense --wmma-experts` を追加します。classicは当時の既定です。ほかのR9700のKLは 541cee6（現在のfastは当時の `r9700.toml`）、GB10は f1c55e4 で測定しました。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
-
-```sh
-cargo build --locked --release --features hip,teacher-bench --target-dir target
-python3 tools/teacher_bench.py --fetch target/teacher
-./target/release/hayase --config configs/r9700-balanced.toml --model "$first_shard" \
-  --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft" \
-  --max-tokens 128 --timing --teacher-dir target/teacher \
-  >target/scores.jsonl 2>target/timing.jsonl
-python3 tools/teacher_bench.py --summarize target/scores.jsonl target/timing.jsonl
-```
-
-共通の外部expertプロファイルのSHA-256は `2fe610def36128ecfb4e250d8d886b9586e86abcdf4c0b834f5bb3b148af72f5` です。公開logits（MIT）はスクリプトで取得し、SHA-256を検証します。元の入力データには各配布元の条件が適用されます。
-
-[000 NVIDIA Agentic](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Agentic-v2), [076 Nebius SWE-agent](https://huggingface.co/datasets/nebius/SWE-agent-trajectories), [248 NVIDIA Competitive Programming](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Competitive-Programming-v2), [296 NVIDIA Chat](https://huggingface.co/datasets/nvidia/Nemotron-SFT-Instruction-Following-Chat-v3) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-
-</details>
 
 ## ビルド
 
@@ -95,6 +37,7 @@ HIP版ではAMD製CPUの待ち時間を短縮するため、`HSA_ENABLE_MWAITX=0
 
 ```sh
 cargo build --locked --release --features cuda,server --bin hayase-server --target-dir target
+export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
 export HAYASE_CHAT_TEMPLATE=/path/to/chat_template.jinja
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --config configs/gb10-fast.toml \
@@ -104,7 +47,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 DeepSeek V4.1のプロンプトを公式の [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) で組み立てるには、`cuda,deepseek-recipe` または `hip,deepseek-recipe` でビルドし、`HAYASE_CHAT_BACKEND=recipe` を設定します。Jinjaファイルは不要です。バックエンド未指定時は `HAYASE_CHAT_TEMPLATE` があれば従来のJinjaを使い、なければ組み込みのRecipeを使います。Recipeでは本文中の特殊トークンと同じ文字列を通常の文字として扱うため、入力ID列が変わる場合があります。推論と出力の解析は引き続きHayaseが行います。
 
-R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを使う場合は `--expert-mirror` を追加します。既定の待受は `127.0.0.1:8091`、モデルIDは `hayase-deepseek-v4.1-flash-1017` です。`HAYASE_BIND` と `HAYASE_MODEL_ID` で変更できます。HTTPで通信するため、外部からの接続にはTLSを終端するプロキシなどを使ってください。
+R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを使う場合は `--expert-mirror` を追加します。待受は既定で `127.0.0.1:8091` です。`HAYASE_BIND` で変更できます。1214のモデルIDは上の例のように `HAYASE_MODEL_ID` で指定してください。外部からの接続にはTLSを終端するプロキシなどを使ってください。
 
 切り替え前のモデルIDを1つだけチャット要求で受け付けるには `HAYASE_MODEL_ALIAS` を指定します。応答と `/v1/models` には稼働中のIDだけを表示します。
 
@@ -151,7 +94,7 @@ CUDAの既定では6件すべてを使います。HIPのQ8キャッシュ利用�
 
 ## expertキャッシュと実験用の推論設定
 
-R9700の長文向けには、balancedと同じモデル・プロファイル・ドラフトのパスで `--config configs/r9700-long.toml` を指定します。区間の境界を動かさずに `--skip-interior` を有効にします。1区間に収まる入力にはこの省略は効きません。デコードと投機検証では、利用対象のVRAM・RAM上のexpertが経路の重みの60%以上を占める位置では、SSD上だけにあるexpertをすべて省けます。60%未満では上位2位までが読み出し対象です。一括検証では複数の位置でexpertを共有する場合があります。
+R9700の既定（`auto`、`configs/r9700.toml`）は `configs/r9700-long.toml` です。区間の境界を動かさずに `--skip-interior` を有効にします。1区間に収まる入力にはこの省略は効きません。デコードと投機検証では、利用対象のVRAM・RAM上のexpertが経路の重みの60%以上を占める位置では、SSD上だけにあるexpertをすべて省けます。60%未満では上位2位までが読み出し対象です。一括検証では複数の位置でexpertを共有する場合があります。
 
 R9700のbalancedとlongが履歴キャッシュを既定で使います。`--no-route-history` またはTOMLの `[cache]` で `route_history = false` を指定すると0.3.1の置換方式に戻せます。以下のほかの項目はlongの `--skip-interior` を除き全プリセットで無効です。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
 
@@ -171,11 +114,11 @@ R9700のbalancedとlongが履歴キャッシュを既定で使います。`--no-
 
 ## 拒否抑制を使う
 
-[UD-IQ2_XXSの分割ファイル](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/tree/main/UD-IQ2_XXS)を6個すべて同じディレクトリに保存してください。`first_shard` にDeepSeek V4.1 Flash 1017の最初のGGUF分割ファイルを、`tokenizer_json` に公式トークナイザーのパスを設定してください。リポジトリのルートで次のコマンドを実行します。[公式トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/tokenizer.json)
+[UD-IQ2_XXSの分割ファイル](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS)を6個すべて同じディレクトリに保存してください。`first_shard` にDeepSeek V4.1 Flash 1214の最初のGGUF分割ファイルを、`tokenizer_json` に公式トークナイザーのパスを設定してください。リポジトリのルートで次のコマンドを実行します。[公式トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)
 
 ```sh
 ./target/release/hayase --ds41-text "$first_shard" 16 \
-    --uncensor assets/abl/v41-mrfakename.abl "$tokenizer_json" \
+    --uncensor assets/abl/v41-1214-mrfakename.abl "$tokenizer_json" \
     'The capital of France is'
 ```
 
