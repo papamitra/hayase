@@ -26,6 +26,23 @@ use tokenizers::Tokenizer;
 
 const DEFAULT_DSPARK_BACKOFF: usize = 4;
 
+// Avoid copying arbitrary metadata into timing logs.
+fn trace_model(version: Option<&str>) -> &'static str {
+    match version {
+        Some("1017") => "deepseek-v4.1-flash-1017",
+        Some("1214") => "deepseek-v4.1-flash-1214",
+        _ => "deepseek-v4.1-flash",
+    }
+}
+
+#[test]
+fn timing_labels_are_specific_only_for_known_versions() {
+    assert_eq!(trace_model(Some("1017")), "deepseek-v4.1-flash-1017");
+    assert_eq!(trace_model(Some("1214")), "deepseek-v4.1-flash-1214");
+    assert_eq!(trace_model(None), "deepseek-v4.1-flash");
+    assert_eq!(trace_model(Some("other")), "deepseek-v4.1-flash");
+}
+
 /// Indexed by the number of candidates actually sent to the target.
 /// Width zero includes empty proposals, but not backoff or n-gram rounds.
 #[derive(Default, Clone, Copy, serde::Serialize)]
@@ -850,6 +867,9 @@ pub(in crate::models) fn run_session(
         content: trace_content,
         detail: profile,
     });
+    let opened = trace.as_ref().map(|_| Instant::now());
+    let model = Gguf::open(Path::new(&path))?;
+    let model_open_ns = opened.map(|started| started.elapsed().as_nanos() as u64);
     if let Some(trace) = &trace {
         trace.emit(
             "start",
@@ -857,7 +877,7 @@ pub(in crate::models) fn run_session(
                 "engine_version": env!("CARGO_PKG_VERSION"),
                 "architecture": std::env::consts::ARCH,
                 "backend": if cfg!(feature = "hip") { "hip" } else { "cuda" },
-                "model": "deepseek-v4.1-flash-1017",
+                "model": trace_model(model.metadata.get("general.version").and_then(Value::as_str)),
                 "context_limit": context,
                 "input_kind": mode.name(),
                 "abl1": vector.is_some(),
@@ -865,9 +885,6 @@ pub(in crate::models) fn run_session(
             }),
         )?;
     }
-    let opened = trace.as_ref().map(|_| Instant::now());
-    let model = Gguf::open(Path::new(&path))?;
-    let model_open_ns = opened.map(|started| started.elapsed().as_nanos() as u64);
     let bos = token_id(&model, "tokenizer.ggml.bos_token_id")?;
     let eos = token_id(&model, "tokenizer.ggml.eos_token_id")?;
     let mut prompt = vec![bos];

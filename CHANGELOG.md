@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek V4.1 diagnostics.** Timing and trace output now identify Flash 1017 and 1214 by GGUF version. Other or missing versions use the generic Flash label. The start event follows a successful GGUF open.
+
 - **Long prompt comparisons.** With `--prompt-skip`, the optional `--rebuild-upper-cache` resets upper-layer expert history when a later chunk replaces the upper KV state. This reduces differences caused by skipping intermediate chunks, but can increase SSD reads and change approximate decode.
 
 - **R9700 expert prefill.** With `--wmma-experts`, IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S gate/up batches and IQ2_XS and IQ2_S down batches of more than 128 positions pack weights and activations in groups of 16 rows and share scales across adjacent eight-element dot products. Down projections also use uniform loop bounds across waves. The FP32 addition order is unchanged. R9700 now unpacks each 256-element IQ weight block in one workgroup to reduce preparation time.

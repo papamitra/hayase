@@ -1,4 +1,4 @@
-//! Single-sequence text inference for the DeepSeek V4.1 Flash 1017 GGUF layout.
+//! Single-sequence text inference for the DeepSeek V4.1 Flash GGUF layout.
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -274,7 +274,7 @@ impl Engram {
             || moduli.contains(&0)
             || token_map[2] == u64::MAX
         {
-            return Err(invalid("unexpected DS 1017 Engram metadata"));
+            return Err(invalid("unexpected DS V4.1 Flash Engram metadata"));
         }
         let rows = model
             .tensor("per_layer_token_embd.weight")?
@@ -605,7 +605,7 @@ impl<'a> DeepSeek41<'a> {
         }
         for (key, value) in expected {
             if model.metadata.get(key).and_then(Value::as_u64) != Some(value as u64) {
-                return Err(invalid(format!("unsupported DS 1017 setting {key}")));
+                return Err(invalid(format!("unsupported DS V4.1 Flash setting {key}")));
             }
         }
         let mut ratios = meta_array(model, "deepseek41.attention.compress_ratios")?;
@@ -616,7 +616,7 @@ impl<'a> DeepSeek41<'a> {
             || ratios.iter().any(|&ratio| ratio > 2)
             || source_layers != [2, 8, 14, 20]
         {
-            return Err(invalid("unexpected DS 1017 compression schedule"));
+            return Err(invalid("unexpected DS V4.1 Flash compression schedule"));
         }
         let mut sources = Vec::with_capacity(LAYERS);
         let mut source = 0;
