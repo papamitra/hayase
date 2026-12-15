@@ -45,6 +45,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+To keep all six routed experts on GB10, use `configs/gb10-quality.toml` in the command above. It processes prompts in chunks of 2,048 tokens and checks up to five DSpark proposals at a time. Hayase warms the cache at startup. A routing profile built from representative public or synthetic inputs can reduce SSD reads on the first request.
+
 To render DeepSeek V4.1 prompts with the official [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), build with `cuda,deepseek-recipe` or `hip,deepseek-recipe` and set `HAYASE_CHAT_BACKEND=recipe`. No Jinja file is needed. With this build, leaving the backend unset selects Jinja when `HAYASE_CHAT_TEMPLATE` is present and Recipe otherwise. Recipe treats literal special-token spellings in message text as ordinary text, which can change input IDs. Hayase still runs inference and parses the output.
 
 For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a second SSD. The HTTP listener defaults to `127.0.0.1:8091`. Override it with `HAYASE_BIND`. Set `HAYASE_MODEL_ID` as shown above to advertise 1214. Use a TLS proxy for remote access.

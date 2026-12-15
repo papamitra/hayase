@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 inference.** The optional `configs/gb10-quality.toml` preset keeps all six routed experts for prompt processing, decoding and draft verification. It uses 2,048-token prompt batches and up to five DSpark proposals. Provide a routing profile and DSpark weights as for `gb10-fast.toml`. Cache misses can increase SSD reads.
+
 - **DeepSeek V4.1 Flash 1214.** Hayase can now read the IQ4_NL Engram table in UD-IQ1_M GGUF shards. Both GPU backends unpack the selected rows directly from the original weights.
 
 - **Experimental R9700 prefill options.** Set `HAYASE_FUSE_DOWN=1` to quantize directly into the IQ2_XS/S down projection layout or `HAYASE_SHARE_KV=1` to share KV reads when scoring adjacent full attention windows. With interior skipping and the ordered Q8 path, `HAYASE_LAYER_PAIR=1` can reuse expert weights across two complete interior chunks of 4K or more. It reserves twice the prompt workspace capacity at startup and may require a smaller VRAM cache. Cache-dependent expert skipping can change subsequent logits. All three options default to off.
