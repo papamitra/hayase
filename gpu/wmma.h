@@ -130,7 +130,10 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
     constexpr unsigned Pairs = Down ? 2 : 1;
     constexpr unsigned Columns = 32 / Pairs;
     float sums[Pairs][2][2][8]{};
-    for (unsigned base = wave * 2; base < groups; base += 32) {
+    // Groups come in complete sets of 32. Give all down waves the same
+    // loop bounds and apply the wave offset only when addressing the pair.
+    for (unsigned step = Down ? 0 : wave * 2; step < groups; step += 32) {
+        const unsigned base = Down ? step + wave * 2 : step;
 #pragma unroll
         for (unsigned pair = 0; pair < Pairs; ++pair) {
             const unsigned k = base + pair * 16 + half_wave;

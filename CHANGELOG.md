@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **R9700 expert prefill.** With `--wmma-experts`, IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S gate/up batches and IQ2_XS and IQ2_S down batches of more than 128 positions pack weights and activations in groups of 16 rows and share scales across adjacent eight-element dot products. The FP32 addition order is unchanged.
+- **R9700 expert prefill.** With `--wmma-experts`, IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S gate/up batches and IQ2_XS and IQ2_S down batches of more than 128 positions pack weights and activations in groups of 16 rows and share scales across adjacent eight-element dot products. Down projections also use uniform loop bounds across waves. The FP32 addition order is unchanged.
 - **R9700 startup.** Hayase now loads copied expert caches of at least 1 GiB into RAM before registering them with the GPU to shorten model startup. If allocation or registration fails, it retries with the previous allocator.
 - **Long text prefill.** Optional `--skip-interior` with `--prompt-skip` avoids upper-layer work on intermediate chunks whose local state will be replaced. Edits can reuse a partial checkpoint when enough text follows to rebuild the upper layers. This can reduce SSD reads, increase replay for shorter edits and change cache-dependent decode results.
 - **Engram.** DeepSeek V4.1 speeds up CPU gating by processing two residual streams together while keeping the FP32 addition order within each stream.
