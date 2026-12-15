@@ -1735,8 +1735,10 @@ extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitR
     return RUNTIME(GetLastError)();
 }
 
+template<bool Prompt = false>
 __global__ void router_topk(const float* logits, const float* bias, RouterChoice* choices,
-                            unsigned count, unsigned top) {
+                            unsigned count, unsigned top, unsigned* counts = nullptr,
+                            float* ties = nullptr, PrefillExpertUse* shared = nullptr) {
     logits += size_t(blockIdx.x) * count;
     choices += size_t(blockIdx.x) * top;
     __shared__ unsigned selected;
@@ -1773,15 +1775,47 @@ __global__ void router_topk(const float* logits, const float* bias, RouterChoice
         __syncthreads();
         available = available && lane != selected;
     }
-    if (lane == 0 && uncertain) choices[0].id = NoChoice;
+    if constexpr (Prompt) {
+        // Each block owns one row. Pack near ties alongside the choices so
+        // the host can resolve them with its reference math in one read.
+        if (lane == 0) shared[blockIdx.x] = {blockIdx.x, blockIdx.x * (top + 1), 1.0f};
+        if (uncertain) {
+            if (lane == 0) {
+                selected = atomicAdd(counts + count, 1u);
+                choices[0] = {NoChoice, float(selected)};
+            }
+            __syncthreads();
+            if (lane < count)
+                ties[size_t(selected) * count + lane] = logits[lane];
+        } else if (lane < top) {
+            atomicAdd(counts + choices[lane].id, 1u);
+        }
+    } else if (lane == 0 && uncertain) choices[0].id = NoChoice;
 }
+
+#if defined(__HIP__)
+// Layout in 32-bit words: choices, per-expert counts, tie count, tie logits.
+extern "C" int ds_gpu_prompt_routes(const float* logits, const float* bias,
+                                     RouterChoice* choices, PrefillExpertUse* shared,
+                                     unsigned count, unsigned top, unsigned tokens) {
+    if (count > RouterThreads || top == 0 || top >= count || !tokens)
+        return hipErrorInvalidValue;
+    auto* counts = reinterpret_cast<unsigned*>(choices + size_t(tokens) * top);
+    auto* ties = reinterpret_cast<float*>(counts + count + 1);
+    auto status = hipMemsetAsync(counts, 0, (count + 1) * sizeof(unsigned), 0);
+    if (status != hipSuccess) return status;
+    router_topk<true><<<tokens, RouterThreads>>>(logits, bias, choices, count, top, counts,
+                                               ties, shared);
+    return hipGetLastError();
+}
+#endif
 
 extern "C" int ds_gpu_router_topk_batch(const float* logits, const float* bias,
                                         RouterChoice* choices,
                                         unsigned count, unsigned top, unsigned tokens) {
     if (count > RouterThreads || top == 0 || top >= count || !tokens)
         return RUNTIME(ErrorInvalidValue);
-    router_topk<<<tokens, RouterThreads>>>(logits, bias, choices, count, top);
+    router_topk<false><<<tokens, RouterThreads>>>(logits, bias, choices, count, top);
     return RUNTIME(GetLastError)();
 }
 

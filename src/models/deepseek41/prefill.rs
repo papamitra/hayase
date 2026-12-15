@@ -115,6 +115,20 @@ fn group_prompt_routes(
     for &(key, _) in &entries {
         offsets[key] += 1;
     }
+    let experts = prompt_ranges(names, &mut offsets);
+    let mut uses = vec![entries[0].1; entries.len()];
+    for (key, usage) in entries {
+        uses[offsets[key]] = usage;
+        offsets[key] += 1;
+    }
+    (uses, experts)
+}
+
+// Replace counts with insertion offsets in ascending expert order.
+fn prompt_ranges<'a>(
+    names: &'a LayerExperts,
+    offsets: &mut [usize; EXPERTS + 1],
+) -> Vec<PrefillExpert<'a>> {
     let mut experts = Vec::with_capacity(EXPERTS + 1);
     let mut start = 0;
     for (key, count) in offsets.iter_mut().enumerate() {
@@ -129,12 +143,51 @@ fn group_prompt_routes(
         *count = start;
         start = end;
     }
-    let mut uses = vec![entries[0].1; entries.len()];
-    for (key, usage) in entries {
-        uses[offsets[key]] = usage;
-        offsets[key] += 1;
+    experts
+}
+
+// The GPU counts every unpruned route. Scatter directly into expert ranges
+// in token order and keep the same slot numbers and host FP32 normalization.
+#[cfg(feature = "hip")]
+fn prompt_plan<'a>(
+    names: &'a LayerExperts,
+    choices: &[[RouterChoice; TOP_EXPERTS]],
+    counts: [usize; EXPERTS],
+) -> io::Result<(Vec<PrefillUse>, Vec<PrefillExpert<'a>>)> {
+    let rows = choices.len();
+    let stride = TOP_EXPERTS + 1;
+    if counts.iter().sum::<usize>() != rows * TOP_EXPERTS {
+        return Err(io::Error::other("invalid prompt route count"));
     }
-    (uses, experts)
+    let mut offsets = [rows; EXPERTS + 1];
+    offsets[1..].copy_from_slice(&counts);
+    let experts = prompt_ranges(names, &mut offsets);
+    let mut uses = vec![
+        PrefillUse {
+            token: 0,
+            slot: 0,
+            scale: 1.
+        };
+        rows * stride
+    ];
+    for (row, &picks) in choices.iter().enumerate() {
+        let token = row as u32;
+        let slot = (row * stride) as u32;
+        uses[row] = PrefillUse {
+            token,
+            slot,
+            scale: 1.,
+        };
+        for (rank, (id, scale)) in DeepSeek41::weighted_routes(picks)?.into_iter().enumerate() {
+            uses[offsets[id + 1]] = PrefillUse {
+                token,
+                slot: slot + rank as u32 + 1,
+                scale,
+            };
+            offsets[id + 1] += 1;
+        }
+    }
+    Ok((uses, experts))
 }
 
 // Select by actual contribution, retaining router order and the original
@@ -962,6 +1015,51 @@ impl DeepSeek41<'_> {
         part: usize,
         verification: bool,
     ) -> io::Result<()> {
+        let strength = self
+            .ablation
+            .as_ref()
+            .map_or(0.0, |edit| edit.strength(layer, Output::SharedExpert));
+        #[cfg(feature = "hip")]
+        if rows >= 512
+            && !verification
+            && self.gpu.has_gpu_router()
+            && self.prefill_experts == TOP_EXPERTS
+            && self.expert_mode == ExpertMode::Q8
+            && self.disk_tail.is_none()
+            && self.max_cold_share == 0.0
+            && let Some((choices, counts)) = self.measure(
+                |p| &mut p.router_ns,
+                |engine| {
+                    let gate = block(layer, "ffn_gate_inp.weight");
+                    let bias = engine.vector(&block(layer, "exp_probs_b.bias"), EXPERTS)?;
+                    engine.gpu.prompt_routes::<EXPERTS, TOP_EXPERTS>(
+                        engine.model,
+                        (&gate, layer),
+                        rows,
+                        |logits| ranked_router_choices(logits, &bias),
+                    )
+                },
+            )?
+        {
+            let names = LayerExperts::new(layer);
+            self.gpu
+                .start_prompt_shared(self.model, &names.expert(None, 1.0), rows, strength)?;
+            let (uses, experts) = prompt_plan(&names, &choices, counts)?;
+            if let Some(profile) = &mut self.routing_counts {
+                for (total, n) in profile[layer].iter_mut().zip(counts) {
+                    *total = total.saturating_add(n as u32);
+                }
+            }
+            self.observe_prompt(layer, rows, &experts);
+            return self.gpu.sum_residual_experts(
+                self.model,
+                ExpertInputs::SharedReady(rows),
+                part,
+                &uses,
+                &experts,
+                strength,
+            );
+        }
         let prepared = if rows > 1 && self.gpu.has_gpu_router() {
             self.measure(
                 |profile| &mut profile.router_ns,
@@ -975,13 +1073,9 @@ impl DeepSeek41<'_> {
             None => engine.route(layer, ActivationRow::Residual(row)),
         };
         self.run_prefill_moe(layer, rows, verification, route, |engine, uses, experts| {
-            let strength = engine
-                .ablation
-                .as_ref()
-                .map_or(0.0, |edit| edit.strength(layer, Output::SharedExpert));
             engine.gpu.sum_residual_experts(
                 engine.model,
-                (rows, verification),
+                ExpertInputs::Residual { rows, verification },
                 part,
                 uses,
                 experts,
@@ -1027,6 +1121,20 @@ impl DeepSeek41<'_> {
             .map(Self::weighted_routes)
             .collect::<io::Result<_>>()
             .map(Some)
+    }
+
+    fn observe_prompt(&mut self, layer: usize, tokens: usize, experts: &[PrefillExpert<'_>]) {
+        if tokens >= LOOKAHEAD_MIN
+            && let Some(state) = &mut self.lookahead
+        {
+            state.observe(
+                layer,
+                tokens,
+                experts
+                    .iter()
+                    .filter_map(|e| Some((e.expert.routed?.1, e.uses.len()))),
+            );
+        }
     }
 
     fn run_prefill_moe<T>(
@@ -1089,17 +1197,8 @@ impl DeepSeek41<'_> {
             );
         }
         let (mut uses, mut experts) = expert_plan(&names, entries);
-        if tokens >= LOOKAHEAD_MIN
-            && !verification
-            && let Some(state) = &mut self.lookahead
-        {
-            state.observe(
-                layer,
-                tokens,
-                experts
-                    .iter()
-                    .filter_map(|e| Some((e.expert.routed?.1, e.uses.len()))),
-            );
+        if !verification {
+            self.observe_prompt(layer, tokens, &experts);
         }
         let omitted = tokens * routes - uses.len();
         if omitted != 0 {
@@ -1134,6 +1233,47 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn prompt_histogram_preserves_weight_bits_and_slots() {
+        let names = LayerExperts::new(2);
+        let mut counts = [0usize; EXPERTS];
+        let mut entries = Vec::new();
+        let picks: Vec<_> = (0..519)
+            .map(|row| {
+                let choices = std::array::from_fn(|rank| {
+                    let id = (row * 17 + rank * 3) % 91;
+                    counts[id] += 1;
+                    RouterChoice {
+                        id: id as u32,
+                        logit: (row % 193) as f32 / 17. - rank as f32,
+                    }
+                });
+                append_routes(
+                    &mut entries,
+                    row,
+                    &DeepSeek41::weighted_routes(choices).unwrap(),
+                    0.,
+                    |_| unreachable!(),
+                );
+                choices
+            })
+            .collect();
+        let (expected, groups) = expert_plan(&names, entries);
+        let (uses, plan) = prompt_plan(&names, &picks, counts).unwrap();
+        assert_eq!(uses.len(), expected.len());
+        assert_eq!(groups.len(), plan.len());
+        for (a, b) in expected.iter().zip(uses) {
+            assert_eq!(
+                (a.slot, a.token, a.scale.to_bits()),
+                (b.slot, b.token, b.scale.to_bits())
+            );
+        }
+        for (a, b) in groups.iter().zip(plan) {
+            assert_eq!((a.expert.routed, &a.uses), (b.expert.routed, &b.uses));
+        }
+    }
 
     #[test]
     fn prompt_groups_preserve_expert_token_and_slot_order() {

@@ -1,15 +1,19 @@
 #[cfg(feature = "hip")]
 pub(super) mod gemm;
-use std::{ffi::c_void, io, ops::Range, time::Instant};
+#[cfg(feature = "hip")]
+mod router;
+#[cfg(test)]
+use super::ds_gpu_upload;
+#[cfg(feature = "hip")]
+use std::time::Instant;
+use std::{ffi::c_void, io, ops::Range};
 
-use crate::{
-    gguf::{Gguf, TensorType},
-    profile::elapsed_ns,
-};
+use crate::gguf::{Gguf, TensorType};
+#[cfg(feature = "hip")]
+use crate::profile::elapsed_ns;
 
 use super::{
-    Buffer, Claim, Expert, MAX_EXPERT_BATCH, MAX_Q8_BATCH, PackedMatvec, check, ds_gpu_upload,
-    matrix_bytes,
+    Buffer, Claim, Expert, MAX_EXPERT_BATCH, MAX_Q8_BATCH, PackedMatvec, check, matrix_bytes,
 };
 
 #[derive(Clone, Copy)]
@@ -32,6 +36,9 @@ pub(crate) enum ExpertInputs<'a> {
     Routed(usize),
     /// The batch router already uploaded these rows into prefill scratch.
     PrefillRouted(usize),
+    #[cfg(feature = "hip")]
+    /// Residual rows whose shared contributions and Q8 inputs are already queued.
+    SharedReady(usize),
     /// Contiguous rows from the device-resident residual streams.
     Residual {
         rows: usize,
@@ -209,6 +216,23 @@ struct WorkBuffers {
 }
 
 impl PrefillScratch {
+    fn work_buffers(&self, input: *const c_void) -> WorkBuffers {
+        WorkBuffers {
+            input,
+            gate: self.gate.address,
+            up: self.up.address,
+            up_bytes: self.up.bytes,
+            contributions: self.contributions.address,
+            uses: self.slots.address,
+            dim: self.dim,
+            width: self.width,
+            q8: self
+                .q8
+                .as_ref()
+                .map(|q8| [q8.input.address, q8.hidden.address]),
+        }
+    }
+
     pub(super) fn mix_scratch(&self) -> &Buffer {
         &self.output
     }
@@ -378,15 +402,21 @@ impl PackedMatvec {
     pub(crate) fn sum_residual_experts(
         &mut self,
         model: &Gguf,
-        (rows, verification): (usize, bool),
+        inputs: ExpertInputs<'_>,
         part: usize,
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
         shared_strength: f32,
     ) -> io::Result<()> {
+        let rows = match inputs {
+            ExpertInputs::Residual { rows, .. } => rows,
+            #[cfg(feature = "hip")]
+            ExpertInputs::SharedReady(rows) => rows,
+            _ => return Err(io::Error::other("expected residual inputs")),
+        };
         let (out, _) = self.enqueue_prefill_experts(
             model,
-            ExpertInputs::Residual { rows, verification },
+            inputs,
             uses,
             experts,
             Some(SharedExpertEdit::Device(shared_strength)),
@@ -445,6 +475,8 @@ impl PackedMatvec {
                     .require("routed expert input", rows * batch.dim * size_of::<f32>())?;
                 (self.input.address, rows)
             }
+            #[cfg(feature = "hip")]
+            ExpertInputs::SharedReady(rows) => (self.residual_hidden(0), rows),
             ExpertInputs::Residual { rows, .. }
                 if rows != 0
                     && rows <= self.residual_rows()
@@ -469,20 +501,7 @@ impl PackedMatvec {
         {
             return Err(io::Error::other("invalid prefill MoE batch"));
         }
-        let buffers = WorkBuffers {
-            input,
-            gate: batch.gate.address,
-            up: batch.up.address,
-            up_bytes: batch.up.bytes,
-            contributions: batch.contributions.address,
-            uses: batch.slots.address,
-            dim: batch.dim,
-            width: batch.width,
-            q8: batch
-                .q8
-                .as_ref()
-                .map(|q8| [q8.input.address, q8.hidden.address]),
-        };
+        let buffers = batch.work_buffers(input);
         let dim = batch.dim;
         // Pruning preserves slot numbers and the original router summation order.
         // Clear gaps so a skipped slot never contributes a previous token's result.
@@ -658,9 +677,23 @@ impl PackedMatvec {
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
         }
-        self.upload_expert_routes(&buffers, uses, n)?;
-
-        let mut next = 0;
+        #[cfg(feature = "hip")]
+        let ready = matches!(inputs, ExpertInputs::SharedReady(_));
+        #[cfg(not(feature = "hip"))]
+        let ready = false;
+        let mut next = if ready {
+            self.upload_values(
+                buffers
+                    .uses
+                    .cast_mut()
+                    .wrapping_byte_add(n * size_of::<PrefillUse>()),
+                &uses[n..],
+            )?;
+            1
+        } else {
+            self.upload_expert_routes(&buffers, uses, n)?;
+            0
+        };
         while next < experts.len() {
             #[cfg(feature = "cuda")]
             if let Some(plan) = &mut direct_plan
@@ -1423,18 +1456,7 @@ impl PackedMatvec {
             }
             return Ok(());
         }
-        let started = self.profile.is_some().then(Instant::now);
-        check("upload prefill routing", unsafe {
-            ds_gpu_upload(
-                buffers.uses.cast_mut(),
-                uses.as_ptr().cast(),
-                size_of_val(uses),
-            )
-        })?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
-            profile.stats.activation_upload_bytes += size_of_val(uses);
-            profile.stats.activation_upload_ns += elapsed_ns(started);
-        }
+        self.upload_values(buffers.uses.cast_mut(), uses)?;
         if let Some([input, _]) = buffers.q8 {
             // Send the routing table before scheduling quantization so its
             // synchronous upload does not stall the compute stream.

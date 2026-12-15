@@ -3870,23 +3870,24 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_router_batches_odd_windows_without_changing_the_scalar_results() -> io::Result<()> {
-        check_router_window(3)?;
-        check_router_window(131)
+        check_router_window::<512>(3)?;
+        #[cfg(feature = "hip")]
+        check_router_window::<5120>(513)?;
+        check_router_window::<512>(131)
     }
 
-    fn check_router_window(tokens: usize) -> io::Result<()> {
+    fn check_router_window<const COLUMNS: usize>(tokens: usize) -> io::Result<()> {
         const EXPERTS: usize = 8;
-        const COLUMNS: usize = 512;
         const TOP: usize = 2;
-        let matrix = std::array::from_fn::<_, { EXPERTS * COLUMNS }, _>(|i| {
-            ((i * 57 % 113) as f32 - 56.0) * 0.007
-        });
+        let matrix: Vec<_> = (0..EXPERTS * COLUMNS)
+            .map(|i| ((i * 57 % 113) as f32 - 56.0) * 0.007)
+            .collect();
         let rows: Vec<_> = (0..tokens * COLUMNS)
             .map(|i| ((i * 89 % 223) as f32 - 111.0) * 0.003)
             .collect();
         let offsets = [0.0f32; EXPERTS];
         let input = Buffer::new(size_of_val(rows.as_slice()))?;
-        let weights = Buffer::new(size_of_val(&matrix))?;
+        let weights = Buffer::new(size_of_val(matrix.as_slice()))?;
         let bias = Buffer::new(size_of_val(&offsets))?;
         let logits = Buffer::new(tokens * EXPERTS * size_of::<f32>())?;
         let choices = Buffer::new(tokens * TOP * size_of::<RouterChoice>())?;
