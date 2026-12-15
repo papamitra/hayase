@@ -108,10 +108,9 @@ __global__ void pack_ordered_inputs(const ExpertQ8Block* input, ExpertWeightGrou
     dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], x.scale};
 }
 
-// Preserve the expanded kernel's eight-element integer dots and its
-// FP32 accumulation order. Each half-wave loads one of the two groups
-// paired in the first reduction. Mask the other half for each WMMA so
-// both dots can use the same registers but retain their own scales.
+// Adjacent eight-element groups share both Q8 and IQ scales. Each
+// half-wave supplies one group. Mask one half of the input per WMMA to
+// preserve separate integer dots and the expanded kernel's FP32 order.
 template<bool Down>
 __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                               const ExpertWeightGroup* __restrict__ input, float* output,
@@ -121,55 +120,68 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
     // Share one input across gate and up, or two adjacent down tiles.
     const unsigned row = blockIdx.x * (Down ? 32 : 16) + col;
     const unsigned token = min(blockIdx.y * 16 + col, tokens - 1);
-    constexpr unsigned Projections = Down ? 1 : 2;
-    float sums[2][2][8]{};
-    for (unsigned base = wave; base < groups; base += 32) {
-        const unsigned k = base + half_wave * 16;
-        const auto x = input[ordered_group(token, k, groups)];
+    // Gate/up uses 16 waves. Down uses eight waves, combining k and k+16
+    // in registers before writing the remaining reduction tree to LDS.
+    constexpr unsigned Pairs = Down ? 2 : 1;
+    constexpr unsigned Columns = 32 / Pairs;
+    float sums[Pairs][2][2][8]{};
+    for (unsigned base = wave * 2; base < groups; base += 32) {
 #pragma unroll
-        for (unsigned h = 0; h < 2; ++h) {
-            const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
-            const float scales = __shfl(x.scale, h * 16 + (lane + half_wave * 8) % 16, 32);
+        for (unsigned pair = 0; pair < Pairs; ++pair) {
+            const unsigned k = base + pair * 16 + half_wave;
+            const auto x = input[ordered_group(token, k, groups)];
+            const float scales = __shfl(x.scale, (lane + half_wave * 8) % 16, 32);
 #pragma unroll
-            for (unsigned p = 0; p < 2; ++p) {
-                const auto w = weights[ordered_group(row + p * (Down ? 16 : rows), k, groups)];
-                const Packed8 b{int(w.low), int(w.high)};
-                const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
-                const float weight_scale = __shfl(w.scale, h * 16 + col, 32);
+            for (unsigned h = 0; h < 2; ++h) {
+                const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
 #pragma unroll
-                for (unsigned i = 0; i < 8; ++i) {
-                    const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(scales),
-                        i * 0x11111111u, i * 0x11111111u, false, false));
-                    sums[h][p][i] = fmaf(float(dot[i]), scale * weight_scale, sums[h][p][i]);
+                for (unsigned p = 0; p < 2; ++p) {
+                    const auto w = weights[ordered_group(row + p * (Down ? 16 : rows), k, groups)];
+                    const Packed8 b{int(w.low), int(w.high)};
+                    const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
+#pragma unroll
+                    for (unsigned i = 0; i < 8; ++i) {
+                        const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(scales),
+                            i * 0x11111111u, i * 0x11111111u, false, false));
+                        float& sum = sums[pair][h][p][i];
+                        sum = fmaf(float(dot[i]), scale * w.scale, sum);
+                    }
                 }
             }
         }
     }
-    __shared__ float partial[2][16][8][32];
+    __shared__ float partial[2][Columns][8][32];
 #pragma unroll
-    for (unsigned p = 0; p < 2; ++p)
+    for (unsigned h = 0; h < 2; ++h)
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i)
-            partial[p][wave][i][lane] = sums[0][p][i] + sums[1][p][i];
+        for (unsigned p = 0; p < 2; ++p)
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                float v = sums[0][h][p][i];
+                if constexpr (Down) v += sums[1][h][p][i];
+                partial[p][wave * 2 + h][i][lane] = v;
+            }
     __syncthreads();
-    // Eight waves reduce each output tile. Gate and up share an output.
-    const unsigned tile = wave / 8;
-    const unsigned pos = blockIdx.y * 16 + wave % 8 + half_wave * 8;
-    if ((!Down && tile != 0) || pos >= tokens) return;
-    float v[Projections][16];
+    const unsigned pos = blockIdx.y * 16 + wave + half_wave * 8;
+    if (wave >= 8 || pos >= tokens) return;
+    float result[2];
 #pragma unroll
-    for (unsigned p = 0; p < Projections; ++p) {
+    for (unsigned p = 0; p < 2; ++p) {
+        float v[Columns];
 #pragma unroll
-        for (unsigned j = 0; j < 16; ++j) v[p][j] = partial[Down ? tile : p][j][wave % 8][lane];
+        for (unsigned j = 0; j < Columns; ++j) v[j] = partial[p][j][wave][lane];
 #pragma unroll
-        for (unsigned d = 8; d; d /= 2)
+        for (unsigned d = Columns / 2; d; d /= 2)
 #pragma unroll
-            for (unsigned j = 0; j < d; ++j) v[p][j] += v[p][j + d];
+            for (unsigned j = 0; j < d; ++j) v[j] += v[j + d];
+        result[p] = v[0];
     }
-    if constexpr (Down)
-        output[size_t(uses[pos].slot) * rows + row + tile * 16] = v[0][0];
-    else
-        output[size_t(pos) * rows + row] = expert_activation(v[0][0], v[1][0], uses[pos].scale);
+    if constexpr (Down) {
+        output[size_t(uses[pos].slot) * rows + row] = result[0];
+        output[size_t(uses[pos].slot) * rows + row + 16] = result[1];
+    } else {
+        output[size_t(pos) * rows + row] = expert_activation(result[0], result[1], uses[pos].scale);
+    }
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.

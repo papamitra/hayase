@@ -1113,7 +1113,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                         weights, up, decoded, groups, count);
                     pack_ordered_inputs<fine><<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
                         input, packed, uses, groups, tokens * groups);
-                    ordered_expert<fine><<<dim3(rows / tile_rows, (tokens + 15) / 16), 512>>>(
+                    ordered_expert<fine><<<dim3(rows / tile_rows, (tokens + 15) / 16), fine ? 256 : 512>>>(
                         decoded, packed, output, uses, rows, groups, tokens);
                     return;
                 }
