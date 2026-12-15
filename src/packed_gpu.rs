@@ -3570,6 +3570,53 @@ impl PackedMatvec {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn iq4_nl_unpacks_both_halves_and_row_strides() -> io::Result<()> {
+        let levels = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let mut packed = Vec::new();
+        let mut expected = Vec::new();
+        for (half, scale) in [(0x3c00u16, 1.0f32), (0xb800, -0.5), (0x4000, 2.), (0, 0.)] {
+            packed.extend(half.to_le_bytes());
+            packed.extend((0..16u8).map(|i| i | ((15 - i) << 4)));
+            expected.extend(
+                levels
+                    .iter()
+                    .chain(levels.iter().rev())
+                    .map(|&v| v as f32 * scale),
+            );
+        }
+        let (elements, bytes) = TensorType::Iq4Nl.block();
+        assert_eq!((elements, bytes), (32, 18));
+        let input = Buffer::new(packed.len())?;
+        let output = Buffer::new(expected.len() * 4)?;
+        let mut result = vec![0f32; expected.len()];
+        unsafe {
+            check(
+                "upload IQ4_NL",
+                ds_gpu_upload(input.address, packed.as_ptr().cast(), packed.len()),
+            )?;
+            check(
+                "unpack IQ4_NL",
+                ds_gpu_unpack_rows(
+                    TensorType::Iq4Nl as u32,
+                    input.address,
+                    output.address,
+                    64,
+                    2,
+                ),
+            )?;
+            check(
+                "read IQ4_NL",
+                ds_gpu_download(result.as_mut_ptr().cast(), output.address, output.bytes),
+            )?;
+        }
+        assert_eq!(result, expected);
+        Ok(())
+    }
+
     #[cfg(feature = "hip")]
     #[test]
     #[ignore = "requires HIP"]

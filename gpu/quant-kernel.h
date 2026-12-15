@@ -90,6 +90,15 @@ __device__ float unpack(const uint8_t* b, unsigned i) {
     if constexpr (Kind == 30) return __uint_as_float(le(b, 2) << 16);
     if constexpr (Kind == 8) return half_value(b) * int8_t(b[2 + i]);
 
+    if constexpr (Kind == 20) {
+        // GGML IQ4_NL pairs the first and second halves of a 32-value block.
+        constexpr int8_t levels[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        const unsigned code = (b[2 + i % 16] >> (4 * (i / 16))) & 15;
+        return half_value(b) * levels[code];
+    }
+
     const auto group = i / 32;
     const auto lane = i % 32;
     const auto sub = lane / 8;

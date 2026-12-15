@@ -26,6 +26,7 @@ pub enum TensorType {
     Iq2Xs = 17,
     Iq3Xxs = 18,
     Iq1S = 19,
+    Iq4Nl = 20,
     Iq2S = 22,
     Bf16 = 30,
 }
@@ -44,6 +45,7 @@ impl TensorType {
             17 => Self::Iq2Xs,
             18 => Self::Iq3Xxs,
             19 => Self::Iq1S,
+            20 => Self::Iq4Nl,
             22 => Self::Iq2S,
             30 => Self::Bf16,
             _ => return Err(invalid(format!("unsupported GGUF tensor type {id}"))),
@@ -60,6 +62,7 @@ impl TensorType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Iq1S => (256, 50),
+            Self::Iq4Nl => (32, 18),
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
             Self::Iq2S => (256, 82),

@@ -867,6 +867,7 @@ extern "C" int ds_gpu_unpack_rows(unsigned kind, const uint8_t* weights, float* 
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
         unpack_rows<id, elements, bytes><<<blocks, Threads>>>(weights, output, columns); break
     switch (kind) {
+        LAUNCH(20, 32, 18);
         QUANT_TYPES(LAUNCH);
         default: return RUNTIME(ErrorInvalidValue);
     }
