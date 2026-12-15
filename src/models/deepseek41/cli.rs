@@ -1470,6 +1470,7 @@ pub(in crate::models) fn run_session(
                             &prompt,
                             !images.is_empty(),
                             tokenizer.token_to_id("<｜User｜>"),
+                            capacity,
                         )?;
                     } else {
                         engine.reset_sequence();
@@ -1522,7 +1523,7 @@ pub(in crate::models) fn run_session(
                     return Err(error);
                 }
                 // A partially evaluated chunk has inconsistent per-layer KV counts.
-                if let Some(cache) = prefix.as_ref() {
+                if let Some(cache) = prefix.as_mut() {
                     cache.rollback(&mut engine)?;
                 } else {
                     engine.reset_sequence();
@@ -1734,19 +1735,19 @@ fn generate(
             .peekable();
         while let Some(chunk) = chunks.next() {
             let started = trace.as_ref().map(|_| Instant::now());
-            // Keep the system checkpoint and the batch before the final tail.
-            let next = chunks
-                .peek()
-                .copied()
-                .or_else(|| prefix.is_none().then_some(final_chunk));
+            // Preserve a complete system snapshot. The last intermediate
+            // snapshot can omit the upper rings if the tail replaces them.
+            let next = chunks.peek().copied();
             let interior = skip_interior
                 && engine.history.len() >= split
-                && engine.prefill_interior(chunk, next.map_or(0, <[u32]>::len))?;
+                && engine.prefill_interior(chunk, next.unwrap_or(final_chunk).len())?;
             if !interior {
                 engine.prefill_chunk(chunk, false)?;
-                if let Some(cache) = prefix.as_mut() {
-                    cache.save(engine, prompt_tokens, capacity)?;
-                }
+            }
+            if (!interior || next.is_none())
+                && let Some(cache) = prefix.as_mut()
+            {
+                cache.save(engine, prompt_tokens, capacity, interior)?;
             }
             if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
                 let last = engine.history.len() - 1;
@@ -1759,7 +1760,7 @@ fn generate(
     if final_chunk.len() > super::SLIDING_WINDOW
         && let Some(cache) = prefix.as_mut()
     {
-        cache.save(engine, prompt_tokens, capacity)?;
+        cache.save(engine, prompt_tokens, capacity, false)?;
     }
     let mut first_token_ns = None;
     if let (Some(trace), Some(started)) = (trace.as_mut(), started) {

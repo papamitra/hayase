@@ -153,7 +153,7 @@ Only R9700 balanced enables route history by default. Use `--no-route-history` o
 
 | CLI | TOML key | Behavior |
 | --- | --- | --- |
-| `--skip-interior` | `engine.skip_interior` | With `--prompt-skip`, stop eligible intermediate text chunks after storing layer 20 KV and index keys. Keeps system and recent rollback checkpoints. Approximate decode can change as different experts stay cached. |
+| `--skip-interior` | `engine.skip_interior` | With `--prompt-skip`, stop eligible intermediate text chunks after storing layer 20 KV and index keys. System checkpoints stay complete. An edit can reuse a partial checkpoint only when its next batch rebuilds all missing upper layers. Short edits that cross that checkpoint may need a longer replay. Approximate decode can change as different experts stay cached. |
 | `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
 | `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
 | `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |

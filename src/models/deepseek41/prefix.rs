@@ -12,6 +12,7 @@ pub(super) struct Prefix {
 
 struct Snapshot {
     len: usize,
+    lower_only: bool,
     previous_window: bool,
     local: Vec<u8>,
     features: Vec<f32>,
@@ -66,6 +67,22 @@ pub(super) fn prefill_parts(
     )
 }
 
+// A lower-only snapshot is never a live decode state. Check the actual
+// first batch after the edit, including the unaligned and short-tail cases.
+fn can_resume_lower(
+    len: usize,
+    boundary: usize,
+    prompt: &[u32],
+    capacity: usize,
+    rebuilds_upper: impl FnOnce(usize) -> bool,
+) -> bool {
+    if boundary > len || len >= prompt.len() {
+        return false;
+    }
+    let (mut chunks, tail) = prefill_parts(prompt, len, capacity);
+    rebuilds_upper(chunks.next().unwrap_or(tail).len())
+}
+
 fn should_save(len: usize, saved: usize, prompt: usize, capacity: usize) -> bool {
     // Only complete compression groups are safe to roll back to.
     len > saved
@@ -88,6 +105,7 @@ impl Snapshot {
         features.resize(count, 0.);
         Some(Self {
             len: 0,
+            lower_only: false,
             previous_window: false,
             local,
             features,
@@ -98,6 +116,7 @@ impl Snapshot {
         self.local.copy_from_slice(&other.local);
         self.features.copy_from_slice(&other.features);
         self.len = other.len;
+        self.lower_only = other.lower_only;
         self.previous_window = other.previous_window;
     }
 
@@ -158,6 +177,7 @@ impl Prefix {
         prompt: &[u32],
         has_images: bool,
         user_token: Option<u32>,
+        capacity: usize,
     ) -> io::Result<()> {
         self.boundary = 0;
         if let Some(system) = &mut self.system {
@@ -178,11 +198,20 @@ impl Prefix {
         }
         if !has_images && engine.images.is_empty() {
             let history = &engine.history;
-            let latest = self.latest.matched_len(history, prompt);
-            let earlier = self
-                .earlier
-                .as_ref()
-                .map_or(0, |s| s.matched_len(history, prompt));
+            let matched = |s: &Snapshot| {
+                let len = s.matched_len(history, prompt);
+                if len > 0
+                    && s.lower_only
+                    && !can_resume_lower(len, self.boundary, prompt, capacity, |n| {
+                        engine.rebuilds_upper(n)
+                    })
+                {
+                    return 0;
+                }
+                len
+            };
+            let latest = matched(&self.latest);
+            let earlier = self.earlier.as_ref().map_or(0, matched);
             if let Some(system) = &self.system
                 && system.len > latest.max(earlier)
             {
@@ -190,7 +219,7 @@ impl Prefix {
                 if let Some(earlier) = &mut self.earlier {
                     earlier.truncate(0);
                 }
-                return self.rollback(engine);
+                return self.load_latest(engine);
             }
             if earlier > latest
                 && let Some(old) = &mut self.earlier
@@ -205,7 +234,7 @@ impl Prefix {
                 {
                     old.truncate(0);
                 }
-                return self.rollback(engine);
+                return self.load_latest(engine);
             }
         }
         self.latest.truncate(0);
@@ -218,7 +247,23 @@ impl Prefix {
 
     // Cancellation may interrupt any layer. Discard the partial chunk and
     // restore only a fully committed prefix, including the DSpark ring.
-    pub(super) fn rollback(&self, engine: &mut DeepSeek41<'_>) -> io::Result<()> {
+    pub(super) fn rollback(&mut self, engine: &mut DeepSeek41<'_>) -> io::Result<()> {
+        self.discard_incomplete();
+        self.load_latest(engine)
+    }
+
+    fn discard_incomplete(&mut self) {
+        if self.latest.lower_only {
+            self.latest.truncate(0);
+            if let Some(previous) = &mut self.earlier
+                && !previous.lower_only
+            {
+                std::mem::swap(&mut self.latest, previous);
+            }
+        }
+    }
+
+    fn load_latest(&self, engine: &mut DeepSeek41<'_>) -> io::Result<()> {
         if self.latest.len == 0 {
             engine.reset_sequence();
             return Ok(());
@@ -243,6 +288,7 @@ impl Prefix {
         engine: &mut DeepSeek41<'_>,
         prompt: usize,
         capacity: usize,
+        lower_only: bool,
     ) -> io::Result<()> {
         // A combined pass has already evaluated the tail. Capture the
         // same complete groups as if we had stopped before that tail.
@@ -267,8 +313,12 @@ impl Prefix {
         // The 384-row rings retain two windows before len and a partial
         // tail. Keep the preceding batch in earlier for longer edits instead
         // of overwriting it with a duplicate of the final rings.
-        self.latest.previous_window =
-            capacity > SLIDING_WINDOW && len > SLIDING_WINDOW && prompt - len <= SLIDING_WINDOW;
+        debug_assert!(!lower_only || len != self.boundary);
+        self.latest.lower_only = lower_only;
+        self.latest.previous_window = !lower_only
+            && capacity > SLIDING_WINDOW
+            && len > SLIDING_WINDOW
+            && prompt - len <= SLIDING_WINDOW;
         self.latest.len = len;
         if self.boundary == len
             && let Some(system) = &mut self.system
@@ -290,6 +340,7 @@ mod tests {
         b[281] = 3;
         let s = Snapshot {
             len: system_boundary(&a, Some(9)),
+            lower_only: false,
             previous_window: false,
             local: vec![],
             features: vec![],
@@ -404,12 +455,14 @@ mod tests {
         let mut prompt = history.clone();
         let mut end = Snapshot {
             len: 56832,
+            lower_only: false,
             previous_window: true,
             local: vec![],
             features: vec![],
         };
         let batch = Snapshot {
             len: 49152,
+            lower_only: false,
             previous_window: false,
             local: vec![],
             features: vec![],
@@ -427,9 +480,59 @@ mod tests {
     }
 
     #[test]
+    fn lower_snapshot_requires_a_wide_first_pass() {
+        let prompt = vec![7; 56873];
+        let resume = |len, boundary, n, cap| {
+            can_resume_lower(
+                len,
+                boundary,
+                &prompt[..n],
+                cap,
+                super::super::residual::resets_upper,
+            )
+        };
+        assert!(resume(49152, 128, 56873, 16384));
+        assert!(!resume(49152, 50048, 56873, 16384));
+        assert!(!resume(49152, 0, 49152, 16384));
+        assert!(!resume(49152, 0, 49280, 16384));
+        assert!(!resume(49152, 0, 56873, 2048));
+        // An unaligned history can produce a short first pass even
+        // when the total remaining text is longer than the window.
+        assert!(!resume(49150, 0, 53633, 4096));
+    }
+
+    #[test]
+    fn cancellation_never_promotes_incomplete_state() {
+        let snapshot = |len, lower_only| Snapshot {
+            len,
+            lower_only,
+            previous_window: false,
+            local: vec![],
+            features: vec![],
+        };
+        for earlier in [None, Some(snapshot(128, false)), Some(snapshot(8192, true))] {
+            let expected = earlier
+                .as_ref()
+                .filter(|s| !s.lower_only)
+                .map_or(0, |s| s.len);
+            let mut cache = Prefix {
+                latest: snapshot(16384, true),
+                earlier,
+                system: None,
+                boundary: 0,
+            };
+            cache.discard_incomplete();
+            assert_eq!(cache.latest.len, expected);
+            cache.discard_incomplete();
+            assert_eq!(cache.latest.len, expected);
+        }
+    }
+
+    #[test]
     fn snapshot_requires_a_complete_exact_prefix_and_a_tail() {
         let s = Snapshot {
             len: 2,
+            lower_only: false,
             previous_window: false,
             local: vec![],
             features: vec![],

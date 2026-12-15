@@ -416,16 +416,17 @@ impl DeepSeek41<'_> {
             })
     }
 
-    // Only the caller walking a prompt can guarantee another wide batch
-    // before any checkpoint, output head or decode needs the upper rings.
+    pub(super) fn rebuilds_upper(&self, rows: usize) -> bool {
+        super::residual::resets_upper(rows)
+            && !self.gpu_residual_prefill
+            && self.routing_counts.is_none()
+            && self.trims_upper()
+            && self.ordered_batch(rows)
+    }
+
+    // The caller guarantees another wide batch before any upper state is needed.
     pub(super) fn prefill_interior(&mut self, tokens: &[u32], next: usize) -> io::Result<bool> {
-        if !super::residual::resets_upper(next)
-            || self.gpu_residual_prefill
-            || self.routing_counts.is_some()
-            || !self.trims_upper()
-            || !self.ordered_batch(tokens.len())
-            || !self.ordered_batch(next)
-        {
+        if !self.rebuilds_upper(next) || !self.ordered_batch(tokens.len()) {
             return Ok(false);
         }
         self.validate_tokens(tokens)?;
