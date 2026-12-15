@@ -539,10 +539,13 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
     if (wmma && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0 && (kind==8 || kind==14)) {
-        // Amortize Q6_K unpacking across up to eight tiles. Q8_0 peaks
-        // at four. Small matrices need more independent blocks instead.
+        // A 512-token batch supplies enough blocks even for 512-row KV.
+        // Keep four tiles for short Q8_0 dot products.
         const auto grid = [&](unsigned span) { return dim3(rows / 16, groups, tokens / span); };
-        if (rows >= 1024 && tokens % 128 == 0 && kind == 14)
+        const bool wide = rows >= 512 && tokens >= 512 && tokens % 128 == 0;
+        if (wide && kind == 8 && columns >= 4096)
+            matrix_dense_q8<8,8,8><<<grid(128),256>>>(weights,x,output,rows,columns);
+        else if ((rows >= 1024 || wide) && tokens % 128 == 0 && kind == 14)
             matrix_dense_q8<14,8,8><<<grid(128),256>>>(weights,x,output,rows,columns);
         else if (rows >= 1024 && tokens % 64 == 0 && kind == 8)
             matrix_dense_q8<8,8,4><<<grid(64),256>>>(weights,x,output,rows,columns);

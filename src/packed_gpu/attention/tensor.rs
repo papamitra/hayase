@@ -1155,17 +1155,17 @@ mod tests {
     #[test]
     #[ignore = "requires R9700"]
     fn hip_attention_batch_matches_paired_projections_bitwise() -> io::Result<()> {
-        check_hip_projection::<32>(16)?;
-        check_hip_projection::<32>(17)?;
-        check_hip_projection::<32>(5120)?;
-        check_hip_projection::<64>(1024)?;
-        check_hip_projection::<128>(1024)?;
-        check_hip_projection::<512>(1024)
+        check_hip_projection::<32, 1280>(16)?;
+        check_hip_projection::<32, 1280>(17)?;
+        check_hip_projection::<32, 1280>(5120)?;
+        check_hip_projection::<64, 1280>(1024)?;
+        check_hip_projection::<128, 1280>(1024)?;
+        check_hip_projection::<512, 5120>(512)?;
+        check_hip_projection::<512, 1280>(1024)
     }
 
     #[cfg(feature = "hip")]
-    fn check_hip_projection<const N: usize>(rows: usize) -> io::Result<()> {
-        const K: usize = 1280;
+    fn check_hip_projection<const N: usize, const K: usize>(rows: usize) -> io::Result<()> {
         const GROUPS: usize = 3;
         let stride = GROUPS * rows * size_of::<f32>();
         let mut packed = vec![0u8; N * GROUPS * (K / 32) * 36];
@@ -1207,7 +1207,7 @@ mod tests {
                     "read pairs",
                     ds_gpu_download(paired.as_mut_ptr().cast(), y.address, paired.len()),
                 )?;
-                if rows == 16 || rows == 1024 {
+                if matches!(rows, 16 | 512 | 1024) {
                     check(
                         "matrix projection",
                         ds_gpu_hip_batch_q8(

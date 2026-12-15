@@ -46,8 +46,20 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
         for (unsigned t = 0; t < Tiles; ++t) {
             float xs = __half2float(input[t * stride + k / 32].scale);
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
-                sum[t][i] = fmaf(float(dot[t][i]), scale * __shfl(xs, half_wave * 8 + i, 32), sum[t][i]);
+            for (unsigned i = 0; i < 8; ++i) {
+                float x;
+                if constexpr (Kind == 8 && Tiles == 8) {
+                    // Stage each half-wave's eight scales in its own 16-lane row.
+                    // One shuffle then serves all eight row-local broadcasts.
+                    float row_scale = __shfl(xs, (lane + half_wave * 8) % 16, 32);
+                    unsigned selector = i * 0x11111111u;
+                    x = __int_as_float(__builtin_amdgcn_permlane16(
+                        0, __float_as_int(row_scale), selector, selector, false, false));
+                } else {
+                    x = __shfl(xs, half_wave * 8 + i, 32);
+                }
+                sum[t][i] = fmaf(float(dot[t][i]), scale * x, sum[t][i]);
+            }
         }
     }
     __shared__ float partial[Tiles][Waves][8][32];
