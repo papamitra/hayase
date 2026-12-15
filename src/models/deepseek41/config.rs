@@ -125,6 +125,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.cluster_index", "cluster-index", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
     ("engine.skip_interior", "skip-interior", OFF),
+    ("engine.rebuild_upper_cache", "rebuild-upper-cache", OFF),
     ("gpu.wmma_experts", "wmma-experts", OFF),
     ("gpu.wmma_dense", "wmma-dense", OFF),
     ("gpu.wmma_index", "wmma-index", OFF),
@@ -401,6 +402,14 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     {
         return Err("skip_interior requires prompt_skip".into());
     }
+    if values
+        .get("engine.rebuild_upper_cache")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && values.get("engine.prompt_skip").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("rebuild_upper_cache requires prompt_skip".into());
+    }
     let legacy = values.contains_key("engine.max_cold_share");
     let disk = values["engine.ssd_tail_keep"].as_integer().unwrap_or(0);
     let host = values["engine.host_tail_keep"].as_integer().unwrap_or(0);
@@ -551,6 +560,27 @@ mod tests {
         assert!(run(&["--print-config", "--wide-iq-gate", "--no-wmma-experts"]).is_err());
         let cfg = printed(&["--print-config", "--wmma-experts", "--wide-iq-gate"]);
         assert_eq!(cfg["gpu"]["wide_iq_gate"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn rebuilding_upper_cache_requires_prompt_skip() {
+        assert!(
+            run(&[
+                "--print-config",
+                "--rebuild-upper-cache",
+                "--no-prompt-skip"
+            ])
+            .is_err()
+        );
+        let cfg = printed(&["--print-config", "--prompt-skip", "--rebuild-upper-cache"]);
+        assert_eq!(cfg["engine"]["rebuild_upper_cache"].as_bool(), Some(true));
+        let cfg = printed(&["--print-config", "--prompt-skip", "--skip-interior"]);
+        assert_ne!(
+            cfg["engine"]
+                .get("rebuild_upper_cache")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

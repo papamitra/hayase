@@ -594,6 +594,11 @@ impl DeepSeek41<'_> {
         let mut rotations = self.start_residual_rows(start, tokens)?;
         let trim = self.trims_upper();
         debug_assert!(!interior || trim);
+        // An interior chunk ends before layer 20 MoE. Rebuild the affected
+        // expert working set only when this batch also replaces the upper KV.
+        if self.rebuild_upper_cache && !interior && trim && start > 0 && resets_upper(n) {
+            self.gpu.reset_routed_suffix(FIRST_SHARED - 1);
+        }
         let mut cleared = false;
         for layer in 0..LAYERS {
             if trim && layer >= FIRST_SHARED {

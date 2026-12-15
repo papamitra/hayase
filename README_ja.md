@@ -154,6 +154,7 @@ R9700のbalancedだけが履歴キャッシュを既定で使います。`--no-r
 | CLI | TOMLキー | 動作 |
 | --- | --- | --- |
 | `--skip-interior` | `engine.skip_interior` | `--prompt-skip` と併用します。長文の途中で条件を満たす区間を第20層のKVと索引キーの保存までで打ち切ります。システム指示は全層を保存します。編集時は次の区間で上層を再構築できる場合だけ途中の保存地点を再利用します。そこから先の入力が短いと、より前から処理し直すことがあります。キャッシュに残るexpertが変わり、近似デコードの出力が変わる場合があります。 |
+| `--rebuild-upper-cache` | `engine.rebuild_upper_cache` | `--prompt-skip` が必要です。後続のテキスト区間で上層KVを作り直す際、第20層以降の入れ替え可能なexpertと経路履歴をクリアします。固定重みは残ります。`--skip-interior` の有無を比較する際は両方で有効にします。SSD読み出しが増え、近似デコードの結果が変わることがあります。既定は無効です。 |
 | `--layer-lookahead` | `io.layer_lookahead` | expertプロファイルと直近の入力から必要な重みを予測し、Attention前に読み出します。GPU残差処理が必要です。HIPはio_uringとexpert先読みを有効にして入力幅2,048以上、CUDAはio_uringを無効にして並列直接読み出しと入力幅512以上を使います。予測が外れるとI/Oが増えます。 |
 | `--route-history` | `cache.route_history` | 直近のルーティング重みでexpertキャッシュの置換対象を選びます。履歴はエンジン終了まで保持します。 |
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |

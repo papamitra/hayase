@@ -223,6 +223,7 @@ pub(in crate::models) fn run_session(
     let mut cluster_index = false;
     let mut prompt_skip = false;
     let mut skip_interior = false;
+    let mut rebuild_upper_cache = false;
     let mut wmma_experts = false;
     let mut wmma_dense = false;
     let mut wmma_index = false;
@@ -315,6 +316,7 @@ pub(in crate::models) fn run_session(
             || arg == "--cluster-index"
             || arg == "--prompt-skip"
             || arg == "--skip-interior"
+            || arg == "--rebuild-upper-cache"
             || arg == "--wmma-experts"
             || arg == "--wmma-dense"
             || arg == "--wmma-index"
@@ -543,6 +545,8 @@ pub(in crate::models) fn run_session(
             prompt_skip = true;
         } else if arg == "--skip-interior" {
             skip_interior = true;
+        } else if arg == "--rebuild-upper-cache" {
+            rebuild_upper_cache = true;
         } else if arg == "--wmma-experts" {
             wmma_experts = true;
         } else if arg == "--wmma-dense" {
@@ -1004,6 +1008,7 @@ pub(in crate::models) fn run_session(
             .enable_clusters();
     }
     engine.prompt_skip = prompt_skip;
+    engine.rebuild_upper_cache = rebuild_upper_cache;
     if let Some(checkpoint) = &draft_weights {
         engine.enable_dspark_capture(checkpoint)?;
     }
@@ -1300,6 +1305,7 @@ pub(in crate::models) fn run_session(
             "cluster_index": cluster_index,
             "prompt_skip": prompt_skip,
             "skip_interior": skip_interior,
+            "rebuild_upper_cache": rebuild_upper_cache,
             "wmma_experts": wmma_experts,
             "wmma_dense": wmma_dense,
             "wmma_index": wmma_index,

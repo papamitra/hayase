@@ -2927,6 +2927,12 @@ impl PackedMatvec {
         result
     }
 
+    pub(crate) fn reset_routed_suffix(&mut self, first: usize) {
+        if let Some(cache) = self.routed.as_mut() {
+            cache.reset_suffix(first);
+        }
+    }
+
     pub(crate) fn enable_route_history(&mut self) -> io::Result<()> {
         self.routed
             .as_mut()

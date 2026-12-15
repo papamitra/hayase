@@ -12,6 +12,26 @@ pub(super) struct Eviction {
 }
 
 impl Eviction {
+    pub(super) fn reset_suffix(&mut self, first: usize) {
+        if let Some(history) = &mut self.history {
+            for layer in history.iter_mut().skip(first) {
+                layer.tick = 0;
+                layer.scores.fill(0.);
+                layer.last.fill(0);
+            }
+        }
+        if let Some(windows) = &mut self.windows {
+            for layer in windows.iter_mut().skip(first) {
+                layer.current = 0;
+                layer.uses.fill(ExpertUse::default());
+                #[cfg(feature = "cuda")]
+                {
+                    layer.routes = 0;
+                }
+            }
+        }
+    }
+
     pub(super) fn enable_history(&mut self, layers: &[Layer]) {
         self.history = Some(
             layers
@@ -253,6 +273,29 @@ mod tests {
         bank.oldest
             .extend([(1, 0, 0), (2, 1, 1), (3, 2, 2), (4, 3, 3)]);
         bank
+    }
+
+    #[test]
+    fn reset_forgets_only_the_selected_layers() {
+        let mut policy = Eviction::default();
+        let layers = [layer(), layer()];
+        policy.enable_history(&layers);
+        policy.enable_recent_windows(&layers);
+        for h in policy.history.as_mut().unwrap() {
+            h.tick = 3;
+            h.observe(1, 1.);
+        }
+        for w in policy.windows.as_mut().unwrap() {
+            w.record(1, std::iter::empty());
+        }
+        policy.reset_suffix(1);
+        let h = policy.history.unwrap();
+        let w = policy.windows.unwrap();
+        assert_eq!((h[0].tick, h[0].score(1), w[0].current), (3, 1., 1));
+        assert_eq!((h[1].tick, h[1].score(1), w[1].current), (0, 0., 0));
+        assert_eq!(w[1].uses[1].mask, 0);
+        #[cfg(feature = "cuda")]
+        assert_eq!(w[1].routes, 0);
     }
 
     #[test]

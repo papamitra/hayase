@@ -280,6 +280,19 @@ pub(super) struct RoutedWeights {
 }
 
 impl RoutedWeights {
+    // Between batches only. Pinned slots have no age and never enter
+    // oldest. Preserve the last use of each released slot for copy safety.
+    pub(super) fn reset_suffix(&mut self, first: usize) {
+        self.eviction.reset_suffix(first);
+        for layer in self.layers.iter_mut().skip(first) {
+            for &(age, slot, id) in &layer.oldest {
+                layer.by_expert[id] = None;
+                layer.free.push((slot, age));
+            }
+            layer.oldest.clear();
+        }
+    }
+
     pub(super) fn enable_history(&mut self) {
         self.eviction.enable_history(&self.layers);
     }
@@ -668,6 +681,53 @@ mod tests {
         plan[0].pinned_experts = vec![0, 1, 2];
         assert!(placement_bytes(&layouts, &plan).is_err());
         assert!(placement_bytes(&layouts, &[]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn suffix_reset_keeps_pins_and_copy_fences() -> io::Result<()> {
+        let mut cache = RoutedWeights {
+            memory: Buffer::new(4 * 3 * ALIGNMENT)?,
+            layers: (0..2)
+                .map(|i| {
+                    Layer::new(
+                        Layout {
+                            offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
+                            sizes: [ALIGNMENT; 3],
+                            stride: 3 * ALIGNMENT,
+                            experts: 3,
+                        },
+                        2,
+                        i * 6 * ALIGNMENT,
+                    )
+                })
+                .collect(),
+            clock: 0,
+            completed_clock: 0,
+            preloaded: 0,
+            eviction: Eviction::default(),
+            profile_placement: false,
+        };
+        let lower = cache.claim(0, 0).unwrap();
+        cache.complete(lower, true);
+        let pin = cache.claim(1, 1).unwrap();
+        cache.layers[1].by_expert[1] = Some((pin.slot, None));
+        let old = cache.claim(1, 2).unwrap();
+        cache.complete(old, true);
+        cache.reset_suffix(1);
+        cache.reset_suffix(1);
+        assert!(cache.is_resident(0, 0));
+        assert!(cache.is_resident(1, 1));
+        assert!(!cache.is_resident(1, 2));
+        assert_eq!(cache.layers[1].free.len(), 1);
+        let replacement = cache.claim(1, 0).unwrap();
+        assert_eq!(old.addresses, replacement.addresses);
+        assert!(!replacement.copy_safe);
+        cache.complete(replacement, true);
+        cache.compute_completed();
+        cache.reset_suffix(1);
+        assert!(cache.claim(1, 2).unwrap().copy_safe);
+        Ok(())
     }
 
     #[test]
