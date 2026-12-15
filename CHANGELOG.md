@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Server compatibility.** Set `HAYASE_MODEL_ALIAS` to accept a previous model ID during a model switch. Responses still identify the active model. No alias is accepted by default.
+
 - **DeepSeek V4.1 diagnostics.** Timing and trace output now identify Flash 1017 and 1214 by GGUF version. Other or missing versions use the generic Flash label. The start event follows a successful GGUF open.
 
 - **Long prompt comparisons.** With `--prompt-skip`, the optional `--rebuild-upper-cache` resets upper-layer expert history when a later chunk replaces the upper KV state. This reduces differences caused by skipping intermediate chunks, but can increase SSD reads and change approximate decode.

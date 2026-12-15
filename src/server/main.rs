@@ -31,6 +31,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 struct Api {
     jobs: mpsc::Sender<Job>,
     model: Arc<str>,
+    model_alias: Option<Arc<str>>,
     auth: Arc<str>,
     context: usize,
     activity: Arc<tokio::sync::Semaphore>,
@@ -56,7 +57,7 @@ async fn run() -> Result<(), Error> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
         println!(
-            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_SAMPLING_MODE (custom, recipe, greedy), HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
+            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_SAMPLING_MODE (custom, recipe, greedy), HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_MODEL_ALIAS, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
         );
         return Ok(());
     }
@@ -93,6 +94,10 @@ async fn run() -> Result<(), Error> {
         context,
         activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
         model: model.into(),
+        model_alias: env::var("HAYASE_MODEL_ALIAS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(Into::into),
         auth: format!("Bearer {key}").into(),
     });
     if let Some(path) = env::var_os("NOTIFY_SOCKET") {
@@ -168,7 +173,10 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
         Ok(Json(v)) => v,
         Err(e) => return error(e.status(), "Invalid request body"),
     };
-    if data["model"].as_str() != Some(&api.model) {
+    if !data["model"]
+        .as_str()
+        .is_some_and(|id| id == &*api.model || Some(id) == api.model_alias.as_deref())
+    {
         return error(StatusCode::BAD_REQUEST, "Invalid model");
     }
     let max_tokens = data

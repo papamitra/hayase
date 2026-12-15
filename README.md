@@ -106,6 +106,8 @@ To render DeepSeek V4.1 prompts with the official [deepseek-recipe](https://gith
 
 For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a second SSD. The defaults are `127.0.0.1:8091` and model ID `hayase-deepseek-v4.1-flash-1017`. Override them with `HAYASE_BIND` and `HAYASE_MODEL_ID`. The listener uses HTTP. Use a TLS proxy for remote access.
 
+Set `HAYASE_MODEL_ALIAS` to accept one previous model ID in chat requests. Both responses and `/v1/models` report only the active ID.
+
 Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to restrict all endpoints, including health checks. Without it, the listener accepts any peer. Under systemd, `Type=notify` waits for model readiness. The health response includes `context` and `busy` (running or queued work).
 
 - Check readiness with `GET /health`. Both `GET /v1/models` and `POST /v1/chat/completions` require `Authorization: Bearer <value of HAYASE_API_KEY>`.

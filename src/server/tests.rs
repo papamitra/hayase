@@ -7,6 +7,9 @@ use tokio::{
 };
 
 async fn start() -> (SocketAddr, mpsc::Receiver<Job>) {
+    start_with_alias(None).await
+}
+async fn start_with_alias(alias: Option<&str>) -> (SocketAddr, mpsc::Receiver<Job>) {
     let (jobs, rx) = mpsc::channel(2);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -15,13 +18,17 @@ async fn start() -> (SocketAddr, mpsc::Receiver<Job>) {
         context: 262144,
         activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
         model: "test".into(),
+        model_alias: alias.map(Into::into),
         auth: "Bearer test".into(),
     });
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (addr, rx)
 }
 async fn send(addr: SocketAddr, key: &str, stream: bool) -> TcpStream {
-    let body=json!({"model":"test","messages":[{"role":"user","content":"test"}],"stream":stream,"stream_options":{"include_usage":true}}).to_string();
+    send_model(addr, key, stream, "test").await
+}
+async fn send_model(addr: SocketAddr, key: &str, stream: bool, model: &str) -> TcpStream {
+    let body=json!({"model":model,"messages":[{"role":"user","content":"test"}],"stream":stream,"stream_options":{"include_usage":true}}).to_string();
     let mut s = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -216,4 +223,33 @@ async fn worker_uses_injected_chat_adapter() {
     task.await.unwrap();
     assert!(body.contains(r#""content":"echo!""#));
     assert!(body.contains(r#""cached_tokens":1"#));
+}
+
+#[tokio::test]
+async fn model_alias_is_opt_in_and_responses_identify_the_active_model() {
+    let (original, _rx) = start().await;
+    let (addr, mut rx) = start_with_alias(Some("old")).await;
+    for (target, id) in [(original, "old"), (addr, "unrelated"), (addr, "")] {
+        let response = read(send_model(target, "test", false, id).await).await;
+        assert!(response.starts_with("HTTP/1.1 400"));
+    }
+    let request = send_model(addr, "test", false, "old").await;
+    let job = next(&mut rx).await;
+    job.admit.send(()).unwrap();
+    job.tx.send(Part::Started).await.unwrap();
+    job.tx
+        .send(Part::Done {
+            reason: "stop",
+            calls: vec![],
+            counts: json!({}),
+        })
+        .await
+        .unwrap();
+    let response = read(request).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["model"],
+        "test"
+    );
 }
