@@ -2430,14 +2430,10 @@ mod tests {
             let matrices = upload(&weights)?;
             for n in [
                 3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20, 21, 24, 25, 32, 33, 40,
-                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 256, 257, 1024,
-                MAX,
+                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 256, 257, 383,
+                384, 385, 1024, MAX,
             ] {
-                if n > 97
-                    && (!wmma
-                        || n > 128 && matches!(kind, 17 | 22)
-                        || n > 193 && !matches!(kind, 8 | 16 | 19))
-                {
+                if n > 97 && (!wmma || n > 193 && !matches!(kind, 8 | 16 | 17 | 19 | 22)) {
                     continue;
                 }
                 let uses = (0..n)
@@ -2523,7 +2519,9 @@ mod tests {
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
                     if wmma && kind != 10 {
-                        if down && n >= 32 {
+                        if down && n > 128 && matches!(kind, 17 | 22) {
+                            assert_eq!(got, expected, "ordered down kind={kind} n={n}");
+                        } else if down && n >= 32 {
                             assert_eq!(got, run(16)?, "tiled down kind={kind} n={n}");
                         }
                         if fused && n > 16 && (n <= 48 || !matches!(kind, 17 | 22)) {

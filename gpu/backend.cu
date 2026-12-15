@@ -1083,8 +1083,8 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         }
     }
     if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
-        // The per-16 scales in IQ2_XS and IQ2_S require twice as many
-        // FP32 rescalings. Prefer the expanded path for larger groups.
+        // Large IQ2_XS and IQ2_S batches use eight-element dots instead
+        // of the 16-element dots used for short batches.
         constexpr bool fine = Kind == 17 || Kind == 22;
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
         // Large fused gates normally use the expanded 8-element dot product.
@@ -1095,21 +1095,25 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     weights, up, input, output, uses, rows, columns, tokens, false);
                 return;
             }
-            // The unused up buffer must fit both matrices and the padded
-            // token tiles. Fall back to the expanded kernel if it cannot.
-            if (wmma && up && tokens >= 256 && rows % 16 == 0 && scratch) {
+        }
+        if constexpr (Kind == 16 || Kind == 19 || fine) {
+            // Reuse the idle up buffer for expanded weights and padded inputs.
+            // The fine formats use eight-element dots for large down batches.
+            const bool eligible = fine ? (down && tokens >= 384) : (up && tokens >= 256);
+            if (wmma && eligible && rows % 16 == 0 && columns % 256 == 0 && scratch) {
+                constexpr unsigned projections = fine ? 1 : 2;
                 const unsigned groups = columns / 8;
-                const uint64_t needed = (2ull * rows + ((uint64_t(tokens) + 15) / 16) * 16) * groups;
+                const uint64_t needed = (uint64_t(projections) * rows + ((uint64_t(tokens) + 15) / 16) * 16) * groups;
                 if (needed <= 0x7fffffff && needed * sizeof(ExpertWeightGroup) <= scratch_bytes) {
                     const unsigned count = rows * groups;
-                    auto* gate = static_cast<ExpertWeightGroup*>(scratch);
-                    auto* packed = gate + 2 * count;
-                    pack_gate_weights<Kind, Bytes><<<2 * count / Threads, Threads>>>(
-                        weights, up, gate, groups, count);
-                    pack_gate_inputs<<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
+                    auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
+                    auto* packed = decoded + projections * count;
+                    pack_ordered_weights<Kind, Bytes><<<projections * count / Threads, Threads>>>(
+                        weights, up, decoded, groups, count);
+                    pack_ordered_inputs<fine><<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
                         input, packed, uses, groups, tokens * groups);
-                    ordered_gate<<<dim3(rows / 16, (tokens + 15) / 16), 512>>>(
-                        gate, packed, output, uses, rows, groups, tokens);
+                    ordered_expert<fine><<<dim3(rows / 16, (tokens + 15) / 16), 512>>>(
+                        decoded, packed, output, uses, rows, groups, tokens);
                     return;
                 }
             }

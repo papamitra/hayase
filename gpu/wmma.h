@@ -83,51 +83,54 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
 }
 
 // Each half-wave reads a different group of 16 consecutive rows.
-__device__ __forceinline__ unsigned gate_group(unsigned row, unsigned k, unsigned groups) {
+__device__ __forceinline__ unsigned ordered_group(unsigned row, unsigned k, unsigned groups) {
     return (row / 16 * groups + k) * 16 + row % 16;
 }
 
 template<unsigned Kind, unsigned Bytes>
-__global__ void pack_gate_weights(const uint8_t* gate, const uint8_t* up, ExpertWeightGroup* dst,
+__global__ void pack_ordered_weights(const uint8_t* weights, const uint8_t* up, ExpertWeightGroup* dst,
                                   unsigned groups, unsigned count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned offset = i < count ? 0 : count;
     const unsigned j = i - offset;
-    const auto* src = offset ? up : gate;
-    dst[offset + gate_group(j / groups, j % groups, groups)] =
+    const auto* src = offset ? up : weights;
+    dst[offset + ordered_group(j / groups, j % groups, groups)] =
         expert_weight_group<Kind>(src + (j / 32) * Bytes, j % 32);
 }
 
-__global__ void pack_gate_inputs(const ExpertQ8Block* input, ExpertWeightGroup* dst,
+template<bool Down>
+__global__ void pack_ordered_inputs(const ExpertQ8Block* input, ExpertWeightGroup* dst,
                                  const PrefillExpertUse* uses, unsigned groups, unsigned count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const unsigned row = i / groups, k = i % groups;
-    const auto& x = input[size_t(uses[row].token) * (groups / 4) + k / 4];
-    dst[gate_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], x.scale};
+    const auto& x = input[size_t(Down ? row : uses[row].token) * (groups / 4) + k / 4];
+    dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], x.scale};
 }
 
 // Preserve the expanded kernel's eight-element integer dots and its
 // FP32 accumulation order. Each half-wave loads one of the two groups
 // paired in the first reduction. Mask the other half for each WMMA so
 // both dots can use the same registers but retain their own scales.
-__global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
+template<bool Down>
+__global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                               const ExpertWeightGroup* __restrict__ input, float* output,
                               const PrefillExpertUse* uses, unsigned rows, unsigned groups, unsigned tokens) {
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned col = lane % 16, half_wave = lane / 16;
     const unsigned row = blockIdx.x * 16 + col, token = min(blockIdx.y * 16 + col, tokens - 1);
-    float sums[2][2][8]{};
+    constexpr unsigned Projections = Down ? 1 : 2;
+    float sums[2][Projections][8]{};
     for (unsigned base = wave; base < groups; base += 32) {
         const unsigned k = base + half_wave * 16;
-        const auto x = input[gate_group(token, k, groups)];
+        const auto x = input[ordered_group(token, k, groups)];
 #pragma unroll
         for (unsigned h = 0; h < 2; ++h) {
             const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
             const float scales = __shfl(x.scale, h * 16 + (lane + half_wave * 8) % 16, 32);
 #pragma unroll
-            for (unsigned p = 0; p < 2; ++p) {
-                const auto w = weights[p * rows * groups + gate_group(row, k, groups)];
+            for (unsigned p = 0; p < Projections; ++p) {
+                const auto w = weights[p * rows * groups + ordered_group(row, k, groups)];
                 const Packed8 b{int(w.low), int(w.high)};
                 const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
                 const float weight_scale = __shfl(w.scale, h * 16 + col, 32);
@@ -140,18 +143,18 @@ __global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
             }
         }
     }
-    __shared__ float partial[2][16][8][32];
+    __shared__ float partial[Projections][16][8][32];
 #pragma unroll
-    for (unsigned p = 0; p < 2; ++p)
+    for (unsigned p = 0; p < Projections; ++p)
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i)
             partial[p][wave][i][lane] = sums[0][p][i] + sums[1][p][i];
     __syncthreads();
     const unsigned pos = blockIdx.y * 16 + wave + half_wave * 8;
     if (wave >= 8 || pos >= tokens) return;
-    float v[2][16];
+    float v[Projections][16];
 #pragma unroll
-    for (unsigned p = 0; p < 2; ++p) {
+    for (unsigned p = 0; p < Projections; ++p) {
 #pragma unroll
         for (unsigned j = 0; j < 16; ++j) v[p][j] = partial[p][j][wave][lane];
 #pragma unroll
@@ -159,7 +162,10 @@ __global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
 #pragma unroll
             for (unsigned j = 0; j < d; ++j) v[p][j] += v[p][j + d];
     }
-    output[size_t(pos) * rows + row] = expert_activation(v[0][0], v[1][0], uses[pos].scale);
+    if constexpr (Down)
+        output[size_t(uses[pos].slot) * rows + row] = v[0][0];
+    else
+        output[size_t(pos) * rows + row] = expert_activation(v[0][0], v[1][0], uses[pos].scale);
 }
 
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
