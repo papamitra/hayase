@@ -88,6 +88,7 @@ unsafe extern "C" {
         scratch_bytes: usize,
         wmma: bool,
         reuse: bool,
+        wide_gate: bool,
     ) -> i32;
     fn ds_gpu_batched_expert_q8(
         kind: u32,
@@ -1277,6 +1278,7 @@ impl PackedMatvec {
                         up_bytes,
                         gpu.wmma_experts,
                         gpu.iq_reuse,
+                        gpu.wide_iq_gate,
                     )
                 })?;
                 self.record_q8_expert_products(u64::from(count));
@@ -1365,6 +1367,7 @@ impl PackedMatvec {
                     buffers.up_bytes,
                     gpu.wmma_experts,
                     gpu.iq_reuse,
+                    gpu.wide_iq_gate,
                 )
             })?;
             self.record_q8_expert_products(2 * u64::from(count));
@@ -2443,7 +2446,7 @@ mod tests {
                     ds_gpu_upload(routes.address, uses.as_ptr().cast(), size_of_val(&uses[..]))
                 })?;
                 for (down, fused) in [(false, true), (false, false), (true, false)] {
-                    if n > 128 && !down && (kind != 8 || !fused) {
+                    if n > 128 && !down && (!matches!(kind, 8 | 16 | 19) || !fused) {
                         continue;
                     }
                     let run = |width| -> io::Result<Vec<u32>> {
@@ -2481,6 +2484,7 @@ mod tests {
                                         scratch.bytes,
                                         wmma,
                                         width == n,
+                                        wmma,
                                     ),
                                 )?;
                             }

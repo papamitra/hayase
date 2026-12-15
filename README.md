@@ -157,6 +157,7 @@ Only R9700 balanced enables route history by default. Use `--no-route-history` o
 | `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
 | `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
 | `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |
+| `--wide-iq-gate` | `gpu.wide_iq_gate` | On R9700 with `--wmma-experts`, use WMMA for fused IQ2_XXS and IQ1_S gate/up batches above 128 positions. This changes rounding and may change generated tokens. |
 | `--iq-reuse` | `gpu.iq_reuse` | Reuse packed weights across short groups of rows on HIP. |
 | `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |

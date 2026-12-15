@@ -1065,7 +1065,7 @@ static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
-    void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false, bool reuse = false) {
+    void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false, bool reuse = false, bool wide_gate = false) {
 #if defined(__HIP__)
     if constexpr (Kind == 10) {
         if (down && tokens >= 8 && rows % 4 == 0) {
@@ -1079,6 +1079,15 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         // FP32 rescalings. Prefer the expanded path for larger groups.
         constexpr bool fine = Kind == 17 || Kind == 22;
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
+        // Large fused gates normally use the expanded 8-element dot product.
+        // Switching to 32-element integer dots changes FP32 rounding.
+        if constexpr (Kind == 16 || Kind == 19) {
+            if (wide_gate && wmma && up && tokens > 128 && rows % 16 == 0 && columns % 256 == 0) {
+                matrix_expert<Kind, Bytes, true, 4, 3><<<dim3(rows / 16, (tokens + 47) / 48), 128>>>(
+                    weights, up, input, output, uses, rows, columns, tokens, false);
+                return;
+            }
+        }
         if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
             (Kind == 8 || (!fine && down) || tokens <= limit)) {
             // Keep the four-wave reduction intact. A fused gate has twice
@@ -1337,7 +1346,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
 
 extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, const uint8_t* up,
     const void* packed, float* output, const PrefillExpertUse* uses,
-    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes, bool wmma, bool reuse) {
+    unsigned rows, unsigned columns, unsigned tokens, bool down, void* scratch, size_t scratch_bytes, bool wmma, bool reuse, bool wide_gate) {
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
@@ -1347,7 +1356,7 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, launch, wmma, reuse); \
+        dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, rows, columns, tokens, down, scratch, scratch_bytes, launch, wmma, reuse, wide_gate); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);

@@ -121,6 +121,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("cache.route_history", "route-history", OFF),
     ("io.layer_lookahead", "layer-lookahead", OFF),
     ("gpu.iq_reuse", "iq-reuse", OFF),
+    ("gpu.wide_iq_gate", "wide-iq-gate", OFF),
     ("engine.cluster_index", "cluster-index", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
     ("engine.skip_interior", "skip-interior", OFF),
@@ -390,6 +391,11 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     {
         return Err("prefill_experts below 6 requires cached Q8 without max_cold_share".into());
     }
+    if values.get("gpu.wide_iq_gate").and_then(Value::as_bool) == Some(true)
+        && values.get("gpu.wmma_experts").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("wide_iq_gate requires wmma_experts".into());
+    }
     if values.get("engine.skip_interior").and_then(Value::as_bool) == Some(true)
         && values.get("engine.prompt_skip").and_then(Value::as_bool) != Some(true)
     {
@@ -538,6 +544,13 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn wide_iq_gate_requires_expert_wmma() {
+        assert!(run(&["--print-config", "--wide-iq-gate", "--no-wmma-experts"]).is_err());
+        let cfg = printed(&["--print-config", "--wmma-experts", "--wide-iq-gate"]);
+        assert_eq!(cfg["gpu"]["wide_iq_gate"].as_bool(), Some(true));
     }
 
     #[test]

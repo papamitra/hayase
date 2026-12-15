@@ -157,6 +157,7 @@ R9700のbalancedだけが履歴キャッシュを既定で使います。`--no-r
 | `--layer-lookahead` | `io.layer_lookahead` | expertプロファイルと直近の入力から必要な重みを予測し、Attention前に読み出します。GPU残差処理が必要です。HIPはio_uringとexpert先読みを有効にして入力幅2,048以上、CUDAはio_uringを無効にして並列直接読み出しと入力幅512以上を使います。予測が外れるとI/Oが増えます。 |
 | `--route-history` | `cache.route_history` | 直近のルーティング重みでexpertキャッシュの置換対象を選びます。履歴はエンジン終了まで保持します。 |
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |
+| `--wide-iq-gate` | `gpu.wide_iq_gate` | R9700で `--wmma-experts` と併用すると、IQ2_XXSとIQ1_Sのgate/upを融合する129位置以上の処理にWMMAを使います。丸め順が変わり、生成結果が変わる場合があります。 |
 | `--iq-reuse` | `gpu.iq_reuse` | HIPで少数行を処理するときに量子化重みを再利用します。 |
 | `--cluster-index` | `engine.cluster_index` | HIPで24,576位置、CUDAで16,384位置を超えると上位層のAttentionの候補を2,048ブロックから1,024に絞る近似です。 |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | SSD上の一部のIQ expertについて符号・スケールと作業領域のRAM予算をMiBで指定します。expertプロファイルと匿名一時ファイル（`O_TMPFILE`）を作れる`TMPDIR`が必要です。補正データ用に予算の2倍までの空きを確保してください。寄与の低い経路では絶対値を近似します。 |

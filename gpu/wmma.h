@@ -113,7 +113,15 @@ __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const E
         for (unsigned i = 0; i < 8; i++) {
 #pragma unroll
             for (unsigned m = 0; m < M; m++) {
-                float xs = __shfl(inputs[m][k / 32].scale, h * 8 + i, 32);
+                float xs;
+                if constexpr (Kind == 19 && Fused && Tiles == 3) {
+                    // Each half-wave needs its own eight input scales.
+                    float sw = __shfl(inputs[m][k / 32].scale, (lane + h * 8) % 16, 32);
+                    xs = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(sw),
+                        i * 0x11111111u, i * 0x11111111u, false, false));
+                } else {
+                    xs = __shfl(inputs[m][k / 32].scale, h * 8 + i, 32);
+                }
                 sum[m][i] = fmaf(float(dot[m][i]), xs * scales[m], sum[m][i]);
             }
         }

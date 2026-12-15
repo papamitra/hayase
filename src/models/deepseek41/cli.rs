@@ -219,6 +219,7 @@ pub(in crate::models) fn run_session(
     let mut route_history = false;
     let mut layer_lookahead = false;
     let mut iq_reuse = false;
+    let mut wide_iq_gate = false;
     let mut cluster_index = false;
     let mut prompt_skip = false;
     let mut skip_interior = false;
@@ -310,6 +311,7 @@ pub(in crate::models) fn run_session(
             || arg == "--route-history"
             || arg == "--layer-lookahead"
             || arg == "--iq-reuse"
+            || arg == "--wide-iq-gate"
             || arg == "--cluster-index"
             || arg == "--prompt-skip"
             || arg == "--skip-interior"
@@ -533,6 +535,8 @@ pub(in crate::models) fn run_session(
             layer_lookahead = true;
         } else if arg == "--iq-reuse" {
             iq_reuse = true;
+        } else if arg == "--wide-iq-gate" {
+            wide_iq_gate = true;
         } else if arg == "--cluster-index" {
             cluster_index = true;
         } else if arg == "--prompt-skip" {
@@ -966,6 +970,10 @@ pub(in crate::models) fn run_session(
     if iq_reuse && !cfg!(feature = "hip") {
         return Err("IQ reuse requires HIP".into());
     }
+    if wide_iq_gate && (!cfg!(feature = "hip") || !wmma_experts) {
+        return Err("--wide-iq-gate requires HIP and --wmma-experts".into());
+    }
+    engine.gpu.wide_iq_gate = wide_iq_gate;
     engine.gpu.iq_reuse = iq_reuse;
     engine.gpu.wmma_experts = wmma_experts;
     engine.gpu.wmma_dense = wmma_dense;
@@ -1283,6 +1291,7 @@ pub(in crate::models) fn run_session(
             "route_history": route_history,
             "layer_lookahead": layer_lookahead,
             "iq_reuse": iq_reuse,
+            "wide_iq_gate": wide_iq_gate,
             "cluster_index": cluster_index,
             "prompt_skip": prompt_skip,
             "skip_interior": skip_interior,
