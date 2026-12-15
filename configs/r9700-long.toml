@@ -1,6 +1,6 @@
 # Long text on R9700. Keep all six routes in computed prefill layers.
 # Skip upper layers only when a later batch can rebuild the missing state.
-extends = "r9700.toml"
+extends = "r9700-balanced.toml"
 
 [engine]
 skip_interior = true

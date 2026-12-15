@@ -31,9 +31,9 @@ Throughput is in tokens per second. Both R9700 balanced rows use the previous 8,
 | GB10 | [`gb10.toml`](configs/gb10.toml) (default) | 40.56 | 41.94 | 7.86 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
 
-The R9700 default (`auto`, [`r9700.toml`](configs/r9700.toml) or `r9700-balanced.toml`) uses WMMA with all six routes for long prefill and keeps host-cached experts through rank four during decode. Choose classic for the previous decode behavior.
+The R9700 default is long (`auto`, [`r9700.toml`](configs/r9700.toml) or [`r9700-long.toml`](configs/r9700-long.toml)). It skips upper layers in eligible intermediate chunks and keeps six routes with WMMA in computed prefill layers. Use `--config configs/r9700-balanced.toml` for the previous preset. The balanced numbers above do not measure long.
 
-Balanced now processes up to 16,384 tokens per chunk and budgets 22,080 MiB of VRAM for cached weights. Use `--prefill-chunk 8192 --vram-cache-mib 24640` for the previous settings.
+Long and balanced process up to 16,384 tokens per chunk and budget 22,080 MiB of VRAM for cached weights. Use `--prefill-chunk 8192 --vram-cache-mib 24640` with balanced to restore the previous width and cache size.
 
 In a separate R9700 test with ABL1 and DSpark enabled, we ran three 16K prompts twice with no KV reuse and 256 output tokens per prompt. PP16K rose from 559.38 to 624.24 tok/s and mean time to first token fell from 29.29 to 26.25 seconds. SSD reads during generation increased from 11.09 to 12.70 GiB per three prompts.
 
@@ -51,18 +51,18 @@ Each preset ran in one process with one stream. Timings include SSD reads and ex
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins
 python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
-  --config configs/r9700.toml --model "$first_shard" \
+  --config configs/r9700-balanced.toml --model "$first_shard" \
   --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
 ```
 
-For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700.toml`, `r9700-classic.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
+For GB10, replace `hip` with `cuda` and omit `--expert-mirror`. Change `--config` for each row. Pass `--dspark` (Q2K-Q4K) only for `r9700-balanced.toml`, `r9700-classic.toml`, `r9700-fast.toml` and `gb10-fast.toml`. ABL1 was off. Each preset starts a fresh process. KV state resets between inputs. The expert cache persists within a process and can affect speed and approximate results.
 
 KL uses four public 1,920-token prefixes. On 58070a6, add `--host-tail-keep 4 --wmma-dense --wmma-experts` to that revision’s `r9700.toml` to reproduce the 0.3.1 default. Classic uses that revision’s default. Other KL results used 541cee6 for R9700 (today’s fast was then `r9700.toml`) and f1c55e4 for GB10. Use Python 3.11+ and about 4.24 GB of free space for reference data. Set the paths to the model, expert profile, SSD mirror and draft checkpoint.
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
 python3 tools/teacher_bench.py --fetch target/teacher
-./target/release/hayase --config configs/r9700.toml --model "$first_shard" \
+./target/release/hayase --config configs/r9700-balanced.toml --model "$first_shard" \
   --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft" \
   --max-tokens 128 --timing --teacher-dir target/teacher \
   >target/scores.jsonl 2>target/timing.jsonl

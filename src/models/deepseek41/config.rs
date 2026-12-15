@@ -603,6 +603,7 @@ mod tests {
         for file in [
             "configs/r9700.toml",
             "configs/r9700-long.toml",
+            "configs/r9700-balanced.toml",
             "configs/gb10.toml",
             "configs/gb10-fast.toml",
         ] {
@@ -929,18 +930,22 @@ mod tests {
 
     #[test]
     fn long_text_keeps_balanced_geometry_and_full_prefill_routes() {
-        let mut expected = printed(&["--config", "configs/r9700.toml", "--print-config"]);
+        let mut expected = printed(&["--config", "configs/r9700-balanced.toml", "--print-config"]);
         expected["engine"]["skip_interior"] = Value::Boolean(true);
         expected["engine"]["ssd_tail_keep"] = Value::Integer(2);
         expected["engine"]["ssd_skip_coverage_pct"] = Value::Integer(60);
         let long = printed(&["--config", "configs/r9700-long.toml", "--print-config"]);
         assert_eq!(long, expected);
+        assert_eq!(
+            long,
+            printed(&["--config", "configs/r9700.toml", "--print-config"])
+        );
         assert_eq!(long["engine"]["prefill_experts"].as_integer(), Some(6));
         assert_eq!(long["engine"]["disk_keep"].as_integer(), Some(6));
     }
 
     #[test]
-    fn r9700_defaults_to_balanced_and_preserves_other_presets() {
+    fn r9700_preserves_balanced_and_other_presets() {
         let mut base = printed(&["--config", "configs/r9700-classic.toml", "--print-config"]);
         assert_eq!(base["engine"]["prefill_chunk"].as_integer(), Some(8192));
         assert_eq!(base["cache"]["vram_mib"].as_integer(), Some(24640));
@@ -953,13 +958,12 @@ mod tests {
         assert_eq!(base["cache"]["route_history"].as_bool(), Some(false));
         let previous = balanced.clone();
         balanced["cache"]["route_history"] = Value::Boolean(true);
-        for path in ["configs/r9700.toml", "configs/r9700-balanced.toml"] {
-            assert_eq!(
-                previous,
-                printed(&["--config", path, "--no-route-history", "--print-config"])
-            );
-            assert_eq!(balanced, printed(&["--config", path, "--print-config"]));
-        }
+        let path = "configs/r9700-balanced.toml";
+        assert_eq!(
+            previous,
+            printed(&["--config", path, "--no-route-history", "--print-config"])
+        );
+        assert_eq!(balanced, printed(&["--config", path, "--print-config"]));
         let fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
         assert_eq!(base["engine"]["prefill_experts"].as_integer(), Some(6));
         assert_eq!(base["gpu"]["wmma_dense"].as_bool(), Some(false));

@@ -31,9 +31,9 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 | GB10 | [`gb10.toml`](configs/gb10.toml)（既定） | 40.56 | 41.94 | 7.86 | 0.2341 |
 | GB10 | [`gb10-fast.toml`](configs/gb10-fast.toml) | 128.57 | 132.40 | 22.67 | 0.3655 |
 
-R9700の既定（`auto`、[`r9700.toml`](configs/r9700.toml)、`r9700-balanced.toml`）は長文入力で6経路を維持し、WMMAを使います。生成時はRAM上のexpertを上位4件まで残します。従来の生成速度を優先する場合はclassicを選べます。
+R9700の既定はlong（`auto`、[`r9700.toml`](configs/r9700.toml)、[`r9700-long.toml`](configs/r9700-long.toml)）です。長文の中間区間で再構築できる上層計算を省き、計算する層はWMMAで6経路を維持します。従来の設定は `--config configs/r9700-balanced.toml` で選べます。表のbalancedの数値はlongには適用されません。
 
-現在のbalancedは入力を最大16,384トークンずつ処理し、重みキャッシュに22,080 MiBのVRAMを割り当てます。以前の設定に戻すには `--prefill-chunk 8192 --vram-cache-mib 24640` を指定します。
+longとbalancedは入力を最大16,384トークンずつ処理し、重みキャッシュに22,080 MiBのVRAMを割り当てます。balancedで従来の幅と容量に戻すには `--prefill-chunk 8192 --vram-cache-mib 24640` を指定します。
 
 別途、R9700でABL1とDSparkを有効にし、16K入力3件をKV再利用なしで各256トークン生成する試験を2回行いました。新設定でPP16Kは559.38から624.24 tok/sに上がり、平均初トークン時間は29.29秒から26.25秒に短縮しました。生成中のSSD読み出しは3件合計で11.09から12.70 GiBに増えました。
 
@@ -51,18 +51,18 @@ GB10の既定は6経路すべてを使い、DSparkとSSD上のexpertの省略を
 ```sh
 cargo build --locked --release --features hip,server --target-dir target --bins
 python3 tools/speed_bench.py ./target/release/hayase "$tokenizer" \
-  --config configs/r9700.toml --model "$first_shard" \
+  --config configs/r9700-balanced.toml --model "$first_shard" \
   --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft"
 ```
 
-GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700.toml`, `r9700-classic.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
+GB10では `hip` を `cuda` に替え、`--expert-mirror` を外します。`--config` は表の設定に替え、`--dspark`（Q2K-Q4K）は `r9700-balanced.toml`, `r9700-classic.toml`、`r9700-fast.toml`、`gb10-fast.toml` だけに指定します。ABL1は無効です。各設定でプロセスを起動し直し、入力間でKVをリセットします。expertキャッシュは同一プロセス内で維持され、キャッシュの状態によって速度や近似結果が変わり得ます。
 
 KLは公開入力4件の各1,920トークンを使いました。58070a6 で0.3.1の既定を再現するには当時の `r9700.toml` に `--host-tail-keep 4 --wmma-dense --wmma-experts` を追加します。classicは当時の既定です。ほかのR9700のKLは 541cee6（現在のfastは当時の `r9700.toml`）、GB10は f1c55e4 で測定しました。Python 3.11以降と参照データ用に約4.24 GBの空きが必要です。重み、expertプロファイル、SSD上の複製、ドラフトのパスを指定してください。
 
 ```sh
 cargo build --locked --release --features hip,teacher-bench --target-dir target
 python3 tools/teacher_bench.py --fetch target/teacher
-./target/release/hayase --config configs/r9700.toml --model "$first_shard" \
+./target/release/hayase --config configs/r9700-balanced.toml --model "$first_shard" \
   --expert-profile "$expert_profile" --expert-mirror "$mirror_dir" --dspark "$draft" \
   --max-tokens 128 --timing --teacher-dir target/teacher \
   >target/scores.jsonl 2>target/timing.jsonl
