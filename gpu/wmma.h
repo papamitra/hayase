@@ -129,6 +129,12 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
     // in registers before writing the remaining reduction tree to LDS.
     constexpr unsigned Pairs = Down ? 2 : 1;
     constexpr unsigned Columns = 32 / Pairs;
+    // For down projections, accumulate into the bits of 1.5 * 2^23.
+    // FP32 spacing is one throughout [2^23, 2^24). Eight signed byte
+    // products sum to at most 2^17 in magnitude, so subtracting the
+    // bias recovers the exact integer without a per-element conversion.
+    constexpr float Bias = 0x1.8p23f;
+    const Dot8 initial = Down ? Dot8{} + __float_as_int(Bias) : Dot8{};
     float sums[Pairs][2][2][8]{};
     // Groups come in complete sets of 32. Give all down waves the same
     // loop bounds and apply the wave offset only when addressing the pair.
@@ -145,13 +151,14 @@ __global__ void ordered_expert(const ExpertWeightGroup* __restrict__ weights,
                 for (unsigned p = 0; p < 2; ++p) {
                     const auto w = weights[ordered_group(row + p * (Down ? 16 : rows), k, groups)];
                     const Packed8 b{int(w.low), int(w.high)};
-                    const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
+                    const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, initial, false);
 #pragma unroll
                     for (unsigned i = 0; i < 8; ++i) {
                         const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(x.scale),
                             i * 0x11111111u, i * 0x11111111u, false, false));
                         float& sum = sums[pair][h][p][i];
-                        sum = fmaf(float(dot[i]), scale * w.scale, sum);
+                        const float value = Down ? __int_as_float(dot[i]) - Bias : float(dot[i]);
+                        sum = fmaf(value, scale * w.scale, sum);
                     }
                 }
             }
