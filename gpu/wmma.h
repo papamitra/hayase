@@ -82,11 +82,9 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
     }
 }
 
-// Lay out 16 rows together. Pair the two groups combined by the first
-// XOR reduction (lanes k and k+16) so each wave reads consecutive tiles.
+// Each half-wave reads a different group of 16 consecutive rows.
 __device__ __forceinline__ unsigned gate_group(unsigned row, unsigned k, unsigned groups) {
-    const unsigned pair = k / 32 * 32 + k % 16 * 2 + k % 32 / 16;
-    return (row / 16 * groups + pair) * 16 + row % 16;
+    return (row / 16 * groups + k) * 16 + row % 16;
 }
 
 template<unsigned Kind, unsigned Bytes>
@@ -110,8 +108,9 @@ __global__ void pack_gate_inputs(const ExpertQ8Block* input, ExpertWeightGroup* 
 }
 
 // Preserve the expanded kernel's eight-element integer dots and its
-// FP32 accumulation order. Zero the second half of each 16-wide WMMA
-// input instead of combining adjacent dots before applying their scales.
+// FP32 accumulation order. Each half-wave loads one of the two groups
+// paired in the first reduction. Mask the other half for each WMMA so
+// both dots can use the same registers but retain their own scales.
 __global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
                               const ExpertWeightGroup* __restrict__ input, float* output,
                               const PrefillExpertUse* uses, unsigned rows, unsigned groups, unsigned tokens) {
@@ -120,22 +119,23 @@ __global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
     const unsigned row = blockIdx.x * 16 + col, token = min(blockIdx.y * 16 + col, tokens - 1);
     float sums[2][2][8]{};
     for (unsigned base = wave; base < groups; base += 32) {
+        const unsigned k = base + half_wave * 16;
+        const auto x = input[gate_group(token, k, groups)];
 #pragma unroll
         for (unsigned h = 0; h < 2; ++h) {
-            const unsigned k = base + h * 16;
-            const auto x = input[gate_group(token, k, groups)];
-            const Packed8 a = half_wave ? Packed8{} : Packed8{int(x.low), int(x.high)};
-            const float scales = __shfl(x.scale, (lane + half_wave * 8) % 16, 32);
+            const Packed8 a = half_wave == h ? Packed8{int(x.low), int(x.high)} : Packed8{};
+            const float scales = __shfl(x.scale, h * 16 + (lane + half_wave * 8) % 16, 32);
 #pragma unroll
             for (unsigned p = 0; p < 2; ++p) {
                 const auto w = weights[p * rows * groups + gate_group(row, k, groups)];
                 const Packed8 b{int(w.low), int(w.high)};
                 const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
+                const float weight_scale = __shfl(w.scale, h * 16 + col, 32);
 #pragma unroll
                 for (unsigned i = 0; i < 8; ++i) {
                     const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(scales),
                         i * 0x11111111u, i * 0x11111111u, false, false));
-                    sums[h][p][i] = fmaf(float(dot[i]), scale * w.scale, sums[h][p][i]);
+                    sums[h][p][i] = fmaf(float(dot[i]), scale * weight_scale, sums[h][p][i]);
                 }
             }
         }
