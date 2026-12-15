@@ -489,6 +489,30 @@ impl PackedMatvec {
         src: *const c_void,
         epsilon: f32,
     ) -> io::Result<*mut c_void> {
+        self.run_attention_batch(steps, src, epsilon, false)
+    }
+
+    /// Populate both KV banks without materializing unused attention outputs.
+    pub(crate) fn store_ordered_kv(
+        &mut self,
+        first: usize,
+        steps: &[AttentionStep<'_>],
+        epsilon: f32,
+    ) -> io::Result<()> {
+        if steps.len() > self.residual_rows().saturating_sub(first) {
+            return Err(io::Error::other("invalid ordered KV batch"));
+        }
+        self.run_attention_batch(steps, self.residual_hidden(first), epsilon, true)?;
+        Ok(())
+    }
+
+    fn run_attention_batch(
+        &mut self,
+        steps: &[AttentionStep<'_>],
+        src: *const c_void,
+        epsilon: f32,
+        kv_only: bool,
+    ) -> io::Result<*mut c_void> {
         let n = steps.len();
         let first = steps
             .first()
@@ -529,11 +553,21 @@ impl PackedMatvec {
             })
         };
         pack(self, src, input)?;
-        self.project_query_kv(q, packed, [low, kv], input, n)?;
-        self.launch("normalize and pack Q8 query batch", |_| unsafe {
-            ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
-        })?;
-        self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
+        if kv_only && input < WIDTH {
+            return Err(io::Error::other("KV batch scratch too small"));
+        }
+        // Small windows may share a query/KV kernel. Keep the same KV rounding.
+        if kv_only && n > 6 {
+            self.tensor_project(q.kv, packed, kv, input, 1, n)?;
+        } else {
+            self.project_query_kv(q, packed, [low, kv], input, n)?;
+        }
+        if !kv_only {
+            self.launch("normalize and pack Q8 query batch", |_| unsafe {
+                ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
+            })?;
+            self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
+        }
         // Compressed rows never wrap. Each query still sees only the prefix
         // bounded by its own compressed_rows and selected indices.
         if input >= WIDTH {
@@ -580,6 +614,9 @@ impl PackedMatvec {
                 row(kv, base, WIDTH),
                 epsilon,
             )?;
+            if kv_only {
+                continue;
+            }
             if self.score_query_batch(
                 work,
                 chunk,
@@ -601,6 +638,9 @@ impl PackedMatvec {
                     end.saturating_sub(work.shape.local_window)..end,
                 )?;
             }
+        }
+        if kv_only {
+            return Ok(output);
         }
         // Queries are dead. Use that allocation for the narrower output of projection A.
         pack(self, attended, query)?;

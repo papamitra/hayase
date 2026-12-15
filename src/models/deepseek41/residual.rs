@@ -77,11 +77,27 @@ fn wider_projections_keep_the_same_fallback_tiles() {
     }
 }
 
+// Layer 20 builds the shared compressed KV and index keys.
+const FIRST_SHARED: usize = 21;
+
+pub(super) fn resets_upper(rows: usize) -> bool {
+    upper_cut(rows, FIRST_SHARED) > 0
+}
+
 // Each remaining local attention layer can extend a dependency by
 // at most 127 positions. Keep the DSpark capture plus a rollback window.
 fn upper_cut(rows: usize, layer: usize) -> usize {
     let retain = (LAYERS - layer) * (super::SLIDING_WINDOW - 1) + 512;
     rows.saturating_sub(retain) / ORDERED_ROWS * ORDERED_ROWS
+}
+
+#[test]
+fn interior_skip_needs_a_fresh_upper_window() {
+    let keep = (LAYERS - FIRST_SHARED) * (super::SLIDING_WINDOW - 1) + 512;
+    assert!(!resets_upper(0));
+    assert!(!resets_upper(keep + ORDERED_ROWS - 1));
+    assert!(resets_upper(keep + ORDERED_ROWS));
+    assert!(resets_upper(16384));
 }
 
 #[test]
@@ -296,6 +312,7 @@ impl DeepSeek41<'_> {
                                 first..first + rows.len(),
                                 |i| &rows[i][1].forward,
                                 snapshots.as_deref_mut(),
+                                false,
                             )
                         },
                     )?;
@@ -500,29 +517,33 @@ impl DeepSeek41<'_> {
         Ok(())
     }
 
+    pub(super) fn trims_upper(&self) -> bool {
+        self.prompt_skip
+            && self.images.is_empty()
+            && self.index.is_some()
+            && (FIRST_SHARED - 1..LAYERS)
+                .all(|l| self.ratios[l] == 1 && self.sources[l] == FIRST_SHARED - 1)
+    }
+
     /// Wide prefill keeps four streams per position on device. Preserve the
     /// host path's ordered RMS, coefficients, and final output head.
     pub(super) fn ordered_prefill(
         &mut self,
         mut start: usize,
         tokens: &[u32],
-    ) -> io::Result<TokenState> {
+        interior: bool,
+    ) -> io::Result<Option<TokenState>> {
         use super::STREAMS;
         let mut n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
         // Only Engram needs host scratch, for at most 256 four-stream rows.
         let mut engram = vec![0.; DIM * n.min(STREAMS * 256)];
         let mut rotations = self.start_residual_rows(start, tokens)?;
-        // Layer 20 supplies all upper compressed KV and index keys.
-        // Upper queries still select from the complete bank at each layer.
-        const FIRST: usize = 21;
-        let trim = self.prompt_skip
-            && self.images.is_empty()
-            && self.index.is_some()
-            && (FIRST..LAYERS).all(|l| self.ratios[l] == 1 && self.sources[l] == FIRST - 1);
+        let trim = self.trims_upper();
+        debug_assert!(!interior || trim);
         let mut cleared = false;
         for layer in 0..LAYERS {
-            if trim && layer >= FIRST {
+            if trim && layer >= FIRST_SHARED {
                 let cut = upper_cut(n, layer);
                 if cut > 0 {
                     self.gpu.retain_residual_suffix(cut, n)?;
@@ -547,6 +568,7 @@ impl DeepSeek41<'_> {
                     |model| model.wide_engram(layer, module, start, n, &mut engram, true),
                 )?;
             }
+            let kv_only = interior && layer + 1 == FIRST_SHARED;
             let part = 2 * layer;
             self.measure(
                 |p| &mut p.connections_and_norm_ns,
@@ -588,6 +610,7 @@ impl DeepSeek41<'_> {
                                 base..limit,
                                 |i| &rotations[base + i][1].forward,
                                 None,
+                                kv_only,
                             )?);
                         }
                         let steps = compression
@@ -598,13 +621,23 @@ impl DeepSeek41<'_> {
                                 state.step(layer, start + first + i, forward, inverse)
                             })
                             .collect::<Vec<_>>();
-                        model
-                            .gpu
-                            .attend_ordered_batch(first, &steps, part, NORM_EPS, strength)?;
+                        if kv_only {
+                            model.gpu.store_ordered_kv(first, &steps, NORM_EPS)?;
+                        } else {
+                            model
+                                .gpu
+                                .attend_ordered_batch(first, &steps, part, NORM_EPS, strength)?;
+                        }
                     }
                     Ok::<_, io::Error>(())
                 },
             )?;
+            // The next wide batch clears layers 21.. before reading them.
+            // Keep layer 20 attention for its local ring as well as shared KV.
+            if kv_only {
+                self.upper_rows_skipped += n;
+                return Ok(None);
+            }
             self.measure(
                 |p| &mut p.connections_and_norm_ns,
                 |m| m.ordered_coefficients(layer, part + 1, &mut stats),
@@ -624,6 +657,6 @@ impl DeepSeek41<'_> {
         };
         last.pre.copy_from_slice(&stats[n - 1][..STREAMS]);
         self.gpu.read_residual_streams(n - 1, &mut last.streams)?;
-        Ok(last)
+        Ok(Some(last))
     }
 }

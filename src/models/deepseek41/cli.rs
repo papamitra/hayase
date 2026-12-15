@@ -221,6 +221,7 @@ pub(in crate::models) fn run_session(
     let mut iq_reuse = false;
     let mut cluster_index = false;
     let mut prompt_skip = false;
+    let mut skip_interior = false;
     let mut wmma_experts = false;
     let mut wmma_dense = false;
     let mut wmma_index = false;
@@ -311,6 +312,7 @@ pub(in crate::models) fn run_session(
             || arg == "--iq-reuse"
             || arg == "--cluster-index"
             || arg == "--prompt-skip"
+            || arg == "--skip-interior"
             || arg == "--wmma-experts"
             || arg == "--wmma-dense"
             || arg == "--wmma-index"
@@ -535,6 +537,8 @@ pub(in crate::models) fn run_session(
             cluster_index = true;
         } else if arg == "--prompt-skip" {
             prompt_skip = true;
+        } else if arg == "--skip-interior" {
+            skip_interior = true;
         } else if arg == "--wmma-experts" {
             wmma_experts = true;
         } else if arg == "--wmma-dense" {
@@ -1281,6 +1285,7 @@ pub(in crate::models) fn run_session(
             "iq_reuse": iq_reuse,
             "cluster_index": cluster_index,
             "prompt_skip": prompt_skip,
+            "skip_interior": skip_interior,
             "wmma_experts": wmma_experts,
             "wmma_dense": wmma_dense,
             "wmma_index": wmma_index,
@@ -1324,6 +1329,7 @@ pub(in crate::models) fn run_session(
         capacity,
         limit,
         eos,
+        skip_interior,
         adaptive_ngram,
         ngram_draft,
         cost_draft,
@@ -1633,6 +1639,7 @@ struct GenerationSettings {
     capacity: usize,
     limit: usize,
     eos: u32,
+    skip_interior: bool,
     adaptive_ngram: bool,
     ngram_draft: usize,
     cost_draft: bool,
@@ -1670,6 +1677,7 @@ fn generate(
         capacity,
         limit,
         eos,
+        skip_interior,
         adaptive_ngram,
         ngram_draft,
         cost_draft,
@@ -1709,19 +1717,32 @@ fn generate(
         .map_or(reused, |p| p.split(reused, prompt_tokens));
     let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, split, capacity);
     let mut prefill_ns = 0;
-    for chunk in prompt[reused..split]
-        .rchunks(capacity)
-        .rev()
-        .chain(preceding)
     {
-        let started = trace.as_ref().map(|_| Instant::now());
-        engine.prefill_chunk(chunk, false)?;
-        if let Some(cache) = prefix.as_mut() {
-            cache.save(engine, prompt_tokens, capacity)?;
-        }
-        if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
-            let last = engine.history.len() - 1;
-            prefill_ns += trace.step(engine, started, (last, chunk.len()), "prefill", false)?;
+        let mut chunks = prompt[reused..split]
+            .rchunks(capacity)
+            .rev()
+            .chain(preceding)
+            .peekable();
+        while let Some(chunk) = chunks.next() {
+            let started = trace.as_ref().map(|_| Instant::now());
+            // Keep the system checkpoint and the batch before the final tail.
+            let next = chunks
+                .peek()
+                .copied()
+                .or_else(|| prefix.is_none().then_some(final_chunk));
+            let interior = skip_interior
+                && engine.history.len() >= split
+                && engine.prefill_interior(chunk, next.map_or(0, <[u32]>::len))?;
+            if !interior {
+                engine.prefill_chunk(chunk, false)?;
+                if let Some(cache) = prefix.as_mut() {
+                    cache.save(engine, prompt_tokens, capacity)?;
+                }
+            }
+            if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
+                let last = engine.history.len() - 1;
+                prefill_ns += trace.step(engine, started, (last, chunk.len()), "prefill", false)?;
+            }
         }
     }
     let started = trace.as_ref().map(|_| Instant::now());

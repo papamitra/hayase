@@ -970,6 +970,7 @@ impl DeepSeek41<'_> {
         inputs: Range<usize>,
         phase: impl Fn(usize) -> &'a super::RotarySinCos,
         snapshots: Option<&mut Vec<CompressionPending>>,
+        kv_only: bool,
     ) -> io::Result<Vec<super::DeviceCompression>> {
         use super::{ActivationRow, DeviceCompression};
         let ratio = self.ratios[layer] as usize;
@@ -996,15 +997,15 @@ impl DeepSeek41<'_> {
             Vec::new()
         }
         .into_iter();
-        if (start + rows) / ratio > TOP {
+        if !kv_only && (start + rows) / ratio > TOP {
             self.select_batch(layer, start, inputs, phase, ratio)?;
         }
         let index = self.index.as_ref().unwrap();
         let mut result = Vec::with_capacity(rows);
         for pos in start..start + rows {
             let visible = (pos + 1) / ratio;
-            let selected =
-                (visible > TOP).then(|| index.slots[pos % index.slots.len()].rows.clone());
+            let selected = (!kv_only && visible > TOP)
+                .then(|| index.slots[pos % index.slots.len()].rows.clone());
             let appended = if (pos + 1).is_multiple_of(ratio) {
                 latents.next()
             } else {

@@ -149,10 +149,11 @@ For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.tom
 
 ## Expert cache and experimental inference options
 
-Only R9700 balanced enables route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other five options are off in every preset. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
+Only R9700 balanced enables route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The remaining options are off in every preset. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
 
 | CLI | TOML key | Behavior |
 | --- | --- | --- |
+| `--skip-interior` | `engine.skip_interior` | With `--prompt-skip`, stop eligible intermediate text chunks after storing layer 20 KV and index keys. Keeps system and recent rollback checkpoints. Approximate decode can change as different experts stay cached. |
 | `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
 | `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
 | `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |

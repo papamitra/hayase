@@ -123,6 +123,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.iq_reuse", "iq-reuse", OFF),
     ("engine.cluster_index", "cluster-index", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
+    ("engine.skip_interior", "skip-interior", OFF),
     ("gpu.wmma_experts", "wmma-experts", OFF),
     ("gpu.wmma_dense", "wmma-dense", OFF),
     ("gpu.wmma_index", "wmma-index", OFF),
@@ -389,6 +390,11 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     {
         return Err("prefill_experts below 6 requires cached Q8 without max_cold_share".into());
     }
+    if values.get("engine.skip_interior").and_then(Value::as_bool) == Some(true)
+        && values.get("engine.prompt_skip").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("skip_interior requires prompt_skip".into());
+    }
     let legacy = values.contains_key("engine.max_cold_share");
     let disk = values["engine.ssd_tail_keep"].as_integer().unwrap_or(0);
     let host = values["engine.host_tail_keep"].as_integer().unwrap_or(0);
@@ -532,6 +538,21 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn interior_skip_requires_prompt_skip() {
+        assert!(run(&["--print-config", "--skip-interior", "--no-prompt-skip"]).is_err());
+        let args = ["--print-config", "--prompt-skip", "--skip-interior"];
+        assert_eq!(
+            printed(&args)["engine"]["skip_interior"].as_bool(),
+            Some(true)
+        );
+        let off = printed(&["--print-config", "--no-skip-interior"]);
+        assert_ne!(
+            off["engine"].get("skip_interior").and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

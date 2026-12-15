@@ -149,10 +149,11 @@ CUDAの既定では6件すべてを使います。HIPのQ8キャッシュ利用�
 
 ## expertキャッシュと実験用の推論設定
 
-R9700のbalancedだけが履歴キャッシュを既定で使います。`--no-route-history` またはTOMLの `[cache]` で `route_history = false` を指定すると0.3.1の置換方式に戻せます。ほかの5項目は全プリセットで無効です。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
+R9700のbalancedだけが履歴キャッシュを既定で使います。`--no-route-history` またはTOMLの `[cache]` で `route_history = false` を指定すると0.3.1の置換方式に戻せます。ほかの項目は全プリセットで無効です。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
 
 | CLI | TOMLキー | 動作 |
 | --- | --- | --- |
+| `--skip-interior` | `engine.skip_interior` | `--prompt-skip` と併用します。長文の途中で条件を満たす区間を第20層のKVと索引キーの保存までで打ち切ります。システム指示と直近の巻き戻し用の保存地点は維持します。キャッシュに残るexpertが変わり、近似デコードの出力が変わる場合があります。 |
 | `--layer-lookahead` | `io.layer_lookahead` | expertプロファイルと直近の入力から必要な重みを予測し、Attention前に読み出します。GPU残差処理が必要です。HIPはio_uringとexpert先読みを有効にして入力幅2,048以上、CUDAはio_uringを無効にして並列直接読み出しと入力幅512以上を使います。予測が外れるとI/Oが増えます。 |
 | `--route-history` | `cache.route_history` | 直近のルーティング重みでexpertキャッシュの置換対象を選びます。履歴はエンジン終了まで保持します。 |
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |

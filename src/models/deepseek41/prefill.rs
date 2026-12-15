@@ -406,6 +406,38 @@ impl DeepSeek41<'_> {
         output.ok_or_else(|| io::Error::other("missing prefill logits"))
     }
 
+    fn ordered_batch(&self, rows: usize) -> bool {
+        rows >= 32
+            && self.prefill_capacity() > CONTEXT
+            && self.gpu.supports_ordered_mix(rows)
+            && (0..LAYERS).all(|l| {
+                self.gpu
+                    .supports_projection_batch(l, super::residual::ORDERED_ROWS)
+            })
+    }
+
+    // Only the caller walking a prompt can guarantee another wide batch
+    // before any checkpoint, output head or decode needs the upper rings.
+    pub(super) fn prefill_interior(&mut self, tokens: &[u32], next: usize) -> io::Result<bool> {
+        if !super::residual::resets_upper(next)
+            || self.gpu_residual_prefill
+            || self.routing_counts.is_some()
+            || !self.trims_upper()
+            || !self.ordered_batch(tokens.len())
+            || !self.ordered_batch(next)
+        {
+            return Ok(false);
+        }
+        self.validate_tokens(tokens)?;
+        let start = self.history.len();
+        self.history.extend_from_slice(tokens);
+        #[cfg(feature = "hip")]
+        self.warm_engram(start, |model| model.ordered_prefill(start, tokens, true))?;
+        #[cfg(not(feature = "hip"))]
+        self.ordered_prefill(start, tokens, true)?;
+        Ok(true)
+    }
+
     pub(super) fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -606,22 +638,15 @@ impl DeepSeek41<'_> {
         self.validate_tokens(tokens)?;
         let start = self.history.len();
         self.history.extend_from_slice(tokens);
-        if pending.is_none()
-            && tokens.len() >= 32
-            && self.prefill_capacity() > CONTEXT
-            && self.gpu.supports_ordered_mix(tokens.len())
-            && (0..LAYERS).all(|l| {
-                self.gpu
-                    .supports_projection_batch(l, super::residual::ORDERED_ROWS)
-            })
-        {
+        if pending.is_none() && self.ordered_batch(tokens.len()) {
             // Only verification consumes intermediate states and it always
             // supplies a compression journal.
             #[cfg(feature = "hip")]
-            let last = self.warm_engram(start, |model| model.ordered_prefill(start, tokens))?;
+            let last =
+                self.warm_engram(start, |model| model.ordered_prefill(start, tokens, false))?;
             #[cfg(not(feature = "hip"))]
-            let last = self.ordered_prefill(start, tokens)?;
-            return Ok(vec![last]);
+            let last = self.ordered_prefill(start, tokens, false)?;
+            return Ok(vec![last.expect("complete prefill")]);
         }
         let mut states = tokens
             .iter()
