@@ -961,8 +961,8 @@ mod tests {
         use std::io::Write;
         const N: usize = 24;
         const K: usize = N * 256;
-        const OUTPUT: usize = 256;
-        const TABLE: usize = 64;
+        const OUTPUT: usize = 1024;
+        const TABLE: usize = 166;
         let mut data = Vec::from(*b"GGUF");
         data.extend(3u32.to_le_bytes());
         data.extend(2u64.to_le_bytes());
@@ -1013,11 +1013,11 @@ mod tests {
             gathered: None,
             aux: Buffer::new(4)?,
             options,
-            pair: Some(PairScratch::reserve(options, 512, 32, false)?),
+            pair: Some(PairScratch::reserve(options, 512, 128, false)?),
             block_queries: None,
             tile_partials: None,
         });
-        let keys: Vec<[u64; N]> = (0..32)
+        let keys: Vec<[u64; N]> = (0..128)
             .map(|i| std::array::from_fn(|j| ((i * 29 + j * 3) % TABLE) as u64))
             .collect();
         let mut expected = vec![0.; 32 * OUTPUT];
@@ -1034,6 +1034,24 @@ mod tests {
                     .zip(&expected)
                     .all(|(x, y)| x.to_bits() == y.to_bits())
             );
+        }
+        #[cfg(feature = "hip")]
+        {
+            gpu.wmma_dense = true;
+            let mut reference = vec![0.; 128 * OUTPUT];
+            for (rows, dst) in keys.chunks(32).zip(reference.chunks_mut(32 * OUTPUT)) {
+                gpu.project_gathered_batch(&model, "table", rows, "matrix", dst)?;
+            }
+            for count in [64, 96, 128] {
+                let mut actual = vec![0.; count * OUTPUT];
+                gpu.project_gathered_batch(&model, "table", &keys[..count], "matrix", &mut actual)?;
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&reference)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+            }
         }
         Ok(())
     }

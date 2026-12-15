@@ -459,6 +459,14 @@ impl DeepSeek41<'_> {
                 TensorType::Q6K | TensorType::Q8_0
             );
         let batch = (inputs.len() / WIDTH).min(if batched { 256 } else { 32 });
+        let window = ORDERED_ROWS;
+        #[cfg(feature = "hip")]
+        let window =
+            if batched && self.gpu.wmma_dense && self.gpu.supports_projection_batch(layer, 128) {
+                128
+            } else {
+                window
+            };
         let mut projections = Vec::new();
         for first in (0..n).step_by(batch) {
             self.check_cancelled()?;
@@ -485,14 +493,14 @@ impl DeepSeek41<'_> {
                 // Pad only the final wave group. The extra results are never selected.
                 keys.resize(keys.len().next_multiple_of(8), keys[0]);
                 projections.resize(keys.len() * PROJECTED, 0.);
-                for (keys, dst) in keys
-                    .chunks(ORDERED_ROWS)
-                    .zip(projections.chunks_mut(ORDERED_ROWS * PROJECTED))
-                {
+                // Leave the final 8/16/24 rows on their original kernel.
+                // Complete tiles can share more weight decodes on HIP.
+                for range in projection_ranges(keys.len(), window) {
+                    let dst = &mut projections[range.start * PROJECTED..range.end * PROJECTED];
                     self.gpu.project_gathered_batch(
                         self.model,
                         "per_layer_token_embd.weight",
-                        keys,
+                        &keys[range],
                         &name,
                         dst,
                     )?;
