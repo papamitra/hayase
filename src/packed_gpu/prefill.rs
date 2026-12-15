@@ -2447,7 +2447,7 @@ mod tests {
                     ds_gpu_upload(routes.address, uses.as_ptr().cast(), size_of_val(&uses[..]))
                 })?;
                 for (down, fused) in [(false, true), (false, false), (true, false)] {
-                    if n > 128 && !down && (!matches!(kind, 8 | 16 | 19) || !fused) {
+                    if n > 128 && !down && (!matches!(kind, 8 | 16 | 17 | 19 | 22) || !fused) {
                         continue;
                     }
                     let launch = |width, wide| -> io::Result<Vec<u32>> {
@@ -2502,7 +2502,7 @@ mod tests {
                     };
                     let run = |width| launch(width, wmma);
                     let expected = run(2)?;
-                    if wmma && fused && n >= 256 && matches!(kind, 16 | 19) {
+                    if wmma && fused && n > 128 && matches!(kind, 16 | 17 | 19 | 22) {
                         assert_eq!(
                             launch(n, false)?,
                             expected,

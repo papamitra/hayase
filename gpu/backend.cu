@@ -1098,11 +1098,12 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         }
         if constexpr (Kind == 16 || Kind == 19 || fine) {
             // Reuse the idle up buffer for expanded weights and padded inputs.
-            // The fine formats use eight-element dots for large down batches.
-            constexpr unsigned tile_rows = fine ? 32 : 16;
-            const bool eligible = fine ? (down && tokens > 128) : (up && tokens >= 256);
-            if (wmma && eligible && rows % tile_rows == 0 && columns % 256 == 0 && scratch) {
-                constexpr unsigned projections = fine ? 1 : 2;
+            // Above 128 positions these gates and fine down projections
+            // use eight-element dots even on the fallback path.
+            const bool eligible = down ? (fine && !up) : up != nullptr;
+            const unsigned tile_rows = down ? 32 : 16;
+            if (wmma && eligible && tokens > 128 && rows % tile_rows == 0 && columns % 256 == 0 && scratch) {
+                const unsigned projections = down ? 1 : 2;
                 const unsigned groups = columns / 8;
                 const uint64_t needed = (uint64_t(projections) * rows + ((uint64_t(tokens) + 15) / 16) * 16) * groups;
                 if (needed <= 0x7fffffff && needed * sizeof(ExpertWeightGroup) <= scratch_bytes) {
@@ -1111,10 +1112,15 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     auto* packed = decoded + projections * count;
                     pack_ordered_weights<Kind, Bytes><<<projections * count / Threads, Threads>>>(
                         weights, up, decoded, groups, count);
-                    pack_ordered_inputs<fine><<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
-                        input, packed, uses, groups, tokens * groups);
-                    ordered_expert<fine><<<dim3(rows / tile_rows, (tokens + 15) / 16), fine ? 256 : 512>>>(
-                        decoded, packed, output, uses, rows, groups, tokens);
+                    const unsigned blocks = (tokens * groups + Threads - 1) / Threads;
+                    const dim3 grid(rows / tile_rows, (tokens + 15) / 16);
+                    if (down) {
+                        pack_ordered_inputs<true><<<blocks, Threads>>>(input, packed, uses, groups, tokens * groups);
+                        ordered_expert<true><<<grid, 256>>>(decoded, packed, output, uses, rows, groups, tokens);
+                    } else {
+                        pack_ordered_inputs<false><<<blocks, Threads>>>(input, packed, uses, groups, tokens * groups);
+                        ordered_expert<false><<<grid, 512>>>(decoded, packed, output, uses, rows, groups, tokens);
+                    }
                     return;
                 }
             }
