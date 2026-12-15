@@ -90,10 +90,10 @@ __device__ __forceinline__ unsigned ordered_group(unsigned row, unsigned k, unsi
 template<unsigned Kind, unsigned Bytes>
 __global__ void pack_ordered_weights(const uint8_t* weights, const uint8_t* up, ExpertWeightGroup* dst,
                                   unsigned groups, unsigned count) {
-    // Map each half-wave to consecutive destinations instead of scattering
-    // the expanded weights of a single row across the entire tile.
-    const unsigned row = blockIdx.y * 16 + threadIdx.x % 16;
-    const unsigned k = blockIdx.x * 8 + threadIdx.x / 16;
+    // Cover all 32 groups of each 256-element block together. Each
+    // half-wave writes two sets of eight rows in the 16-row layout.
+    const unsigned row = blockIdx.y * 8 + threadIdx.x % 8;
+    const unsigned k = blockIdx.x * 32 + threadIdx.x / 8;
     const unsigned offset = blockIdx.z * count;
     const auto* src = offset ? up : weights;
     dst[offset + ordered_group(row, k, groups)] =

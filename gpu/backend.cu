@@ -1110,10 +1110,9 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     const unsigned count = rows * groups;
                     auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
                     auto* packed = decoded + projections * count;
-                    // Each 128-thread pack block writes 16 rows of eight groups.
-                    const dim3 weight_grid(groups / 8, rows / 16, projections);
+                    const dim3 weight_grid(groups / 32, rows / 8, projections);
                     const dim3 input_grid(groups / 8, (tokens + 15) / 16);
-                    pack_ordered_weights<Kind, Bytes><<<weight_grid, 128>>>(weights, up, decoded, groups, count);
+                    pack_ordered_weights<Kind, Bytes><<<weight_grid, 256>>>(weights, up, decoded, groups, count);
                     const dim3 grid(input_grid.y, rows / tile_rows);
                     if (down) {
                         pack_ordered_inputs<true><<<input_grid, 128>>>(input, packed, uses, groups, tokens);
