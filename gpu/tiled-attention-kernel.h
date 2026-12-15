@@ -13,6 +13,8 @@ static_assert(KeysPerTile <= Q8Width && HeadsPerTile * Q8Width <= AttentionThrea
 constexpr unsigned AttentionPairs = AttentionWidth / 2;
 // Each partial stores the local maximum, denominator, and unnormalized value sum.
 constexpr unsigned PartialStride = AttentionWidth + 2;
+constexpr unsigned FullTiles = AttentionMaxScores / KeysPerTile;
+constexpr unsigned WeightStride = KeysPerTile + 2;
 
 struct AttentionSelection {
     unsigned rows[512];
@@ -81,23 +83,57 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
     float logit[HeadsPerWave];
 #pragma unroll
     for (unsigned h = 0; h < HeadsPerWave; ++h) logit[h] = -INFINITY;
-#pragma unroll 2
-    for (unsigned j = 0; j < rows; ++j) {
-        float dot[HeadsPerWave]{};
+#if defined(__HIP__)
+    if constexpr (Full) {
+        // Scatter eight dot products over a wave using the same XOR tree.
+        // Two groups leave their results in lanes 4*k and 4*k+1.
+        static_assert(KeysPerTile == 16);
+#pragma unroll 1
+        for (unsigned base = 0; base < KeysPerTile; base += 8) {
+            float dot[HeadsPerWave][8]{};
 #pragma unroll
-        for (unsigned i = 0; i < Pairs; ++i) {
-            const float2 k = __half22float2(keys[j][lane + i * Q8Width]);
+            for (unsigned i = 0; i < Pairs; ++i)
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j) {
+                    const float2 k = __half22float2(keys[base + j][lane + i * Q8Width]);
+#pragma unroll
+                    for (unsigned h = 0; h < HeadsPerWave; ++h) {
+                        dot[h][j] = fmaf(rotated[h][i].x, k.x, dot[h][j]);
+                        dot[h][j] = fmaf(rotated[h][i].y, k.y, dot[h][j]);
+                    }
+                }
 #pragma unroll
             for (unsigned h = 0; h < HeadsPerWave; ++h) {
-                dot[h] = fmaf(rotated[h][i].x, k.x, dot[h]);
-                dot[h] = fmaf(rotated[h][i].y, k.y, dot[h]);
+                const float v = scatter_sum<4>(dot[h], lane);
+                if (lane % 4 == base / 8) logit[h] = v * scale;
             }
         }
 #pragma unroll
         for (unsigned h = 0; h < HeadsPerWave; ++h) {
+            const float v = __shfl(logit[h], lane % 8 * 4 + lane / 8, Q8Width);
+            logit[h] = lane < KeysPerTile ? v : -INFINITY;
+        }
+    } else
+#endif
+    {
+#pragma unroll 2
+        for (unsigned j = 0; j < rows; ++j) {
+            float dot[HeadsPerWave]{};
 #pragma unroll
-            for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += attention_xor<Batched>(dot[h], d);
-            if (lane == j) logit[h] = dot[h] * scale;
+            for (unsigned i = 0; i < Pairs; ++i) {
+                const float2 k = __half22float2(keys[j][lane + i * Q8Width]);
+#pragma unroll
+                for (unsigned h = 0; h < HeadsPerWave; ++h) {
+                    dot[h] = fmaf(rotated[h][i].x, k.x, dot[h]);
+                    dot[h] = fmaf(rotated[h][i].y, k.y, dot[h]);
+                }
+            }
+#pragma unroll
+            for (unsigned h = 0; h < HeadsPerWave; ++h) {
+#pragma unroll
+                for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += attention_xor<Batched>(dot[h], d);
+                if (lane == j) logit[h] = dot[h] * scale;
+            }
         }
     }
     float weight[HeadsPerWave];
@@ -110,22 +146,29 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
         float denominator = weight[h];
 #pragma unroll
         for (unsigned d = Q8Width / 2; d; d /= 2) denominator += attention_xor<Batched>(denominator, d);
+        if constexpr (Full) {
+            auto* tile = partials + ((head + h * Waves) * FullTiles + blockIdx.y) * WeightStride;
+            if (!lane) {
+                tile[0] = maximum;
+                tile[1] = denominator;
+            }
+            if (lane < KeysPerTile) tile[2 + lane] = weight[h];
+            continue;
+        }
         auto* tile = partials + (blockIdx.y * heads + head + h * Waves) * PartialStride;
         if (lane == 0) {
             tile[0] = maximum;
             tile[1] = denominator;
         }
     }
+    if constexpr (Full) return;
     float2 sums[HeadsPerWave][Pairs]{};
     auto accumulate = [&](unsigned j) {
         float w[HeadsPerWave];
 #pragma unroll
         for (unsigned h = 0; h < HeadsPerWave; ++h) {
 #if defined(__HIP__)
-            if constexpr (Full)
-                w[h] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(weight[h]), j));
-            else
-                w[h] = __shfl(weight[h], j, Q8Width);
+            w[h] = __shfl(weight[h], j, Q8Width);
 #else
             w[h] = __shfl_sync(0xffffffffu, weight[h], j, Q8Width);
 #endif
@@ -140,14 +183,8 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
             }
         }
     };
-    if constexpr (Full) {
-        // One scalar broadcast per key. Keep the value FMA order unchanged.
-#pragma unroll
-        for (unsigned j = 0; j < KeysPerTile; ++j) accumulate(j);
-    } else {
 #pragma unroll 2
-        for (unsigned j = 0; j < rows; ++j) accumulate(j);
-    }
+    for (unsigned j = 0; j < rows; ++j) accumulate(j);
 #pragma unroll
     for (unsigned h = 0; h < HeadsPerWave; ++h) {
         auto* tile = partials + (blockIdx.y * heads + head + h * Waves) * PartialStride;
@@ -255,10 +292,96 @@ __global__ void score_queries(float* partials, const float* query, const __half2
     const unsigned i = blockIdx.z;
     const auto& p = batch.row[i];
     if (blockIdx.y * KeysPerTile >= p.total) return;
-    score_tile<HeadsPerWave, true, Block, Full>(partials + i * gridDim.y * heads * PartialStride,
+    score_tile<HeadsPerWave, true, Block, Full>(partials + i * gridDim.y * heads * (Full ? WeightStride : PartialStride),
                   query + i * heads * AttentionWidth, raw + p.start * AttentionPairs, extra,
                   heads, p.rows, p.total, p.forward, scale, p.slots);
 }
+
+#if defined(__HIP__)
+// For complete 640-key batches keep the softmax statistics and the sixteen
+// weights per tile. Re-read values for four heads together instead of
+// writing and reloading a 512-float numerator for each tile and head.
+constexpr unsigned ValueHeads = 4;
+constexpr unsigned ValueThreads = 128;
+__global__ void merge_weighted_values(float* output, const float* stats, const float* sinks,
+    const __half2* raw, const __half2* extra, unsigned heads, TileQueries batch, TileResults results) {
+    constexpr unsigned H = ValueHeads, T = ValueThreads, N = AttentionPairs / T;
+    constexpr unsigned Width = FullTiles * WeightStride;
+    static_assert(T == H * Q8Width && AttentionPairs % T == 0 && FullTiles == 40);
+    const unsigned tid = threadIdx.x, query = blockIdx.y, head = blockIdx.x * H;
+    const auto& p = batch.row[query];
+    const auto* base = stats + (query * heads + head) * Width;
+    __shared__ float data[H * Width], denominator[H], factors[H][FullTiles];
+    __shared__ unsigned offsets[AttentionMaxScores];
+    for (unsigned i = tid; i < H * Width; i += T) data[i] = base[i];
+    for (unsigned i = tid; i < AttentionMaxScores; i += T)
+        offsets[i] = i < p.rows ? i + p.start : p.slots.rows[i - p.rows];
+    __syncthreads();
+
+    // One wave per head. Only the maximum is parallel. Both sums keep
+    // the tile order and include the sink once in the denominator.
+    const unsigned lane = tid % Q8Width, wave = tid / Q8Width;
+    const auto* group = data + wave * Width;
+    const float sink = sinks[head + wave];
+    float maximum = fmaxf(group[lane * WeightStride],
+        lane + Q8Width < FullTiles ? group[(lane + Q8Width) * WeightStride] : sink);
+#pragma unroll
+    for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, attention_xor<true>(maximum, d));
+    factors[wave][lane] = expf(group[lane * WeightStride] - maximum);
+    if (lane + Q8Width < FullTiles)
+        factors[wave][lane + Q8Width] = expf(group[(lane + Q8Width) * WeightStride] - maximum);
+    if (!lane) denominator[wave] = expf(sink - maximum);
+    __syncthreads();
+    if (tid < H) {
+        float sum = denominator[tid];
+#pragma unroll
+        for (unsigned i = 0; i < FullTiles; ++i)
+            sum = fmaf(factors[tid][i], data[tid * Width + i * WeightStride + 1], sum);
+        denominator[tid] = 1.f / sum;
+    }
+    __syncthreads();
+
+    float2 result[N][H]{};
+#pragma unroll 1
+    for (unsigned i = 0; i < FullTiles; ++i) {
+        const unsigned offset = offsets[i * KeysPerTile + lane % KeysPerTile];
+        float2 partial[N][H]{};
+#pragma unroll
+        for (unsigned j = 0; j < KeysPerTile; ++j) {
+            const auto* bank = i * KeysPerTile + j < p.rows ? raw : extra;
+            const auto* src = bank + __builtin_amdgcn_readlane(offset, j) * AttentionPairs;
+#pragma unroll
+            for (unsigned k = 0; k < N; ++k) {
+                const float2 v = __half22float2(src[tid + T * k]);
+#pragma unroll
+                for (unsigned h = 0; h < H; ++h) {
+                    const float w = data[h * Width + i * WeightStride + 2 + j];
+                    partial[k][h].x = fmaf(w, v.x, partial[k][h].x);
+                    partial[k][h].y = fmaf(w, v.y, partial[k][h].y);
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k)
+#pragma unroll
+            for (unsigned h = 0; h < H; ++h) {
+                result[k][h].x = fmaf(factors[h][i], partial[k][h].x, result[k][h].x);
+                result[k][h].y = fmaf(factors[h][i], partial[k][h].y, result[k][h].y);
+            }
+    }
+#pragma unroll
+    for (unsigned k = 0; k < N; ++k)
+#pragma unroll
+        for (unsigned h = 0; h < H; ++h) {
+            float2 v = result[k][h];
+            v.x *= denominator[h];
+            v.y *= denominator[h];
+            const unsigned col = tid + T * k;
+            reinterpret_cast<float2*>(output)[(query * heads + head + h) * AttentionPairs + col] =
+                rotate_attention_pair(v, results.inverse[query], 2 * col);
+        }
+}
+#endif
 
 __global__ void merge_queries(float* output, const float* partials, const float* sinks,
                               unsigned heads, unsigned stride, TileResults batch) {

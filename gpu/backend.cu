@@ -727,12 +727,17 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     // the extra independent blocks of the two-head kernel instead.
     unsigned active_tiles = 0;
     for (unsigned i = 0; i < count; ++i) active_tiles += results.tiles[i];
-    // Use scalar broadcasts only for a full batch of complete tiles.
+    // A complete batch can store weights in place of partial value vectors.
     bool full = heads == 64 && count == QueryBatch && tiles == 640 / KeysPerTile;
     for (unsigned i = 0; i < count; ++i) full &= batch.row[i].total == 640;
     if (full) {
         score_queries<4, AttentionThreads, true><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+        const auto status = RUNTIME(GetLastError)();
+        if (status != RUNTIME(Success)) return status;
+        merge_weighted_values<<<dim3(heads / ValueHeads, count), ValueThreads>>>(
+            output, scratch, sinks, raw, compressed, heads, batch, results);
+        return RUNTIME(GetLastError)();
     } else if (heads == 64 && active_tiles >= 64) {
         score_queries<4><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);

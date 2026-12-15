@@ -686,13 +686,24 @@ mod tests {
         const B: usize = MAX_KV_STORE_ROWS;
         let n = heads * WIDTH;
         let mut gpu = PackedMatvec::new(4, B * n, B * n)?;
-        let kv = KvBanks::reserve(LOCAL_ROWS, 1, true, false)?;
+        let kv = KvBanks::reserve(LOCAL_ROWS, 2, true, false)?;
         let values = kv.bank(0)[1];
-        let data: Vec<u16> = (0..LOCAL_ROWS * WIDTH)
+        let extra = kv.bank(1)[1];
+        let mut data: Vec<u16> = (0..LOCAL_ROWS * WIDTH)
             .map(|i| 0x2400 + ((i * 107 + i / WIDTH * 93) % 5001) as u16)
             .collect();
         check("upload KV test", unsafe {
             ds_gpu_upload(values, data.as_ptr().cast(), size_of_val(data.as_slice()))
+        })?;
+        // Distinguish the compressed bank from the local ring when values
+        // are read a second time after the score pass.
+        for (i, v) in data.iter_mut().enumerate() {
+            if i % 3 != 0 {
+                *v ^= 0x8000;
+            }
+        }
+        check("upload compressed KV test", unsafe {
+            ds_gpu_upload(extra, data.as_ptr().cast(), size_of_val(data.as_slice()))
         })?;
         let query: Vec<f32> = (0..B * n).map(|i| (i % 157) as f32 * 0.007 - 0.5).collect();
         gpu.upload_activation(gpu.input.address, &query)?;
@@ -721,7 +732,7 @@ mod tests {
                     gpu.output.at(i * n * 4),
                     gpu.input.at(i * n * 4),
                     values.wrapping_add(w.start as usize * WIDTH * 2),
-                    values,
+                    extra,
                     gpu.input.address,
                     scratch.address,
                     heads as u32,
@@ -744,7 +755,7 @@ mod tests {
                     gpu.output.address,
                     gpu.input.address,
                     values,
-                    values,
+                    extra,
                     gpu.input.address,
                     scratch.address,
                     scratch.bytes,
