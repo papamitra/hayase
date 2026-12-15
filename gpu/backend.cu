@@ -1092,6 +1092,24 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     weights, up, input, output, uses, rows, columns, tokens, false);
                 return;
             }
+            // The unused up buffer must fit both matrices and the padded
+            // token tiles. Fall back to the expanded kernel if it cannot.
+            if (wmma && up && tokens >= 256 && rows % 16 == 0 && scratch) {
+                const unsigned groups = columns / 8;
+                const uint64_t needed = (2ull * rows + ((uint64_t(tokens) + 15) / 16) * 16) * groups;
+                if (needed <= 0x7fffffff && needed * sizeof(ExpertWeightGroup) <= scratch_bytes) {
+                    const unsigned count = rows * groups;
+                    auto* gate = static_cast<ExpertWeightGroup*>(scratch);
+                    auto* packed = gate + 2 * count;
+                    pack_gate_weights<Kind, Bytes><<<2 * count / Threads, Threads>>>(
+                        weights, up, gate, groups, count);
+                    pack_gate_inputs<<<(tokens * groups + Threads - 1) / Threads, Threads>>>(
+                        input, packed, uses, groups, tokens * groups);
+                    ordered_gate<<<dim3(rows / 16, (tokens + 15) / 16), 512>>>(
+                        gate, packed, output, uses, rows, groups, tokens);
+                    return;
+                }
+            }
         }
         if (wmma && rows % 16 == 0 && columns % 256 == 0 && tokens >= 16 &&
             (Kind == 8 || (!fine && down) || tokens <= limit)) {

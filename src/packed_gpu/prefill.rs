@@ -2396,7 +2396,7 @@ mod tests {
         const MAX: usize = 1025;
         let mut codes = vec![0u8; STRIDE * MAX];
         for (i, block) in codes.chunks_exact_mut(36).enumerate() {
-            block[..4].copy_from_slice(&0.002f32.to_le_bytes());
+            block[..4].copy_from_slice(&(0.002f32 * (1 + i % 31) as f32).to_le_bytes());
             for (j, b) in block[4..].iter_mut().enumerate() {
                 *b = (i * 53 + j * 19) as u8;
             }
@@ -2404,7 +2404,7 @@ mod tests {
         let input = upload(&codes)?;
         let output = Buffer::new(ROWS * MAX * 4)?;
         let routes = Buffer::new(MAX * size_of::<PrefillUse>())?;
-        let scratch = Buffer::new(ROWS * COLS * 3)?;
+        let scratch = Buffer::new((2 * ROWS + MAX.next_multiple_of(16)) * (COLS / 8) * 12)?;
         for (kind, bytes) in [
             (8, 34),
             (10, 84),
@@ -2430,9 +2430,14 @@ mod tests {
             let matrices = upload(&weights)?;
             for n in [
                 3usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 20, 21, 24, 25, 32, 33, 40,
-                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 1024, MAX,
+                41, 48, 49, 63, 64, 65, 66, 67, 68, 69, 96, 97, 128, 129, 160, 193, 256, 257, 1024,
+                MAX,
             ] {
-                if n > 97 && (!wmma || n > 128 && matches!(kind, 17 | 22) || n > 193 && kind != 8) {
+                if n > 97
+                    && (!wmma
+                        || n > 128 && matches!(kind, 17 | 22)
+                        || n > 193 && !matches!(kind, 8 | 16 | 19))
+                {
                     continue;
                 }
                 let uses = (0..n)
@@ -2449,7 +2454,7 @@ mod tests {
                     if n > 128 && !down && (!matches!(kind, 8 | 16 | 19) || !fused) {
                         continue;
                     }
-                    let run = |width| -> io::Result<Vec<u32>> {
+                    let launch = |width, wide| -> io::Result<Vec<u32>> {
                         let mut bits = vec![0u32; n * ROWS];
                         unsafe {
                             check(
@@ -2484,7 +2489,7 @@ mod tests {
                                         scratch.bytes,
                                         wmma,
                                         width == n,
-                                        wmma,
+                                        wide,
                                     ),
                                 )?;
                             }
@@ -2499,7 +2504,15 @@ mod tests {
                         }
                         Ok(bits)
                     };
+                    let run = |width| launch(width, wmma);
                     let expected = run(2)?;
+                    if wmma && fused && n >= 256 && matches!(kind, 16 | 19) {
+                        assert_eq!(
+                            launch(n, false)?,
+                            expected,
+                            "ordered gate kind={kind} n={n}"
+                        );
+                    }
                     if n == 3 {
                         assert_eq!(
                             expected,

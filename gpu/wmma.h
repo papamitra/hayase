@@ -70,6 +70,86 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
     }
 }
 
+// Lay out 16 rows together. Pair the two groups combined by the first
+// XOR reduction (lanes k and k+16) so each wave reads consecutive tiles.
+__device__ __forceinline__ unsigned gate_group(unsigned row, unsigned k, unsigned groups) {
+    const unsigned pair = k / 32 * 32 + k % 16 * 2 + k % 32 / 16;
+    return (row / 16 * groups + pair) * 16 + row % 16;
+}
+
+template<unsigned Kind, unsigned Bytes>
+__global__ void pack_gate_weights(const uint8_t* gate, const uint8_t* up, ExpertWeightGroup* dst,
+                                  unsigned groups, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned offset = i < count ? 0 : count;
+    const unsigned j = i - offset;
+    const auto* src = offset ? up : gate;
+    dst[offset + gate_group(j / groups, j % groups, groups)] =
+        expert_weight_group<Kind>(src + (j / 32) * Bytes, j % 32);
+}
+
+__global__ void pack_gate_inputs(const ExpertQ8Block* input, ExpertWeightGroup* dst,
+                                 const PrefillExpertUse* uses, unsigned groups, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned row = i / groups, k = i % groups;
+    const auto& x = input[size_t(uses[row].token) * (groups / 4) + k / 4];
+    dst[gate_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], x.scale};
+}
+
+// Preserve the expanded kernel's eight-element integer dots and its
+// FP32 accumulation order. Zero the second half of each 16-wide WMMA
+// input instead of combining adjacent dots before applying their scales.
+__global__ void ordered_gate(const ExpertWeightGroup* __restrict__ weights,
+                              const ExpertWeightGroup* __restrict__ input, float* output,
+                              const PrefillExpertUse* uses, unsigned rows, unsigned groups, unsigned tokens) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned col = lane % 16, half_wave = lane / 16;
+    const unsigned row = blockIdx.x * 16 + col, token = min(blockIdx.y * 16 + col, tokens - 1);
+    float sums[2][2][8]{};
+    for (unsigned base = wave; base < groups; base += 32) {
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            const unsigned k = base + h * 16;
+            const auto x = input[gate_group(token, k, groups)];
+            const Packed8 a = half_wave ? Packed8{} : Packed8{int(x.low), int(x.high)};
+            const float scales = __shfl(x.scale, (lane + half_wave * 8) % 16, 32);
+#pragma unroll
+            for (unsigned p = 0; p < 2; ++p) {
+                const auto w = weights[p * rows * groups + gate_group(row, k, groups)];
+                const Packed8 b{int(w.low), int(w.high)};
+                const auto dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, Dot8{}, false);
+#pragma unroll
+                for (unsigned i = 0; i < 8; ++i) {
+                    const float scale = __int_as_float(__builtin_amdgcn_permlane16(0, __float_as_int(scales),
+                        i * 0x11111111u, i * 0x11111111u, false, false));
+                    sums[h][p][i] = fmaf(float(dot[i]), scale * w.scale, sums[h][p][i]);
+                }
+            }
+        }
+    }
+    __shared__ float partial[2][16][8][32];
+#pragma unroll
+    for (unsigned p = 0; p < 2; ++p)
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i)
+            partial[p][wave][i][lane] = sums[0][p][i] + sums[1][p][i];
+    __syncthreads();
+    const unsigned pos = blockIdx.y * 16 + wave + half_wave * 8;
+    if (wave >= 8 || pos >= tokens) return;
+    float v[2][16];
+#pragma unroll
+    for (unsigned p = 0; p < 2; ++p) {
+#pragma unroll
+        for (unsigned j = 0; j < 16; ++j) v[p][j] = partial[p][j][wave][lane];
+#pragma unroll
+        for (unsigned d = 8; d; d /= 2)
+#pragma unroll
+            for (unsigned j = 0; j < d; ++j) v[p][j] += v[p][j + d];
+    }
+    output[size_t(pos) * rows + row] = expert_activation(v[0][0], v[1][0], uses[pos].scale);
+}
+
 // IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
 template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, unsigned Tiles = 1>
 __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
