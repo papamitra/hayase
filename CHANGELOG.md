@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Experimental R9700 prefill options.** Set `HAYASE_FUSE_DOWN=1` to quantize directly into the IQ2_XS/S down projection layout or `HAYASE_SHARE_KV=1` to share KV reads when scoring adjacent full attention windows. With interior skipping and the ordered Q8 path, `HAYASE_LAYER_PAIR=1` can reuse expert weights across two complete interior chunks of 4K or more. It reserves twice the prompt workspace capacity at startup and may require a smaller VRAM cache. Cache-dependent expert skipping can change subsequent logits. All three options default to off.
+
 - **R9700 expert prefill.** The Q8 WMMA path for IQ1_S and IQ2_XXS now reuses one scale across four eight-element dot products in fused gate/up projections. This speeds up batches with at least 129 positions per expert and a row count divisible by 32 while preserving the FP32 summation order.
 
 - **R9700 long prompts.** For Q8 prefill batches of at least 512 tokens with GPU residuals, GPU routing and all six routes enabled, Hayase now counts routes on the GPU and reads the selections back in one or two transfers per layer. The shared expert runs while the CPU prepares the other experts. Near ties, weight normalization and the final sum retain their previous arithmetic.

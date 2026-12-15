@@ -36,7 +36,7 @@ pub(super) fn prefill_parts(
     prompt: &[u32],
     reused: usize,
     capacity: usize,
-) -> (impl Iterator<Item = &[u32]>, &[u32]) {
+) -> (impl Iterator<Item = &[u32]> + Clone, &[u32]) {
     // A wide MoE batch should not force a long tail on the next request.
     let stride = capacity.min(SLIDING_WINDOW);
     let last = (prompt.len() - 1) / stride * stride;

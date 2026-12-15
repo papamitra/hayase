@@ -1,3 +1,4 @@
+// APRO-MoE inspired this split of IQ blocks. https://arxiv.org/abs/2612.16084
 // Experimental tier for disk-only IQ experts. Keep scales and signs in
 // memory. Refinements are the original magnitude indices, never a second
 // quantization. Reassemble packed bytes; only the GPU evaluates codebooks.

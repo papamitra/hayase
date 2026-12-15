@@ -1,3 +1,4 @@
+// Adapted from AttentionIndex https://arxiv.org/abs/2611.02508
 // Causal inverted lists over eight-key blocks. Use the native candidate
 // layer's winners as probes rather than projecting every upper query twice.
 use super::{BLOCK, BLOCKS, COMPACT_AFTER, Selection, WIDTH};

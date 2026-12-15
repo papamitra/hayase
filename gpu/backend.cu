@@ -1,5 +1,6 @@
 // The shared kernel only depends on GPU language primitives; this file selects the runtime.
 #include <cstring>
+#include <cstdlib>
 #include <type_traits>
 #if defined(__HIP__)
 #include <hip/hip_fp16.h>
@@ -734,8 +735,19 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     bool full = heads == 64 && count == QueryBatch && tiles == 640 / KeysPerTile;
     for (unsigned i = 0; i < count; ++i) full &= batch.row[i].total == 640;
     if (full) {
-        score_queries<4, AttentionThreads, true><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
-            scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+        static const bool share = [] {
+            const char* flag = std::getenv("HAYASE_SHARE_KV");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        bool pairs = share;
+        for (unsigned i = 0; i < count; ++i) pairs &= batch.row[i].rows == 128;
+        if (pairs) {
+            score_query_pairs<<<dim3(heads / (4 * waves), tiles, count / 2), 2 * AttentionThreads>>>(
+                scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+        } else {
+            score_queries<4, AttentionThreads, true><<<dim3(heads / (4 * waves), tiles, count), AttentionThreads>>>(
+                scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+        }
         const auto status = RUNTIME(GetLastError)();
         if (status != RUNTIME(Success)) return status;
         merge_weighted_values<<<dim3(heads / ValueHeads, count), ValueThreads>>>(
@@ -1070,6 +1082,34 @@ static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit
         submit(packed_iq_rows<8, 34, false, Tile>, grid);
 }
 
+#if defined(__HIP__)
+// Only the ordered down path consumes this layout. A scratch miss must
+// leave the caller free to use the ordinary quantizer and fallback kernel.
+extern "C" int ds_gpu_try_ordered_down(unsigned kind, const uint8_t* weights, const float* input,
+    float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens,
+    void* scratch, size_t bytes, bool* used) {
+    *used = false;
+    if ((kind != 17 && kind != 22) || tokens <= 128 || !rows || rows % 32 ||
+        !columns || columns % 256 || !scratch) return hipSuccess;
+    const unsigned groups = columns / 8;
+    const uint64_t tiles = (uint64_t(tokens) + 15) / 16;
+    const uint64_t needed = (rows + tiles * 16) * groups;
+    if (needed > 0x7fffffff || needed * sizeof(ExpertWeightGroup) > bytes) return hipSuccess;
+    *used = true;
+    const unsigned count = rows * groups;
+    auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
+    auto* packed = decoded + count;
+    const dim3 grid(groups / 32, rows / 8);
+    if (kind == 17)
+        pack_ordered_weights<17, 74><<<grid, 256>>>(weights, nullptr, decoded, groups, count);
+    else
+        pack_ordered_weights<22, 82><<<grid, 256>>>(weights, nullptr, decoded, groups, count);
+    quantize_ordered_down<<<dim3(groups / 4, tiles), 512>>>(input, packed, groups, tokens);
+    ordered_expert<true><<<dim3(tiles, rows / 32), 256>>>(decoded, packed, output, uses, rows, groups, tokens);
+    return hipGetLastError();
+}
+#endif
+
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
@@ -1234,6 +1274,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         // On gfx1201 a three-position tail or 5-6 positions otherwise
         // reread the same packed blocks. Fuse the gate/up pairs and keep
         // the same lane order for every dot product.
+        // Low-bit tile reuse adapted for gfx1201 from https://arxiv.org/abs/2609.15627
         if (reuse && (tokens == 3 || tokens == 5 || tokens == 6 ||
                       (tokens >= 9 && tokens <= 12))) {
             auto tile = [&](auto width) {

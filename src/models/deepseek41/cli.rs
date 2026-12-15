@@ -1150,7 +1150,24 @@ pub(in crate::models) fn run_session(
         0
     };
     let draft_width = dspark_width.max(ngram_draft);
-    let workspace = prefill_chunk.max(draft_width + 1);
+    // TideKV's layer-major schedule (https://arxiv.org/abs/2610.24499),
+    // applied to expert uploads. Keep both residuals and all KV entries.
+    let layer_pair = cfg!(feature = "hip")
+        && std::env::var_os("HAYASE_LAYER_PAIR").as_deref() == Some("1".as_ref())
+        && skip_interior
+        && prefill_chunk >= 4096
+        && context >= 2 * prefill_chunk
+        && paired_gpu_attention
+        && gpu_residual
+        && bf16_residual_mix
+        && expert_mode == ExpertMode::Q8
+        && adaptive_iq == 0
+        && !auto_expert_gemm;
+    let workspace = if layer_pair {
+        2 * prefill_chunk
+    } else {
+        prefill_chunk.max(draft_width + 1)
+    };
     if gpu_residual {
         let rows = if gpu_residual_prefill
             || (paired_gpu_attention && prefill_chunk > CONTEXT && bf16_residual_mix)
@@ -1163,7 +1180,13 @@ pub(in crate::models) fn run_session(
         engine.gpu_residual_prefill = gpu_residual_prefill;
     }
     if workspace > 1 {
-        engine = engine.with_prefill_chunk(workspace)?;
+        engine = if layer_pair {
+            let mut paired = engine.reserve_prompt_rows(workspace)?;
+            paired.gpu.set_prompt_chunk(prefill_chunk);
+            paired
+        } else {
+            engine.with_prefill_chunk(workspace)?
+        };
         if tensor_prefill {
             engine.gpu.reserve_attention_window(prefill_chunk, true)?;
         } else if paired_gpu_attention && engine.prefill_capacity() > 1 {
@@ -1304,6 +1327,7 @@ pub(in crate::models) fn run_session(
             "gpu_attention_pair_bytes": engine.gpu.attention_pair_bytes(),
             "tiled_attention_bytes": engine.gpu.tiled_attention_bytes(),
             "prefill_chunk": capacity,
+            "layer_pair": layer_pair,
             "prefill_buffer_bytes": engine.gpu.prefill_bytes(),
         }) else {
             unreachable!()
@@ -1695,6 +1719,19 @@ struct GenerationInput<'a> {
     tokenizer: Option<&'a Tokenizer>,
 }
 
+fn can_pair_chunks(capacity: usize, reserved: usize, current: usize, next: Option<usize>) -> bool {
+    capacity >= 4096 && reserved == 2 * capacity && current == capacity && next == Some(capacity)
+}
+
+#[test]
+fn layer_pairs_require_two_complete_chunks_and_reserved_space() {
+    assert!(can_pair_chunks(16384, 32768, 16384, Some(16384)));
+    assert!(!can_pair_chunks(16384, 16384, 16384, Some(16384)));
+    assert!(!can_pair_chunks(8192, 16384, 8191, Some(8192)));
+    assert!(!can_pair_chunks(8192, 16384, 8192, Some(8191)));
+    assert!(!can_pair_chunks(8192, 16384, 8192, None));
+}
+
 fn generate(
     engine: &mut DeepSeek41<'_>,
     mut drafter: Option<&mut dspark::Drafter<'_>>,
@@ -1765,6 +1802,25 @@ fn generate(
             let started = trace.as_ref().map(|_| Instant::now());
             // Preserve a complete system snapshot. The last intermediate
             // snapshot can omit the upper rings if the tail replaces them.
+            // A checkpoint may be taken after the pair but never between
+            // these two interior chunks. The following chunk must rebuild
+            // the upper layers on its own.
+            let mut chunk = chunk;
+            if skip_interior
+                && engine.history.len() >= split
+                && can_pair_chunks(
+                    capacity,
+                    engine.prefill_capacity(),
+                    chunk.len(),
+                    chunks.peek().map(|c| c.len()),
+                )
+                && engine.rebuilds_upper(2 * capacity)
+                && engine.rebuilds_upper(chunks.clone().nth(1).unwrap_or(final_chunk).len())
+            {
+                chunks.next();
+                let first = engine.history.len();
+                chunk = &prompt[first..first + 2 * capacity];
+            }
             let next = chunks.peek().copied();
             let interior = skip_interior
                 && engine.history.len() >= split

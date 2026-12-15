@@ -42,19 +42,21 @@ __device__ __forceinline__ float attention_xor(float x, unsigned distance) {
     return q8_xor(x, distance);
 }
 
-template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, bool Full = false, typename Selection>
+template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, bool Full = false, bool Pair = false, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
-                               unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection) {
+                               unsigned all_rows, const RotaryPairs& forward, float scale, const Selection& selection, const unsigned* prior = nullptr, unsigned start_delta = 0) {
     // Multiple heads share each KV conversion only for complete blocks.
     // All waves cooperate on the KV load, including those in a partial block.
     static_assert(Block % Q8Width == 0);
     constexpr unsigned Waves = Block / Q8Width;
     constexpr unsigned Pairs = AttentionPairs / Q8Width;
     static_assert(AttentionPairs % Q8Width == 0 && KeysPerTile <= Q8Width);
-    __shared__ __half2 keys[KeysPerTile][AttentionPairs];
+    __shared__ __half2 keys[Pair ? 2 * KeysPerTile : KeysPerTile][AttentionPairs];
+    __shared__ unsigned map[Pair ? KeysPerTile : 1];
+    const bool second = Pair && threadIdx.x >= Block;
     const unsigned lane = threadIdx.x % Q8Width;
-    const unsigned wave = threadIdx.x / Q8Width;
+    const unsigned wave = threadIdx.x % Block / Q8Width;
     const unsigned head = blockIdx.x * Waves * HeadsPerWave + wave;
     const unsigned first = blockIdx.y * KeysPerTile;
     const unsigned rows = Full ? KeysPerTile : min(KeysPerTile, all_rows - first);
@@ -62,10 +64,31 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
     for (unsigned j = wave; j < KeysPerTile; j += Waves) {
         if (j >= rows) continue;
         const unsigned index = first + j;
-        const auto* source = index < raw_rows ? raw + index * AttentionPairs
-            : extra + selection(index - raw_rows) * AttentionPairs;
+        const bool local = index < raw_rows;
+        const unsigned slot = local ? index : selection(index - raw_rows);
+        unsigned target = j;
+        if constexpr (Pair) {
+            // PageWeaver https://arxiv.org/abs/2610.11201 and QUILT
+            // https://arxiv.org/abs/2610.11134 inspire sharing only the
+            // loads. Preserve both ordered row sets, including every tail.
+            if (second) {
+                target += KeysPerTile;
+                if (local) {
+                    const unsigned delta = j + start_delta;
+                    if (delta < KeysPerTile) target = delta;
+                } else {
+                    const unsigned pos = index - raw_rows;
+                    if (prior[pos] == slot) target = j;
+                    else if (j + 1 < KeysPerTile && prior[pos + 1] == slot) target = j + 1;
+                    else if (j && prior[pos - 1] == slot) target = j - 1;
+                }
+                if (!lane) map[j] = target;
+                if (target < KeysPerTile) continue;
+            }
+        }
+        const auto* source = (local ? raw : extra) + slot * AttentionPairs;
 #pragma unroll
-        for (unsigned i = lane; i < AttentionPairs; i += Q8Width) keys[j][i] = source[i];
+        for (unsigned i = lane; i < AttentionPairs; i += Q8Width) keys[target][i] = source[i];
     }
     __syncthreads();
     if (head >= heads) return;
@@ -95,7 +118,7 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
             for (unsigned i = 0; i < Pairs; ++i)
 #pragma unroll
                 for (unsigned j = 0; j < 8; ++j) {
-                    const float2 k = __half22float2(keys[base + j][lane + i * Q8Width]);
+                    const float2 k = __half22float2(keys[second ? map[base + j] : base + j][lane + i * Q8Width]);
 #pragma unroll
                     for (unsigned h = 0; h < HeadsPerWave; ++h) {
                         dot[h][j] = fmaf(rotated[h][i].x, k.x, dot[h][j]);
@@ -298,6 +321,19 @@ __global__ void score_queries(float* partials, const float* query, const __half2
 }
 
 #if defined(__HIP__)
+// Two adjacent full windows per block. Both have exactly 128 raw rows.
+__global__ void score_query_pairs(float* partials, const float* query, const __half2* raw,
+    const __half2* extra, unsigned heads, float scale, TileQueries batch) {
+    const unsigned first = blockIdx.z * 2;
+    const unsigned i = first + threadIdx.x / AttentionThreads;
+    const auto& p = batch.row[i];
+    const auto& prior = batch.row[first];
+    score_tile<4, true, AttentionThreads, true, true>(
+        partials + i * FullTiles * heads * WeightStride, query + i * heads * AttentionWidth,
+        raw + p.start * AttentionPairs, extra, heads, p.rows, p.total, p.forward, scale, p.slots,
+        prior.slots.rows, p.start - prior.start);
+}
+
 // For complete 640-key batches keep the softmax statistics and the sixteen
 // weights per tile. Re-read values for four heads together instead of
 // writing and reloading a 512-float numerator for each tile and head.

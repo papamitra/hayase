@@ -220,6 +220,8 @@ fn host_victim(oldest: &BTreeSet<SlotEntry>, host: &[bool]) -> Option<SlotEntry>
 
 // Separate prompt frequency from recent decode demand. A full prompt sweep
 // through nearly every expert must not count as hundreds of decode hits.
+// MoE-CORE inspired the use of route history for replacement inside each layer.
+// https://arxiv.org/abs/2610.01950
 struct Heat {
     scores: Vec<f32>,
     last: Vec<u64>,

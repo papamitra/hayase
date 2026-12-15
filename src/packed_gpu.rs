@@ -534,6 +534,8 @@ pub struct PackedMatvec {
     prefill: Option<PrefillScratch>,
     fused_paired_projections: bool,
     fused_expert_gate_up: bool,
+    #[cfg(feature = "hip")]
+    fuse_down: bool,
     legacy_expert_q8: bool,
     wave32: &'static [Wave32Matvec],
     profile: Option<Profiling>,
@@ -601,6 +603,8 @@ impl PackedMatvec {
             prefill: None,
             fused_paired_projections: true,
             fused_expert_gate_up: false,
+            #[cfg(feature = "hip")]
+            fuse_down: std::env::var_os("HAYASE_FUSE_DOWN").as_deref() == Some("1".as_ref()),
             legacy_expert_q8: false,
             wave32: &[],
             profile: None,

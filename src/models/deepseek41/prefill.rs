@@ -9,6 +9,8 @@ use super::{
 };
 
 pub(super) const LOOKAHEAD_MIN: usize = if cfg!(feature = "cuda") { 512 } else { 2048 };
+// PDScope-inspired prefetch, with predicted reads kept outside the cache.
+// https://arxiv.org/abs/2610.39216
 pub(super) struct Lookahead(Vec<Vec<f32>>);
 impl Lookahead {
     fn new(counts: &[Vec<u32>]) -> Self {
@@ -408,13 +410,17 @@ impl DeepSeek41<'_> {
     }
 
     /// Reserve work buffers for up to `chunk` prompt tokens at a time.
-    pub fn with_prefill_chunk(mut self, chunk: usize) -> io::Result<Self> {
+    pub fn with_prefill_chunk(self, chunk: usize) -> io::Result<Self> {
         if !crate::models::config::valid_prefill_chunk(chunk) || !self.history.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "select a prefill chunk of 1..=128, 256, 512, 1024, 2048, 4096, 8192 or 16384 before processing tokens",
             ));
         }
+        self.reserve_prompt_rows(chunk)
+    }
+
+    pub(super) fn reserve_prompt_rows(mut self, chunk: usize) -> io::Result<Self> {
         if chunk > CONTEXT {
             self.gpu.reserve_router_window(CONTEXT)?;
         }

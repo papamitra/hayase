@@ -113,6 +113,31 @@ __global__ void pack_ordered_inputs(const ExpertQ8Block* input, ExpertWeightGrou
     dst[ordered_group(row, k, groups)] = {x.values[k % 4 * 2], x.values[k % 4 * 2 + 1], scale};
 }
 
+// Apply the quantization fusion idea from MonoMoE to prefill down inputs
+// (https://arxiv.org/abs/2609.04244). One wave quantizes one row of 32.
+// Transpose within the block instead of materializing Q8 in global memory.
+__global__ void quantize_ordered_down(const float* input, ExpertWeightGroup* dst,
+                                      unsigned groups, unsigned tokens) {
+    __shared__ ExpertQ8Block tile[16];
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const unsigned first = blockIdx.y * 16;
+    const unsigned row = min(first + wave, tokens - 1);
+    const float value = input[(size_t(row) * gridDim.x + blockIdx.x) * 32 + lane];
+    float largest = isfinite(value) ? fabsf(value) : INFINITY;
+#pragma unroll
+    for (unsigned d = 16; d; d /= 2) largest = fmaxf(largest, q8_xor(largest, d));
+    const float scale = isfinite(largest) ? q8_1_scale(largest) : 0.f;
+    reinterpret_cast<int8_t*>(tile[wave].values)[lane] = q8_1_value(value, scale);
+    if (!lane) tile[wave].scale = __half2float(__float2half_rn(scale));
+    __syncthreads();
+    if (tid < 64) {
+        const unsigned r = tid % 16, k = tid / 16;
+        const auto& x = tile[r];
+        dst[ordered_group(first + r, blockIdx.x * 4 + k, groups)] =
+            {x.values[k * 2], x.values[k * 2 + 1], tile[r ^ ((k & 1) * 8)].scale};
+    }
+}
+
 template<bool Down, unsigned Columns>
 __device__ __forceinline__ void finish_ordered_expert(const float partial[2][Columns][8][32],
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned row, unsigned first, unsigned tokens) {

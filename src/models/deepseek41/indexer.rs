@@ -14,6 +14,9 @@ const SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 const CANDIDATE: usize = 20;
 const BLOCK: usize = 8;
 const BLOCKS: usize = 2048;
+// PHOTON's hierarchical reuse (https://arxiv.org/abs/2512.20687)
+// motivated scoring only the model's existing candidate blocks. No
+// learned compressor or change to DeepSeek's candidate set is involved.
 // On HIP the extra map upload costs more than the saved scalar work
 // close to the candidate cutoff. Keep that region dense.
 const COMPACT_AFTER: usize = if cfg!(feature = "hip") {

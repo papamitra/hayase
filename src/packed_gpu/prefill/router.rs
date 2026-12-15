@@ -141,7 +141,7 @@ impl PackedMatvec {
         let stride = b.routes * b.dim;
         let [input, _] = buffers.q8.unwrap();
         self.pack_expert_q8(buffers.input, input, buffers.dim, rows as u32)?;
-        self.run_prefill_expert(model, shared, buffers, rows, 0.)?;
+        self.run_prefill_expert(model, shared, buffers, rows, rows, 0.)?;
         self.remove_residual_directions(buffers.contributions, rows, stride, strength)
     }
 }

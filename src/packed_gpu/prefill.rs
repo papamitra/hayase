@@ -68,6 +68,20 @@ unsafe extern "C" {
         uses: *const PrefillUse,
         count: u32,
     ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_try_ordered_down(
+        kind: u32,
+        weights: *const c_void,
+        input: *const c_void,
+        output: *mut c_void,
+        uses: *const c_void,
+        rows: u32,
+        columns: u32,
+        tokens: u32,
+        scratch: *mut c_void,
+        bytes: usize,
+        used: *mut bool,
+    ) -> i32;
     fn ds_gpu_quantize_expert_q8(
         input: *const c_void,
         output: *mut c_void,
@@ -157,6 +171,7 @@ pub(super) struct PrefillScratch {
     pub(super) contributions: Buffer,
     output: Buffer,
     tokens: usize,
+    chunk: usize,
     dim: usize,
     width: usize,
     routes: usize,
@@ -275,6 +290,7 @@ impl PackedMatvec {
             contributions: Buffer::new(token_values * routes)?,
             output: Buffer::new(token_values)?,
             tokens,
+            chunk: tokens,
             dim,
             width,
             routes,
@@ -344,6 +360,13 @@ impl PackedMatvec {
             }
         }
         Ok(true)
+    }
+
+    pub(crate) fn set_prompt_chunk(&mut self, chunk: usize) {
+        if let Some(batch) = &mut self.prefill {
+            debug_assert_eq!(batch.tokens, 2 * chunk);
+            batch.chunk = chunk;
+        }
     }
 
     pub(crate) fn prefill_capacity(&self) -> usize {
@@ -502,6 +525,7 @@ impl PackedMatvec {
             return Err(io::Error::other("invalid prefill MoE batch"));
         }
         let buffers = batch.work_buffers(input);
+        let chunk = batch.chunk;
         let dim = batch.dim;
         // Pruning preserves slot numbers and the original router summation order.
         // Clear gaps so a skipped slot never contributes a previous token's result.
@@ -755,6 +779,13 @@ impl PackedMatvec {
             } else {
                 0.
             };
+            // Keep the per-chunk kernel thresholds and rounding. Both
+            // spans use the same weight claim and global token/slot IDs.
+            let split = if n > chunk && group != 0 {
+                uses[work.uses.clone()].partition_point(|u| (u.token as usize) < chunk)
+            } else {
+                count
+            };
             let uses = buffers
                 .uses
                 .cast::<PrefillUse>()
@@ -771,6 +802,7 @@ impl PackedMatvec {
                 &work.expert,
                 WorkBuffers { uses, ..buffers },
                 count,
+                split,
                 mass,
             )?;
             if group == 0 {
@@ -1026,7 +1058,7 @@ impl PackedMatvec {
             let gate_result = (|| {
                 #[cfg(feature = "hip")]
                 if let Some((expert, strength)) = shared {
-                    self.run_prefill_expert(model, expert, buffers, 1, 1.)?;
+                    self.run_prefill_expert(model, expert, buffers, 1, 1, 1.)?;
                     self.remove_residual_directions(contributions, 1, dim * uses.len(), strength)?;
                     if split {
                         self.host_experts
@@ -1168,6 +1200,7 @@ impl PackedMatvec {
         expert: &Expert<'_>,
         buffers: WorkBuffers,
         count: usize,
+        split: usize,
         mass: f32,
     ) -> io::Result<()> {
         let ready = if expert.routed.is_some()
@@ -1236,7 +1269,22 @@ impl PackedMatvec {
             {
                 return self.tuned_expert(model, expert, slot, buffers, count);
             }
-            self.run_prefill_matrices(model, expert.sources, available, buffers, count)
+            if split != 0 && split < count {
+                self.run_prefill_matrices(model, expert.sources, available, buffers, split)?;
+                if let Some(slot) = &mut available {
+                    slot.hit = true;
+                }
+                let uses = buffers.uses.cast::<PrefillUse>().wrapping_add(split).cast();
+                self.run_prefill_matrices(
+                    model,
+                    expert.sources,
+                    available,
+                    WorkBuffers { uses, ..buffers },
+                    count - split,
+                )
+            } else {
+                self.run_prefill_matrices(model, expert.sources, available, buffers, count)
+            }
         })();
         if let (Some(claim), Some(cache)) = (claim, &mut self.routed) {
             // A base-only claim is transient. Never advertise a reduced
@@ -1292,6 +1340,39 @@ impl PackedMatvec {
             if let Some([input_q8, hidden_q8]) = q8
                 && supports_q8_expert(kind)
             {
+                #[cfg(feature = "hip")]
+                if down
+                    && self.wmma_experts
+                    && !self.legacy_expert_q8
+                    && count > 128
+                    && matches!(kind as u32, 17 | 22)
+                    && self.fuse_down
+                {
+                    let mut used = false;
+                    self.launch("apply expert weights to Q8 activations", |_| unsafe {
+                        ds_gpu_try_ordered_down(
+                            kind as u32,
+                            weights,
+                            input,
+                            output,
+                            uses,
+                            rows as u32,
+                            columns as u32,
+                            count,
+                            up,
+                            up_bytes,
+                            &mut used,
+                        )
+                    })?;
+                    if used {
+                        if let Some(profile) = &mut self.profile {
+                            profile.stats.expert_q8_1_blocks +=
+                                (columns / 32) as u64 * u64::from(count);
+                        }
+                        self.record_q8_expert_products(u64::from(count));
+                        continue;
+                    }
+                }
                 if down {
                     self.pack_expert_q8(input, hidden_q8, columns, count)?;
                 }
@@ -1505,6 +1586,114 @@ impl PackedMatvec {
 mod tests {
     use super::*;
     use crate::packed_gpu::{ds_gpu_download, ds_gpu_upload};
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn ordered_down_matches_separate_quantization() -> io::Result<()> {
+        const M: usize = 64;
+        const N: usize = 512;
+        for n in [128usize, 129, 144, 257] {
+            let mut x: Vec<f32> = (0..n * N)
+                .map(|i| ((i * 43 % 311) as f32 - 138.) * 0.013)
+                .collect();
+            x[..32].fill(0.);
+            x[33] = f32::INFINITY;
+            x[64] = f32::NAN;
+            let input = Buffer::new(x.len() * 4)?;
+            let q = Buffer::new(x.len() / 32 * 36)?;
+            let uses: Vec<_> = (0..n)
+                .map(|i| PrefillUse {
+                    token: i as u32,
+                    slot: (n - i - 1) as u32,
+                    scale: 1.,
+                })
+                .collect();
+            let routes = Buffer::new(size_of_val(&uses[..]))?;
+            let output = Buffer::new(n * M * 4)?;
+            let scratch = Buffer::new((M + n.next_multiple_of(16)) * N / 8 * 12)?;
+            let read = || -> io::Result<Vec<u32>> {
+                let mut y = vec![0u32; n * M];
+                check("read down", unsafe {
+                    ds_gpu_download(y.as_mut_ptr().cast(), output.address, output.bytes)
+                })?;
+                Ok(y)
+            };
+            unsafe {
+                check(
+                    "upload down",
+                    ds_gpu_upload(input.address, x.as_ptr().cast(), input.bytes),
+                )?;
+                check(
+                    "upload uses",
+                    ds_gpu_upload(routes.address, uses.as_ptr().cast(), routes.bytes),
+                )?;
+                check(
+                    "quantize",
+                    ds_gpu_quantize_expert_q8_1(input.address, q.address, N as u32, n as u32),
+                )?;
+            }
+            for (kind, bytes) in [(17, 74), (22, 82)] {
+                let mut data = vec![0u8; M * N / 256 * bytes];
+                for (i, b) in data.chunks_exact_mut(bytes).enumerate() {
+                    b[..2].copy_from_slice(&0x1800u16.to_le_bytes());
+                    for (j, v) in b[2..].iter_mut().enumerate() {
+                        *v = (i * 73 + j * 31) as u8;
+                    }
+                }
+                let w = upload(&data)?;
+                unsafe {
+                    check(
+                        "reference down",
+                        ds_gpu_prefill_expert_q8(
+                            kind,
+                            w.address,
+                            std::ptr::null(),
+                            q.address,
+                            output.address,
+                            routes.address,
+                            M as u32,
+                            N as u32,
+                            n as u32,
+                            true,
+                            scratch.address,
+                            scratch.bytes,
+                            true,
+                            false,
+                            false,
+                        ),
+                    )?;
+                    let reference = read()?;
+                    check("clear output", ds_gpu_zero(output.address, output.bytes))?;
+                    check("clear scratch", ds_gpu_zero(scratch.address, scratch.bytes))?;
+                    for bytes in [scratch.bytes - 1, scratch.bytes] {
+                        let mut used = false;
+                        check(
+                            "fused down",
+                            ds_gpu_try_ordered_down(
+                                kind,
+                                w.address,
+                                input.address,
+                                output.address,
+                                routes.address,
+                                M as u32,
+                                N as u32,
+                                n as u32,
+                                scratch.address,
+                                bytes,
+                                &mut used,
+                            ),
+                        )?;
+                        assert_eq!(used, n > 128 && bytes == scratch.bytes);
+                        if used {
+                            assert_eq!(read()?, reference);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "hip")]
     #[test]

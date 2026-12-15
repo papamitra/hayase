@@ -1,3 +1,4 @@
+// Adapt the cost objective of CCAMoE to DSpark widths. https://arxiv.org/abs/2611.28550
 // Compare the complete draft + verify time per committed token. A rejected
 // proposal still advances the target by one. Keep measurements request-local.
 use super::dspark::BLOCK;
