@@ -1154,18 +1154,18 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
             groups * sizeof(ExpertWeightGroup) * (up ? 2 : 1) <= scratch_bytes) {
             auto* decoded = static_cast<ExpertWeightGroup*>(scratch);
             const auto* codes = reinterpret_cast<const uint8_t*>(decoded);
-            // Eight output rows share each input load. Down has one accumulator
-            // per output rather than two, leaving room for two more tokens.
-            const unsigned tile = up ? 4 : 6;
+            // Reuse each expanded group across six positions in both passes.
+            // Each accumulator keeps the original lane and K order.
+            constexpr unsigned tile = 6;
             const dim3 grid((tokens - 1) / tile + 1, (blocks + 7) / 8);
             const unsigned chunks = (groups + Threads - 1) / Threads;
             if (up) {
                 expand_iq<Kind, Bytes, true><<<chunks, Threads>>>(weights, up, decoded, groups);
-                packed_iq_rows<Kind, Bytes, true, 4, true><<<grid, Threads>>>(
+                packed_iq_rows<Kind, Bytes, true, tile, true><<<grid, Threads>>>(
                     codes, reinterpret_cast<const uint8_t*>(decoded + groups), input, output, uses, rows, columns, tokens, false);
             } else {
                 expand_iq<Kind, Bytes, false><<<chunks, Threads>>>(weights, nullptr, decoded, groups);
-                packed_iq_rows<Kind, Bytes, false, 6, true><<<grid, Threads>>>(
+                packed_iq_rows<Kind, Bytes, false, tile, true><<<grid, Threads>>>(
                     codes, nullptr, input, output, uses, rows, columns, tokens, down);
             }
             return;

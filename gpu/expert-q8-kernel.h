@@ -506,11 +506,10 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
     }
 #if defined(__HIP__)
     if constexpr (Expanded) {
-        // Eight rows times four gate positions fill a wave. Process the
-        // six down positions in pairs with two lanes per output.
-        constexpr unsigned Positions = Tile == 4 ? 4 : 2;
+        // Reduce two positions at a time with two lanes per output.
+        constexpr unsigned Positions = 2;
         constexpr unsigned Stride = Q8Width / (Outputs * Positions);
-        static_assert(Outputs == 8 && (Tile == 4 || Tile == 6));
+        static_assert(Outputs == 8 && Tile == 6);
 #pragma unroll
         for (unsigned base = 0; base < Tile; base += Positions) {
             float result[Matrices / Outputs];
