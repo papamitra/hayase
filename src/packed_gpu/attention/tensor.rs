@@ -1042,7 +1042,7 @@ mod tests {
             for (rows, dst) in keys.chunks(32).zip(reference.chunks_mut(32 * OUTPUT)) {
                 gpu.project_gathered_batch(&model, "table", rows, "matrix", dst)?;
             }
-            for count in [64, 96, 128] {
+            for count in [16, 48, 64, 80, 96, 112, 128] {
                 let mut actual = vec![0.; count * OUTPUT];
                 gpu.project_gathered_batch(&model, "table", &keys[..count], "matrix", &mut actual)?;
                 assert!(

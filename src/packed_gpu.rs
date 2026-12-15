@@ -22,6 +22,7 @@ mod prefetch;
 mod prefill;
 mod pressure;
 mod resident;
+pub(crate) use resident::host_available;
 mod residual;
 mod routed;
 mod sampling;
@@ -926,7 +927,7 @@ impl PackedMatvec {
                 if self.resident_expert_batch_bytes() != 0
                     && let Some(pipeline) = self.pipeline.as_mut().filter(|p| p.has_copy_stream())
                 {
-                    pipeline.extend_for_file_misses(resident::host_available() / 16);
+                    pipeline.extend_for_file_misses(host_available() / 16);
                 }
                 match HostExperts::load_file(
                     model,
@@ -986,7 +987,7 @@ impl PackedMatvec {
                 let wide = self.prefill_capacity() >= prefetch::DIRECT_PREFILL_ROWS;
                 if let Some(reader) = self.prefetch.as_mut().filter(|p| p.io_uring) {
                     reader.preload_mirrors.clear();
-                    reader.extend_for_dma(resident::host_available() / 16, wide);
+                    reader.extend_for_dma(host_available() / 16, wide);
                 }
             }
         }
@@ -1029,7 +1030,7 @@ impl PackedMatvec {
             .routed
             .as_ref()
             .map_or(0, RoutedWeights::max_expert_bytes);
-        if Prefetcher::memory_fits(bytes, resident::host_available() / 16) {
+        if Prefetcher::memory_fits(bytes, host_available() / 16) {
             self.prefetch = Some(Prefetcher::new(
                 model.clone_shards()?,
                 bytes,
@@ -1062,7 +1063,7 @@ impl PackedMatvec {
         } else {
             bytes
         };
-        if !Prefetcher::memory_fits(bytes, resident::host_available() / 16) {
+        if !Prefetcher::memory_fits(bytes, host_available() / 16) {
             return Err(io::Error::other(
                 "--io-uring requires a routed cache and space for three expert buffers",
             ));

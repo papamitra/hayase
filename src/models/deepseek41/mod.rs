@@ -21,6 +21,8 @@ mod abl;
 mod attention;
 pub(super) mod cli;
 pub mod dspark;
+#[cfg(feature = "hip")]
+mod engram_batch;
 mod engram_prefetch;
 mod indexer;
 mod prefill;
@@ -253,6 +255,8 @@ struct Engram {
     offsets: Vec<u64>,
     pad: u64,
     projections: Vec<Vec<Option<EngramProjection>>>,
+    #[cfg(feature = "hip")]
+    batch_values: Vec<f32>,
 }
 
 impl Engram {
@@ -301,6 +305,8 @@ impl Engram {
             offsets,
             pad,
             projections: Vec::new(),
+            #[cfg(feature = "hip")]
+            batch_values: Vec::new(),
             hints: None,
         })
     }

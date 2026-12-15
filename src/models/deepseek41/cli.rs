@@ -1205,6 +1205,11 @@ pub(in crate::models) fn run_session(
             adaptive_iq,
         )?;
     }
+    #[cfg(feature = "hip")]
+    if capacity >= super::engram_batch::MIN_ROWS && engine.gpu.wmma_dense && engine.q8_engram {
+        engine.engram.batch_values =
+            super::engram_batch::reserve(crate::packed_gpu::host_available());
+    }
     if let Some(trace) = &mut trace {
         if trace.detail {
             engine.enable_profile()?;

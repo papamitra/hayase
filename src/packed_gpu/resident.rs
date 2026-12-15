@@ -190,7 +190,7 @@ pub(super) fn cache_budget(headroom: Option<usize>) -> io::Result<usize> {
     Ok(free)
 }
 
-pub(super) fn host_available() -> usize {
+pub(crate) fn host_available() -> usize {
     use std::{fs, path::Path};
 
     let mut available = fs::read_to_string("/proc/meminfo")

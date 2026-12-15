@@ -7,6 +7,7 @@ use super::{
 
 // Keep compression, upper-layer cuts and the final partial tile aligned.
 pub(super) const ORDERED_ROWS: usize = 32;
+pub(super) const ENGRAM_BATCH: usize = 256;
 #[cfg(feature = "hip")]
 pub(super) const PROJECTION_WINDOWS: [usize; 3] = [512, 128, ORDERED_ROWS];
 
@@ -458,7 +459,7 @@ impl DeepSeek41<'_> {
                 self.model.tensor(&name)?.kind,
                 TensorType::Q6K | TensorType::Q8_0
             );
-        let batch = (inputs.len() / WIDTH).min(if batched { 256 } else { 32 });
+        let batch = (inputs.len() / WIDTH).min(if batched { ENGRAM_BATCH } else { 32 });
         let window = ORDERED_ROWS;
         #[cfg(feature = "hip")]
         let window =
@@ -467,6 +468,34 @@ impl DeepSeek41<'_> {
             } else {
                 window
             };
+        #[cfg(feature = "hip")]
+        let hot = {
+            use super::engram_batch;
+            let mut hot = HashMap::new();
+            if window == 128 && n >= engram_batch::MIN_ROWS && !self.engram.batch_values.is_empty()
+            {
+                let keys = engram_batch::frequent(
+                    (start..start + n).map(|pos| self.engram.rows(module, &self.history[..=pos])),
+                    self.engram.batch_values.len() / PROJECTED,
+                );
+                for range in projection_ranges(keys.len(), window) {
+                    self.check_cancelled()?;
+                    self.gpu.project_gathered_batch(
+                        self.model,
+                        "per_layer_token_embd.weight",
+                        &keys[range.clone()],
+                        &name,
+                        &mut self.engram.batch_values
+                            [range.start * PROJECTED..range.end * PROJECTED],
+                    )?;
+                }
+                if let Some(profile) = &mut self.profile {
+                    profile.engram_q8_1 += keys.len() as u64;
+                }
+                hot.extend(keys.into_iter().enumerate().map(|(slot, key)| (key, slot)));
+            }
+            hot
+        };
         let mut projections = Vec::new();
         for first in (0..n).step_by(batch) {
             self.check_cancelled()?;
@@ -486,14 +515,24 @@ impl DeepSeek41<'_> {
                         keys.len() - 1
                     }));
                 }
+                let unique = keys.len();
+                #[cfg(feature = "hip")]
+                let hits = if hot.is_empty() {
+                    0
+                } else {
+                    super::engram_batch::compact(&mut keys, &mut indices, &hot)
+                };
+                #[cfg(feature = "cuda")]
+                let hits = 0;
                 if let Some(profile) = &mut self.profile {
-                    profile.engram_projection_cache_hits += (count - keys.len()) as u64;
-                    profile.engram_q8_1 += keys.len() as u64;
+                    profile.engram_projection_cache_hits += (count - unique + hits) as u64;
+                    profile.engram_q8_1 += (unique - hits) as u64;
                 }
-                // Pad only the final wave group. The extra results are never selected.
-                keys.resize(keys.len().next_multiple_of(8), keys[0]);
+                if hits == 0 {
+                    keys.resize(keys.len().next_multiple_of(8), keys[0]);
+                }
                 projections.resize(keys.len() * PROJECTED, 0.);
-                // Leave the final 8/16/24 rows on their original kernel.
+                // The 8/24-row tails stay on their original kernel.
                 // Complete tiles can share more weight decodes on HIP.
                 for range in projection_ranges(keys.len(), window) {
                     let dst = &mut projections[range.start * PROJECTED..range.end * PROJECTED];
@@ -507,6 +546,12 @@ impl DeepSeek41<'_> {
                 }
                 let weights = &self.engram.gate_weights[module];
                 let gate = |(stream, index): (&mut [f32], usize)| {
+                    #[cfg(feature = "hip")]
+                    let (projections, index) = if index >= ENGRAM_BATCH {
+                        (&self.engram.batch_values, index - ENGRAM_BATCH)
+                    } else {
+                        (&projections, index)
+                    };
                     let offset = index * PROJECTED;
                     Self::engram_gate(stream, &projections[offset..offset + PROJECTED], weights);
                 };
@@ -545,7 +590,7 @@ impl DeepSeek41<'_> {
         let mut n = tokens.len();
         let mut stats = vec![[0.; 26]; n];
         // Only Engram needs host scratch, for at most 256 four-stream rows.
-        let mut engram = vec![0.; DIM * n.min(STREAMS * 256)];
+        let mut engram = vec![0.; DIM * n.min(STREAMS * ENGRAM_BATCH)];
         let mut rotations = self.start_residual_rows(start, tokens)?;
         let trim = self.trims_upper();
         debug_assert!(!interior || trim);
