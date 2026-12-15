@@ -59,6 +59,66 @@ impl Drop for Registration {
     }
 }
 
+// Populate ordinary pages before HIP registration. Requesting huge pages
+// here can trigger substantial memory compaction during model loading.
+pub(super) struct AnonymousPages {
+    // Unregister before unmapping, also on early exit.
+    registration: Option<Registration>,
+    mapping: Mapping,
+    bytes: usize,
+}
+
+impl AnonymousPages {
+    pub(super) fn new(bytes: usize) -> io::Result<Self> {
+        let len = bytes
+            .checked_next_multiple_of(page_size()?)
+            .filter(|&n| n != 0 && n <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::other("invalid host cache size"))?;
+        // SAFETY: private anonymous mappings are zero-initialized by Linux.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(address) = NonNull::new(ptr.cast()) else {
+            unsafe { libc::munmap(ptr, len) };
+            return Err(io::Error::other("null host cache address"));
+        };
+        let mapping = Mapping { address, len };
+        if unsafe { libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            registration: None,
+            mapping,
+            bytes,
+        })
+    }
+
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: exclusive access to the writable portion, excluding alignment padding.
+        unsafe { std::slice::from_raw_parts_mut(self.mapping.address.as_ptr(), self.bytes) }
+    }
+
+    pub(super) fn register(&mut self) -> io::Result<()> {
+        let ptr = self.mapping.address.as_ptr().cast();
+        let len = self.mapping.len;
+        check("register copied expert pages", unsafe {
+            ds_gpu_host_register_file(ptr, len)
+        })?;
+        self.registration = Some(Registration(ptr));
+        Ok(())
+    }
+}
+
 pub(super) struct FilePages {
     // Drop registrations before the mappings, including on partial failure.
     registrations: Vec<Registration>,

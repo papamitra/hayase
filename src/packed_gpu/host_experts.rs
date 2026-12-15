@@ -127,6 +127,90 @@ fn place(
     }
 }
 
+fn populate_cache(
+    model: &Gguf,
+    names: &[[&str; 3]],
+    counts: &[Vec<u32>],
+    placements: &[Placement],
+    mut remaining: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+    #[cfg(feature = "hip")] direct: Option<(&super::aligned::Shards, &[Option<std::fs::File>])>,
+) -> io::Result<Vec<Vec<Option<Slot>>>> {
+    let count = placements.len();
+    let mut slots = counts
+        .iter()
+        .map(|layer| vec![None; layer.len()])
+        .collect::<Vec<_>>();
+
+    let mut jobs = Vec::with_capacity(count * 3);
+    // Split the arena before launching workers so every write has a disjoint range.
+    for &Placement {
+        layer,
+        expert,
+        offset,
+        sizes,
+        stride,
+    } in placements
+    {
+        let (buffer, tail) = remaining.split_at_mut(stride);
+        remaining = tail;
+        slots[layer][expert] = Some(Slot {
+            source: Source::Copy(offset),
+            sizes,
+        });
+        let mut buffer = buffer;
+        for (name, size) in names[layer].into_iter().zip(sizes) {
+            let rows = model.tensor(name)?.dimensions[1];
+            let (part, rest) = buffer.split_at_mut(size);
+            #[cfg(feature = "hip")]
+            jobs.push((model.row_read(name, expert as u64 * rows, size)?, part));
+            #[cfg(feature = "cuda")]
+            jobs.push((name, expert as u64 * rows, part));
+            buffer = rest;
+        }
+    }
+    #[cfg(feature = "hip")]
+    let load = {
+        // The destination slots stay in profile order. Walk each shard in
+        // offset order so loading the arena does not bounce between layers.
+        jobs.sort_unstable_by_key(|(read, _)| (read.shard, read.offset));
+        let files = model.clone_shards()?;
+        move |scratch: &mut Vec<u8>, (read, part): (crate::gguf::RowRead, &mut [u8])| {
+            if let Some((d, mirrors)) = direct {
+                scratch.resize(
+                    read.bytes
+                        .checked_add(d.extra)
+                        .ok_or_else(|| io::Error::other("direct preload overflow"))?,
+                    0,
+                );
+                // Workers pull new jobs as soon as their own SSD finishes.
+                // Keep the single-threaded and unmirrored paths unchanged.
+                let replica = pool
+                    .and_then(|p| p.current_thread_index())
+                    .filter(|thread| thread % 2 == 1)
+                    .and_then(|_| mirrors.get(read.shard))
+                    .and_then(Option::as_ref);
+                let start = d.preload(&read, scratch, replica)?;
+                part.copy_from_slice(&scratch[start..start + read.bytes]);
+                return Ok(());
+            }
+            super::prefetch::read_streaming(&files[read.shard], part, read.offset)
+        }
+    };
+    #[cfg(feature = "cuda")]
+    let load = |_: &mut Vec<u8>, (name, row, part): (&str, u64, &mut [u8])| {
+        model.read_rows(name, row, part)
+    };
+    if let Some(pool) = pool {
+        pool.install(|| jobs.into_par_iter().try_for_each_init(Vec::new, load))?;
+    } else {
+        let mut scratch = Vec::new();
+        jobs.into_iter()
+            .try_for_each(|job| load(&mut scratch, job))?;
+    }
+    Ok(slots)
+}
+
 /// Read-only packed expert weights in RAM, keyed by the model's layer and expert ID.
 pub(super) struct HostExperts {
     backing: Backing,
@@ -147,92 +231,48 @@ impl HostExperts {
         pool: Option<&rayon::ThreadPool>,
         #[cfg(feature = "hip")] direct: Option<(&super::aligned::Shards, &[Option<std::fs::File>])>,
     ) -> io::Result<Option<Self>> {
-        let (placements, mut memory) = loop {
+        let populate = |placements: &[Placement], memory: &mut [u8]| {
+            populate_cache(
+                model,
+                names,
+                counts,
+                placements,
+                memory,
+                pool,
+                #[cfg(feature = "hip")]
+                direct,
+            )
+        };
+        let (slots, memory, count) = loop {
             let (placements, used) = place(vram, counts, budget, |sizes| {
                 sizes.iter().sum::<usize>().next_multiple_of(ALIGNMENT)
             });
             if used == 0 {
                 return Ok(None);
             }
+            #[cfg(feature = "hip")]
+            if used >= 1 << 30
+                && let Ok(mut pages) = super::file_pages::AnonymousPages::new(used)
+            {
+                let slots = populate(&placements, pages.as_mut_slice())?;
+                // A failed registration drops the mapping before retrying
+                // with the original HIP allocator and the same placement.
+                if let Ok(memory) = PinnedMemory::register(pages) {
+                    break (slots, memory, placements.len());
+                }
+            }
             match PinnedMemory::new(used) {
-                Ok(memory) => break (placements, memory),
+                Ok(mut memory) => {
+                    break (
+                        populate(&placements, memory.as_mut_slice())?,
+                        memory,
+                        placements.len(),
+                    );
+                }
                 Err(error) if error.kind() == io::ErrorKind::OutOfMemory => budget = used / 2,
                 Err(error) => return Err(error),
             }
         };
-
-        let count = placements.len();
-        let mut slots = counts
-            .iter()
-            .map(|layer| vec![None; layer.len()])
-            .collect::<Vec<_>>();
-        let mut remaining = memory.as_mut_slice();
-        let mut jobs = Vec::with_capacity(count * 3);
-        // Split the arena before launching workers so every write has a disjoint range.
-        for Placement {
-            layer,
-            expert,
-            offset,
-            sizes,
-            stride,
-        } in placements
-        {
-            let (buffer, tail) = remaining.split_at_mut(stride);
-            remaining = tail;
-            slots[layer][expert] = Some(Slot {
-                source: Source::Copy(offset),
-                sizes,
-            });
-            let mut buffer = buffer;
-            for (name, size) in names[layer].into_iter().zip(sizes) {
-                let rows = model.tensor(name)?.dimensions[1];
-                let (part, rest) = buffer.split_at_mut(size);
-                #[cfg(feature = "hip")]
-                jobs.push((model.row_read(name, expert as u64 * rows, size)?, part));
-                #[cfg(feature = "cuda")]
-                jobs.push((name, expert as u64 * rows, part));
-                buffer = rest;
-            }
-        }
-        #[cfg(feature = "hip")]
-        let load = {
-            // The destination slots stay in profile order. Walk each shard in
-            // offset order so loading the arena does not bounce between layers.
-            jobs.sort_unstable_by_key(|(read, _)| (read.shard, read.offset));
-            let files = model.clone_shards()?;
-            move |scratch: &mut Vec<u8>, (read, part): (crate::gguf::RowRead, &mut [u8])| {
-                if let Some((d, mirrors)) = direct {
-                    scratch.resize(
-                        read.bytes
-                            .checked_add(d.extra)
-                            .ok_or_else(|| io::Error::other("direct preload overflow"))?,
-                        0,
-                    );
-                    // Workers pull new jobs as soon as their own SSD finishes.
-                    // Keep the single-threaded and unmirrored paths unchanged.
-                    let replica = pool
-                        .and_then(|p| p.current_thread_index())
-                        .filter(|thread| thread % 2 == 1)
-                        .and_then(|_| mirrors.get(read.shard))
-                        .and_then(Option::as_ref);
-                    let start = d.preload(&read, scratch, replica)?;
-                    part.copy_from_slice(&scratch[start..start + read.bytes]);
-                    return Ok(());
-                }
-                super::prefetch::read_streaming(&files[read.shard], part, read.offset)
-            }
-        };
-        #[cfg(feature = "cuda")]
-        let load = |_: &mut Vec<u8>, (name, row, part): (&str, u64, &mut [u8])| {
-            model.read_rows(name, row, part)
-        };
-        if let Some(pool) = pool {
-            pool.install(|| jobs.into_par_iter().try_for_each_init(Vec::new, load))?;
-        } else {
-            let mut scratch = Vec::new();
-            jobs.into_iter()
-                .try_for_each(|job| load(&mut scratch, job))?;
-        }
         let upload_done = Event::new()?;
         #[cfg(feature = "hip")]
         {
@@ -545,10 +585,29 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn copied_expert_upload_preserves_packed_and_padded_slots() -> io::Result<()> {
+        let mut host = PinnedMemory::new(48)?;
+        host.as_mut_slice().copy_from_slice(&test_bytes());
+        check_upload(host)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires R9700"]
+    fn registered_expert_upload_preserves_packed_and_padded_slots() -> io::Result<()> {
+        let mut pages = super::super::file_pages::AnonymousPages::new(48)?;
+        pages.as_mut_slice().copy_from_slice(&test_bytes());
+        let host = PinnedMemory::register(pages)?;
+        assert_eq!(host.bytes(), 48);
+        check_upload(host)
+    }
+
+    fn test_bytes() -> [u8; 48] {
+        std::array::from_fn(|i| (i * 37) as u8)
+    }
+
+    fn check_upload(host: PinnedMemory) -> io::Result<()> {
         let sizes = [8, 24, 16];
-        let packed: [u8; 48] = std::array::from_fn(|i| (i * 37) as u8);
-        let mut host = PinnedMemory::new(packed.len())?;
-        host.as_mut_slice().copy_from_slice(&packed);
+        let packed = test_bytes();
         let cache = HostExperts {
             backing: Backing::Copy(host),
             slots: vec![vec![Some(Slot {

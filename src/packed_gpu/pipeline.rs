@@ -28,6 +28,8 @@ impl Drop for CopyStream {
 }
 
 pub(super) struct PinnedMemory {
+    #[cfg(feature = "hip")]
+    pages: Option<super::file_pages::AnonymousPages>,
     pub(super) address: *mut c_void,
     bytes: usize,
 }
@@ -37,6 +39,17 @@ pub(super) struct PinnedMemory {
 unsafe impl Send for PinnedMemory {}
 
 impl PinnedMemory {
+    #[cfg(feature = "hip")]
+    pub(super) fn register(mut pages: super::file_pages::AnonymousPages) -> io::Result<Self> {
+        pages.register()?;
+        let slice = pages.as_mut_slice();
+        Ok(Self {
+            address: slice.as_mut_ptr().cast(),
+            bytes: slice.len(),
+            pages: Some(pages),
+        })
+    }
+
     pub(super) fn new(bytes: usize) -> io::Result<Self> {
         let mut address = std::ptr::null_mut();
         let status = unsafe { ds_gpu_host_alloc(&mut address, bytes) };
@@ -48,7 +61,12 @@ impl PinnedMemory {
         }
         check("allocate pinned weight buffer", status)?;
         unsafe { address.cast::<u8>().write_bytes(0, bytes) };
-        Ok(Self { address, bytes })
+        Ok(Self {
+            address,
+            bytes,
+            #[cfg(feature = "hip")]
+            pages: None,
+        })
     }
 
     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -63,6 +81,10 @@ impl PinnedMemory {
 
 impl Drop for PinnedMemory {
     fn drop(&mut self) {
+        #[cfg(feature = "hip")]
+        if self.pages.is_some() {
+            return; // The registration and its mapping own this address.
+        }
         unsafe { ds_gpu_host_free(self.address) };
     }
 }
