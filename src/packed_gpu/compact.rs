@@ -183,9 +183,18 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn compact_q4_exact_grid() -> io::Result<()> {
+        // Exercise both a single block and the odd, five-block Q query rank.
+        for blocks in [1, 5] {
+            check_grid(blocks)?;
+        }
+        Ok(())
+    }
+
+    fn check_grid(blocks: usize) -> io::Result<()> {
+        let columns = blocks * 256;
         // Every group contains the entire signed grid (-7..=8), with
         // zero scales in one row. Q4 can represent these weights exactly.
-        let mut src = vec![0u8; 8 * 210];
+        let mut src = vec![0u8; 8 * blocks * 210];
         for (row, b) in src.chunks_exact_mut(210).enumerate() {
             for i in 0..256 {
                 let code = (25 + (i + row) % 16) as u8;
@@ -197,15 +206,15 @@ mod tests {
             b[208..].copy_from_slice(&0x3c00u16.to_le_bytes());
         }
         let q6 = Buffer::new(src.len())?;
-        let q4 = Buffer::new(8 * 144)?;
+        let q4 = Buffer::new(8 * blocks * 144)?;
         check("upload synthetic Q6_K", unsafe {
             ds_gpu_upload(q6.address, src.as_ptr().cast(), src.len())
         })?;
         check("pack synthetic Q4", unsafe {
-            ds_gpu_compact_q6(q6.address, q4.address, 8)
+            ds_gpu_compact_q6(q6.address, q4.address, (8 * blocks) as u32)
         })?;
-        let inputs: Vec<_> = (0..512 * 6)
-            .map(|i| ((i * 73 % 255) - 127) as f32)
+        let inputs: Vec<_> = (0..2 * columns * 6)
+            .map(|i| (i * 73 % 255) as f32 - 127.0)
             .collect();
         let mut gpu = PackedMatvec::new(4, inputs.len(), 48)?;
         gpu.reserve_dense_q8_input(inputs.len())?;
@@ -217,10 +226,10 @@ mod tests {
                 ds_gpu_grouped_dense_q8(
                     TensorType::Q6K as u32,
                     q6.address,
-                    x.at(i * 16 * 36),
+                    x.at(i * blocks * 16 * 36),
                     gpu.output.at(i * 8 * 4),
                     4,
-                    256,
+                    columns as u32,
                     2,
                 )
             })?;
@@ -239,7 +248,7 @@ mod tests {
                     out.address,
                     second,
                     4,
-                    256,
+                    columns as u32,
                     2,
                     n as u32,
                 )

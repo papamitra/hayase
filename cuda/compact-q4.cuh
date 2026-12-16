@@ -34,9 +34,12 @@ __global__ void compact4(const uint8_t *src, uint8_t *dst) {
             }
         }
     }
-    auto *base = dst + j * 144;
+    // A warp reads exactly one aligned 128-byte strip. Keep the 16 bytes
+    // of scales per block in a separate tail so odd strips stay aligned.
+    auto *base = dst + j * 128;
+    auto *scales = reinterpret_cast<__half *>(dst + gridDim.x * 128);
     if (!l)
-        reinterpret_cast<__half *>(base + 128)[g] = __float2half(step);
+        scales[j * 8 + g] = __float2half(step);
     int val = step == 0 ? 0 : compact_nearest(x / step) & 15;
     int high = __shfl_xor_sync(~0u, val, 4);
     if (!(l & 4))
@@ -47,17 +50,24 @@ __global__ void qpack(const uint8_t *w, const DenseQ8Block *x, float *out, unsig
                       float *second) {
     unsigned row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     unsigned idx = blockIdx.y * rows + row;
-    w += uint64_t(idx) * (cols / 256) * 144;
+    const unsigned blocks = cols / 256;
+    const auto *scales = reinterpret_cast<const __half *>(w + rows * gridDim.y * blocks * 128)
+                         + idx * blocks * 8;
+    w += idx * blocks * 128;
     x += blockIdx.y * (cols / 32);
     float sums[T]{};
-    constexpr int U = T == 1 ? 4 : 1;
+    // Two- and five-position projections benefit from paired loads.
+    // At six positions, keep register pressure down.
+    constexpr int U = T == 6 ? 1 : (T == 2 || T == 5 ? 2 : 4);
 #pragma unroll U
     for (unsigned j = 0; j < cols / 256; j++) {
-        const auto *b = w + j * 144;
-        unsigned code = reinterpret_cast<const unsigned *>(b)[lane];
-        float scale = __half2float(reinterpret_cast<const __half *>(b + 128)[lane / 4]);
-        auto expand = [](unsigned v) { return (v & 0x07070707u) | ((v & 0x08080808u) * 31u); };
-        DenseQ8WeightChunk chunk = {expand(code), expand(code >> 4), scale};
+        unsigned code = reinterpret_cast<const unsigned *>(w + j * 128)[lane];
+        float scale = __half2float(scales[j * 8 + lane / 4]);
+        // Move each signed nibble into the high half of its DP4A byte.
+        // The integer dot is exactly 16x larger, still within int32, and
+        // the inverse power of two is exact for every finite half scale.
+        constexpr unsigned high = 0xf0f0f0f0u;
+        DenseQ8WeightChunk chunk = {(code << 4) & high, code & high, scale * 0.0625f};
 #pragma unroll
         for (int t = 0; t < T; t++) {
             const auto &a = x[t * gridDim.y * (cols / 32) + j * 8 + lane / 4];

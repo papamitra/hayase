@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. With ranked SSD filtering, `--decode-experts` can further limit expert computation. Both trade accuracy for speed and are disabled by default.
+- **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. Aligned weight reads and fewer unpacking instructions speed up these projections without changing the quantization. With ranked SSD filtering, `--decode-experts` can further limit expert computation. Both trade accuracy for speed and are disabled by default.
 
 - **GB10 Engram.** Short verification windows can share one Engram projection across up to six positions. Existing projection cache entries still take precedence.
 
