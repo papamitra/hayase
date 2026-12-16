@@ -1,10 +1,60 @@
 # DeepSeek V4.1 Flash 1214 benchmarks
 
-Measured on 2026-12-16 with Hayase `40a69a4`. The tables cover single-stream inference with a loaded model, a warmed expert cache and **no KV reuse**. Rates include storage waits.
+## Six-turn streaming sessions
+
+Measured on 2026-12-16. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
+
+| GPU | Preset | Turns | Output tokens | First prefill (tok/s) | Session TPS (tok/s) | Per-turn range | DSpark acceptance |
+|---|---|---:|---:|---:|---:|---:|---:|
+| R9700 | Default | 6 | 1,920 | 565.9 | **28.39** | 25.44–33.17 | 47.2% |
+| R9700 | Fast | 6 | 1,920 | 649.6 | **28.72** | 26.05–32.73 | 42.1% |
+| GB10 | Default | 6 | 1,920 | 257.7 | **15.31** | 14.27–16.31 | 47.4% |
+| GB10 | Fast | 6 | 1,920 | 171.7 | **17.79** | 17.03–20.51 | 54.7% |
+
+**Session TPS** is the sum of API completion tokens divided by the sum of the six streaming intervals. Each interval starts at the first nonempty reasoning or answer delta and ends at the SSE `[DONE]` event. The first token counts in the numerator. This includes thinking, client-side stream handling and any SSD stalls during generation. It excludes the initial wait on each request and time between requests. A capped turn may end before an answer is complete.
+
+The range shows the slowest and fastest turn in each session. PP measures only the first prompt, from the start of engine prefill through the first prediction and prefix checkpoint. DSpark acceptance is the total accepted draft tokens divided by total proposed tokens. See [per-turn timings and counters](benchmarks/session-1214.csv).
+
+Each first prompt had 4,090 tokens. All 24 turns reached the output cap. Every follow-up reused some KV state. The times below run from sending a request to receiving the first reasoning or answer delta. The last column includes all follow-up turns, including the larger simulated test report.
+
+| GPU | Preset | First turn (s) | Median of turns 2–6 (s) |
+|---|---|---:|---:|
+| R9700 | Default | 7.23 | 2.55 |
+| R9700 | Fast | 6.30 | 1.97 |
+| GB10 | Default | 15.88 | 2.61 |
+| GB10 | Fast | 23.82 | 2.45 |
+
+### Conditions
+
+- Each preset ran in a fresh server. The first turn counts and there was no warm-up. The default and fast presets used the same hardware, model files and placement profiles as the independent prompts below. Both used the DSpark Q2K-Q4K draft and their shipped routing settings.
+- One conversation per server with KV reuse enabled. The six turns cover project orientation, design, Python implementation, a simulated test failure, a CLI extension and a follow-up question. The failure report is synthetic. The client did not execute generated code.
+- Each configuration received the same system message and user inputs. Prior responses were passed back to the model in memory. Histories can vary between runs. The template can omit prior thinking, so the reused prefix can be shorter than the previous prompt.
+- Official Jinja template, original BOS, thinking on (auto), custom sampling with default temperature and top-p of 1.0, seed 1214 through 1219, ABL1 disabled. The output limits were 128, 256, 512, 256, 512 and 256 tokens. Reaching a limit can interrupt reasoning or an answer. The benchmark does not score correctness.
+
+### Reproduction
+
+Run from the repository root with the variables described under [Reproducing throughput](#reproducing-throughput). The template file `chat_template.jinja` must be beside the tokenizer. The optional [counter patch](benchmarks/session-counters.patch) adds prefill time and draft counters to stderr in a disposable build. The API timing works without it. The measured binary used the inference code at `3652bf9` with this patch.
+
+```bash
+cargo build --release --locked --target-dir target --features "$BACKEND,deepseek-recipe" --bin hayase --bin hayase-server
+python3 tools/session_bench.py --prepare "$TOKENIZER" session-inputs.json
+for suffix in "" -fast; do
+  python3 tools/session_bench.py "$TOKENIZER" session-inputs.json \
+    --config "configs/$GPU$suffix.toml" --model "$MODEL" \
+    --expert-profile "$PROFILE" --dspark "$DRAFT"
+done
+```
+
+The [client](tools/session_bench.py) prints startup time separately and then one JSON timing record per turn. Compute `1e9 * sum(output) / sum(decode_ns)`. The six user inputs have SHA-256 `5cf7bb5731add12c29a9c64cc1e5e4b738cf8ab5abd7a286d03616635fe8c9fa`.
+
+## Independent prompts without KV reuse
+
+
+Measured on 2026-12-16 with Hayase `40a69a4`. The following tables cover single-stream inference with a loaded model, a warmed expert cache and **no KV reuse**. Rates include storage waits.
 
 **Partial run.** Testing stopped early to restore both services. We use the first 20 measured requests from trial 1 that completed on all four configurations, in the same order. Each length has 10 prompts per configuration. All 80 responses reached the 256-token limit. The other completed requests are excluded to keep the comparison paired. There are no repeat trials in these tables. This run did not measure KL, cold-start API latency or conversation continuation.
 
-## Throughput
+### Throughput
 
 All rates are in tokens per second. Decode starts after the specified prompt length. [Per-request counters](benchmarks/1214-40a69a4.csv) include timing, storage reads and draft acceptance.
 
@@ -15,7 +65,7 @@ All rates are in tokens per second. Decode starts after the specified prompt len
 | GB10 | UD-IQ1_M | **Default** | 273.58 | 376.80 | 18.69 | 18.25 |
 | GB10 | UD-IQ1_M | Quality | 123.88 | 124.21 | 11.41 | 11.11 |
 
-## Time to first prediction and storage reads
+### Time to first prediction and storage reads
 
 The first prediction is timed inside the engine from the start of the batch request after ID parsing. Medians exclude model loading, tokenization, HTTP and streaming. A client may wait longer for visible text. Read volumes use process-level Linux storage counters and include reads beyond expert weights. Overlapped reads can span phase boundaries.
 
@@ -30,7 +80,7 @@ The first prediction is timed inside the engine from the start of the batch requ
 | GB10 | Quality | 4K | 33.22 | 19.63 | 39.96 |
 | GB10 | Quality | 32K | 263.08 | 33.39 | 44.55 |
 
-## How to read the results
+### How to read the results
 
 A row describes one complete system. The GPUs use different quantizations, memory layouts and storage paths. Compare presets within a system. A difference between systems cannot be attributed to GPU speed alone.
 
@@ -46,7 +96,7 @@ A row describes one complete system. The GPUs use different quantizations, memor
 | GB10 | [Default](configs/gb10.toml) | 4,096 | 97,100 | — | 5 / 0.50 | Off |
 | GB10 | [Quality](configs/gb10-quality.toml) | 512 | 97,100 | — | Off | Off |
 
-## Workload and timing
+### Workload and timing
 
 The measurement build also included an isolated teacher reader for a planned KL test. The timing runs never invoked it. The commands below omit that reader.
 
@@ -59,7 +109,7 @@ Each configuration starts a new process. One unrelated 508-token request warms t
 - **Decode** divides the sum of `max(generated_tokens - 1, 0)` by summed `decode_ns` in seconds. This includes drafting, verification, failed proposals and SSD stalls. Only committed tokens count. Draft proposals do not increase the numerator.
 - Each throughput cell pools 10 requests. PP divides 40,960 or 327,680 tokens by total prefill time. Decode divides 2,550 tokens by total decode time. Decode MiB/token uses the same denominator.
 
-## Reproducing throughput
+### Reproducing throughput
 
 Use Python 3.11 or newer. Set `GPU` to `r9700` or `gb10` and `BACKEND` to `hip` or `cuda`. Set `MODEL`, `TOKENIZER`, `PROFILE` and `DRAFT` to the first GGUF shard, tokenizer.json, expert placement JSON and draft GGUF. The cache profile, kernel, driver and background I/O can affect results.
 

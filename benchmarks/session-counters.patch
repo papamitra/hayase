@@ -1,0 +1,26 @@
+--- a/src/models/deepseek41/cli.rs
++++ b/src/models/deepseek41/cli.rs
+@@ -1806,6 +1806,7 @@
+         .as_ref()
+         .map_or(reused, |p| p.split(reused, prompt_tokens));
+     let (preceding, final_chunk) = super::prefix::prefill_parts(&prompt, split, capacity);
++    let bench_start = Instant::now();
+     let mut prefill_ns = 0;
+     {
+         let mut chunks = prompt[reused..split]
+@@ -1861,6 +1862,7 @@
+     {
+         cache.save(engine, prompt_tokens, capacity, false)?;
+     }
++    let bench_pp = bench_start.elapsed().as_nanos();
+     let mut first_token_ns = None;
+     if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
+         if token != eos {
+@@ -2014,6 +2016,7 @@
+             decode_ns += trace.step(engine, started, (position, count), phase, true)?;
+         }
+     }
++    eprintln!("BENCH {} {} {} {} {}", prompt_tokens, reused, bench_pp, drafted - ngram_drafted, accepted - ngram_accepted);
+     let prefill_storage_bytes = decode_read_bytes
+         .zip(prefill_read_bytes)
+         .and_then(|(after, before)| after.checked_sub(before));
