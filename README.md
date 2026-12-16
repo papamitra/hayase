@@ -23,15 +23,15 @@ DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1
 
 | Input | Prefill (32,768 tokens) | Decode after prefill | Output tokens |
 |---|---:|---:|---:|
-| Python | 374.22 tok/s | — | 0 |
-| Japanese | 377.51 tok/s | 18.25 tok/s | 128 |
-| English | 371.37 tok/s | 35.29 tok/s | 128 |
+| Python | 378.91 tok/s | — | 0 |
+| Japanese | 381.41 tok/s | 18.03 tok/s | 128 |
+| English | 378.44 tok/s | — | 0 |
 
-**PP32K** averaged **374.35 tok/s** across the three prompts (98,304 tokens divided by total prefill time). **Decode averaged 24.06 tok/s** over 254 tokens, excluding the first token of each response and dividing by total engine decode time. A dash means the model predicted EOS immediately.
+**PP32K** averaged **379.58 tok/s** across the three prompts (98,304 tokens divided by total prefill time). Only the Japanese prompt produced output. Its **decode rate was 18.03 tok/s** over the 127 tokens after the first, measured inside the engine. Python and English both predicted EOS immediately, so no decode rate is available for those prompts.
 
-Settings matched [gb10-long](configs/gb10-long.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression, DSpark width 5 and greedy decoding capped at 128 tokens.
+Settings matched [gb10-long](configs/gb10-long.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression disabled, DSpark width 5 and greedy decoding capped at 128 tokens.
 
-**Short-context accuracy.** Mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1411 nats**. Top-1 agreement was **478/512 (93.36%)**. This separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
+**Short-context accuracy.** Mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
 
 ## Build
 
