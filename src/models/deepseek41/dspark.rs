@@ -935,7 +935,13 @@ impl Drafter<'_> {
                     values.copy_from_slice(&hidden[next]);
                     apply_rms(&self.head_norm, values);
                 }
-                if n >= 2 {
+                #[cfg(feature = "cuda")]
+                let compact = target.gpu.compact_draft(inputs, DIM, VOCAB)?;
+                #[cfg(feature = "hip")]
+                let compact = false;
+                if compact {
+                    self.output_pairs += (n / 2) as u64;
+                } else if n >= 2 {
                     target.gpu.enqueue_resident_output_window(
                         target.model,
                         "output.weight",

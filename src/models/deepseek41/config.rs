@@ -81,6 +81,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.trace_content", "trace-content", OFF),
     ("engine.expert_mode", "expert-mode", Text),
     ("engine.prefill_experts", "prefill-experts", Number(1, 6)),
+    ("engine.decode_experts", "decode-experts", Number(1, 6)),
     ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
     ("engine.host_tail_keep", "host-tail-keep", Number(0, 5)),
     (
@@ -130,6 +131,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.q8_attention_input", "q8-attention-input", Toggle),
     ("gpu.bf16_residual_mix", "bf16-residual-mix", ON),
     ("gpu.q8_output_head", "q8-output-head", ON),
+    ("gpu.compact_q4", "compact-q4", OFF),
     ("gpu.q8_engram", "q8-engram", ON),
     ("gpu.paired_attention_input", "paired-attention-input", ON),
     ("gpu.fused_attention_input", "fused-attention-input", ON),
@@ -426,6 +428,7 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     }
     for (key, n) in [
         ("engine.prefill_experts", 6),
+        ("engine.decode_experts", 6),
         ("engine.disk_keep", 6),
         ("engine.ssd_skip_coverage_pct", 0),
         ("engine.ssd_tail_keep", 0),
@@ -476,6 +479,9 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     let host = values["engine.host_tail_keep"].as_integer().unwrap_or(0);
     if host > 0 && !(1..=host).contains(&disk) {
         return Err("host_tail_keep requires 1 <= ssd_tail_keep <= host_tail_keep".into());
+    }
+    if disk == 0 && values["engine.decode_experts"].as_integer() != Some(6) {
+        return Err("decode_experts below 6 requires ssd_tail_keep".into());
     }
     if disk == 0 && values["engine.ssd_skip_coverage_pct"].as_integer().unwrap() > 0 {
         return Err("ssd_skip_coverage_pct requires ssd_tail_keep".into());
@@ -793,6 +799,28 @@ mod tests {
             assert!(args.iter().any(|a| a == flag));
         }
         assert!(!args.iter().any(|a| a == "--host-expert-file-pages"));
+    }
+
+    #[test]
+    fn decode_limit_applies_to_ranked_routes_only() {
+        let cfg = printed(&["--print-config"]);
+        assert_eq!(cfg["engine"]["decode_experts"].as_integer(), Some(6));
+        assert_eq!(cfg["gpu"]["compact_q4"].as_bool(), Some(false));
+        assert!(run(&["--print-config", "--decode-experts", "4"]).is_err());
+        for (n, valid) in [("0", false), ("4", true), ("5", true), ("7", false)] {
+            assert_eq!(
+                run(&[
+                    "--print-config",
+                    "--gpu-residual",
+                    "--ssd-tail-keep",
+                    "1",
+                    "--decode-experts",
+                    n
+                ])
+                .is_ok(),
+                valid
+            );
+        }
     }
 
     #[test]

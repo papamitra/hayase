@@ -260,18 +260,27 @@ impl PackedMatvec {
             || tokens <= self.attention_pair_scratch()?.exact_capacity();
         #[cfg(feature = "cuda")]
         if window {
-            self.launch("project attention window with shared weights", |_| unsafe {
-                ds_gpu_window_q8(
-                    matrix.kind as u32,
-                    matrix.weights,
-                    packed,
-                    output,
-                    (matrix.rows / groups) as u32,
-                    columns as u32,
-                    groups as u32,
-                    tokens as u32,
-                )
-            })?;
+            if !self.compact_attention(
+                matrix,
+                packed,
+                [output, std::ptr::null_mut()],
+                columns,
+                groups,
+                tokens,
+            )? {
+                self.launch("project attention window with shared weights", |_| unsafe {
+                    ds_gpu_window_q8(
+                        matrix.kind as u32,
+                        matrix.weights,
+                        packed,
+                        output,
+                        (matrix.rows / groups) as u32,
+                        columns as u32,
+                        groups as u32,
+                        tokens as u32,
+                    )
+                })?;
+            }
         } else {
             self.launch("Q8 Tensor Core projection", |_| unsafe {
                 ds_gpu_tensor_q8(

@@ -1,0 +1,255 @@
+//! Optional CUDA-only Q4 copies of selected resident Q6_K matrices.
+//! The original allocations stay live for prefill and target logits.
+use super::{Buffer, PackedMatvec, ResidentProjection, check};
+use crate::gguf::{Gguf, TensorType};
+use std::{collections::HashMap, ffi::c_void, io, ptr};
+
+unsafe extern "C" {
+    fn ds_gpu_compact_q6(src: *const c_void, dst: *mut c_void, blocks: u32) -> i32;
+    fn ds_gpu_project_q4(
+        w: *const c_void,
+        x: *const c_void,
+        y: *mut c_void,
+        second: *mut c_void,
+        rows: u32,
+        cols: u32,
+        groups: u32,
+        n: u32,
+    ) -> i32;
+}
+
+pub(crate) struct Compact {
+    storage: Buffer,
+    offsets: HashMap<usize, usize>,
+    draft: Option<usize>,
+}
+
+fn layout(bytes: usize) -> io::Result<(u32, usize)> {
+    // The conversion kernel uses 32-bit byte offsets within one matrix.
+    if bytes == 0 || bytes > u32::MAX as usize || !bytes.is_multiple_of(210) {
+        return Err(io::Error::other("invalid Q6_K block count"));
+    }
+    let blocks = u32::try_from(bytes / 210).map_err(io::Error::other)?;
+    Ok((blocks, bytes / 210 * 144))
+}
+
+impl Compact {
+    // Reserve first so the routed cache can shrink around this allocation.
+    pub(crate) fn reserve(model: &Gguf, names: &[String]) -> io::Result<Self> {
+        let mut total = 0usize;
+        for name in names {
+            let t = model.tensor(name)?;
+            if t.kind != TensorType::Q6K {
+                return Err(io::Error::other(format!(
+                    "compact Q4 requires Q6_K for {name}"
+                )));
+            }
+            let (_, size) = layout(t.bytes as usize)?;
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| io::Error::other("compact Q4 size overflow"))?;
+        }
+        Ok(Self {
+            storage: Buffer::new(total)?,
+            offsets: HashMap::new(),
+            draft: None,
+        })
+    }
+}
+
+impl PackedMatvec {
+    pub(crate) fn install_compact(
+        &mut self,
+        mut plan: Compact,
+        model: &Gguf,
+        names: &[String],
+        draft: Option<&str>,
+    ) -> io::Result<()> {
+        let resident = self
+            .resident
+            .as_ref()
+            .ok_or_else(|| io::Error::other("compact Q4 requires resident weights"))?;
+        let mut offset = 0;
+        for name in names {
+            let t = model.tensor(name)?;
+            let (blocks, size) = layout(t.bytes as usize)?;
+            let src = resident
+                .address(name, 0, t.row_bytes, t.bytes as usize)
+                .ok_or_else(|| io::Error::other(format!("compact Q4 needs resident {name}")))?;
+            plan.storage.require("compact Q4", offset + size)?;
+            check("compact Q6_K projection", unsafe {
+                ds_gpu_compact_q6(src, plan.storage.at(offset), blocks)
+            })?;
+            if Some(name.as_str()) == draft {
+                plan.draft = Some(offset);
+            } else {
+                plan.offsets.insert(src as usize, offset);
+            }
+            offset += size;
+        }
+        self.compact = Some(plan);
+        Ok(())
+    }
+
+    pub(super) fn compact_attention(
+        &mut self,
+        m: ResidentProjection,
+        packed: *const c_void,
+        output: [*mut c_void; 2],
+        columns: usize,
+        groups: usize,
+        n: usize,
+    ) -> io::Result<bool> {
+        let Some(plan) = &self.compact else {
+            return Ok(false);
+        };
+        if n > 6 || m.kind != TensorType::Q6K {
+            return Ok(false);
+        }
+        let Some(&offset) = plan.offsets.get(&(m.weights as usize)) else {
+            return Ok(false);
+        };
+        if columns % 256 != 0 || m.rows % groups != 0 || m.rows * (columns / 256) * 210 != m.bytes {
+            return Err(io::Error::other("invalid compact attention shape"));
+        }
+        let w = plan.storage.at(offset);
+        self.launch("compact attention projection", |_| unsafe {
+            ds_gpu_project_q4(
+                w,
+                packed,
+                output[0],
+                output[1],
+                (m.rows / groups) as u32,
+                columns as u32,
+                groups as u32,
+                n as u32,
+            )
+        })?;
+        Ok(true)
+    }
+
+    pub(crate) fn compact_draft(
+        &mut self,
+        input: &[f32],
+        columns: usize,
+        rows: usize,
+    ) -> io::Result<bool> {
+        let Some(plan) = &self.compact else {
+            return Ok(false);
+        };
+        let Some(offset) = plan.draft else {
+            return Ok(false);
+        };
+        let n = input.len() / columns;
+        if !(1..=6).contains(&n) || input.len() != n * columns {
+            return Ok(false);
+        }
+        plan.storage
+            .require("compact draft", offset + rows * (columns / 256) * 144)?;
+        let w = plan.storage.at(offset);
+        self.output
+            .require("compact draft output", n * rows * size_of::<f32>())?;
+        self.pack_dense_q8_rows(input)?;
+        let packed = self.dense_q8_input.as_ref().expect("packed input").address;
+        self.launch("compact draft projection", |gpu| unsafe {
+            ds_gpu_project_q4(
+                w,
+                packed,
+                gpu.output.address,
+                ptr::null_mut(),
+                rows as u32,
+                columns as u32,
+                1,
+                n as u32,
+            )
+        })?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packed_gpu::{ds_gpu_download, ds_gpu_grouped_dense_q8, ds_gpu_upload};
+
+    #[test]
+    fn compact_layout_rejects_partial_blocks() {
+        assert!(layout(0).is_err());
+        assert!(layout(209).is_err());
+        assert!(layout(210 * 25_000_000).is_err());
+        assert_eq!(layout(420).unwrap(), (2, 288));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn compact_q4_exact_grid() -> io::Result<()> {
+        // Every group contains the entire signed grid (-7..=8), with
+        // zero scales in one row. Q4 can represent these weights exactly.
+        let mut src = vec![0u8; 8 * 210];
+        for (row, b) in src.chunks_exact_mut(210).enumerate() {
+            for i in 0..256 {
+                let code = (25 + (i + row) % 16) as u8;
+                let g = i / 32 % 4;
+                b[i / 128 * 64 + g % 2 * 32 + i % 32] |= (code & 15) << (g / 2 * 4);
+                b[128 + i / 128 * 32 + i % 32] |= (code >> 4) << (g * 2);
+            }
+            b[192..208].fill(row as u8);
+            b[208..].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        let q6 = Buffer::new(src.len())?;
+        let q4 = Buffer::new(8 * 144)?;
+        check("upload synthetic Q6_K", unsafe {
+            ds_gpu_upload(q6.address, src.as_ptr().cast(), src.len())
+        })?;
+        check("pack synthetic Q4", unsafe {
+            ds_gpu_compact_q6(q6.address, q4.address, 8)
+        })?;
+        let inputs: Vec<_> = (0..512 * 6)
+            .map(|i| ((i * 73 % 255) - 127) as f32)
+            .collect();
+        let mut gpu = PackedMatvec::new(4, inputs.len(), 48)?;
+        gpu.reserve_dense_q8_input(inputs.len())?;
+        gpu.pack_dense_q8_rows(&inputs)?;
+        let x = gpu.dense_q8_input.as_ref().unwrap();
+        let mut expected = [0f32; 48];
+        for i in 0..6 {
+            check("reference Q6_K", unsafe {
+                ds_gpu_grouped_dense_q8(
+                    TensorType::Q6K as u32,
+                    q6.address,
+                    x.at(i * 16 * 36),
+                    gpu.output.at(i * 8 * 4),
+                    4,
+                    256,
+                    2,
+                )
+            })?;
+        }
+        check("read reference", unsafe {
+            ds_gpu_download(expected.as_mut_ptr().cast(), gpu.output.address, 192)
+        })?;
+        assert!(expected.iter().any(|&v| v != 0.));
+        for n in 1..=6 {
+            let out = Buffer::new(192)?;
+            let second = if n == 2 { out.at(32) } else { ptr::null_mut() };
+            check("project compact window", unsafe {
+                ds_gpu_project_q4(
+                    q4.address,
+                    x.address,
+                    out.address,
+                    second,
+                    4,
+                    256,
+                    2,
+                    n as u32,
+                )
+            })?;
+            let mut actual = [0f32; 48];
+            check("read compact", unsafe {
+                ds_gpu_download(actual.as_mut_ptr().cast(), out.address, n * 32)
+            })?;
+            assert_eq!(actual[..n * 8], expected[..n * 8]);
+        }
+        Ok(())
+    }
+}

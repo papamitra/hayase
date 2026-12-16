@@ -144,11 +144,19 @@ The R9700 default enables route history. Use `--no-route-history` or set `route_
 | `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
 | `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
 | `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |
+| `--compact-q4` | `gpu.compact_q4` | CUDA only. At startup, allocate about 2.8 GiB with DSpark for 4-bit copies of resident Q6_K attention projections and the proposal head. Use them for batches of 1–6 positions. The target output head retains its original weights. Requires Q8_1 attention. Off by default. |
+| `--decode-experts N` | `engine.decode_experts` | Cap the remaining routed experts per position after `--ssd-tail-keep` filtering, keeping the largest contributions without rescaling. Applies to single-token steps and speculative verification. The default of 6 leaves routes unchanged. Smaller values require `--ssd-tail-keep` and can reduce accuracy. |
 | `--dspark-gumbel` | `speculative.dspark_gumbel` | CUDA server with DSpark only. Share random draws between the draft and target at temperature 1 with no filtering or penalties. Off by default. |
 | `--wide-iq-gate` | `gpu.wide_iq_gate` | On R9700 with `--wmma-experts`, use WMMA for fused IQ2_XXS and IQ1_S gate/up batches above 128 positions. This changes rounding and may change generated tokens. |
 | `--iq-reuse` | `gpu.iq_reuse` | Reuse packed weights across short groups of rows on HIP. |
 | `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |
+
+For an experimental GB10 setup with Flash 1214 UD-IQ1_M and DSpark, start from `configs/gb10.toml` and append the options below to the server command. The low coverage threshold can skip SSD reads even when cached routes cover only 15% of the routed weight. The four-expert cap also drops resident routes. Both choices and the Q4 copies can increase divergence from the original model. Remove the entire group to restore the preset.
+
+```sh
+--io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 4
+```
 
 With `--dspark-gumbel`, the draft and target add the same random noise to each vocabulary score at a given generation position. The target still decides every token. This changes the token sequence for a fixed seed. Use the same setting when replaying a request. Greedy decoding, other temperatures, active filters and penalties retain the usual sampling path.
 

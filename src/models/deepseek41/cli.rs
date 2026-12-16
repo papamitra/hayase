@@ -230,6 +230,7 @@ pub(in crate::models) fn run_session(
     let mut tensor_prefill = false;
     let mut prefill_chunk = 1;
     let mut adaptive_ngram = false;
+    let mut compact_q4 = false;
     let mut dspark_gumbel = false;
     let mut dspark_resident_only = false;
     let mut auto_verify = false;
@@ -260,6 +261,7 @@ pub(in crate::models) fn run_session(
     let mut expert_mode = None;
     let mut bos_policy = BosPolicy::default();
     let mut max_cold_share = None;
+    let mut decode_experts = super::TOP_EXPERTS;
     let mut prefill_experts = super::TOP_EXPERTS;
     let mut ssd_tail_keep = 0usize;
     let mut host_tail_keep = 0usize;
@@ -325,6 +327,7 @@ pub(in crate::models) fn run_session(
             || arg == "--context"
             || arg == "--prefill-chunk"
             || arg == "--adaptive-ngram"
+            || arg == "--compact-q4"
             || arg == "--dspark-gumbel"
             || arg == "--dspark-resident-only"
             || arg == "--auto-verify"
@@ -354,6 +357,7 @@ pub(in crate::models) fn run_session(
             || arg == "--dspark-backoff"
             || arg == "--ssd-tail-keep"
             || arg == "--host-tail-keep"
+            || arg == "--decode-experts"
             || arg == "--prefill-experts"
             || arg == "--ssd-skip-coverage-pct"
             || arg == "--expert-mode"
@@ -507,12 +511,17 @@ pub(in crate::models) fn run_session(
             } else {
                 max_cold_share = Some(share);
             }
-        } else if arg == "--prefill-experts" {
-            prefill_experts = args
+        } else if arg == "--prefill-experts" || arg == "--decode-experts" {
+            let count = args
                 .next()
                 .and_then(|s| s.to_str()?.parse::<usize>().ok())
                 .filter(|n| (1..=super::TOP_EXPERTS).contains(n))
-                .ok_or("--prefill-experts requires 1 to 6")?;
+                .ok_or_else(|| format!("{} requires 1 to 6", arg.to_string_lossy()))?;
+            if arg == "--decode-experts" {
+                decode_experts = count;
+            } else {
+                prefill_experts = count;
+            }
         } else if arg == "--ssd-skip-coverage-pct" {
             ssd_skip_coverage_pct = args
                 .next()
@@ -552,6 +561,8 @@ pub(in crate::models) fn run_session(
             legacy_expert_q8 = true;
         } else if arg == "--adaptive-ngram" {
             adaptive_ngram = true;
+        } else if arg == "--compact-q4" {
+            compact_q4 = true;
         } else if arg == "--dspark-gumbel" {
             dspark_gumbel = true;
         } else if arg == "--dspark-resident-only" {
@@ -704,6 +715,16 @@ pub(in crate::models) fn run_session(
     if draft_host_cache.is_some() && draft_path.is_none() {
         return Err("--dspark-host-cache-mib requires --dspark".into());
     }
+    if compact_q4
+        && (!cfg!(feature = "cuda")
+            || cache_limit == Some(0)
+            || gpu_attention == Some(false)
+            || !grouped_attention_output
+            || q8_attention_input == Some(false)
+            || q8_attention_output == Some(false))
+    {
+        return Err("--compact-q4 requires CUDA and resident Q8_1 attention".into());
+    }
     if dspark_gumbel && (!cfg!(feature = "cuda") || draft_path.is_none() || !serving) {
         return Err("--dspark-gumbel requires the CUDA server and --dspark".into());
     }
@@ -769,6 +790,9 @@ pub(in crate::models) fn run_session(
         && (expert_mode != ExpertMode::Q8 || cache_limit == Some(0) || max_cold_share.is_some())
     {
         return Err("--prefill-experts below 6 requires cached Q8 without --max-cold-share".into());
+    }
+    if decode_experts < super::TOP_EXPERTS && ssd_tail_keep == 0 {
+        return Err("--decode-experts below 6 requires --ssd-tail-keep".into());
     }
     if ssd_skip_coverage_pct != 0 && ssd_tail_keep == 0 {
         return Err("--ssd-skip-coverage-pct requires --ssd-tail-keep".into());
@@ -983,6 +1007,30 @@ pub(in crate::models) fn run_session(
     let sampler = serving
         .then(|| crate::packed_gpu::Sampler::reserve(super::VOCAB))
         .transpose()?;
+    #[cfg(feature = "cuda")]
+    let compact_plan = if compact_q4 {
+        let mut names: Vec<_> = (0..super::LAYERS)
+            .flat_map(|layer| {
+                [
+                    "attn_q_b.weight",
+                    "attn_output_a.weight",
+                    "attn_output_b.weight",
+                ]
+                .map(|role| super::block(layer, role))
+            })
+            .collect();
+        let head = (drafter.is_some() && q8_output_head).then_some("output.weight");
+        if let Some(name) = head {
+            names.push(name.to_string());
+        }
+        Some((
+            crate::packed_gpu::compact::Compact::reserve(&model, &names)?,
+            names,
+            head,
+        ))
+    } else {
+        None
+    };
     let mut engine = DeepSeek41::with_cache_budget(
         &model,
         WeightCacheBudget {
@@ -1056,6 +1104,7 @@ pub(in crate::models) fn run_session(
     if ssd_tail_keep > 0 && engine.gpu.routed_cache_slots() == 0 {
         return Err("--ssd-tail-keep requires a routed cache".into());
     }
+    engine.decode_experts = decode_experts;
     engine.prefill_experts = prefill_experts;
     engine.ssd_tail_keep = ssd_tail_keep;
     engine.host_tail_keep = host_tail_keep;
@@ -1159,6 +1208,13 @@ pub(in crate::models) fn run_session(
         if q8_attention_input.unwrap_or(engine.gpu.attention_cache_bytes() != 0) {
             engine = engine.with_q8_attention_input()?;
         }
+    }
+    #[cfg(feature = "cuda")]
+    if let Some((plan, names, head)) = compact_plan {
+        if engine.gpu.attention_cache_bytes() == 0 {
+            return Err("--compact-q4 requires resident attention".into());
+        }
+        engine.gpu.install_compact(plan, &model, &names, head)?;
     }
     if context > 512 && !engine.gpu.has_fp16_kv() {
         return Err("long contexts require FP16 GPU attention".into());
@@ -1393,6 +1449,8 @@ pub(in crate::models) fn run_session(
             "expert_mode": expert_mode.name(),
             "max_cold_share": max_cold_share,
             "prefill_experts": prefill_experts,
+            "decode_experts": decode_experts,
+            "compact_q4": compact_q4,
             "ssd_tail_keep": ssd_tail_keep,
             "host_tail_keep": host_tail_keep,
             "ssd_skip_coverage_pct":ssd_skip_coverage_pct,

@@ -144,11 +144,19 @@ R9700の無印は履歴キャッシュを使います。`--no-route-history` ま
 | `--layer-lookahead` | `io.layer_lookahead` | expertプロファイルと直近の入力から必要な重みを予測し、Attention前に読み出します。GPU残差処理が必要です。HIPはio_uringとexpert先読みを有効にして入力幅2,048以上、CUDAはio_uringを無効にして並列直接読み出しと入力幅512以上を使います。予測が外れるとI/Oが増えます。 |
 | `--route-history` | `cache.route_history` | 直近のルーティング重みでexpertキャッシュの置換対象を選びます。履歴はエンジン終了まで保持します。 |
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |
+| `--compact-q4` | `gpu.compact_q4` | CUDA専用。常駐するQ6_KのAttention投影とDSparkの候補出力層を起動時に4bitに複製し、1〜6位置の処理に使います。DSpark併用時は約2.8 GiBを追加で確保します。本体の出力層は元の重みを使います。Q8_1のAttentionが必要です。既定は無効です。 |
+| `--decode-experts N` | `engine.decode_experts` | 1トークン処理と投機検証で、`--ssd-tail-keep` による選別後、位置ごとに寄与の大きい順に最大N個の経路を残します。重みは再配分しません。既定の6では追加の省略はありません。6未満には `--ssd-tail-keep` が必要で、精度が下がる可能性があります。 |
 | `--dspark-gumbel` | `speculative.dspark_gumbel` | DSparkを使うCUDAサーバー専用。温度1でフィルターとペナルティが無効な場合に候補と本体の乱数を共有します。既定は無効です。 |
 | `--wide-iq-gate` | `gpu.wide_iq_gate` | R9700で `--wmma-experts` と併用すると、IQ2_XXSとIQ1_Sのgate/upを融合する129位置以上の処理にWMMAを使います。丸め順が変わり、生成結果が変わる場合があります。 |
 | `--iq-reuse` | `gpu.iq_reuse` | HIPで少数行を処理するときに量子化重みを再利用します。 |
 | `--cluster-index` | `engine.cluster_index` | HIPで24,576位置、CUDAで16,384位置を超えると上位層のAttentionの候補を2,048ブロックから1,024に絞る近似です。 |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | SSD上の一部のIQ expertについて符号・スケールと作業領域のRAM予算をMiBで指定します。expertプロファイルと匿名一時ファイル（`O_TMPFILE`）を作れる`TMPDIR`が必要です。補正データ用に予算の2倍までの空きを確保してください。寄与の低い経路では絶対値を近似します。 |
+
+GB10でFlash 1214 UD-IQ1_MとDSparkを使う場合、`configs/gb10.toml` を指定したサーバー起動コマンドの末尾に次のオプションを付けると、速度優先の実験設定になります。キャッシュにある経路が重みの15%しかカバーしない場合でもSSD読み出しを省き、さらに常駐分も含めて最大4経路に絞ります。この2つの省略と4bit化で元モデルとの出力分布の差が大きくなることがあります。プリセットに戻すには次の指定をすべて外してください。
+
+```sh
+--io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 4
+```
 
 `--dspark-gumbel` を有効にすると、候補モデルと本体は生成位置と語彙IDごとに同じ乱数から作ったノイズをスコアに加えます。各トークンの決定は本体が行います。同じシードでも生成列が変わるため、再現時は設定をそろえてください。greedy、温度1以外、フィルターやペナルティが有効な場合は従来どおりです。
 

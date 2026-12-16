@@ -1243,18 +1243,24 @@ impl PackedMatvec {
         columns: usize,
         groups: usize,
     ) -> io::Result<()> {
-        self.launch("project two Q8_1 inputs with shared weights", |_| unsafe {
-            ds_gpu_two_input_dense_q8(
-                matrix.kind as u32,
-                matrix.weights,
-                packed,
-                output[0],
-                output[1],
-                (matrix.rows / groups) as u32,
-                columns as u32,
-                groups as u32,
-            )
-        })?;
+        #[cfg(feature = "cuda")]
+        let compact = self.compact_attention(matrix, packed, output, columns, groups, 2)?;
+        #[cfg(feature = "hip")]
+        let compact = false;
+        if !compact {
+            self.launch("project two Q8_1 inputs with shared weights", |_| unsafe {
+                ds_gpu_two_input_dense_q8(
+                    matrix.kind as u32,
+                    matrix.weights,
+                    packed,
+                    output[0],
+                    output[1],
+                    (matrix.rows / groups) as u32,
+                    columns as u32,
+                    groups as u32,
+                )
+            })?;
+        }
         if let Some(profile) = &mut self.profile {
             profile.stats.resident_weight_calls += 1;
             profile.stats.resident_weight_bytes += matrix.bytes;

@@ -13,6 +13,7 @@ fn main() {
         "gpu/dense-q8-kernel.h",
         "cuda/q8-tensor.cuh",
         "cuda/q8-window.cuh",
+        "cuda/compact-q4.cuh",
         "cuda/expert-graph.cuh",
         "cuda/gumbel.cuh",
         "gpu/residual-kernel.h",

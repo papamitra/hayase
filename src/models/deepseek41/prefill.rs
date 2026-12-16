@@ -242,6 +242,26 @@ fn append_routes(
     }
 }
 
+// Apply the cap after residency filtering. Preserve sparse reduction slots,
+// the original scales, and the shared expert at the start of each row.
+fn cap_ranked_routes(entries: &mut Vec<(usize, PrefillUse)>, limit: usize) {
+    let mut end = entries.len();
+    while end > 0 {
+        let start = entries[..end]
+            .iter()
+            .rposition(|(key, _)| *key == 0)
+            .expect("shared expert");
+        while end - start > limit + 1 {
+            let weakest = (start + 1..end)
+                .min_by(|&a, &b| entries[a].1.scale.total_cmp(&entries[b].1.scale))
+                .unwrap();
+            entries.remove(weakest);
+            end -= 1;
+        }
+        end = start;
+    }
+}
+
 // Router output is ordered by the bias-adjusted score, not by scale.
 // In a verification window use the best rank across all rows, then apply
 // the optional SSD cutoff per row. Keep original slots and weights, including gaps.
@@ -1199,6 +1219,9 @@ impl DeepSeek41<'_> {
                 |id| self.gpu.cached_route(layer, id),
                 |id| self.gpu.has_cached_expert((layer, id)),
             );
+            if self.decode_experts < TOP_EXPERTS {
+                cap_ranked_routes(&mut entries, self.decode_experts);
+            }
         }
         let (mut uses, mut experts) = expert_plan(&names, entries);
         if !verification {
@@ -1381,6 +1404,29 @@ mod pruning_tests {
             [0, 1, 2, 7, 9, 14, 15, 16]
         );
         assert_eq!(entries[4].1.scale, 10.);
+    }
+
+    #[test]
+    fn cap_preserves_shared_and_sparse_slots() {
+        let mut entries = Vec::new();
+        let routes = [
+            (0, 0.01),
+            (1, 0.4),
+            (2, 0.2),
+            (3, 0.3),
+            (4, 0.07),
+            (5, 0.02),
+        ];
+        for token in 0..3 {
+            append_routes(&mut entries, token, &routes, 0., |_| false);
+        }
+        entries.retain(|(key, u)| *key == 0 || u.token == 0 || (u.token == 2 && *key != 2));
+        cap_ranked_routes(&mut entries, 2);
+        assert_eq!(
+            entries.iter().map(|(_, u)| u.slot).collect::<Vec<_>>(),
+            [0, 2, 4, 7, 14, 17, 18]
+        );
+        assert_eq!(entries[5].1.scale, 0.2);
     }
 
     #[test]

@@ -11,6 +11,8 @@ use std::time::Instant;
 mod adaptive_iq;
 mod aligned;
 mod attention;
+#[cfg(feature = "cuda")]
+pub(crate) mod compact;
 mod cpu_expert;
 #[cfg(feature = "cuda")]
 mod direct;
@@ -528,6 +530,8 @@ pub struct PackedMatvec {
     expert: Option<ExpertScratch>,
     router: Option<RouterScratch>,
     query_norms: Option<QueryNorms>,
+    #[cfg(feature = "cuda")]
+    compact: Option<compact::Compact>,
     attention: Option<DeviceAttention>,
     residual: Option<residual::DeviceResidual>,
     pub(crate) iq_reuse: bool,
@@ -596,6 +600,8 @@ impl PackedMatvec {
             expert: None,
             router: None,
             query_norms: None,
+            #[cfg(feature = "cuda")]
+            compact: None,
             attention: None,
             residual: None,
             iq_reuse: false,
@@ -1448,6 +1454,17 @@ impl PackedMatvec {
         self.launch("pack Q8_1 projection input", |_| unsafe {
             ds_gpu_pack_dense_q8(input, packed, columns_on_device)
         })?;
+        #[cfg(feature = "cuda")]
+        if self.compact_attention(
+            projection,
+            packed,
+            [output, std::ptr::null_mut()],
+            columns as usize,
+            groups as usize,
+            1,
+        )? {
+            return Ok(true);
+        }
         self.launch("launch Q8_1 dense projection", |_| unsafe {
             ds_gpu_grouped_dense_q8(
                 projection.kind as u32,
@@ -1641,17 +1658,30 @@ impl PackedMatvec {
         self.launch("normalize and pack Q8_1 query", |_| unsafe {
             ds_gpu_rms_pack_dense_q8(low_rank, norm, width, epsilon, packed)
         })?;
-        self.launch("project q_b with Q8_1", |_| unsafe {
-            ds_gpu_grouped_dense_q8(
-                q_b.kind as u32,
-                q_b.weights,
-                packed,
-                output,
-                q_b.rows as u32,
-                width,
-                1,
-            )
-        })?;
+        #[cfg(feature = "cuda")]
+        let compact = self.compact_attention(
+            q_b,
+            packed,
+            [output, std::ptr::null_mut()],
+            width as usize,
+            1,
+            1,
+        )?;
+        #[cfg(feature = "hip")]
+        let compact = false;
+        if !compact {
+            self.launch("project q_b with Q8_1", |_| unsafe {
+                ds_gpu_grouped_dense_q8(
+                    q_b.kind as u32,
+                    q_b.weights,
+                    packed,
+                    output,
+                    q_b.rows as u32,
+                    width,
+                    1,
+                )
+            })?;
+        }
         if let Some(profile) = &mut self.profile {
             profile.stats.dense_q8_projections += 1;
             profile.stats.attention_rounding.q_b_q8_1 += 1;
