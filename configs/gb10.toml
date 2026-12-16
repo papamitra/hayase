@@ -1,83 +1,12 @@
 extends = "common.toml"
-default_preset = "base"
 
-[presets.base]
-
-[presets.base.engine]
+[engine]
 prefill_chunk = 512
 
-[presets.base.cache]
+[cache]
 vram_mib = 97100
 vram_headroom_mib = 8192
 
-[presets.base.io]
+[io]
 direct_expert_reads = true
 weight_read_threads = 12
-
-# Keep every routed expert on GB10, including on cache misses.
-# Supply paths.model, paths.expert_profile and paths.dspark separately.
-[presets.quality]
-extends = "base"
-
-[presets.quality.engine]
-prefill_chunk = 2048
-
-[presets.quality.cache]
-warm_expert_cache = true
-
-[presets.quality.gpu]
-resident_experts_first = true
-batch_resident_experts = true
-fuse_expert_gate_up = true
-
-[presets.quality.speculative]
-fast_verify = true
-dspark_cache_mib = 5000
-dspark_width = 5
-dspark_confidence = 0.50
-dspark_backoff = 0
-
-# Long text on GB10. Preserve all six routes in every computed layer.
-[presets.long]
-extends = "quality"
-
-[presets.long.engine]
-prefill_chunk = 4096
-prompt_skip = true
-skip_interior = true
-
-# Approximate DeepSeek V4.1 Flash decode on GB10. Outputs can change.
-# Supply paths.model, paths.expert_profile and paths.dspark separately.
-[presets.fast]
-extends = "base"
-
-[presets.fast.engine]
-disk_keep = 3
-disk_skip_below = 0.15
-ssd_tail_keep = 1
-ssd_skip_coverage_pct = 15
-
-[presets.fast.cache]
-warm_expert_cache = true
-
-[presets.fast.gpu]
-resident_experts_first = true
-batch_resident_experts = true
-fuse_expert_gate_up = true
-
-[presets.fast.speculative]
-fast_verify = true
-dspark_cache_mib = 5000
-dspark_width = 4
-dspark_confidence = 0.60
-dspark_backoff = 0
-
-# Experimental approximate prefill on GB10. Supply the same paths as gb10-fast.
-[presets.prefill]
-extends = "fast"
-
-[presets.prefill.engine]
-# Keep cached experts. Read an uncached expert if any prompt row ranks it
-# first or second, or gives it at least 20% of that row's routed weight.
-disk_keep = 2
-disk_skip_below = 0.20

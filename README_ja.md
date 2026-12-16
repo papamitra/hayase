@@ -29,7 +29,7 @@ GB10 1台でDeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/D
 
 3件を合算した**PP32Kは379.58 tok/s**です。総入力98,304トークンを入力処理の合計時間で割りました。生成が続いたのは日本語だけで、先頭を除く127トークンのエンジン内部の**生成速度は18.03 tok/s**でした。Pythonと英語では先頭で終了トークンを予測したため、生成速度を算出できませんでした。
 
-[gb10-long](configs/gb10.toml) 相当の設定でキャッシュ予算を99,500 MiBにし、io_uringを有効にしました。コンテキストは262,144、入力処理幅は4,096トークンです。expertは全6経路を使い、拒否抑制を無効にして、DSpark幅5、greedyで最大128トークン生成しました。
+[gb10-long](configs/gb10-long.toml) 相当の設定でキャッシュ予算を99,500 MiBにし、io_uringを有効にしました。コンテキストは262,144、入力処理幅は4,096トークンです。expertは全6経路を使い、拒否抑制を無効にして、DSpark幅5、greedyで最大128トークン生成しました。
 
 **短い入力での精度**　[Anemoneの1214参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) からHayaseへの平均KLは **0.1040 nats**、Top-1一致率は **483/512（94.34%）** でした。速度計測と同じく拒否抑制を無効にし、Sparkのコード・数学・散文・要約各1件の先頭128位置で、教師のトークン列を与えて全語彙のlogitsを比較しました。投機生成は使っていません。参照値はAnemoneが公式重みから計算したもので、長文での精度はこの4件では評価できません。
 
@@ -56,14 +56,14 @@ cargo build --locked --release --features cuda,server --bin hayase-server --targ
 export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
 export HAYASE_CHAT_TEMPLATE=/path/to/chat_template.jinja
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase-server --config configs/gb10.toml#fast \
+./target/release/hayase-server --config configs/gb10-fast.toml \
   --model "$first_shard" --stream-json "$tokenizer" \
   --expert-profile "$profile" --dspark "$draft"
 ```
 
-GB10でSSD上のexpertもすべて計算するには、上の例の設定を `configs/gb10.toml#quality` に変更します。入力処理幅は2,048、DSparkの候補は最大5件です。起動時にキャッシュを埋めるため、実際の用途に近い公開データや合成入力で作成した配置表を使うと、初回のSSD読み出しを減らせる場合があります。
+GB10でSSD上のexpertもすべて計算するには、上の例の設定を `configs/gb10-quality.toml` に変更します。入力処理幅は2,048、DSparkの候補は最大5件です。起動時にキャッシュを埋めるため、実際の用途に近い公開データや合成入力で作成した配置表を使うと、初回のSSD読み出しを減らせる場合があります。
 
-長文向けの `configs/gb10.toml#long` は `gb10.toml#quality` を継承し、入力処理幅を4,096に広げます。保持する状態に影響しない範囲で上層の計算を省きます。作業領域が増えるため、メモリに余裕がない場合は `gb10.toml#quality` を使ってください。
+長文向けの `configs/gb10-long.toml` は `gb10-quality.toml` を継承し、入力処理幅を4,096に広げます。保持する状態に影響しない範囲で上層の計算を省きます。作業領域が増えるため、メモリに余裕がない場合は `gb10-quality.toml` を使ってください。
 
 GB10では `--io-uring` を追加すると、生成・投機検証時に不足したexpertを登録済みの固定バッファに読み込みます。入力処理時は空きバッファがあれば別枠で並列に先読みします。直接読み出し、カーネルのio_uring対応、十分なメモリロック上限が必要です。起動時に登録に失敗する環境ではこのオプションを外してください。
 
@@ -81,10 +81,6 @@ R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを�
 - 強度は `low`、`medium`、`high`、`max`（順に50、62、75、100）または1～100の整数で指定できます。思考は `reasoning_content`、回答は `content` に返します。関数ツールは `tool_choice` の `auto` と `none` に対応します。
 - 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
 - 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は24 MiBまで、画像は1枚10 MiBまで、最大16枚です。
-
-### プリセットの選択
-
-共通設定は [common.toml](configs/common.toml)、機種別の設定は [r9700.toml](configs/r9700.toml) と [gb10.toml](configs/gb10.toml) にあります。機種別ファイルの `default_preset` が既定です（R9700は `long`、GB10は `base`）。別の設定は `--config configs/gb10.toml#quality` のように選びます。手元の設定ファイルでも `extends = "gb10.toml#quality"` と書けます。`--print-config` で継承と上書き後の設定を確認できます。
 
 ### 先頭のBOSトークン
 
@@ -123,13 +119,13 @@ CUDAの既定では6件すべてを使います。HIPのQ8キャッシュ利用�
 
 両方の設定を指定すると、単一トークンの処理と投機候補の検証では `--ssd-tail-keep` と任意の `--ssd-skip-coverage-pct` を優先します。複数トークンの入力処理には引き続き `--disk-keep` と `--disk-skip-below` を使います。
 
-`configs/gb10.toml#fast` でDSparkを使う近似デコードを選べます。モデル、expertの配置表、ドラフト重みのパスを別途指定してください。デコードと投機検証ではキャッシュにある経路をすべて残します。各位置で6経路の重み合計のうちキャッシュが15%以上を占める場合、その位置ではSSDだけにある経路をすべて省きます。15%未満なら、検証区間のいずれかの位置で1位になったexpertも残します。共有expertは常に計算します。省略する重みが15%を超えることがあります。
+`configs/gb10-fast.toml` でDSparkを使う近似デコードを選べます。モデル、expertの配置表、ドラフト重みのパスを別途指定してください。デコードと投機検証ではキャッシュにある経路をすべて残します。各位置で6経路の重み合計のうちキャッシュが15%以上を占める場合、その位置ではSSDだけにある経路をすべて省きます。15%未満なら、検証区間のいずれかの位置で1位になったexpertも残します。共有expertは常に計算します。省略する重みが15%を超えることがあります。
 
-入力処理を速めるには `configs/gb10.toml#prefill` を選べます。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10.toml#fast` と同じです。以前の4経路版は `--config configs/gb10.toml#fast --prefill-experts 4` で再現できます。
+入力処理を速めるには `configs/gb10-prefill.toml` を選べます。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10-fast.toml` と同じです。以前の4経路版は `--config configs/gb10-fast.toml --prefill-experts 4` で再現できます。
 
 ## expertキャッシュと実験用の推論設定
 
-R9700の既定（`auto`、`configs/r9700.toml`）は `configs/r9700.toml#long` です。区間の境界を動かさずに `--skip-interior` を有効にします。1区間に収まる入力にはこの省略は効きません。デコードと投機検証では、利用対象のVRAM・RAM上のexpertが経路の重みの60%以上を占める位置では、SSD上だけにあるexpertをすべて省けます。60%未満では上位2位までが読み出し対象です。一括検証では複数の位置でexpertを共有する場合があります。
+R9700の既定（`auto`、`configs/r9700.toml`）は `configs/r9700-long.toml` です。区間の境界を動かさずに `--skip-interior` を有効にします。1区間に収まる入力にはこの省略は効きません。デコードと投機検証では、利用対象のVRAM・RAM上のexpertが経路の重みの60%以上を占める位置では、SSD上だけにあるexpertをすべて省けます。60%未満では上位2位までが読み出し対象です。一括検証では複数の位置でexpertを共有する場合があります。
 
 R9700のbalancedとlongが履歴キャッシュを既定で使います。`--no-route-history` またはTOMLの `[cache]` で `route_history = false` を指定すると0.3.1の置換方式に戻せます。以下のほかの項目はlongの `--skip-interior` を除き全プリセットで無効です。キャッシュに応じて経路を省く設定や一括検証では、キャッシュの内容や処理単位によって出力が変わることがあります。
 

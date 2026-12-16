@@ -5,7 +5,6 @@
 # CLI overrides win, e.g. --max-tokens 64 --no-expert-read-ahead.
 # "auto" selects r9700.toml for HIP and gb10.toml for CUDA beside this file.
 # Use an explicit parent filename to inspect a preset without a GPU build.
-# For example, extends = "gb10.toml#quality" or "r9700.toml#balanced".
 extends = "auto"
 
 # Data paths are relative to the working directory.
@@ -13,7 +12,7 @@ extends = "auto"
 model = "weights/first-shard.gguf"
 expert_profile = "weights/expert-profile.json" # required by the R9700 host cache
 # For the default R9700 preset (long) or balanced, uncomment and set the DSpark path.
-# For R9700 without DSpark, set extends = "r9700.toml#base" above.
+# For R9700 without DSpark, set extends = "r9700-base.toml" above.
 # dspark = "weights/draft.gguf"
 # uncensor = "weights/direction.abl1"
 # stream_json = "weights/tokenizer.json"

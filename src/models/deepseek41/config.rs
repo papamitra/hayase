@@ -218,27 +218,7 @@ fn load(path: &Path, depth: usize, values: &mut Settings) -> Result<()> {
     if depth >= 8 {
         return Err("configuration inheritance cycle or more than 8 levels".into());
     }
-    // Prefer real files, including user copies of the former per-preset files.
-    let mut selected = None;
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let (file, preset) = if let Some((file, preset)) = name.split_once(".toml#") {
-                (format!("{file}.toml"), preset)
-            } else if let Some((machine @ ("gb10" | "r9700"), preset)) =
-                name.strip_suffix(".toml").and_then(|s| s.split_once('-'))
-            {
-                (format!("{machine}.toml"), preset)
-            } else {
-                return Err(format!("{}: {e}", path.display()));
-            };
-            selected = Some(preset);
-            let file = path.with_file_name(file);
-            fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut doc = toml::from_str::<Table>(&text)
         .map_err(|e| format!("{}: {}", path.display(), e.message()))?;
     if let Some(parent) = doc.remove("extends") {
@@ -250,42 +230,6 @@ fn load(path: &Path, depth: usize, values: &mut Settings) -> Result<()> {
         };
         load(&path.with_file_name(parent), depth + 1, values)?;
     }
-    let presets = doc.remove("presets");
-    let default = doc.remove("default_preset");
-    apply_sections(doc, values)?;
-    if presets.is_none() && default.is_none() && selected.is_none() {
-        return Ok(());
-    }
-    let Some(Value::Table(mut presets)) = presets else {
-        return Err("expected [presets]".into());
-    };
-    let Some(Value::String(default)) = default else {
-        return Err("expected a default_preset name".into());
-    };
-    let mut name = selected.unwrap_or(&default).to_owned();
-    let mut layers = Vec::new();
-    loop {
-        let Some(Value::Table(mut layer)) = presets.remove(&name) else {
-            return Err(format!(
-                "{}: unknown, invalid or cyclic preset {name}",
-                path.display()
-            ));
-        };
-        let parent = layer.remove("extends");
-        layers.push(layer);
-        match parent {
-            None => break,
-            Some(Value::String(parent)) => name = parent,
-            _ => return Err("preset extends must be a preset name".into()),
-        }
-    }
-    for layer in layers.into_iter().rev() {
-        apply_sections(layer, values)?;
-    }
-    Ok(())
-}
-
-fn apply_sections(doc: Table, values: &mut Settings) -> Result<()> {
     for (group, section) in doc {
         if !OPTIONS
             .iter()
@@ -645,29 +589,6 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
-    }
-
-    #[test]
-    fn named_presets_match_defaults_and_legacy_names() {
-        for (machine, default, names) in [
-            (
-                "r9700",
-                "long",
-                "base direct classic balanced long fast low-io prefill",
-            ),
-            ("gb10", "base", "base quality long fast prefill"),
-        ] {
-            let file = format!("configs/{machine}.toml");
-            let config = |name: &str| printed(&["--config", name, "--print-config"]);
-            assert_eq!(config(&file), config(&format!("{file}#{default}")));
-            for name in names.split_whitespace() {
-                assert_eq!(
-                    config(&format!("{file}#{name}")),
-                    config(&format!("configs/{machine}-{name}.toml"))
-                );
-            }
-            assert!(run(&["--config", &format!("{file}#missing"), "--print-config"]).is_err());
-        }
     }
 
     #[test]
@@ -1196,8 +1117,6 @@ mod tests {
         fs::File::create_new(&file).unwrap();
         for doc in [
             "[unknown]",
-            "default_preset='a'\n[presets.a]\nextends='b'\n[presets.b]\nextends='a'",
-            "default_preset='a'\n[presets.a.engine]\nunknown=true",
             "[engine]\nbos_policy='auto'",
             "[engine]\nbos_policy=true",
             "[gpu]\nrotuer=true",

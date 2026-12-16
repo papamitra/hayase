@@ -4,8 +4,6 @@
 
 ## Unreleased
 
-- **Preset files.** The 15 TOML files are now grouped into shared, R9700 and GB10 files. Defaults are unchanged. Hayase accepts the previous filenames in `--config` and `extends`. Scripts that copy files directly should ship the shared and machine files together with the updated binary.
-
 - **DeepSeek V4.1 prompts.** The server and CLI now accept `engine.bos_policy` or `--bos-policy` to replace the initial BOS with a space (`space`) or skip it (`omit`). The default `model` preserves existing behavior.
 
 - **R9700 inference.** Hayase now selects six of 384 experts within one GPU wave, reads groups of four logits for greedy selection and reduces data movement in residual calculations. These optimizations adapt [Plasm](https://github.com/ROCm/plasm) techniques to the HIP backend. DSpark passes its short Markov input directly to the GPU kernel, avoiding a blocking copy during drafting. Presets and quantization are unchanged.

@@ -1,0 +1,10 @@
+# R9700 fast prefill. Approximate prefill and decode may change output.
+extends = "r9700-classic.toml"
+
+[engine]
+# Keep the four largest routed weights in long Q8 prefill batches.
+prefill_experts = 4
+
+[gpu]
+wmma_dense = true
+wmma_experts = true
