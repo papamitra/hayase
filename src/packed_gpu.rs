@@ -3859,7 +3859,11 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_greedy_preserves_ties_and_detects_invalid_scores() -> io::Result<()> {
-        const ROWS: usize = 19_857;
+        check_greedy_scores::<19_857>()?;
+        check_greedy_scores::<129_280>()
+    }
+
+    fn check_greedy_scores<const ROWS: usize>() -> io::Result<()> {
         let mut logits = PackedMatvec::new(4, 4096, 2 * ROWS)?;
         let mut correction = PackedMatvec::new(4, 512, ROWS)?;
         let (mut scores, mut bias) = (vec![-9.0; ROWS], vec![0.0; ROWS]);
@@ -4026,18 +4030,27 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_router_compares_across_waves_and_checks_the_seventh_score() -> io::Result<()> {
-        let ids = [511, 0, 32, 255, 31, 402];
+        check_router_cutoff::<512>()?;
+        check_router_cutoff::<384>()
+    }
+
+    fn check_router_cutoff<const N: usize>() -> io::Result<()> {
+        let ids = [N as u32 - 1, 0, 32, 255, 31, 302];
         let scores = [49.0f32, 36.0, 25.0, 16.0, 9.0, 4.0];
-        let mut rows = [[0.0f32; 512]; 3];
+        let mut rows = [[0.0f32; N]; 5];
         for row in &mut rows {
             for (id, value) in ids.into_iter().zip(scores) {
                 row[id as usize] = value;
             }
         }
-        rows[1][500] = scores[5];
+        rows[1][300] = scores[5];
         rows[2][128] = f32::NAN;
-        let offsets = [0.0f32; 512];
-        let mut results = [[RouterChoice::default(); 6]; 3];
+        // Ties within one lane and across lanes must both fall back,
+        // including close but distinct scores at the cutoff.
+        rows[3][302 - 32] = scores[5];
+        rows[4][200] = scores[5] - 1e-6;
+        let offsets = [0.0f32; N];
+        let mut results = [[RouterChoice::default(); 6]; 5];
         let logits = Buffer::new(size_of_val(&rows))?;
         let bias = Buffer::new(size_of_val(&offsets))?;
         let choices = Buffer::new(size_of_val(&results))?;
@@ -4048,15 +4061,21 @@ mod tests {
             ds_gpu_upload(bias.address, offsets.as_ptr().cast(), bias.bytes)
         })?;
         check("select test experts", unsafe {
-            ds_gpu_router_topk_batch(logits.address, bias.address, choices.address, 512, 6, 3)
+            ds_gpu_router_topk_batch(
+                logits.address,
+                bias.address,
+                choices.address,
+                N as u32,
+                6,
+                5,
+            )
         })?;
         check("download test choices", unsafe {
             ds_gpu_download(results.as_mut_ptr().cast(), choices.address, choices.bytes)
         })?;
         assert_eq!(results[0].map(|c| c.id), ids);
         assert_eq!(results[0].map(|c| c.logit), scores);
-        assert_eq!(results[1][0].id, u32::MAX);
-        assert_eq!(results[2][0].id, u32::MAX);
+        assert!(results[1..].iter().all(|row| row[0].id == u32::MAX));
         Ok(())
     }
 

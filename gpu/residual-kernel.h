@@ -146,6 +146,25 @@ __global__ void prepare_residual(const float* streams, const float* previous,
     stream_squares[lane] = stream_sum;
     hidden_squares[lane] = hidden_sum;
     __syncthreads();
+#if defined(__HIP__) && defined(__gfx1201__)
+    // Finish the same 256-way tree inside the first wave (Plasm
+    // k_hc_comb_norm.asm). The other waves only need the final sums.
+    if (lane < 32) {
+        static_assert(ResidualThreads == 256);
+        auto reduce = [lane](const float* v) {
+            float a = (v[lane] + v[lane + 128]) + (v[lane + 64] + v[lane + 192]);
+            float b = (v[lane + 32] + v[lane + 160]) + (v[lane + 96] + v[lane + 224]);
+            return reduce_wave32(a + b, lane);
+        };
+        float a = reduce(stream_squares);
+        float b = reduce(hidden_squares);
+        if (!lane) {
+            stream_squares[0] = a;
+            hidden_squares[0] = b;
+        }
+    }
+    __syncthreads();
+#else
     for (unsigned stride = ResidualThreads / 2; stride; stride /= 2) {
         if (lane < stride) {
             stream_squares[lane] += stream_squares[lane + stride];
@@ -153,6 +172,7 @@ __global__ void prepare_residual(const float* streams, const float* previous,
         }
         __syncthreads();
     }
+#endif
 
     const float hidden_inv = 1.0f / sqrtf(hidden_squares[0] / width + norm_epsilon);
     for (unsigned i = lane; i < width; i += ResidualThreads) {
@@ -268,29 +288,43 @@ __global__ void ordered_mix_input(const float* streams, const float* previous,
     hidden += row * width;
     stats += row * 26;
     float sum = -0.0f, collapsed = -0.0f;
-    constexpr unsigned Group = 8;
+    // Apply Plasm's B128 GEMV loads to all four residual streams. Keep the
+    // original sequential FP32 additions for the two RMS statistics.
+    using Four = float __attribute__((ext_vector_type(4)));
+    const auto load = [](const float* p) {
+        Four x;
+        __builtin_memcpy(&x, p, sizeof(x));
+        return x;
+    };
+    const Four coeff = load(previous);
+    constexpr unsigned Group = 16;
     for (unsigned i = 0; i < width; i += Group) {
-        float x[Group] = {};
+        Four x[Group / 4]{};
 #pragma unroll
         for (unsigned s = 0; s < 4; ++s) {
 #pragma unroll
-            for (unsigned j = 0; j < Group; ++j) {
-                const float v = streams[s * width + i + j];
-                x[j] += v * previous[s];
-                if (!s) sum += v * v;
+            for (unsigned j = 0; j < Group / 4; ++j) {
+                Four v = load(streams + s * width + i + j * 4);
+                x[j] += v * coeff[s];
+                if (!s) {
+#pragma unroll
+                    for (unsigned k = 0; k < 4; ++k) sum += v[k] * v[k];
+                }
             }
         }
 #pragma unroll
-        for (unsigned j = 0; j < Group; ++j) {
-            hidden[i + j] = x[j];
-            collapsed += x[j] * x[j];
+        for (unsigned j = 0; j < Group / 4; ++j) {
+            __builtin_memcpy(hidden + i + j * 4, &x[j], sizeof(Four));
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) collapsed += x[j][k] * x[j][k];
         }
     }
-    for (unsigned i = width; i < 4 * width; i += 32) {
+    for (unsigned i = width; i < 4 * width; i += 64) {
 #pragma unroll
-        for (unsigned j = 0; j < 32; ++j) {
-            const float v = streams[i + j];
-            sum += v * v;
+        for (unsigned j = 0; j < 64; j += 4) {
+            Four v = load(streams + i + j);
+#pragma unroll
+            for (unsigned k = 0; k < 4; ++k) sum += v[k] * v[k];
         }
     }
     for (unsigned j = 0; j < 24; ++j) stats[j] = scores[row * 24 + j];

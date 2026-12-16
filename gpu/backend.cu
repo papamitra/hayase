@@ -1768,6 +1768,30 @@ __global__ void logit_partials(const float* logits, const float* bias,
     if (lane == 0) result[blockIdx.y].partial[blockIdx.x] = winner;
 }
 
+#if defined(__HIP__)
+// Combine Plasm's two-stage k_argmax_s1/s2 scan with 128-bit loads.
+// Reduce four adjacent candidates privately before the wave reduction.
+template<bool AddBias>
+__global__ void vector_partials(const float4* logits, const float4* bias,
+                                LogitReduction* result, unsigned count) {
+    const unsigned lane = threadIdx.x;
+    logits += size_t(blockIdx.y) * count;
+    LogitChoice best{-INFINITY, NoChoice};
+#pragma unroll 2
+    for (unsigned i = blockIdx.x * Threads + lane; i < count; i += Threads * Threads) {
+        const float4 x = logits[i];
+        const float4 b = AddBias ? bias[i] : float4{};
+        const float v[4] = {x.x + b.x, x.y + b.y, x.z + b.z, x.w + b.w};
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            best = higher_logit(best, isfinite(v[j]) ? LogitChoice{v[j], 4 * i + j}
+                                                     : LogitChoice{INFINITY, NoChoice});
+    }
+    const auto winner = block_max<Threads>(best);
+    if (!lane) result[blockIdx.y].partial[blockIdx.x] = winner;
+}
+#endif
+
 __global__ void select_logit(LogitReduction* result) {
     const unsigned lane = threadIdx.x;
     const auto winner = block_max<Threads>(result[blockIdx.x].partial[lane]);
@@ -1781,6 +1805,14 @@ extern "C" size_t ds_gpu_greedy_workspace_bytes() {
 extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitReduction* result,
                                   unsigned count, unsigned batch) {
     if (!count || !batch || batch > 6 || (bias && batch != 1)) return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
+    if (count % 4 == 0 && (uintptr_t(logits) | uintptr_t(bias)) % 16 == 0) {
+        const auto* x = reinterpret_cast<const float4*>(logits);
+        const auto* b = reinterpret_cast<const float4*>(bias);
+        if (bias) vector_partials<true><<<Threads, Threads>>>(x, b, result, count / 4);
+        else vector_partials<false><<<dim3(Threads, batch), Threads>>>(x, nullptr, result, count / 4);
+    } else
+#endif
     if (bias != nullptr) {
         logit_partials<true><<<Threads, Threads>>>(logits, bias, result, count);
     } else {
@@ -1792,6 +1824,74 @@ extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitR
     select_logit<<<batch, Threads>>>(result);
     return RUNTIME(GetLastError)();
 }
+
+#if defined(__HIP__)
+// Adapt Plasm's k_moe_router.asm score/id elimination to a single Wave32.
+// Every lane holds 12 strided candidates for the 384-expert DeepSeek router.
+template<bool Prompt>
+__global__ void wave_router(const float* logits, const float* bias, RouterChoice* choices,
+                            unsigned* counts = nullptr, float* ties = nullptr,
+                            PrefillExpertUse* shared = nullptr) {
+    constexpr unsigned count = 384, top = 6;
+    const unsigned lane = threadIdx.x;
+    logits += size_t(blockIdx.x) * count;
+    choices += size_t(blockIdx.x) * top;
+    float scores[12];
+    bool invalid = false;
+#pragma unroll
+    for (unsigned i = 0; i < 12; ++i) {
+        const unsigned id = lane + i * 32;
+        const float x = logits[id];
+        scores[i] = sqrtf(fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)))) + bias[id];
+        invalid |= !isfinite(x) || !isfinite(scores[i]);
+    }
+    bool uncertain = __any(invalid);
+    float previous = 0;
+    unsigned selected = 0;
+    for (unsigned rank = 0; rank <= top && !uncertain; ++rank) {
+        float best = scores[0];
+#pragma unroll
+        for (unsigned i = 1; i < 12; ++i)
+            best = fmaxf(best, scores[i]);
+        for (unsigned d = 16; d; d >>= 1)
+            best = fmaxf(best, q8_xor(best, d));
+        const float scale = fmaxf(1.0f, fmaxf(fabsf(previous), fabsf(best)));
+        uncertain = rank && previous - best <= 0x1p-18f * scale;
+        previous = best;
+        if (rank == top) break;
+        unsigned id = NoChoice;
+#pragma unroll
+        for (unsigned i = 0; i < 12; ++i) {
+            if (scores[i] == best && id == NoChoice) {
+                id = lane + i * 32;
+                scores[i] = -INFINITY;
+            }
+        }
+        // Cross-lane ties defer immediately. A tie in the same lane is
+        // found on the next pass, including the seventh score.
+        const unsigned mask = __ballot(id != NoChoice);
+        const unsigned winner = __shfl(id, __ffs(mask) - 1, 32);
+        if (lane == rank) selected = winner;
+        uncertain |= (mask & (mask - 1)) != 0;
+    }
+    if (!uncertain && lane < top) choices[lane] = {selected, logits[selected]};
+    if constexpr (Prompt) {
+        if (!lane) shared[blockIdx.x] = {blockIdx.x, blockIdx.x * (top + 1), 1.0f};
+        if (uncertain) {
+            unsigned slot = 0;
+            if (!lane) {
+                slot = atomicAdd(counts + count, 1u);
+                choices[0] = {NoChoice, float(slot)};
+            }
+            slot = __shfl(slot, 0, 32);
+            for (unsigned i = lane; i < count; i += 32)
+                ties[size_t(slot) * count + i] = logits[i];
+        } else if (lane < top) {
+            atomicAdd(counts + selected, 1u);
+        }
+    } else if (uncertain && !lane) choices[0].id = NoChoice;
+}
+#endif
 
 template<bool Prompt = false>
 __global__ void router_topk(const float* logits, const float* bias, RouterChoice* choices,
@@ -1861,6 +1961,12 @@ extern "C" int ds_gpu_prompt_routes(const float* logits, const float* bias,
     auto* ties = reinterpret_cast<float*>(counts + count + 1);
     auto status = RUNTIME(MemsetAsync)(counts, 0, (count + 1) * sizeof(unsigned), 0);
     if (status != RUNTIME(Success)) return status;
+#if defined(__HIP__)
+    if (count == 384 && top == 6) {
+        wave_router<true><<<tokens, 32>>>(logits, bias, choices, counts, ties, shared);
+        return hipGetLastError();
+    }
+#endif
     router_topk<true><<<tokens, RouterThreads>>>(logits, bias, choices, count, top, counts,
                                                ties, shared);
     return RUNTIME(GetLastError)();
@@ -1871,6 +1977,12 @@ extern "C" int ds_gpu_router_topk_batch(const float* logits, const float* bias,
                                         unsigned count, unsigned top, unsigned tokens) {
     if (count > RouterThreads || top == 0 || top >= count || !tokens)
         return RUNTIME(ErrorInvalidValue);
+#if defined(__HIP__)
+    if (count == 384 && top == 6) {
+        wave_router<false><<<tokens, 32>>>(logits, bias, choices);
+        return hipGetLastError();
+    }
+#endif
     router_topk<false><<<tokens, RouterThreads>>>(logits, bias, choices, count, top);
     return RUNTIME(GetLastError)();
 }
@@ -1903,14 +2015,21 @@ extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* v
     return RUNTIME(GetLastError)();
 }
 
-// Each group of four lanes scores one 128-wide query head against a shared key.
 #if defined(__HIP__)
+// Plasm gfx1201 k_gemv_q8_b4_k256.asm, first two quad exchanges.
+__device__ __forceinline__ float quad_sum(float dot) {
+    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(dot));
+    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(dot));
+    return dot;
+}
+
+// Each group of four lanes scores one 128-wide query head against a shared key.
 __global__ void rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores, const unsigned* blocks, unsigned visible) {
     query += blockIdx.y * 4096;
     weights += blockIdx.y * 32;
     scores += blockIdx.y * gridDim.x;
-    __shared__ float partial[128];
+    __shared__ float partial[32];
     unsigned t = threadIdx.x, h = t / 4;
     float sum = 0;
     for (unsigned j = t % 4; j < 32; j += 4) {
@@ -1918,16 +2037,14 @@ __global__ void rectified_dot_scores(const float* keys, const float* query,
         float4 k = reinterpret_cast<const float4*>(keys)[index_key(blockIdx.x, gridDim.x, blocks, visible) * 32 + j];
         sum += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
     }
-    partial[t] = sum;
-    __syncthreads();
+    const float dot = quad_sum(sum);
     if (t % 4 == 0) {
-        float dot = (sum + partial[t+1]) + (partial[t+2] + partial[t+3]);
-        partial[t] = fmaxf(0.f, dot) * weights[h];
+        partial[h] = fmaxf(0.f, dot) * weights[h];
     }
     __syncthreads();
     if (t == 0) {
         float score = 0;
-        for (unsigned i = 0; i < 128; i += 4) score += partial[i];
+        for (unsigned i = 0; i < 32; ++i) score += partial[i];
         scores[blockIdx.x] = score;
     }
 }
@@ -1975,8 +2092,12 @@ __global__ void batched_dot_scores(const T* keys, const float* query,
 #pragma unroll
     for (unsigned i = 0; i < IndexBatch; ++i) {
         float dot = sums[i];
+#if defined(__HIP__)
+        dot = quad_sum(dot);
+#else
         dot += q8_xor(dot, 1);
         dot += q8_xor(dot, 2);
+#endif
         if (t % 4 == 0) partial[i][h] = fmaxf(0.f, dot) * weights[h];
     }
     __syncthreads();
@@ -2011,8 +2132,7 @@ __global__ void score_long_index(const float* keys, const float* query,
             const float4 a = q[h * 32 + i * 4], b = key[i];
             dot += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
         }
-        dot += attention_xor<true>(dot, 1);
-        dot += attention_xor<true>(dot, 2);
+        dot = quad_sum(dot);
         // The original kernel rounds the weighted head before storing
         // it to shared memory. Do not fuse that product into the sum.
         {

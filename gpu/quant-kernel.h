@@ -30,6 +30,19 @@ constexpr unsigned WavesPerBlock = Threads / WaveLanes;
 static_assert(WavesPerBlock == 4);
 
 __device__ float reduce_wave32(float sum, unsigned lane) {
+#if defined(__HIP__) && defined(__gfx1201__)
+    // Adapted from ROCm/plasm 0a5e0404, arch/gfx1201/engines/qwen4/kernels/
+    // k_gemv_bf16.asm (BF_DPP_RED), MIT, see LICENSE.plasm. Do the cross-row
+    // exchange first to preserve Hayase's descending XOR summation tree.
+    // Volatile keeps all lanes active before the lane-zero store.
+    sum += __int_as_float(__builtin_amdgcn_permlanex16(
+        0, __float_as_int(sum), 0x76543210, 0xfedcba98, false, false));
+    asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:8" : "+v"(sum));
+    asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4" : "+v"(sum));
+    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(sum));
+    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(sum));
+    return sum;
+#else
     for (unsigned stride = WaveLanes / 2; stride; stride /= 2) {
 #if defined(__HIP__)
         const float other = __shfl_down(sum, stride, WaveLanes);
@@ -39,6 +52,7 @@ __device__ float reduce_wave32(float sum, unsigned lane) {
         if (lane < stride) sum += other;
     }
     return sum;
+#endif
 }
 
 __device__ uint32_t le(const uint8_t* data, unsigned bytes) {
