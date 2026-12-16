@@ -3922,7 +3922,6 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn gpu_router_batches_odd_windows_without_changing_the_scalar_results() -> io::Result<()> {
         check_router_window::<512>(3)?;
-        #[cfg(feature = "hip")]
         check_router_window::<5120>(513)?;
         check_router_window::<512>(131)
     }

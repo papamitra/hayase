@@ -1843,22 +1843,20 @@ __global__ void router_topk(const float* logits, const float* bias, RouterChoice
     } else if (lane == 0 && uncertain) choices[0].id = NoChoice;
 }
 
-#if defined(__HIP__)
 // Layout in 32-bit words: choices, per-expert counts, tie count, tie logits.
 extern "C" int ds_gpu_prompt_routes(const float* logits, const float* bias,
                                      RouterChoice* choices, PrefillExpertUse* shared,
                                      unsigned count, unsigned top, unsigned tokens) {
     if (count > RouterThreads || top == 0 || top >= count || !tokens)
-        return hipErrorInvalidValue;
+        return RUNTIME(ErrorInvalidValue);
     auto* counts = reinterpret_cast<unsigned*>(choices + size_t(tokens) * top);
     auto* ties = reinterpret_cast<float*>(counts + count + 1);
-    auto status = hipMemsetAsync(counts, 0, (count + 1) * sizeof(unsigned), 0);
-    if (status != hipSuccess) return status;
+    auto status = RUNTIME(MemsetAsync)(counts, 0, (count + 1) * sizeof(unsigned), 0);
+    if (status != RUNTIME(Success)) return status;
     router_topk<true><<<tokens, RouterThreads>>>(logits, bias, choices, count, top, counts,
                                                ties, shared);
-    return hipGetLastError();
+    return RUNTIME(GetLastError)();
 }
-#endif
 
 extern "C" int ds_gpu_router_topk_batch(const float* logits, const float* bias,
                                         RouterChoice* choices,

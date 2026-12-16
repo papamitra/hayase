@@ -1,6 +1,5 @@
 #[cfg(feature = "hip")]
 pub(super) mod gemm;
-#[cfg(feature = "hip")]
 mod router;
 #[cfg(test)]
 use super::ds_gpu_upload;
@@ -36,7 +35,6 @@ pub(crate) enum ExpertInputs<'a> {
     Routed(usize),
     /// The batch router already uploaded these rows into prefill scratch.
     PrefillRouted(usize),
-    #[cfg(feature = "hip")]
     /// Residual rows whose shared contributions and Q8 inputs are already queued.
     SharedReady(usize),
     /// Contiguous rows from the device-resident residual streams.
@@ -433,7 +431,6 @@ impl PackedMatvec {
     ) -> io::Result<()> {
         let rows = match inputs {
             ExpertInputs::Residual { rows, .. } => rows,
-            #[cfg(feature = "hip")]
             ExpertInputs::SharedReady(rows) => rows,
             _ => return Err(io::Error::other("expected residual inputs")),
         };
@@ -498,7 +495,6 @@ impl PackedMatvec {
                     .require("routed expert input", rows * batch.dim * size_of::<f32>())?;
                 (self.input.address, rows)
             }
-            #[cfg(feature = "hip")]
             ExpertInputs::SharedReady(rows) => (self.residual_hidden(0), rows),
             ExpertInputs::Residual { rows, .. }
                 if rows != 0
@@ -701,10 +697,7 @@ impl PackedMatvec {
         if let ExpertInputs::Host(values) = inputs {
             self.upload_activation(input, values)?;
         }
-        #[cfg(feature = "hip")]
         let ready = matches!(inputs, ExpertInputs::SharedReady(_));
-        #[cfg(not(feature = "hip"))]
-        let ready = false;
         let mut next = if ready {
             self.upload_values(
                 buffers

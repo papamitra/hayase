@@ -47,6 +47,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 GB10でSSD上のexpertもすべて計算するには、上の例の設定を `configs/gb10-quality.toml` に変更します。入力処理幅は2,048、DSparkの候補は最大5件です。起動時にキャッシュを埋めるため、実際の用途に近い公開データや合成入力で作成した配置表を使うと、初回のSSD読み出しを減らせる場合があります。
 
+長文向けの `configs/gb10-long.toml` は `gb10-quality.toml` を継承し、入力処理幅を4,096に広げます。保持する状態に影響しない範囲で上層の計算を省きます。作業領域が増えるため、メモリに余裕がない場合は `gb10-quality.toml` を使ってください。
+
 DeepSeek V4.1のプロンプトを公式の [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) で組み立てるには、`cuda,deepseek-recipe` または `hip,deepseek-recipe` でビルドし、`HAYASE_CHAT_BACKEND=recipe` を設定します。Jinjaファイルは不要です。バックエンド未指定時は `HAYASE_CHAT_TEMPLATE` があれば従来のJinjaを使い、なければ組み込みのRecipeを使います。Recipeでは本文中の特殊トークンと同じ文字列を通常の文字として扱うため、入力ID列が変わる場合があります。推論と出力の解析は引き続きHayaseが行います。
 
 R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを使う場合は `--expert-mirror` を追加します。待受は既定で `127.0.0.1:8091` です。`HAYASE_BIND` で変更できます。1214のモデルIDは上の例のように `HAYASE_MODEL_ID` で指定してください。外部からの接続にはTLSを終端するプロキシなどを使ってください。

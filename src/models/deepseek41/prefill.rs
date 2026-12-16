@@ -150,7 +150,6 @@ fn prompt_ranges<'a>(
 
 // The GPU counts every unpruned route. Scatter directly into expert ranges
 // in token order and keep the same slot numbers and host FP32 normalization.
-#[cfg(feature = "hip")]
 fn prompt_plan<'a>(
     names: &'a LayerExperts,
     choices: &[[RouterChoice; TOP_EXPERTS]],
@@ -1025,7 +1024,6 @@ impl DeepSeek41<'_> {
             .ablation
             .as_ref()
             .map_or(0.0, |edit| edit.strength(layer, Output::SharedExpert));
-        #[cfg(feature = "hip")]
         if rows >= 512
             && !verification
             && self.gpu.has_gpu_router()
@@ -1240,7 +1238,6 @@ impl DeepSeek41<'_> {
 mod pruning_tests {
     use super::*;
 
-    #[cfg(feature = "hip")]
     #[test]
     fn prompt_histogram_preserves_weight_bits_and_slots() {
         let names = LayerExperts::new(2);

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 text prefill.** CUDA now batches routing results for wide prompts with all six experts enabled. The optional `configs/gb10-long.toml` preset uses 4,096-token batches and skips upper-layer computations that cannot affect the retained state. It needs more workspace than `gb10-quality.toml`.
+
 - **GB10 IQ1_S experts.** CUDA now decodes eight weights with two byte permutations during prompt processing and generation. The lookup table takes half the space and preserves the original signed values and accumulation order.
 
 - **GB10 inference.** The optional `configs/gb10-quality.toml` preset keeps all six routed experts for prompt processing, decoding and draft verification. It uses 2,048-token prompt batches and up to five DSpark proposals. Provide a routing profile and DSpark weights as for `gb10-fast.toml`. Cache misses can increase SSD reads.
