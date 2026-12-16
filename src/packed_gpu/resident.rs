@@ -137,6 +137,22 @@ impl ResidentWeights {
         self.typed_address(name, first_row, row_bytes, bytes, false)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(super) fn take_matrix(
+        &mut self,
+        name: &str,
+        bytes: usize,
+    ) -> io::Result<*mut std::ffi::c_void> {
+        let entry = self
+            .tensors
+            .get(name)
+            .filter(|m| m.bytes == bytes && !m.rounded_bf16)
+            .ok_or_else(|| io::Error::other("expected a complete resident matrix"))?;
+        let ptr = self.memory.at(entry.offset);
+        self.tensors.remove(name);
+        Ok(ptr)
+    }
+
     pub(super) fn rounded_bf16_count(&self) -> usize {
         self.tensors
             .values()

@@ -23,6 +23,7 @@
 #include "../cuda/q8-tensor.cuh"
 #include "../cuda/q8-window.cuh"
 #include "../cuda/compact-q4.cuh"
+#include "../cuda/output-q6.cuh"
 #endif
 #include "tiled-attention-kernel.h"
 // The compact grid contains sorted eight-key blocks for each query.

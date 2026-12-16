@@ -19,6 +19,8 @@ mod direct;
 #[cfg(feature = "hip")]
 mod file_pages;
 mod host_experts;
+#[cfg(feature = "cuda")]
+mod output_q6;
 mod pipeline;
 mod prefetch;
 mod prefill;
@@ -532,6 +534,8 @@ pub struct PackedMatvec {
     query_norms: Option<QueryNorms>,
     #[cfg(feature = "cuda")]
     compact: Option<compact::Compact>,
+    #[cfg(feature = "cuda")]
+    output_q6: Option<output_q6::OutputQ6>,
     attention: Option<DeviceAttention>,
     residual: Option<residual::DeviceResidual>,
     pub(crate) iq_reuse: bool,
@@ -602,6 +606,8 @@ impl PackedMatvec {
             query_norms: None,
             #[cfg(feature = "cuda")]
             compact: None,
+            #[cfg(feature = "cuda")]
+            output_q6: None,
             attention: None,
             residual: None,
             iq_reuse: false,
@@ -763,6 +769,12 @@ impl PackedMatvec {
             return Ok(self);
         }
         let bytes = cache_budget(budget.headroom)?.min(budget.limit.unwrap_or(usize::MAX));
+        #[cfg(feature = "cuda")]
+        {
+            // Both projection layouts refer to addresses in the current cache.
+            self.output_q6 = None;
+            self.compact = None;
+        }
         self.resident = ResidentWeights::load(model, resident, bytes, round_bf16)?;
         let remaining = bytes.saturating_sub(self.resident_weight_bytes());
         let mut cache = RoutedWeights::new(model, routed, profile, remaining)?;
@@ -2252,6 +2264,10 @@ impl PackedMatvec {
         input: &[f32],
         rows: usize,
     ) -> io::Result<bool> {
+        #[cfg(feature = "cuda")]
+        if self.project_output_q6(name, input, input.len(), rows)? {
+            return Ok(true);
+        }
         let matrix = model.tensor(name)?;
         if self.dense_q8_input_for(matrix.kind).is_none() {
             return Ok(false);
@@ -2343,6 +2359,10 @@ impl PackedMatvec {
         columns: usize,
         rows: usize,
     ) -> io::Result<()> {
+        #[cfg(feature = "cuda")]
+        if self.project_output_q6(name, input, columns, rows)? {
+            return Ok(());
+        }
         let count = input.len() / columns;
         let projection = self
             .resident_q8_output_projection(model, name, columns, rows)?

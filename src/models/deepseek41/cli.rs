@@ -1216,6 +1216,12 @@ pub(in crate::models) fn run_session(
         }
         engine.gpu.install_compact(plan, &model, &names, head)?;
     }
+    #[cfg(feature = "cuda")]
+    if engine.q8_output_head {
+        engine
+            .gpu
+            .prepare_output_q6(&model, "output.weight", super::DIM, super::VOCAB)?;
+    }
     if context > 512 && !engine.gpu.has_fp16_kv() {
         return Err("long contexts require FP16 GPU attention".into());
     }

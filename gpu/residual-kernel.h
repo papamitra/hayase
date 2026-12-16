@@ -58,9 +58,8 @@ __global__ void remove_projection_directions(float* values, const float* basis,
             __syncthreads();
             if (lane < rank) {
                 unsigned i = 0;
-#if defined(__HIP__)
-                // One wave handles all directions. Load ahead from LDS but
-                // keep the sequence of FP32 additions identical to the CPU.
+                // Load ahead from shared memory, keeping the sequence
+                // of FP32 additions identical to the CPU on both backends.
                 for (; i + 64 <= length; i += 64) {
                     float p[64];
 #pragma unroll
@@ -68,7 +67,6 @@ __global__ void remove_projection_directions(float* values, const float* basis,
 #pragma unroll
                     for (unsigned j = 0; j < 64; ++j) dot += p[j];
                 }
-#endif
                 for (; i < length; ++i) {
                     dot = __fadd_rn(dot, products[lane * Tile + i]);
                 }

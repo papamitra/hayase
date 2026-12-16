@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 decoding.** Hayase now rearranges the resident Q6_K output weights at startup for more efficient reads and preloads groups of products during refusal suppression. Both changes preserve the stored values and accumulation order.
+
 - **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. Aligned weight reads and fewer unpacking instructions speed up these projections without changing the quantization. With ranked SSD filtering, `--decode-experts` can further limit expert computation. Both trade accuracy for speed and are disabled by default.
 
 - **GB10 Engram.** Short verification windows can share one Engram projection across up to six positions. Existing projection cache entries still take precedence.
