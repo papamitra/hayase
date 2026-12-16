@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 projections.** Short Q6_K projections now overlap weight loads when processing five or six positions together. The weight format and accumulation order are unchanged.
+
 - **GB10 sampling.** With the default full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding and the fast preset keep the previous stopping rule.
 
 - **Inference presets.** Both GPUs now have default, quality and fast presets. Use the default for the former long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For the previous GB10 default select quality. For the former GB10 quality settings add `--prefill-chunk 2048 --no-prompt-skip --no-skip-interior` to the new default. Update references to removed files. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.

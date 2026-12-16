@@ -15,6 +15,11 @@ __global__ void window_projection(const uint8_t* weights, const DenseQ8Block* in
     const auto stride = uint64_t(gridDim.y) * (columns / Q8Width);
     input += uint64_t(blockIdx.y) * (columns / Q8Width);
     float sums[Tokens]{};
+    // Overlap independent Q6_K block loads in short verification windows.
+    // Narrower windows showed mixed results with larger unroll factors.
+    constexpr unsigned Unroll = Kind == 14 && Tokens >= 5 && Tokens <= 6
+        ? (Tokens == 5 ? 4 : 3) : 1;
+#pragma unroll Unroll
     for (unsigned col = lane * 8; col < columns; col += Q8Width * 8) {
         const auto* block = w + (col / Elements) * Bytes;
         const auto chunk = dense_q8_weight_chunk<Kind, Elements>(block, col);
