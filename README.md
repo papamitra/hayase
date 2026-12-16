@@ -49,6 +49,8 @@ To keep all six routed experts on GB10, use `configs/gb10-quality.toml` in the c
 
 For long text, `configs/gb10-long.toml` extends `gb10-quality.toml` with 4,096-token batches. It skips upper-layer work outside the dependency window of the retained state. This requires more workspace. For tighter memory budgets, use `gb10-quality.toml`.
 
+On GB10, add `--io-uring` to use registered buffers for on-demand expert reads during decoding and draft verification. Parallel prompt reads use separate spare buffers when available. This option requires direct expert reads, kernel support for io_uring and sufficient locked memory. If registration fails at startup, leave it off.
+
 To render DeepSeek V4.1 prompts with the official [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), build with `cuda,deepseek-recipe` or `hip,deepseek-recipe` and set `HAYASE_CHAT_BACKEND=recipe`. No Jinja file is needed. With this build, leaving the backend unset selects Jinja when `HAYASE_CHAT_TEMPLATE` is present and Recipe otherwise. Recipe treats literal special-token spellings in message text as ordinary text, which can change input IDs. Hayase still runs inference and parses the output.
 
 For R9700 use `hip,server` and `configs/r9700.toml`. Add `--expert-mirror` for a second SSD. The HTTP listener defaults to `127.0.0.1:8091`. Override it with `HAYASE_BIND`. Set `HAYASE_MODEL_ID` as shown above to advertise 1214. Use a TLS proxy for remote access.

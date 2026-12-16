@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 expert processing.** More IQ formats now share input tiles during prompt processing. With `--io-uring`, parallel readers can prefetch prompt weights into spare buffers while fixed buffers remain available for decoding and draft verification. No additional cache allocation is required.
+
 - **GB10 text prefill.** CUDA now batches routing results for wide prompts with all six experts enabled. The optional `configs/gb10-long.toml` preset uses 4,096-token batches and skips upper-layer computations that cannot affect the retained state. It needs more workspace than `gb10-quality.toml`.
 
 - **GB10 IQ1_S experts.** CUDA now decodes eight weights with two byte permutations during prompt processing and generation. The lookup table takes half the space and preserves the original signed values and accumulation order.

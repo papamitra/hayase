@@ -107,9 +107,18 @@ impl Drop for DirectReader {
 }
 
 impl DirectReader {
+    // The ring owns the first batch until teardown. Use only the spare
+    // staging slots for parallel prompt reads, even when the queue wraps.
+    fn first_prefetch_slot(&self) -> usize {
+        if self.ring.is_some() {
+            self.batch_size
+        } else {
+            0
+        }
+    }
+
     pub(super) fn can_prefetch(&self) -> bool {
-        // Registered slots stay owned by the ring, never by background jobs.
-        self.ring.is_none()
+        self.first_prefetch_slot() < self.slots.len()
     }
 
     pub(super) fn mark_predicted(&mut self) -> usize {
@@ -220,7 +229,10 @@ impl PackedMatvec {
     }
 
     pub(crate) fn validate_direct_prediction(&self) -> io::Result<()> {
-        if !self.direct.as_ref().is_some_and(DirectReader::can_prefetch)
+        if !self
+            .direct
+            .as_ref()
+            .is_some_and(|reader| reader.ring.is_none())
             || !self.parallel_weight_reads
             || self.host_experts.is_some()
         {
@@ -271,10 +283,9 @@ impl PackedMatvec {
         }
         // Leave spare slots for refills so a new read need not wait on
         // the upload just submitted. Use all slots if memory is tight.
-        let limit = reader
-            .slots
-            .len()
-            .min(READ_AHEAD_BATCHES * reader.batch_size);
+        let base = reader.first_prefetch_slot();
+        let available = reader.slots.len() - base;
+        let limit = available.min(READ_AHEAD_BATCHES * reader.batch_size);
         while reader.pending.len() < limit
             && let Some(work) = experts.next()
         {
@@ -292,7 +303,7 @@ impl PackedMatvec {
             let slot = reader
                 .pending
                 .back()
-                .map_or(0, |p| (p.slot + 1) % reader.slots.len());
+                .map_or(base, |p| base + (p.slot + 1 - base) % available);
             let (tx, parts) = mpsc::channel();
             reader.pending.push_back(Pending { route, slot, parts });
             for (i, (name, row)) in work.sources.iter().enumerate() {
@@ -689,6 +700,13 @@ mod tests {
             }
             if ring {
                 gpu.enable_fixed_reads()?;
+                // Model a tight allocation: either no spare slots, or four
+                // that must wrap without touching the fixed batch.
+                let reader = gpu.direct.as_mut().unwrap();
+                reader
+                    .slots
+                    .truncate(reader.batch_size + if preload { 0 } else { 4 });
+                assert_eq!(reader.can_prefetch(), !preload);
             }
             gpu.enable_weight_copy_stream()?;
             gpu.set_fused_expert_gate_up(true);
@@ -705,7 +723,7 @@ mod tests {
                     None,
                 )
             };
-            if rows == 2 && threads == 12 && !preload {
+            if (rows == 2 || ring) && threads == 12 && !preload {
                 if !ring {
                     // Abandon a plan after dispatch, before any cache claims. A
                     // subsequent request must have all host buffers available.
@@ -797,7 +815,7 @@ mod tests {
             } else {
                 6
             };
-            let ahead = if !ring && rows > 1 && threads > 1 {
+            let ahead = if rows > 1 && threads > 1 && !(ring && preload) {
                 misses
             } else {
                 0
@@ -806,7 +824,7 @@ mod tests {
             assert_eq!(stats.expert_read_ahead_bytes, ahead * 3 * 32 * 34);
             assert_eq!(stats.weight_read_bytes, misses * 3 * 32 * 34 + 3 * 32 * 34);
             if ring {
-                assert!(stats.io_uring_reads > 0);
+                assert_eq!(stats.io_uring_reads, ((misses - ahead) * 3) as u64);
             }
             assert_eq!(
                 stats.uploaded_experts_batched,
@@ -825,6 +843,7 @@ mod tests {
         let reference = run(2, 1, false, false, WarmPolicy::Standard)?;
         if fixed {
             assert_eq!(reference, run(2, 12, false, false, WarmPolicy::Standard)?);
+            assert_eq!(reference, run(2, 12, true, false, WarmPolicy::Standard)?);
             assert_eq!(
                 reference[..32],
                 run(1, 12, false, false, WarmPolicy::Standard)?
@@ -836,7 +855,11 @@ mod tests {
         assert_eq!(reference, run(2, 6, false, false, WarmPolicy::Standard)?);
         assert_eq!(reference, run(2, 12, false, false, WarmPolicy::Standard)?);
         assert_eq!(reference, run(2, 12, true, false, WarmPolicy::Standard)?);
-        // Single-token decode stays on demand, even with parallel readers.
+        // Single-token reads stay on demand with both warm and empty caches.
+        assert_eq!(
+            reference[..32],
+            run(1, 12, true, false, WarmPolicy::Standard)?
+        );
         assert_eq!(
             reference[..32],
             run(1, 12, false, false, WarmPolicy::Standard)?

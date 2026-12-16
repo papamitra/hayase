@@ -641,8 +641,8 @@ impl PackedMatvec {
         let group_at = |i| order.as_ref().map_or(i, |order| order[i]);
         // Walk the same order for refills. By the time a slot frees up, an
         // already processed resident expert may have been evicted.
-        // Only prefill exposed enough shared work to hide I/O reliably.
-        // Keep single-token decode and residual verification on demand.
+        // Prefetch only for prompts. Keep fixed buffers available for decode
+        // and draft verification, where there is little work to hide a read.
         #[cfg(feature = "cuda")]
         let mut direct_plan = if n > 1
             && !verification

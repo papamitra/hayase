@@ -1326,12 +1326,12 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     return;
                 }
             }
-            if constexpr (Kind == 18 || Kind == 22) {
+            if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
                 if (Kind == 18 && down && !up && tokens >= 7 && tokens <= 8) {
                     submit(packed_iq_rows<Kind, Bytes, false, 8, false, true>, x);
                     return;
                 }
-                if (down && !up && tokens >= 9 && tokens <= 10) {
+                if ((Kind == 18 || Kind == 22) && down && !up && tokens >= 9 && tokens <= 10) {
                     submit(packed_iq_rows<Kind, Bytes, false, 10, false, true>, x);
                     return;
                 }

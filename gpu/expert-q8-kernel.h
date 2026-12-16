@@ -576,8 +576,8 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
 #else
     constexpr bool scatter = Tile >= 4 && !Expanded && Outputs == 2 &&
         (FusedGate ? ((Kind == 16 || Kind == 19 || Kind == 22) &&
-                      (Tile <= 10 || (Tile == 12 && Kind != 16) || (Tile == 16 && Kind != 19)))
-                   : ((Kind == 18 && Staged) || (Kind == 22 && Tile >= 6)));
+                      (Tile <= 10 || (Tile == 12 && Kind != 16) || Tile == 16))
+                   : (Staged || (Kind == 22 && Tile >= 6)));
     if constexpr (scatter) {
         constexpr unsigned Stride = Tile <= 8 ? 4 : Tile <= 16 ? 2 : 1;
 #pragma unroll
