@@ -1478,7 +1478,7 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Batch>
 static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block* input,
                                 float* output, unsigned rows, unsigned columns, bool down) {
-    const unsigned outputs = down ? ShortIqRows<Kind, false> : ShortIqRows<Kind, true>;
+    const unsigned outputs = down ? BatchRows<Kind, false> : BatchRows<Kind, true>;
     const dim3 grid((rows - 1) / (outputs * Q8Waves) + 1, count);
     if (down)
         batched_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns);

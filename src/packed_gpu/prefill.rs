@@ -2388,6 +2388,18 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn iq2xxs_selectors_match_every_magnitude_and_sign_combination() -> io::Result<()> {
+        let mut weights = vec![0u8; 32768 * 66];
+        for (code, block) in weights.chunks_exact_mut(66).enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2] = code as u8;
+            block[6] = (code >> 8) as u8;
+        }
+        check_iq_selectors(TensorType::Iq2Xxs, &weights)
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn iq2xs_selectors_match_every_magnitude_and_sign_combination() -> io::Result<()> {
         let mut weights = vec![0u8; 65536 * 74];
         for (code, block) in weights.chunks_exact_mut(74).enumerate() {
@@ -2421,26 +2433,30 @@ mod tests {
                 "upload IQ routes",
                 ds_gpu_upload(routes.address, uses.as_ptr().cast(), routes.bytes),
             )?;
-            check(
-                "run IQ rows",
-                ds_gpu_prefill_expert_q8(
-                    kind as u32,
-                    matrix.address,
-                    std::ptr::null(),
-                    input.address,
-                    output.address,
-                    routes.address,
-                    rows_count as u32,
-                    256,
-                    8,
-                    true,
-                    std::ptr::null_mut(),
-                    0,
-                    false,
-                    false,
-                    false,
-                ),
-            )?;
+            // Exercise the short pair path for IQ2_XXS.
+            let batch = if kind == TensorType::Iq2Xxs { 2 } else { 8 };
+            for first in (0..8).step_by(batch) {
+                check(
+                    "run IQ rows",
+                    ds_gpu_prefill_expert_q8(
+                        kind as u32,
+                        matrix.address,
+                        std::ptr::null(),
+                        input.at(first * codes[0].len()),
+                        output.address,
+                        routes.at(first * size_of::<PrefillUse>()),
+                        rows_count as u32,
+                        256,
+                        batch as u32,
+                        true,
+                        std::ptr::null_mut(),
+                        0,
+                        false,
+                        false,
+                        false,
+                    ),
+                )?;
+            }
             check(
                 "read IQ rows",
                 ds_gpu_download(values.as_mut_ptr().cast(), output.address, output.bytes),

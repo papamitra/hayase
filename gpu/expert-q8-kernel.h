@@ -131,11 +131,15 @@ __device__ __forceinline__ ExpertWeightGroup signed_iq_group(uint64_t grid, unsi
 #if !defined(__HIP__)
 // Each PRMT selector has two bits for the magnitude and one for the sign.
 // Derive both tables from GGML so scalar and packed paths share the same grid.
-struct Iq2XsSelectors {
+struct Iq2Selectors {
     unsigned levels[512]{};
+    unsigned xxs[256]{};
     unsigned signs[128]{};
 
-    __device__ constexpr Iq2XsSelectors() {
+    __device__ constexpr Iq2Selectors() {
+        for (unsigned i = 0; i < 256; ++i)
+            for (unsigned j = 0; j < 8; ++j)
+                xxs[i] |= ((iq2xxs_grid[i] >> (8 * j + 4)) & 3u) << (4 * j);
         for (unsigned i = 0; i < 512; ++i)
             for (unsigned j = 0; j < 8; ++j) {
                 const unsigned level = (iq2xs_grid[i] >> (8 * j)) & 255;
@@ -146,7 +150,7 @@ struct Iq2XsSelectors {
                 signs[i] |= ((ksigns_iq2xs[i] >> j) & 1u) << (4 * j + 2);
     }
 };
-static __device__ const Iq2XsSelectors iq2xs_selectors{};
+static __device__ const Iq2Selectors iq2_selectors{};
 #endif
 
 template <unsigned Kind, bool WideGate = false, bool ShortTile = false>
@@ -169,6 +173,12 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
 #if defined(__HIP__)
         return signed_iq_group(grid, raw, scale);
 #else
+        if constexpr (ShortTile && !WideGate) {
+            const unsigned select = iq2_selectors.xxs[codes[slice]] | iq2_selectors.signs[raw];
+            constexpr unsigned positive = 0x002b1908u, negative = 0x00d5e7f8u;
+            return {__byte_perm(positive, negative, select),
+                    __byte_perm(positive, negative, select >> 16), scale};
+        }
         if constexpr (WideGate) {
             // IQ2_XXS stores seven signs and completes even parity.
             signs = raw | ((__popc(raw) & 1) << 7);
@@ -182,7 +192,7 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
 #if defined(__HIP__)
         return signed_iq_group(iq2xs_grid[code & 511], code >> 9, scale);
 #else
-        const unsigned select = iq2xs_selectors.levels[code & 511] | iq2xs_selectors.signs[code >> 9];
+        const unsigned select = iq2_selectors.levels[code & 511] | iq2_selectors.signs[code >> 9];
         constexpr unsigned positive = 0x002b1908u, negative = 0x00d5e7f8u;
         return {__byte_perm(positive, negative, select),
                 __byte_perm(positive, negative, select >> 16), scale};
@@ -244,7 +254,7 @@ __device__ __forceinline__ float q8_partial(
     return fmaf(float(dot), weight.scale * block.scale, sum);
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Paired>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Paired, bool Compact>
 __device__ __forceinline__ float2 expert_q8_row(const uint8_t* row, const ExpertQ8Block* lhs,
     const ExpertQ8Block* rhs, unsigned columns, unsigned lane) {
     float left = 0;
@@ -288,7 +298,7 @@ __device__ __forceinline__ float2 expert_q8_row(const uint8_t* row, const Expert
             left = apply(lhs, left);
             if constexpr (Paired) right = apply(rhs, right);
         } else {
-            const auto weight = expert_weight_group<Kind>(block, within / 8);
+            const auto weight = expert_weight_group<Kind, false, Compact && Kind == 16>(block, within / 8);
             left = q8_partial(weight, lhs, group, left);
             if constexpr (Paired) right = q8_partial(weight, rhs, group, right);
         }
@@ -300,7 +310,7 @@ __device__ __forceinline__ float2 expert_q8_row(const uint8_t* row, const Expert
     return make_float2(left, right);
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, bool Compact = true>
 __device__ __forceinline__ void apply_expert_q8_pair(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, unsigned rows, unsigned columns, unsigned row_id,
     unsigned lane, bool paired, PrefillExpertUse a, PrefillExpertUse b) {
@@ -309,12 +319,12 @@ __device__ __forceinline__ void apply_expert_q8_pair(const uint8_t* weights, con
     const auto* rhs = inputs + uint64_t(b.token) * stride;
     const auto offset = uint64_t(row_id) * (columns / Elements) * Bytes;
     const auto* row = weights + offset;
-    auto result = paired ? expert_q8_row<Kind, Elements, Bytes, true>(row, lhs, rhs, columns, lane)
-                         : expert_q8_row<Kind, Elements, Bytes, false>(row, lhs, rhs, columns, lane);
+    auto result = paired ? expert_q8_row<Kind, Elements, Bytes, true, Compact>(row, lhs, rhs, columns, lane)
+                         : expert_q8_row<Kind, Elements, Bytes, false, Compact>(row, lhs, rhs, columns, lane);
     if constexpr (FusedGate) {
         const auto* up_row = up + offset;
-        const auto u = paired ? expert_q8_row<Kind, Elements, Bytes, true>(up_row, lhs, rhs, columns, lane)
-                              : expert_q8_row<Kind, Elements, Bytes, false>(up_row, lhs, rhs, columns, lane);
+        const auto u = paired ? expert_q8_row<Kind, Elements, Bytes, true, Compact>(up_row, lhs, rhs, columns, lane)
+                              : expert_q8_row<Kind, Elements, Bytes, false, Compact>(up_row, lhs, rhs, columns, lane);
         if (lane == 0) {
             result.x = expert_activation(result.x, u.x, a.scale);
             if (paired) result.y = expert_activation(result.y, u.y, b.scale);
@@ -716,6 +726,15 @@ struct Q8MergedBatch {
     unsigned first[MaxQ8Pairs];
 };
 
+// Only batch down projections share activations across adjacent rows on CUDA.
+// Keep the prefill grid and the gate/up register footprint unchanged.
+template <unsigned Kind, bool Gate>
+constexpr unsigned BatchRows =
+#if !defined(__HIP__)
+    !Gate && (Kind == 16 || Kind == 19) ? 2u :
+#endif
+    ShortIqRows<Kind, Gate>;
+
 template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch>
 __global__ void batched_expert_q8(
 #if !defined(__HIP__)
@@ -723,7 +742,7 @@ __global__ void batched_expert_q8(
 #endif
     Batch batch, const ExpertQ8Block* inputs, float* output,
     unsigned rows, unsigned columns) {
-    constexpr unsigned Outputs = ShortIqRows<Kind, FusedGate>;
+    constexpr unsigned Outputs = BatchRows<Kind, FusedGate>;
     const unsigned row_id = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
     if (row_id >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
@@ -772,7 +791,7 @@ __global__ void batched_expert_q8(
                 inputs, output, use, rows, columns, row_id, lane, 1, nullptr, 0, !FusedGate);
         }
     } else {
-        apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
+        apply_expert_q8_pair<Kind, Elements, Bytes, FusedGate, !Batch::merged>(FusedGate ? pair.gate : pair.down,
             pair.up, inputs, output, rows, columns, row_id, lane, paired, a, b);
     }
 }

@@ -10,7 +10,7 @@
 
 - **R9700 inference.** Hayase now selects six of 384 experts within one GPU wave, reads groups of four logits for greedy selection and reduces data movement in residual calculations. These optimizations adapt [Plasm](https://github.com/ROCm/plasm) techniques to the HIP backend. DSpark passes its short Markov input directly to the GPU kernel, avoiding a blocking copy during drafting. Presets and quantization are unchanged.
 
-- **GB10 expert kernels.** CUDA now decodes signed IQ2_XS weights with byte permutations during prefill and generation. Short groups of tokens routed to the same expert use smaller tiles or parallel reductions for IQ1_S, IQ2_XXS and IQ2_XS. No preset changes are needed.
+- **GB10 expert kernels.** CUDA uses byte permutations to decode IQ2_XS weights and short IQ2_XXS projections. Batched IQ1_S and IQ2_XXS down projections reuse each activation across two output rows. Short groups of tokens routed to the same expert use smaller tiles or parallel reductions for IQ1_S, IQ2_XXS and IQ2_XS. No preset changes are needed.
 
 - **GB10 expert processing.** More IQ formats now share input tiles during prompt processing. With `--io-uring`, parallel readers can prefetch prompt weights into spare buffers while fixed buffers remain available for decoding and draft verification. No additional cache allocation is required.
 
