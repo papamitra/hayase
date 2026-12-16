@@ -2383,6 +2383,23 @@ mod tests {
             block[34] = ((row >> 8) & 7) as u8;
             block[35] = if row >= 2048 { 0x80 } else { 0 };
         }
+        check_iq_selectors(TensorType::Iq1S, &weights)
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn iq2xs_selectors_match_every_magnitude_and_sign_combination() -> io::Result<()> {
+        let mut weights = vec![0u8; 65536 * 74];
+        for (code, block) in weights.chunks_exact_mut(74).enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2..4].copy_from_slice(&(code as u16).to_le_bytes());
+        }
+        check_iq_selectors(TensorType::Iq2Xs, &weights)
+    }
+
+    fn check_iq_selectors(kind: TensorType, weights: &[u8]) -> io::Result<()> {
+        let stride = kind.block().1 as usize;
+        let rows_count = weights.len() / stride;
         // Eight one-hot activations expose each signed byte before reduction.
         let mut codes = [[0u8; 8 * 36]; 8];
         let uses = std::array::from_fn::<_, 8, _>(|i| PrefillUse {
@@ -2394,26 +2411,26 @@ mod tests {
             row[..4].copy_from_slice(&1f32.to_le_bytes());
             row[4 + i] = 1;
         }
-        let matrix = upload(&weights)?;
+        let matrix = upload(weights)?;
         let input = upload(codes.as_flattened())?;
         let routes = Buffer::new(size_of_val(&uses))?;
-        let output = Buffer::new(ROWS * 8 * 4)?;
-        let mut values = vec![0f32; ROWS * 8];
+        let output = Buffer::new(rows_count * 8 * 4)?;
+        let mut values = vec![0f32; rows_count * 8];
         unsafe {
             check(
-                "upload IQ1 routes",
+                "upload IQ routes",
                 ds_gpu_upload(routes.address, uses.as_ptr().cast(), routes.bytes),
             )?;
             check(
-                "run IQ1 rows",
+                "run IQ rows",
                 ds_gpu_prefill_expert_q8(
-                    19,
+                    kind as u32,
                     matrix.address,
                     std::ptr::null(),
                     input.address,
                     output.address,
                     routes.address,
-                    ROWS as u32,
+                    rows_count as u32,
                     256,
                     8,
                     true,
@@ -2425,15 +2442,15 @@ mod tests {
                 ),
             )?;
             check(
-                "read IQ1 rows",
+                "read IQ rows",
                 ds_gpu_download(values.as_mut_ptr().cast(), output.address, output.bytes),
             )?;
         }
-        for (i, rows) in values.chunks_exact(ROWS).enumerate() {
+        for (i, rows) in values.chunks_exact(rows_count).enumerate() {
             let mut x = [0.; 256];
             x[i] = 1.;
-            for (row, block) in weights.chunks_exact(50).enumerate() {
-                let expected = crate::packed_gpu::cpu_expert::dot(TensorType::Iq1S, block, &x);
+            for (row, block) in weights.chunks_exact(stride).enumerate() {
+                let expected = crate::packed_gpu::cpu_expert::dot(kind, block, &x);
                 assert_eq!(rows[row], expected, "row {row}, lane {i}");
             }
         }

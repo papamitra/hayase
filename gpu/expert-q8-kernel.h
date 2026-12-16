@@ -128,6 +128,27 @@ __device__ __forceinline__ ExpertWeightGroup signed_iq_group(uint64_t grid, unsi
 }
 #endif
 
+#if !defined(__HIP__)
+// Each PRMT selector has two bits for the magnitude and one for the sign.
+// Derive both tables from GGML so scalar and packed paths share the same grid.
+struct Iq2XsSelectors {
+    unsigned levels[512]{};
+    unsigned signs[128]{};
+
+    __device__ constexpr Iq2XsSelectors() {
+        for (unsigned i = 0; i < 512; ++i)
+            for (unsigned j = 0; j < 8; ++j) {
+                const unsigned level = (iq2xs_grid[i] >> (8 * j)) & 255;
+                levels[i] |= (level >> 4) << (4 * j); // 8, 25, 43 -> 0, 1, 2
+            }
+        for (unsigned i = 0; i < 128; ++i)
+            for (unsigned j = 0; j < 8; ++j)
+                signs[i] |= ((ksigns_iq2xs[i] >> j) & 1u) << (4 * j + 2);
+    }
+};
+static __device__ const Iq2XsSelectors iq2xs_selectors{};
+#endif
+
 template <unsigned Kind, bool WideGate = false, bool ShortTile = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
@@ -157,12 +178,14 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
 #endif
     } else if constexpr (Kind == 17) {
         const unsigned code = le(block + 2 + group * 2, 2);
-        grid = iq2xs_grid[code & 511];
         scale = base * (0.5f + ((block[66 + chunk] >> (4 * (slice / 2))) & 15)) * 0.25f;
 #if defined(__HIP__)
-        return signed_iq_group(grid, code >> 9, scale);
+        return signed_iq_group(iq2xs_grid[code & 511], code >> 9, scale);
 #else
-        signs = ksigns_iq2xs[code >> 9];
+        const unsigned select = iq2xs_selectors.levels[code & 511] | iq2xs_selectors.signs[code >> 9];
+        constexpr unsigned positive = 0x002b1908u, negative = 0x00d5e7f8u;
+        return {__byte_perm(positive, negative, select),
+                __byte_perm(positive, negative, select >> 16), scale};
 #endif
     } else if constexpr (Kind == 18) {
         const unsigned aux = le(block + 66 + chunk * 4, 4);
@@ -577,7 +600,10 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
     constexpr bool scatter = Tile >= 4 && !Expanded && Outputs == 2 &&
         (FusedGate ? ((Kind == 16 || Kind == 19 || Kind == 22) &&
                       (Tile <= 10 || (Tile == 12 && Kind != 16) || Tile == 16))
-                   : (Staged || (Kind == 22 && Tile >= 6)));
+                   : (Staged || (Kind == 22 && Tile >= 6) ||
+                      (Kind == 16 && (Tile == 8 || Tile == 12)) ||
+                      (Kind == 19 && (Tile == 6 || Tile == 8)) ||
+                      (Kind == 17 && Tile == 6)));
     if constexpr (scatter) {
         constexpr unsigned Stride = Tile <= 8 ? 4 : Tile <= 16 ? 2 : 1;
 #pragma unroll

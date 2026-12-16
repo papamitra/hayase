@@ -1306,10 +1306,18 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         }
         // For short runs, reducing each position in a subgroup also frees
         // registers for direct loads instead of shared-memory staging.
-        if constexpr (Kind == 19 || Kind == 22) {
-            if (up && tokens >= 4 && tokens <= 6) {
-                submit(packed_iq_rows<Kind, Bytes, true, 6>, (blocks + 1) / 2);
-                return;
+        if (tokens >= 4 && tokens <= 6) {
+            if constexpr (Kind == 17 || Kind == 19 || Kind == 22) {
+                if (up) {
+                    submit(packed_iq_rows<Kind, Bytes, true, 6>, (blocks + 1) / 2);
+                    return;
+                }
+            }
+            if constexpr (Kind == 17 || Kind == 19) {
+                if (!up) {
+                    submit(packed_iq_rows<Kind, Bytes, false, 6>, (blocks + 1) / 2);
+                    return;
+                }
             }
         }
         // Staging uses block-wide barriers and aligned 16-byte copies.

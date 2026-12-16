@@ -37,6 +37,7 @@ fn main() {
     // Share the GGML lookup tables with the host worker.
     let header = std::fs::read_to_string("gpu/ggml-codebooks.h")
         .unwrap()
+        .replace("__device__ constexpr uint", "__device__ const uint")
         .replace("const Iq1Entry ", "const uint64_t ");
     let mut tables = String::new();
     for entry in header.split("static __device__ const uint").skip(1) {
