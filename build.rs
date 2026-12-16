@@ -15,6 +15,7 @@ fn main() {
         "cuda/q8-window.cuh",
         "cuda/compact-q4.cuh",
         "cuda/output-q6.cuh",
+        "cuda/iq1-short.cuh",
         "cuda/expert-graph.cuh",
         "cuda/gumbel.cuh",
         "gpu/residual-kernel.h",

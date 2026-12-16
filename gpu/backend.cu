@@ -24,6 +24,7 @@
 #include "../cuda/q8-window.cuh"
 #include "../cuda/compact-q4.cuh"
 #include "../cuda/output-q6.cuh"
+#include "../cuda/iq1-short.cuh"
 #endif
 #include "tiled-attention-kernel.h"
 // The compact grid contains sorted eight-key blocks for each query.
@@ -1514,6 +1515,12 @@ static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const
     }
     Q8ExpertBatch batch{};
     for (unsigned i = 0; i < count; ++i) batch.pairs[i] = items[i];
+#if !defined(__HIP__)
+    if constexpr (Kind == 19) {
+        if (!down && count <= 6 && rows == 2304 && columns == 5120 &&
+            launch_iq1_short_gate(batch, count, input, output)) return;
+    }
+#endif
     launch_expert_batch<Kind, Elements, Bytes>(batch, count, input, output, rows, columns, down);
 }
 

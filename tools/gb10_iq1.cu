@@ -11,6 +11,7 @@
 #include "../gpu/quant-kernel.h"
 #include "../gpu/attention-kernel.h"
 #include "../gpu/expert-q8-kernel.h"
+#include "../cuda/iq1-short.cuh"
 
 #define CHECK(call) do { auto err = (call); if (err != cudaSuccess) { \
     fprintf(stderr, "%d: %s\n", __LINE__, cudaGetErrorString(err)); exit(1); } } while (0)
@@ -106,6 +107,26 @@ void launch(Q8ExpertBatch batch, unsigned count, ExpertQ8Block* x, float* out) {
     dim3 grid(rows / (BatchRows<Kind, Gate> * Q8Waves), count);
     batched_expert_q8<Kind, 256, 50, Gate><<<grid, Threads>>>(batch, x, out, rows, Gate ? 5120 : 2304);
 }
+
+template<unsigned Variants, typename Run>
+void measure(Run run, unsigned repetitions, cudaEvent_t start, cudaEvent_t end) {
+    float us[Variants][11];
+    for (unsigned j = 0; j < 11; ++j) for (unsigned z = 0; z < Variants; ++z) {
+        unsigned k = (j + z) % Variants;
+        run(k);
+        CHECK(cudaEventRecord(start));
+        for (unsigned i = 0; i < repetitions; ++i) run(k);
+        CHECK(cudaEventRecord(end));
+        CHECK(cudaEventSynchronize(end));
+        float ms;
+        CHECK(cudaEventElapsedTime(&ms, start, end));
+        us[k][j] = ms * 1000 / repetitions;
+    }
+    for (auto& t : us) {
+        std::sort(t, t + 11);
+        printf(" %.2f", t[5]);
+    }
+}
 }
 int main() {
     std::mt19937 rng(42);
@@ -137,6 +158,37 @@ int main() {
     cudaEvent_t start, end;
     CHECK(cudaEventCreate(&start));
     CHECK(cudaEventCreate(&end));
+    puts("pairs pattern(0=mixed) generic_us short_us");
+    for (unsigned n = 1; n <= 6; ++n) for (unsigned pattern : {0, 1, 2}) {
+        Q8ExpertBatch batch{};
+        unsigned slots = 0;
+        for (unsigned j = 0; j < n; ++j) {
+            auto& p = batch.pairs[j];
+            p.gate = raw + j * 2 * Matrix;
+            p.up = p.gate + Matrix;
+            p.hidden_slot = slots;
+            p.count = pattern ? pattern : 2 - j % 2;
+            for (unsigned i = 0; i < p.count; ++i)
+                p.uses[i] = {(slots + i + 3) % 6, 35 - slots - i, 0.13f * (j + 1 + i)};
+            slots += p.count;
+        }
+        auto run = [&](bool fast) {
+            if (fast && launch_iq1_short_gate(batch, n, input, out)) return;
+            launch<19,true>(batch, n, input, out);
+        };
+        size_t size = slots * 2304 * sizeof(float);
+        std::vector<uint8_t> bits[2];
+        for (unsigned k : {0, 1}) {
+            bits[k].resize(size);
+            CHECK(cudaMemset(out, k + 1, size));
+            run(k);
+            CHECK(cudaMemcpy(bits[k].data(), out, size, cudaMemcpyDeviceToHost));
+        }
+        if (bits[0] != bits[1]) return 4;
+        printf("%u %u", n, pattern);
+        measure<2>(run, 32, start, end);
+        puts("");
+    }
     puts("projection experts uses raw_us tile_us fixed_raw_us planes_us");
     for (bool gate : {true, false}) for (unsigned n : {6, 12, 18}) for (unsigned uses : {1, 2}) {
         Q8ExpertBatch batches[4]{};
@@ -172,23 +224,8 @@ int main() {
             CHECK(cudaMemcpy(results[k].data(), out, size, cudaMemcpyDeviceToHost));
         }
         for (unsigned k : {1, 2, 3}) if (results[0] != results[k]) return 3;
-        float us[4][11];
-        for (unsigned j = 0; j < 11; ++j) for (unsigned z : {0, 1, 2, 3}) {
-            unsigned k = (j + z) % 4;
-            run(k);
-            CHECK(cudaEventRecord(start));
-            for (unsigned i = 0; i < 16; ++i) run(k);
-            CHECK(cudaEventRecord(end));
-            CHECK(cudaEventSynchronize(end));
-            float ms;
-            CHECK(cudaEventElapsedTime(&ms, start, end));
-            us[k][j] = ms * 1000 / 16;
-        }
         printf("%s %u %u", gate ? "gate" : "down", n, uses);
-        for (auto& t : us) {
-            std::sort(t, t + 11);
-            printf(" %.2f", t[5]);
-        }
+        measure<4>(run, 16, start, end);
         puts("");
     }
 }
