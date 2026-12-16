@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 IQ1_S experts.** CUDA now decodes eight weights with two byte permutations during prompt processing and generation. The lookup table takes half the space and preserves the original signed values and accumulation order.
+
 - **GB10 inference.** The optional `configs/gb10-quality.toml` preset keeps all six routed experts for prompt processing, decoding and draft verification. It uses 2,048-token prompt batches and up to five DSpark proposals. Provide a routing profile and DSpark weights as for `gb10-fast.toml`. Cache misses can increase SSD reads.
 
 - **DeepSeek V4.1 Flash 1214.** Hayase can now read the IQ4_NL Engram table in UD-IQ1_M GGUF shards. Both GPU backends unpack the selected rows directly from the original weights.

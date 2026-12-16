@@ -146,7 +146,11 @@ __device__ float unpack(const uint8_t* b, unsigned i) {
     if constexpr (Kind == 19) {
         const auto high = le(b + 34 + 2 * group, 2);
         const auto code = b[2 + i / 8] | (((high >> (3 * sub)) & 7) << 8);
+#if defined(__HIP__)
         const auto level = int8_t(iq1s_grid[code] >> (element * 8));
+#else
+        const int level = int((iq1s_grid[code].selectors >> (element * 4)) & 3) - 1;
+#endif
         const float shift = (high & 0x8000) ? -0.125f : 0.125f;
         return half_value(b) * (2 * ((high >> 12) & 7) + 1) * (level + shift);
     }

@@ -177,29 +177,25 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
     } else if constexpr (Kind == 19) {
         const unsigned high = le(block + 34 + chunk * 2, 2);
         const unsigned code = block[2 + group] | (((high >> (3 * slice)) & 7) << 8);
+#if defined(__HIP__)
         const int offset = (high & 0x8000) ? -1 : 1;
         grid = iq1s_grid[code];
         uint32_t values[2] = {};
-#if !defined(__HIP__)
-        if constexpr (WideGate) {
-            // 8*x - 1 = 8*(x - 1) + 7. Mask to five bits per byte
-            // before adding 31 so carries cannot cross byte boundaries.
-#pragma unroll
-            for (unsigned i = 0; i < 2; ++i) {
-                constexpr uint32_t mask = 0x1f1f1f1fu;
-                const uint32_t x = uint32_t(grid >> (32 * i)) & mask;
-                const uint32_t y = x + (offset < 0 ? mask : 0u);
-                values[i] = ((y & mask) << 3) | (offset < 0 ? 0x07070707u : 0x01010101u);
-            }
-            return {values[0], values[1], base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
-        }
-#endif
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             const int level = int8_t(grid >> (i * 8));
             values[i / 4] |= uint32_t(uint8_t(level * 8 + offset)) << ((i % 4) * 8);
         }
         return {values[0], values[1], base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+#else
+        // Byte lookup inspired by Basalt's packed vector dots:
+        // https://github.com/jesdga95/basalt/blob/16917ab4852388d97dd2fe8da85284fef3a2c7f4/src/kernels/cuda/iq_kernels_vecdot.cuh
+        // Three signed bytes encode 8*level + offset for levels -1, 0, 1.
+        const unsigned idx = iq1s_grid[code].selectors;
+        const unsigned table = (high & 0x8000) ? 0x0007fff7u : 0x000901f9u;
+        return {__byte_perm(table, 0, idx), __byte_perm(table, 0, idx >> 16),
+                base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+#endif
     } else if constexpr (Kind == 22) {
         const unsigned code = block[2 + group] | (((block[66 + chunk] >> (2 * slice)) & 3) << 8);
         grid = iq2s_grid[code];

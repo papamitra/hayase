@@ -505,7 +505,20 @@ static __device__ const uint32_t iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
-static __device__ const uint64_t iq1s_grid[2048] = {
+#if defined(__HIP__)
+using Iq1Entry = uint64_t;
+#else
+// Pack eight levels (-1, 0, 1) into selectors for two CUDA byte permutations.
+// The source literals remain the original GGML grid for the CPU and HIP.
+struct Iq1Entry {
+    uint32_t selectors = 0;
+    constexpr Iq1Entry(uint64_t levels) {
+        for (unsigned i = 0; i < 8; ++i)
+            selectors |= unsigned(int8_t(levels >> (8 * i)) + 1) << (4 * i);
+    }
+};
+#endif
+static __device__ const Iq1Entry iq1s_grid[2048] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,
     0xffffffffff01ff01, 0xffffffffff0101ff, 0xffffffffff010101, 0xffffffff00ff0000,

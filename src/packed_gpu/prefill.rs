@@ -2381,6 +2381,74 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
+    fn iq1_selectors_match_every_host_grid_entry_and_shift() -> io::Result<()> {
+        const ROWS: usize = 4096;
+        let mut weights = vec![0u8; ROWS * 50];
+        for (row, block) in weights.chunks_exact_mut(50).enumerate() {
+            block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            block[2] = row as u8;
+            block[34] = ((row >> 8) & 7) as u8;
+            block[35] = if row >= 2048 { 0x80 } else { 0 };
+        }
+        // Eight one-hot activations expose each signed byte before reduction.
+        let mut codes = [[0u8; 8 * 36]; 8];
+        let uses = std::array::from_fn::<_, 8, _>(|i| PrefillUse {
+            token: i as u32,
+            slot: i as u32,
+            scale: 1.,
+        });
+        for (i, row) in codes.iter_mut().enumerate() {
+            row[..4].copy_from_slice(&1f32.to_le_bytes());
+            row[4 + i] = 1;
+        }
+        let matrix = upload(&weights)?;
+        let input = upload(codes.as_flattened())?;
+        let routes = Buffer::new(size_of_val(&uses))?;
+        let output = Buffer::new(ROWS * 8 * 4)?;
+        let mut values = vec![0f32; ROWS * 8];
+        unsafe {
+            check(
+                "upload IQ1 routes",
+                ds_gpu_upload(routes.address, uses.as_ptr().cast(), routes.bytes),
+            )?;
+            check(
+                "run IQ1 rows",
+                ds_gpu_prefill_expert_q8(
+                    19,
+                    matrix.address,
+                    std::ptr::null(),
+                    input.address,
+                    output.address,
+                    routes.address,
+                    ROWS as u32,
+                    256,
+                    8,
+                    true,
+                    std::ptr::null_mut(),
+                    0,
+                    false,
+                    false,
+                    false,
+                ),
+            )?;
+            check(
+                "read IQ1 rows",
+                ds_gpu_download(values.as_mut_ptr().cast(), output.address, output.bytes),
+            )?;
+        }
+        for (i, rows) in values.chunks_exact(ROWS).enumerate() {
+            let mut x = [0.; 256];
+            x[i] = 1.;
+            for (row, block) in weights.chunks_exact(50).enumerate() {
+                let expected = crate::packed_gpu::cpu_expert::dot(TensorType::Iq1S, block, &x);
+                assert_eq!(rows[row], expected, "row {row}, lane {i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
     fn mixed_iq_batches_match_separate_pairs() -> io::Result<()> {
         const ROWS: usize = 17;
         const COLS: usize = 512;
