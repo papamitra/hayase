@@ -42,18 +42,6 @@ __device__ __forceinline__ float attention_xor(float x, unsigned distance) {
     return q8_xor(x, distance);
 }
 
-template <bool Batched>
-__device__ __forceinline__ float attention_sum(float value, unsigned lane) {
-#if defined(__HIP__) && defined(__gfx1201__)
-    // A single query benefits from fused DPP adds. Multiple queries
-    // hide shuffle latency by processing several heads concurrently.
-    if constexpr (!Batched) return reduce_wave32(value, lane);
-#endif
-#pragma unroll
-    for (unsigned d = Q8Width / 2; d; d /= 2) value += attention_xor<Batched>(value, d);
-    return value;
-}
-
 template <unsigned HeadsPerWave = 1, bool Batched = false, unsigned Block = AttentionThreads, bool Full = false, bool Pair = false, typename Selection>
 __device__ __forceinline__ void score_tile(float* partials, const float* query, const __half2* raw,
                                const __half2* extra, unsigned heads, unsigned raw_rows,
@@ -165,7 +153,8 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
             }
 #pragma unroll
             for (unsigned h = 0; h < HeadsPerWave; ++h) {
-                dot[h] = attention_sum<Batched>(dot[h], lane);
+#pragma unroll
+                for (unsigned d = Q8Width / 2; d; d /= 2) dot[h] += attention_xor<Batched>(dot[h], d);
                 if (lane == j) logit[h] = dot[h] * scale;
             }
         }
@@ -177,7 +166,9 @@ __device__ __forceinline__ void score_tile(float* partials, const float* query, 
 #pragma unroll
         for (unsigned d = Q8Width / 2; d; d /= 2) maximum = fmaxf(maximum, attention_xor<Batched>(maximum, d));
         weight[h] = lane < rows ? expf(logit[h] - maximum) : 0.0f;
-        const float denominator = attention_sum<Batched>(weight[h], lane);
+        float denominator = weight[h];
+#pragma unroll
+        for (unsigned d = Q8Width / 2; d; d /= 2) denominator += attention_xor<Batched>(denominator, d);
         if constexpr (Full) {
             auto* tile = partials + ((head + h * Waves) * FullTiles + blockIdx.y) * WeightStride;
             if (!lane) {

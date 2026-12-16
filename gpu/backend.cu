@@ -2015,21 +2015,14 @@ extern "C" int ds_gpu_gather_attention_rows(const void* src, void* keys, void* v
     return RUNTIME(GetLastError)();
 }
 
-#if defined(__HIP__)
-// Plasm gfx1201 k_gemv_q8_b4_k256.asm, first two quad exchanges.
-__device__ __forceinline__ float quad_sum(float dot) {
-    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(dot));
-    asm volatile("v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(dot));
-    return dot;
-}
-
 // Each group of four lanes scores one 128-wide query head against a shared key.
+#if defined(__HIP__)
 __global__ void rectified_dot_scores(const float* keys, const float* query,
     const float* weights, float* scores, const unsigned* blocks, unsigned visible) {
     query += blockIdx.y * 4096;
     weights += blockIdx.y * 32;
     scores += blockIdx.y * gridDim.x;
-    __shared__ float partial[32];
+    __shared__ float partial[128];
     unsigned t = threadIdx.x, h = t / 4;
     float sum = 0;
     for (unsigned j = t % 4; j < 32; j += 4) {
@@ -2037,14 +2030,16 @@ __global__ void rectified_dot_scores(const float* keys, const float* query,
         float4 k = reinterpret_cast<const float4*>(keys)[index_key(blockIdx.x, gridDim.x, blocks, visible) * 32 + j];
         sum += q.x*k.x + q.y*k.y + q.z*k.z + q.w*k.w;
     }
-    const float dot = quad_sum(sum);
+    partial[t] = sum;
+    __syncthreads();
     if (t % 4 == 0) {
-        partial[h] = fmaxf(0.f, dot) * weights[h];
+        float dot = (sum + partial[t+1]) + (partial[t+2] + partial[t+3]);
+        partial[t] = fmaxf(0.f, dot) * weights[h];
     }
     __syncthreads();
     if (t == 0) {
         float score = 0;
-        for (unsigned i = 0; i < 32; ++i) score += partial[i];
+        for (unsigned i = 0; i < 128; i += 4) score += partial[i];
         scores[blockIdx.x] = score;
     }
 }
@@ -2092,12 +2087,8 @@ __global__ void batched_dot_scores(const T* keys, const float* query,
 #pragma unroll
     for (unsigned i = 0; i < IndexBatch; ++i) {
         float dot = sums[i];
-#if defined(__HIP__)
-        dot = quad_sum(dot);
-#else
         dot += q8_xor(dot, 1);
         dot += q8_xor(dot, 2);
-#endif
         if (t % 4 == 0) partial[i][h] = fmaxf(0.f, dot) * weights[h];
     }
     __syncthreads();
@@ -2132,7 +2123,8 @@ __global__ void score_long_index(const float* keys, const float* query,
             const float4 a = q[h * 32 + i * 4], b = key[i];
             dot += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
         }
-        dot = quad_sum(dot);
+        dot += attention_xor<true>(dot, 1);
+        dot += attention_xor<true>(dot, 2);
         // The original kernel rounds the weighted head before storing
         // it to shared memory. Do not fuse that product into the sum.
         {
