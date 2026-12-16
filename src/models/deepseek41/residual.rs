@@ -452,9 +452,25 @@ impl DeepSeek41<'_> {
         const WIDTH: usize = STREAMS * DIM;
         const PROJECTED: usize = WIDTH + DIM;
         let name = block(layer, "engram_kv.weight");
-        let batched = allow_q8_batch
-            && self.q8_engram
-            && n >= 128
+        // Share the projection weights across a short verification window.
+        // If any position already has a projection, the scalar path can reuse
+        // it and consume just the misses queued by prepare_engram.
+        #[cfg(feature = "cuda")]
+        let short = self.q8_engram
+            && (2..=crate::packed_gpu::MAX_OUTPUT_WINDOW).contains(&n)
+            && self.gpu.supports_projection_batch(layer, n)
+            && !self.engram.projections.get(module).is_some_and(|slots| {
+                (start..start + n).any(|pos| {
+                    let key = self.engram.rows(module, &self.history[..=pos]);
+                    slots[super::Engram::slot(&key, slots.len())]
+                        .as_ref()
+                        .is_some_and(|e| e.round_input && e.rows == key)
+                })
+            });
+        #[cfg(feature = "hip")]
+        let short = false;
+        let batched = self.q8_engram
+            && (short || allow_q8_batch && n >= 128)
             && matches!(
                 self.model.tensor(&name)?.kind,
                 TensorType::Q6K | TensorType::Q8_0
@@ -528,7 +544,7 @@ impl DeepSeek41<'_> {
                     profile.engram_projection_cache_hits += (count - unique + hits) as u64;
                     profile.engram_q8_1 += (unique - hits) as u64;
                 }
-                if hits == 0 {
+                if hits == 0 && !short {
                     keys.resize(keys.len().next_multiple_of(8), keys[0]);
                 }
                 projections.resize(keys.len() * PROJECTED, 0.);
@@ -543,6 +559,20 @@ impl DeepSeek41<'_> {
                         &name,
                         dst,
                     )?;
+                }
+                #[cfg(feature = "cuda")]
+                if short && let Some(slots) = self.engram.projections.get_mut(module) {
+                    for (key, values) in keys.iter().zip(projections.chunks_exact(PROJECTED)) {
+                        let i = super::Engram::slot(key, slots.len());
+                        let mut saved = slots[i].take().map_or_else(Vec::new, |e| e.values);
+                        saved.clear();
+                        saved.extend_from_slice(values);
+                        slots[i] = Some(super::EngramProjection {
+                            rows: *key,
+                            round_input: true,
+                            values: saved,
+                        });
+                    }
                 }
                 let weights = &self.engram.gate_weights[module];
                 let gate = |(stream, index): (&mut [f32], usize)| {

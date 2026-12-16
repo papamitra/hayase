@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 Engram.** Short verification windows can share one Engram projection across up to six positions. Existing projection cache entries still take precedence.
+
 - **GB10 sampling.** The CUDA server can share Gumbel noise between DSpark and the target to improve proposal acceptance. Enable `--dspark-gumbel` for unfiltered temperature-1 sampling without penalties. This changes fixed-seed output and is off by default.
 
 - **GB10 Engram reads.** With parallel weight reads enabled, Hayase can fetch Engram rows through io_uring while earlier layers run. If the ring cannot be created, Hayase keeps using its worker threads.

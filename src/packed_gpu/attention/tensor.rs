@@ -177,9 +177,12 @@ impl PackedMatvec {
             .checked_mul(N)
             .ok_or_else(|| io::Error::other("gather width overflow"))?;
         let scratch = self.attention_pair_scratch()?;
+        // Short CUDA verification windows use the same warp reduction as
+        // individual projections. Larger tiles still require eight rows.
+        let short = cfg!(feature = "cuda") && n <= crate::packed_gpu::MAX_OUTPUT_WINDOW;
         if n == 0
             || n > scratch.capacity
-            || !n.is_multiple_of(8)
+            || (!short && !n.is_multiple_of(8))
             || !output.len().is_multiple_of(n)
             || !columns.is_multiple_of(256)
             || !matches!(matrix.kind, TensorType::Q8_0 | TensorType::Q6K)
@@ -1025,7 +1028,11 @@ mod tests {
             assert!(gpu.project_gathered_rows(&model, ("table", key), "matrix", dst, true)?);
         }
         assert!(expected.iter().any(|&x| x != 0.));
-        for count in [8, 16, 24, 32] {
+        #[cfg(feature = "cuda")]
+        let counts = [1, 2, 3, 4, 5, 6, 8, 16, 24, 32];
+        #[cfg(feature = "hip")]
+        let counts = [8, 16, 24, 32];
+        for count in counts {
             let mut actual = vec![0.; count * OUTPUT];
             gpu.project_gathered_batch(&model, "table", &keys[..count], "matrix", &mut actual)?;
             assert!(
