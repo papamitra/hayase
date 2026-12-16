@@ -100,6 +100,17 @@ def request(url, key, history, turn):
                 first_ns=first - start, decode_ns=end - first)
 
 
+def summary(turns):
+    # Weight by elapsed time. Averaging per-turn rates favors short answers.
+    decode = sum(t["decode_ns"] for t in turns)
+    output = sum(t["output"] for t in turns)
+    first = sum(t["first_ns"] for t in turns)
+    return dict(turns=len(turns), tokens=output, first_s=turns[0]["first_ns"] / 1e9,
+                total_first_s=first / 1e9, decode_s=decode / 1e9,
+                decode_tps=output * 1e9 / decode, end_to_end_tps=output * 1e9 / (first + decode),
+                turn_tps=[round(t["output"] * 1e9 / t["decode_ns"], 2) for t in turns])
+
+
 def run(args, messages):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -124,11 +135,22 @@ def run(args, messages):
                 raise TimeoutError("startup")
         else:
             raise RuntimeError("server exited")
-        print(json.dumps(dict(startup_s=time.monotonic() - start)), flush=True)
+        startup_s = time.monotonic() - start
+        if not args.summary_only:
+            print(json.dumps(dict(startup_s=startup_s)), flush=True)
+        turns = []
         history = [{"role": "system", "content": SYSTEM}]
         for index, text in enumerate(messages):
             history.append({"role": "user", "content": text})
-            print(json.dumps(request(url, key, history, index)), flush=True)
+            result = request(url, key, history, index)
+            if args.summary_only:
+                turns.append(result)
+            else:
+                print(json.dumps(result), flush=True)
+        if args.summary_only:
+            if len(turns) != len(LIMITS):
+                raise ValueError("Expected six turns")
+            print(json.dumps(dict(startup_s=startup_s, **summary(turns))), flush=True)
     finally:
         proc.terminate()
         proc.wait(timeout=15)
@@ -138,6 +160,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/hayase"))
     parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--summary-only", action="store_true",
+                        help="Print only aggregate counts and timings after all six turns")
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("inputs", type=Path)
     parser.add_argument("options", nargs=argparse.REMAINDER)
