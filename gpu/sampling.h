@@ -140,3 +140,7 @@ extern "C" int ds_gpu_sample(const float* logits, unsigned* data, size_t bytes, 
     draw<<<1,1>>>(s,limit,*opts);
     return RUNTIME(GetLastError)();
 }
+
+#if !defined(__HIP__)
+#include "../cuda/gumbel.cuh"
+#endif

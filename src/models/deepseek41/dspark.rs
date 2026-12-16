@@ -959,10 +959,25 @@ impl Drafter<'_> {
             self.context
                 .gpu
                 .enqueue_rows(self.context.model, MARKOV_OUTPUT, 0, &markov, VOCAB)?;
-            previous = self
-                .context
-                .gpu
-                .greedy_output_row(Some((&target.gpu, base_row)), VOCAB)?;
+            #[cfg(feature = "cuda")]
+            let preview = if target.gpu.shared_gumbel() {
+                Some(
+                    target
+                        .gpu
+                        .gumbel_pick(base_row, VOCAB, Some((&self.context.gpu, index)))?,
+                )
+            } else {
+                None
+            };
+            #[cfg(feature = "hip")]
+            let preview: Option<u32> = None;
+            previous = match preview {
+                Some(id) => id,
+                None => self
+                    .context
+                    .gpu
+                    .greedy_output_row(Some((&target.gpu, base_row)), VOCAB)?,
+            };
             candidates.push(Candidate {
                 token: previous,
                 confidence,

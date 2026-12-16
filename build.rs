@@ -14,6 +14,7 @@ fn main() {
         "cuda/q8-tensor.cuh",
         "cuda/q8-window.cuh",
         "cuda/expert-graph.cuh",
+        "cuda/gumbel.cuh",
         "gpu/residual-kernel.h",
         "gpu/ggml-codebooks.h",
     ] {

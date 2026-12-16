@@ -21,6 +21,15 @@ struct Options {
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "cuda")]
+    fn ds_cuda_gumbel(
+        logits: *const c_void,
+        bias: *const c_void,
+        scratch: *mut c_void,
+        n: u32,
+        seed: u64,
+        position: u64,
+    ) -> i32;
     fn ds_gpu_sample_workspace(n: u32, bytes: *mut usize) -> i32;
     fn ds_gpu_sample(
         logits: *const c_void,
@@ -35,6 +44,8 @@ pub(crate) struct Sampler {
     workspace: Buffer,
     vocab: u32,
     options: Option<Options>,
+    #[cfg(feature = "cuda")]
+    pub(crate) shared_gumbel: bool,
 }
 
 impl Sampler {
@@ -50,6 +61,8 @@ impl Sampler {
             workspace: Buffer::new(bytes)?,
             vocab: vocab as u32,
             options: None,
+            #[cfg(feature = "cuda")]
+            shared_gumbel: false,
         })
     }
 
@@ -110,10 +123,8 @@ impl PackedMatvec {
         self.sampler.as_ref().is_some_and(|s| s.options.is_some())
     }
 
-    /// Preview the sorted CDF draw without advancing the target or its penalties.
-    /// Keep SplitMix64 in sync with sampling::uniform in gpu/sampling.h.
     #[cfg(feature = "cuda")]
-    pub(crate) fn unfiltered_draw(&self, ahead: usize) -> Option<f64> {
+    fn unfiltered_options(&self) -> Option<Options> {
         let o = self.sampler.as_ref()?.options?;
         if o.temperature != 1.
             || o.top_p != 1.
@@ -125,6 +136,79 @@ impl PackedMatvec {
         {
             return None;
         }
+        Some(o)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn shared_gumbel(&self) -> bool {
+        self.sampler.as_ref().is_some_and(|s| s.shared_gumbel)
+            && self.unfiltered_options().is_some()
+    }
+
+    /// A biased row is a draft preview. Only the target commits a position.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gumbel_pick(
+        &mut self,
+        row: usize,
+        vocab: usize,
+        draft: Option<(&Self, usize)>,
+    ) -> io::Result<u32> {
+        let sampler = self
+            .sampler
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing GPU sampler"))?;
+        let options = self
+            .unfiltered_options()
+            .ok_or_else(|| io::Error::other("invalid Gumbel policy"))?;
+        if vocab != sampler.vocab as usize || row >= super::MAX_OUTPUT_WINDOW || vocab > 262144 {
+            return Err(io::Error::other("invalid Gumbel shape"));
+        }
+        let stride = vocab * size_of::<f32>();
+        self.output.require("sample logits", (row + 1) * stride)?;
+        let (bias, ahead) = if let Some((gpu, index)) = draft {
+            gpu.output.require("draft bias", stride)?;
+            (gpu.output.address, index)
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
+        let scratch = sampler.workspace.address;
+        let result = sampler.workspace.at(stride);
+        let logits = self.output.at(row * stride);
+        self.launch("Gumbel sample", |_| unsafe {
+            ds_cuda_gumbel(
+                logits,
+                bias,
+                scratch,
+                vocab as u32,
+                options.seed,
+                options.position + ahead as u64,
+            )
+        })?;
+        let mut id = 0u32;
+        self.download_bytes(result, (&mut id as *mut u32).cast(), size_of::<u32>())?;
+        if id as usize >= vocab {
+            return Err(io::Error::other("non-finite sampling scores"));
+        }
+        if draft.is_none() {
+            self.sampler
+                .as_mut()
+                .unwrap()
+                .options
+                .as_mut()
+                .unwrap()
+                .position += 1;
+        }
+        Ok(id)
+    }
+
+    /// Preview the sorted CDF draw without advancing the target or its penalties.
+    /// Keep SplitMix64 in sync with sampling::uniform in gpu/sampling.h.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn unfiltered_draw(&self, ahead: usize) -> Option<f64> {
+        if self.shared_gumbel() {
+            return None;
+        }
+        let o = self.unfiltered_options()?;
         let counter = o.position.wrapping_add(ahead as u64).wrapping_add(1);
         let mut z = o
             .seed
@@ -138,6 +222,10 @@ impl PackedMatvec {
         if !self.sampling() {
             debug_assert_eq!(row, 0);
             return self.greedy_output(None, vocab);
+        }
+        #[cfg(feature = "cuda")]
+        if self.shared_gumbel() {
+            return self.gumbel_pick(row, vocab, None);
         }
         let sampler = self.sampler.as_mut().unwrap();
         if vocab != sampler.vocab as usize || row >= super::MAX_OUTPUT_WINDOW {
@@ -167,6 +255,58 @@ impl PackedMatvec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn gpu_sampling_gumbel_previews_and_fallback() -> io::Result<()> {
+        // More than one final reduction pass, and an incomplete final tile.
+        const N: usize = 129280;
+        let mut gpu = PackedMatvec::new(4, 4096, 2 * N)?;
+        let mut bias = PackedMatvec::new(4, 4096, N)?;
+        gpu.sampler = Some(Sampler::reserve(N)?);
+        gpu.sampler.as_mut().unwrap().shared_gumbel = true;
+        let mut scores = vec![0.; 2 * N];
+        gpu.upload_activation(gpu.output.address, &scores)?;
+        bias.upload_activation(bias.output.address, &scores[..N])?;
+        let policy = Sampling {
+            temperature: 1.,
+            seed: Some(1214),
+            ..Default::default()
+        };
+        gpu.start_sampling(policy, &[])?;
+        assert!(gpu.unfiltered_draw(0).is_none());
+        let previews = (0..5)
+            .map(|i| gpu.gumbel_pick(i % 2, N, Some((&bias, i))))
+            .collect::<io::Result<Vec<_>>>()?;
+        for (i, &preview) in previews.iter().enumerate() {
+            // For uniform logits the maximum is at the largest uniform draw.
+            let expected = (0..N)
+                .max_by_key(|&id| {
+                    let counter = (i * 262144 + id + 1) as u64;
+                    let z = 1214u64.wrapping_add(counter.wrapping_mul(0x9e3779b97f4a7c15));
+                    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    (z ^ (z >> 31)) >> 12
+                })
+                .unwrap();
+            assert_eq!(preview as usize, expected);
+            assert_eq!(gpu.select_output(N, 0)?, preview);
+        }
+        gpu.start_sampling(policy, &[])?;
+        scores[N - 1] = 1000.;
+        bias.upload_activation(bias.output.address, &scores[..N])?;
+        assert_eq!(gpu.gumbel_pick(0, N, Some((&bias, 0)))?, (N - 1) as u32);
+        assert_eq!(gpu.select_output(N, 1)?, previews[0]);
+        scores[1] = f32::NAN;
+        scores[N + 13] = 1000.;
+        gpu.upload_activation(gpu.output.address, &scores)?;
+        assert!(gpu.select_output(N, 0).is_err());
+        gpu.start_sampling(Sampling { top_k: 2, ..policy }, &[])?;
+        assert!(!gpu.shared_gumbel());
+        assert_eq!(gpu.select_output(N, 1)?, 13);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the configured GPU"]
     fn gpu_sampling_filters_penalties_and_request_reset() -> io::Result<()> {

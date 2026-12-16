@@ -150,6 +150,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("speculative.auto_verify", "auto-verify", OFF),
     ("speculative.fast_verify", "fast-verify", OFF),
     ("speculative.cost_draft", "cost-draft", OFF),
+    ("speculative.dspark_gumbel", "dspark-gumbel", OFF),
     ("cache.route_history", "route-history", OFF),
     ("io.layer_lookahead", "layer-lookahead", OFF),
     ("gpu.iq_reuse", "iq-reuse", OFF),

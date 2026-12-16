@@ -230,6 +230,7 @@ pub(in crate::models) fn run_session(
     let mut tensor_prefill = false;
     let mut prefill_chunk = 1;
     let mut adaptive_ngram = false;
+    let mut dspark_gumbel = false;
     let mut dspark_resident_only = false;
     let mut auto_verify = false;
     let mut fast_verify = false;
@@ -324,6 +325,7 @@ pub(in crate::models) fn run_session(
             || arg == "--context"
             || arg == "--prefill-chunk"
             || arg == "--adaptive-ngram"
+            || arg == "--dspark-gumbel"
             || arg == "--dspark-resident-only"
             || arg == "--auto-verify"
             || arg == "--fast-verify"
@@ -550,6 +552,8 @@ pub(in crate::models) fn run_session(
             legacy_expert_q8 = true;
         } else if arg == "--adaptive-ngram" {
             adaptive_ngram = true;
+        } else if arg == "--dspark-gumbel" {
+            dspark_gumbel = true;
         } else if arg == "--dspark-resident-only" {
             dspark_resident_only = true;
         } else if arg == "--auto-verify" {
@@ -699,6 +703,9 @@ pub(in crate::models) fn run_session(
     }
     if draft_host_cache.is_some() && draft_path.is_none() {
         return Err("--dspark-host-cache-mib requires --dspark".into());
+    }
+    if dspark_gumbel && (!cfg!(feature = "cuda") || draft_path.is_none() || !serving) {
+        return Err("--dspark-gumbel requires the CUDA server and --dspark".into());
     }
     if draft_confidence.is_some() && draft_path.is_none() {
         return Err("--dspark-confidence requires --dspark".into());
@@ -991,6 +998,10 @@ pub(in crate::models) fn run_session(
         fp16_index,
     )?;
     engine.gpu.sampler = sampler;
+    #[cfg(feature = "cuda")]
+    if let Some(sampler) = &mut engine.gpu.sampler {
+        sampler.shared_gumbel = dspark_gumbel;
+    }
     if cpu_expert && !gpu_residual {
         return Err("--cpu-expert requires --gpu-residual".into());
     }
