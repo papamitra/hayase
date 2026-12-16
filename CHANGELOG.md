@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek V4.1 prompts.** The server and CLI now accept `engine.bos_policy` or `--bos-policy` to replace the initial BOS with a space (`space`) or skip it (`omit`). The default `model` preserves existing behavior.
+
 - **R9700 inference.** Hayase now selects six of 384 experts within one GPU wave, reads groups of four logits for greedy selection and reduces data movement in residual calculations. These optimizations adapt [Plasm](https://github.com/ROCm/plasm) techniques to the HIP backend. DSpark passes its short Markov input directly to the GPU kernel, avoiding a blocking copy during drafting. Presets and quantization are unchanged.
 
 - **GB10 expert kernels.** CUDA now decodes signed IQ2_XS weights with byte permutations during prefill and generation. Short groups of tokens routed to the same expert use smaller tiles or parallel reductions for IQ1_S, IQ2_XXS and IQ2_XS. No preset changes are needed.

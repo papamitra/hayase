@@ -82,6 +82,15 @@ R9700では `hip,server` と `configs/r9700.toml` を選び、2台目のSSDを�
 - 同じプロセスのテキスト依頼では、別の会話でもトークン列が一致する先頭部分を再利用します。最初のユーザー発言より前のシステム指示やツール定義は128トークン単位で1組保持します。再利用数は `usage.prompt_tokens_details.cached_tokens` で確認できます。SSEでは `stream_options.include_usage` を有効にしてください。利用者間でキャッシュを共有したくない場合や詳細計測時には `--no-reuse-prefix` を指定します。
 - 画像には外部のSVE1対応エンコーダーが必要です。`HAYASE_VISION_ENCODER` に実行ファイル、`HAYASE_MMPROJ` に投影重み、`HAYASE_VISION_MODEL` に同じモデルの先頭シャードを指定します。`image_url.url` はJPEG、PNG、WebPのBase64データURLに限ります。本文は24 MiBまで、画像は1枚10 MiBまで、最大16枚です。
 
+### 先頭のBOSトークン
+
+```toml
+[engine]
+bos_policy = "model"  # model / space / omit
+```
+
+サーバーとCLIは既定でGGUFの文頭トークン（BOS）を付けます。Flash 1214の短い入力で挙動を比較する場合、`space` でBOSを独立した半角スペース1トークンに置き換え、`omit` で自動付加を省けます。効果は入力によって異なります。CLIでは `--bos-policy space` のように上書きできます。明示した入力IDは保持し、教師ベンチは常に元のID列を使います。
+
 ### サンプリング
 
 サーバーの既定は `HAYASE_SAMPLING_MODE` で変更できます。リクエストのトップレベルに `"sampling_mode": "custom"` などを指定すると、そのリクエストだけ切り替わります。CLIとベンチマークはgreedyのままです。

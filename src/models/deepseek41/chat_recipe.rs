@@ -187,6 +187,10 @@ mod tests {
             return;
         };
         let t = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        assert_eq!(
+            crate::models::config::BosPolicy::Space.start(0),
+            t.encode(" ", false).unwrap().get_ids()
+        );
         let official = PromptTokenizer::new(&t);
         let legacy =
             Template::new(std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap())

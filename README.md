@@ -82,6 +82,15 @@ Set `HAYASE_ALLOWED_IPS` to a comma-separated list of client IP addresses to res
 - Text requests in one process reuse identical token prefixes across sessions. The server keeps one checkpoint for system instructions and tool definitions before the first user turn, rounded down to a multiple of 128 tokens. See `usage.prompt_tokens_details.cached_tokens`. For SSE enable `stream_options.include_usage`. Pass `--no-reuse-prefix` to avoid sharing cached prefixes between users or to enable tracing.
 - Images require an external SVE1 encoder. Set `HAYASE_VISION_ENCODER`, `HAYASE_MMPROJ` and `HAYASE_VISION_MODEL` to the executable, projection weights and the same first model shard. Use Base64 JPEG, PNG or WebP data URLs in `image_url.url`. Limits are 24 MiB per body, 10 MiB per image and 16 images.
 
+### Initial BOS token
+
+```toml
+[engine]
+bos_policy = "model"  # model / space / omit
+```
+
+The server and CLI use the GGUF beginning-of-sequence token by default. To experiment with short prompts on Flash 1214, use `space` to replace it with one standalone ASCII space token or `omit` to add nothing. Results depend on the prompt. The CLI override is `--bos-policy space`. Explicit input IDs are preserved, and teacher benchmarks always use their original IDs.
+
 ### Sampling
 
 Set the server default with `HAYASE_SAMPLING_MODE`. A top-level request field such as `"sampling_mode": "custom"` overrides it for one request. The CLI and benchmarks remain greedy.

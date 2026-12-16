@@ -6,6 +6,37 @@ use toml::{Table, Value};
 type Result<T> = std::result::Result<T, String>;
 type Settings = BTreeMap<&'static str, Value>;
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum BosPolicy {
+    #[default]
+    Model,
+    Space,
+    Omit,
+}
+
+impl BosPolicy {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "space" => Some(Self::Space),
+            "omit" => Some(Self::Omit),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "hip", feature = "cuda"))]
+    pub(super) fn start(self, bos: u32) -> Vec<u32> {
+        // A standalone ASCII space in the DeepSeek V4.1 vocabulary.
+        // Insert its ID separately so it cannot merge with the next token.
+        const SPACE: u32 = 223;
+        match self {
+            Self::Model => vec![bos],
+            Self::Space => vec![SPACE],
+            Self::Omit => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Switch(bool), // one-sided flag and its default
@@ -38,6 +69,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.dspark", "dspark", Text),
     ("engine.max_tokens", "max-tokens", Number(1, 262144)),
     ("engine.context", "context", Number(128, 262144)),
+    ("engine.bos_policy", "bos-policy", Text),
     (
         "engine.prefill_chunk",
         "prefill-chunk",
@@ -171,6 +203,7 @@ fn set(values: &mut Settings, key: &'static str, kind: Kind, value: Value) -> Re
         Text => value.as_str().is_some_and(|s| {
             !s.is_empty()
                 && !s.contains('\0')
+                && (key != "engine.bos_policy" || BosPolicy::parse(s).is_some())
                 && (key != "engine.expert_mode" || matches!(s, "q8" | "fp32" | "q8-skip-weakest"))
         }),
     };
@@ -357,6 +390,9 @@ fn fraction(value: &Value) -> f64 {
 }
 
 fn defaults(values: &mut Settings) -> Result<bool> {
+    values
+        .entry("engine.bos_policy")
+        .or_insert_with(|| Value::String("model".into()));
     for &(key, _, kind) in OPTIONS {
         if let Switch(default) = kind {
             values.entry(key).or_insert(Value::Boolean(default));
@@ -553,6 +589,49 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn bos_policy_controls_only_the_automatic_prefix() {
+        assert_eq!(BosPolicy::default().start(42), [42]);
+        for (name, expected) in [
+            ("model", &[42][..]),
+            ("space", &[223][..]),
+            ("omit", &[][..]),
+        ] {
+            let mut ids = BosPolicy::parse(name).unwrap().start(42);
+            ids.extend([0, 128803]);
+            assert_eq!(ids, [expected, &[0, 128803]].concat());
+        }
+        assert_eq!(
+            printed(&["--print-config"])["engine"]["bos_policy"].as_str(),
+            Some("model")
+        );
+        assert!(run(&["--print-config", "--bos-policy", "auto"]).is_err());
+    }
+
+    #[test]
+    fn bos_policy_reaches_batch_and_server() {
+        let file = std::env::temp_dir().join(format!("hayase-bos-{}.toml", std::process::id()));
+        fs::File::create_new(&file).unwrap();
+        fs::write(
+            &file,
+            "[paths]\nmodel='fake.gguf'\n[engine]\nmax_tokens=8\nbos_policy='space'\n",
+        )
+        .unwrap();
+        for server in [false, true] {
+            for expected in ["space", "omit"] {
+                let mut args = vec!["--config".into(), file.clone().into_os_string()];
+                if expected == "omit" {
+                    args.extend(["--bos-policy".into(), "omit".into()]);
+                }
+                let Action::Run(argv) = resolve_for(args, server).unwrap() else {
+                    panic!("expected model invocation")
+                };
+                assert!(argv.windows(2).any(|w| w == ["--bos-policy", expected]));
+            }
+        }
+        fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -1038,6 +1117,8 @@ mod tests {
         fs::File::create_new(&file).unwrap();
         for doc in [
             "[unknown]",
+            "[engine]\nbos_policy='auto'",
+            "[engine]\nbos_policy=true",
             "[gpu]\nrotuer=true",
             "[io]\nio_uring=1",
             "[engine]\nprefill_chunk=130",

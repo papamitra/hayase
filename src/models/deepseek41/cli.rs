@@ -19,6 +19,7 @@ use super::{
     routing_profile,
 };
 use crate::gguf::{Gguf, Value};
+use crate::models::config::BosPolicy;
 use crate::models::session::{Event, Request as StreamRequest, Session};
 use crate::packed_gpu::WeightCacheBudget;
 use serde_json::{Value as Json, json};
@@ -256,6 +257,7 @@ pub(in crate::models) fn run_session(
     let mut max_draft_width = None;
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
+    let mut bos_policy = BosPolicy::default();
     let mut max_cold_share = None;
     let mut prefill_experts = super::TOP_EXPERTS;
     let mut ssd_tail_keep = 0usize;
@@ -353,6 +355,7 @@ pub(in crate::models) fn run_session(
             || arg == "--prefill-experts"
             || arg == "--ssd-skip-coverage-pct"
             || arg == "--expert-mode"
+            || arg == "--bos-policy"
             || arg == "--tail-skip-w"
             || arg == "--max-cold-share"
             || arg == "--disk-keep"
@@ -525,6 +528,13 @@ pub(in crate::models) fn run_session(
             } else {
                 ssd_tail_keep = count;
             }
+        } else if arg == "--bos-policy" {
+            bos_policy = args
+                .next()
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .and_then(BosPolicy::parse)
+                .ok_or("--bos-policy requires model, space, or omit")?;
         } else if arg == "--expert-mode" {
             expert_mode = Some(
                 match args.next().as_deref().and_then(|mode| mode.to_str()) {
@@ -887,7 +897,7 @@ pub(in crate::models) fn run_session(
     }
     let bos = token_id(&model, "tokenizer.ggml.bos_token_id")?;
     let eos = token_id(&model, "tokenizer.ggml.eos_token_id")?;
-    let mut prompt = vec![bos];
+    let mut prompt = bos_policy.start(bos);
     let mut input_text = None;
     let tokenizer = if mode == InputMode::Text {
         let path = args
@@ -911,8 +921,11 @@ pub(in crate::models) fn run_session(
         }
         None
     };
+    if mode != InputMode::Batch && prompt.is_empty() {
+        return Err("empty prompt after applying BOS policy".into());
+    }
     if prompt.len() > context {
-        return Err(format!("input exceeds the {context}-token context, including BOS").into());
+        return Err(format!("input exceeds the {context}-token context").into());
     }
     let placements = placements
         .as_deref()
@@ -1454,7 +1467,7 @@ pub(in crate::models) fn run_session(
                 }
                 Ok(())
             };
-            let mut prompt = vec![bos];
+            let mut prompt = bos_policy.start(bos);
             let mut request = GenerationSettings { ..settings };
             match input {
                 BatchInput::Invalid => {
@@ -1485,8 +1498,9 @@ pub(in crate::models) fn run_session(
                     #[cfg(not(feature = "deepseek-recipe"))]
                     let encoded = legacy(&mut prompt);
                     match encoded {
-                        Ok(()) => {}
-                        Err(_) if serving => {
+                        Ok(()) if !prompt.is_empty() => {}
+                        Err(e) if !serving => return Err(e),
+                        _ => {
                             emit(
                                 &mut output,
                                 Event::Error {
@@ -1495,7 +1509,6 @@ pub(in crate::models) fn run_session(
                             )?;
                             continue;
                         }
-                        Err(e) => return Err(e),
                     };
                     if prompt.len() >= context || job.max_tokens == 0 {
                         emit(
@@ -1543,6 +1556,12 @@ pub(in crate::models) fn run_session(
                     })?;
                     engine.reset_sequence();
                     prompt.extend(ids);
+                    if prompt.is_empty() {
+                        return Err(format!(
+                            "empty prompt after applying BOS policy on line {index}"
+                        )
+                        .into());
+                    }
                 }
             }
             if let Some(draft) = &mut drafter {
@@ -1766,11 +1785,7 @@ fn generate(
     engine.gpu.cpu_routes = 0;
     engine.upper_rows_skipped = 0;
     if prompt.len() > engine.context {
-        return Err(format!(
-            "input exceeds the {}-token context, including BOS",
-            engine.context
-        )
-        .into());
+        return Err(format!("input exceeds the {}-token context", engine.context).into());
     }
     engine.gpu.predictions = 0;
     let tier_before = engine.gpu.iq_stats();
