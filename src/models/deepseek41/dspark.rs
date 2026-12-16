@@ -905,6 +905,23 @@ impl Drafter<'_> {
             if confidence < min_confidence {
                 break;
             }
+            // The target samples in descending probability order. Large draws
+            // are less likely to choose the draft's greedy prediction. Use
+            // confidence only to limit speculative work, never to accept a token.
+            // Avoid changing window-dependent route pruning.
+            #[cfg(feature = "cuda")]
+            if target.disk_tail.is_none()
+                && target.max_cold_share == 0.
+                && target.tail_skip_w == 0.
+                && target.ssd_tail_keep == 0
+                && target.host_tail_keep == 0
+                && target
+                    .gpu
+                    .unfiltered_draw(index)
+                    .is_some_and(|u| u as f32 > confidence + 0.05)
+            {
+                break;
+            }
             let base_row = if projected.contains(&index) {
                 index - projected.start
             } else {

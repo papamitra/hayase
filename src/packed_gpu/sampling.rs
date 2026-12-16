@@ -110,6 +110,30 @@ impl PackedMatvec {
         self.sampler.as_ref().is_some_and(|s| s.options.is_some())
     }
 
+    /// Preview the sorted CDF draw without advancing the target or its penalties.
+    /// Keep SplitMix64 in sync with sampling::uniform in gpu/sampling.h.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn unfiltered_draw(&self, ahead: usize) -> Option<f64> {
+        let o = self.sampler.as_ref()?.options?;
+        if o.temperature != 1.
+            || o.top_p != 1.
+            || o.top_k != 0
+            || o.min_p != 0.
+            || o.repetition != 1.
+            || o.frequency != 0.
+            || o.presence != 0.
+        {
+            return None;
+        }
+        let counter = o.position.wrapping_add(ahead as u64).wrapping_add(1);
+        let mut z = o
+            .seed
+            .wrapping_add(counter.wrapping_mul(0x9e3779b97f4a7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        Some(((z ^ (z >> 31)) >> 12) as f64 / 4503599627370496.)
+    }
+
     pub(crate) fn select_output(&mut self, vocab: usize, row: usize) -> io::Result<u32> {
         if !self.sampling() {
             debug_assert_eq!(row, 0);
@@ -224,6 +248,15 @@ mod tests {
         )?;
         assert_eq!(gpu.select_output(N, 0)?, 453);
         gpu.start_sampling(policy, &[])?;
+        #[cfg(feature = "cuda")]
+        {
+            let draws: Vec<_> = (0..6).map(|i| gpu.unfiltered_draw(i).unwrap()).collect();
+            for draw in draws {
+                assert_eq!(gpu.unfiltered_draw(0), Some(draw));
+                assert_eq!(gpu.select_output(N, 0)?, (draw * N as f64) as u32);
+            }
+            gpu.start_sampling(policy, &[])?;
+        }
         assert_eq!(
             gpu.select_output(N, 1)?,
             (0.8833108082136426 * N as f64) as u32
