@@ -4,18 +4,34 @@
 
 Hayase is an experimental LLM inference engine written in Rust for Linux on amd64 (x86_64) and aarch64.
 
-**Supported model** — DeepSeek V4.1 Flash 1214 in [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) GGUF format. Other quantizations may not work.
+**Supported model** — DeepSeek V4.1 Flash 1214 in [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) GGUF format and [`UD-IQ1_M`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) on GB10. Other quantizations may not work.
 
 Hayase draws on [Abyss](https://github.com/zephel01/Abyss) and [Strata-DS](https://github.com/Jackwwg83/Strata-DS) for inference design and performance optimizations.
 
 ## Test systems
 
-We verified inference with the 1214 weights on R9700.
+We tested the 1214 checkpoint with UD-IQ2_XXS on R9700 and UD-IQ1_M on GB10.
 
 | Hardware | OS | Memory | Storage | Backend |
 |---|---|---|---|---|
 | AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS (x86_64) | 128 GB RAM + 32 GB VRAM | 2 NVMe SSDs | HIP (`gfx1201`) |
 | NVIDIA GB10 | Ubuntu 24.04.5 LTS (aarch64) | 128 GB unified memory | 1 NVMe SSD | CUDA 13.0 (`sm_121`) |
+
+## GB10 performance
+
+DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) on one GB10, commit `f536b3c`. Each synthetic prompt ran once in a single stream, with a warm expert cache and no KV reuse. Rates include SSD waits and exclude model loading.
+
+| Input | Prefill (32,768 tokens) | Decode after prefill | Output tokens |
+|---|---:|---:|---:|
+| Python | 374.22 tok/s | — | 0 |
+| Japanese | 377.51 tok/s | 18.25 tok/s | 128 |
+| English | 371.37 tok/s | 35.29 tok/s | 128 |
+
+**PP32K** averaged **374.35 tok/s** across the three prompts (98,304 tokens divided by total prefill time). **Decode averaged 24.06 tok/s** over 254 tokens, excluding the first token of each response and dividing by total engine decode time. A dash means the model predicted EOS immediately.
+
+Settings matched [gb10-long](configs/gb10-long.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression, DSpark width 5 and greedy decoding capped at 128 tokens.
+
+**Short-context accuracy.** Mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1411 nats**. Top-1 agreement was **478/512 (93.36%)**. This separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
 
 ## Build
 

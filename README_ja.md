@@ -4,18 +4,34 @@
 
 HayaseはLinuxのamd64（x86_64）とaarch64を対象としたRust製の実験的なLLM推論エンジンです。
 
-**対応モデル**　DeepSeek V4.1 Flash 1214 の [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS)（GGUF）に対応します。ほかの量子化形式での動作は保証していません。
+**対応モデル**　DeepSeek V4.1 Flash 1214 の [`UD-IQ2_XXS`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS)（GGUF）に対応します。GB10では [`UD-IQ1_M`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) も使えます。ほかの量子化形式での動作は保証していません。
 
 Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://github.com/zephel01/Abyss) と [Strata-DS](https://github.com/Jackwwg83/Strata-DS) の実装を参考にしています。
 
 ## 実機テスト環境
 
-1214の実モデルによる推論はR9700で確認しました。
+1214の実モデルで、R9700はUD-IQ2_XXS、GB10はUD-IQ1_Mを使って推論を確認しました。
 
 | ハードウェア | OS | メモリ | ストレージ | バックエンド |
 |---|---|---|---|---|
 | AMD Ryzen 5 7500F + Radeon AI PRO R9700 | Ubuntu 26.04.1 LTS（x86_64） | RAM 128 GB + VRAM 32 GB | NVMe SSD 2台 | HIP（`gfx1201`） |
 | NVIDIA GB10 | Ubuntu 24.04.5 LTS（aarch64） | 統合メモリ 128 GB | NVMe SSD 1台 | CUDA 13.0（`sm_121`） |
+
+## GB10の性能
+
+GB10 1台でDeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) を計測しました（`f536b3c`）。expertキャッシュを温め、KVを再利用せず、合成入力を単一ストリームで各1回処理しました。SSD待ちを含み、モデルのロード時間は除きます。
+
+| 入力 | Prefill（32,768トークン） | 入力処理後のdecode | 生成トークン数 |
+|---|---:|---:|---:|
+| Python | 374.22 tok/s | — | 0 |
+| 日本語 | 377.51 tok/s | 18.25 tok/s | 128 |
+| 英語 | 371.37 tok/s | 35.29 tok/s | 128 |
+
+3件を合算した**PP32Kは374.35 tok/s**です。総入力98,304トークンを入力処理の合計時間で割りました。**decodeは24.06 tok/s**で、各応答の先頭を除いた254トークンをエンジン内部の合計生成時間で割りました。「—」は先頭で終了トークンを予測したため計測できなかった箇所です。
+
+[gb10-long](configs/gb10-long.toml) 相当の設定でキャッシュ予算を99,500 MiBにし、io_uringを有効にしました。コンテキストは262,144、入力処理幅は4,096トークンです。expertは全6経路を使い、拒否抑制を有効にして、DSpark幅5、greedyで最大128トークン生成しました。
+
+**短い入力での精度**　[Anemoneの1214参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) からHayaseへの平均KLは **0.1411 nats**、Top-1一致率は **478/512（93.36%）** でした。速度とは別に、Sparkのコード・数学・散文・要約各1件の先頭128位置で、教師のトークン列を与えて全語彙のlogitsを比較しました。投機生成は使っていません。参照値はAnemoneが公式重みから計算したもので、長文での精度はこの4件では評価できません。
 
 ## ビルド
 
