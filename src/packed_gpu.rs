@@ -227,6 +227,13 @@ unsafe extern "C" {
         rows: u32,
         experts: u32,
     ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_inline_f16_256(
+        weights: *const c_void,
+        input: *const f32,
+        output: *mut c_void,
+        rows: u32,
+    ) -> i32;
     fn ds_gpu_greedy_workspace_bytes() -> usize;
     fn ds_gpu_greedy_pick(
         logits: *const c_void,
@@ -1802,6 +1809,28 @@ impl PackedMatvec {
         input: &[f32],
         rows: usize,
     ) -> io::Result<()> {
+        // Queue a resident short projection without a blocking activation copy.
+        #[cfg(feature = "hip")]
+        if input.len() == 256
+            && rows != 0
+            && rows.is_multiple_of(4)
+            && first_row == 0
+            && let Ok(count) = u32::try_from(rows)
+            && let Some(resident) = &self.resident
+            && let Some(matrix) = Self::resident_projection(resident, model, tensor, 256, rows)?
+            && matches!(matrix.kind, TensorType::F16)
+            && matrix.weights.cast::<u16>().is_aligned()
+        {
+            self.output
+                .require("projection output", rows * size_of::<f32>())?;
+            if let Some(profile) = &mut self.profile {
+                profile.stats.resident_weight_calls += 1;
+                profile.stats.resident_weight_bytes += matrix.bytes;
+            }
+            return self.launch("inline F16 projection", |gpu| unsafe {
+                ds_gpu_inline_f16_256(matrix.weights, input.as_ptr(), gpu.output.address, count)
+            });
+        }
         self.enqueue_rows_at(
             model,
             tensor,
@@ -3656,6 +3685,26 @@ mod tests {
         // An extra row forces the generic block reduction.
         let expected = run(ROWS + 1)?;
         assert_eq!(run(ROWS)?, expected[..ROWS]);
+        #[cfg(feature = "hip")]
+        {
+            gpu.upload_activation(gpu.output.address, &vec![f32::NAN; ROWS])?;
+            check("inline F16 projection", unsafe {
+                ds_gpu_inline_f16_256(
+                    weights.address,
+                    input.as_ptr(),
+                    gpu.output.address,
+                    ROWS as u32,
+                )
+            })?;
+            let mut output = vec![0.0f32; ROWS];
+            gpu.download(&mut output)?;
+            assert!(
+                output
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected[..ROWS].iter().copied())
+            );
+        }
         Ok(())
     }
 

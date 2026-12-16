@@ -234,7 +234,13 @@ __global__ void residual_scores(const uint8_t* weights, const float* input, floa
 
 // A single wave owns a 256-column F16 row. Four independent partials per
 // lane reproduce the 128-thread kernel's FMA chains and reduction tree.
-__global__ void half_matvec_256(const uint16_t* weights, const float* input, float* output) {
+struct InlineRow256 {
+    float values[256];
+    __device__ float operator[](unsigned i) const { return values[i]; }
+};
+
+template<class Input>
+__global__ void half_matvec_256(const uint16_t* weights, const Input input, float* output) {
     const unsigned lane = threadIdx.x % WaveLanes;
     const unsigned row = blockIdx.x * WavesPerBlock + threadIdx.x / WaveLanes;
     const auto* w = weights + uint64_t(row) * 256 + lane;

@@ -301,6 +301,20 @@ extern "C" int ds_gpu_event_elapsed(float* ms, void* start, void* stop) {
     M(0, 1, 4); M(1, 1, 2); M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(13, 256, 176); M(14, 256, 210); \
     M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82); M(30, 1, 2)
 
+#if defined(__HIP__)
+// Plasm OPT-SPEC-04: keep draft projections queued behind the output head.
+// HIP copies the short host activation into the launch arguments immediately.
+extern "C" int ds_gpu_inline_f16_256(const uint16_t* weights, const float* input,
+                                     float* output, unsigned rows) {
+    if (!rows || rows % WavesPerBlock || uintptr_t(weights) % alignof(uint16_t))
+        return hipErrorInvalidValue;
+    InlineRow256 row;
+    std::memcpy(row.values, input, sizeof(row.values));
+    half_matvec_256<<<rows / WavesPerBlock, Threads>>>(weights, row, output);
+    return hipGetLastError();
+}
+#endif
+
 static int launch_matvec(unsigned kind, const uint8_t* weights, const float* input,
                          float* output, unsigned rows, unsigned columns, bool accumulate) {
 #if defined(__HIP__)
