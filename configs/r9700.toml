@@ -1,2 +1,123 @@
-# Default R9700 preset. Use r9700-balanced.toml for the previous policy.
-extends = "r9700-long.toml"
+extends = "common.toml"
+default_preset = "long"
+
+[presets.base]
+
+[presets.base.engine]
+# HIP Q8 skips disk-only routes below this share. Set to 0 to disable.
+# tail_skip_w = 0.02
+prefill_chunk = 8192
+
+[presets.base.cache]
+vram_mib = 24640
+vram_headroom_mib = 1024
+# Requires paths.expert_profile (or --expert-profile).
+host_expert_mib = 100352
+host_expert_file_pages = true
+
+[presets.base.gpu]
+batch_resident_experts = true
+
+[presets.base.io]
+weight_read_threads = 3
+expert_read_ahead = true
+populate_host_pages = false
+
+# Alternative for long stalls during memory reclaim on HIP.
+# Copies experts into dedicated host RAM. Requires O_DIRECT and io_uring.
+# May increase startup time and physical SSD reads.
+[presets.direct]
+extends = "base"
+
+[presets.direct.cache]
+host_expert_file_pages = false
+
+[presets.direct.io]
+io_uring = true
+direct_expert_reads = true
+
+# R9700 default in 0.3.0. Keep six routed experts during long prefill. Decode is approximate.
+# Supply paths.model, paths.expert_profile, paths.expert_mirror, paths.dspark
+# and paths.uncensor separately to reproduce the dual-SSD ABL1 setup.
+[presets.classic]
+extends = "direct"
+
+[presets.classic.engine]
+prompt_skip = true
+ssd_tail_keep = 1
+host_tail_keep = 2
+
+[presets.classic.speculative]
+fast_verify = true
+dspark_cache_mib = 1241
+dspark_host_cache_mib = 4300
+dspark_width = 4
+dspark_confidence = 0.45
+dspark_backoff = 0
+dspark_resident_only = false
+
+# Keep all six routed experts during long prefill. WMMA can change rounding.
+# Decode remains approximate. Retain more host-cached routes than r9700-classic.
+[presets.balanced]
+extends = "classic"
+
+[presets.balanced.engine]
+prefill_chunk = 16384
+host_tail_keep = 4
+
+[presets.balanced.cache]
+# Leave room for the wider prefill buffers.
+vram_mib = 22080
+route_history = true
+
+[presets.balanced.gpu]
+wmma_dense = true
+wmma_experts = true
+
+# Long text on R9700. Keep all six routes in computed prefill layers.
+# Skip upper layers only when a later batch can rebuild the missing state.
+[presets.long]
+extends = "balanced"
+
+[presets.long.engine]
+skip_interior = true
+# During decode and verification, fetch disk-only experts through rank
+# two when local routes cover less than 60% of the total weight.
+ssd_tail_keep = 2
+ssd_skip_coverage_pct = 60
+
+# R9700 fast prefill. Approximate prefill and decode may change output.
+[presets.fast]
+extends = "classic"
+
+[presets.fast.engine]
+# Keep the four largest routed weights in long Q8 prefill batches.
+prefill_experts = 4
+
+[presets.fast.gpu]
+wmma_dense = true
+wmma_experts = true
+
+# More aggressive approximate decode. Even the first-ranked disk expert
+# can be omitted when the retained cached routes carry 15% of the weight.
+[presets.low-io]
+extends = "classic"
+
+[presets.low-io.engine]
+ssd_skip_coverage_pct = 15
+
+# Experimental fast prefill for R9700 (gfx1201). May change generated text.
+# Supply model, mirror, profile and optional DSpark paths separately.
+[presets.prefill]
+extends = "direct"
+
+[presets.prefill.engine]
+prompt_skip = true
+# Keep the three largest routed weights in long Q8 prefill batches.
+# Set to 6 to disable pruning. Decode always uses its own routing policy.
+prefill_experts = 3
+
+[presets.prefill.gpu]
+# INT8 matrix instructions change the order of floating-point additions.
+wmma_dense = true
+wmma_experts = true
