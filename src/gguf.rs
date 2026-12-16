@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Read, Seek};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-#[cfg(all(feature = "packed-gguf", feature = "hip"))]
+#[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
 pub(crate) mod gather;
 
 fn invalid(message: impl Into<String>) -> io::Error {

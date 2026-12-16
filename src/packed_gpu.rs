@@ -503,7 +503,6 @@ pub struct PackedMatvec {
     pub(crate) predictions: usize,
     pub(crate) read_wait_ns: Option<u64>,
     prefetch: Option<Prefetcher>,
-    #[cfg(feature = "hip")]
     gather: Option<crate::gguf::gather::Gather>,
     cpu_worker_pool: Option<Arc<rayon::ThreadPool>>,
     parallel_weight_reads: bool,
@@ -567,7 +566,6 @@ impl PackedMatvec {
             predictions: 0,
             read_wait_ns: None,
             prefetch: None,
-            #[cfg(feature = "hip")]
             gather: None,
             cpu_worker_pool: None,
             #[cfg(feature = "hip")]
@@ -1094,11 +1092,20 @@ impl PackedMatvec {
         if threads > 1 {
             self.set_cpu_workers(threads)?;
         }
+        #[cfg(feature = "cuda")]
+        {
+            // The table reader is independent of direct I/O for routed experts.
+            // Keep the worker pool as a fallback on hosts without io_uring.
+            if threads == 1 {
+                self.gather = None;
+            } else if self.gather.is_none() {
+                self.gather = crate::gguf::gather::Gather::new().ok();
+            }
+        }
         self.parallel_weight_reads = threads > 1;
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     pub(crate) fn row_reader(&mut self) -> Option<&mut crate::gguf::gather::Gather> {
         self.gather.as_mut()
     }
@@ -2566,13 +2573,10 @@ impl PackedMatvec {
             (cfg!(feature = "cuda") || rows > 32) && self.parallel_weight_reads && rows > 1
         });
         let packed = &mut self.staging[..packed_bytes];
-        #[cfg(feature = "hip")]
         let queued = match &mut self.gather {
             Some(reader) => reader.read(model, table, indices, packed)?,
             None => false,
         };
-        #[cfg(feature = "cuda")]
-        let queued = false;
         if !queued {
             model.gather_rows(table, indices, packed, pool)?;
         }

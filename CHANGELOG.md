@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10 Engram reads.** With parallel weight reads enabled, Hayase can fetch Engram rows through io_uring while earlier layers run. If the ring cannot be created, Hayase keeps using its worker threads.
+
 - **GB10 projections.** Short Q6_K projections now overlap weight loads when processing five or six positions together. The weight format and accumulation order are unchanged.
 
 - **GB10 sampling.** With the default full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding and the fast preset keep the previous stopping rule.

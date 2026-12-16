@@ -100,14 +100,10 @@ impl DeepSeek41<'_> {
             }
             return Ok(());
         }
-        #[cfg(feature = "cuda")]
-        let _ = start;
-        #[cfg(feature = "hip")]
         self.start_engram_reads(module, start, count)?;
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     fn start_engram_reads(&mut self, module: usize, start: usize, count: usize) -> io::Result<()> {
         const WINDOW: usize = crate::packed_gpu::MAX_OUTPUT_WINDOW;
         if count > WINDOW {
