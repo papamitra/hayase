@@ -393,13 +393,37 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     values
         .entry("engine.bos_policy")
         .or_insert_with(|| Value::String("model".into()));
+    // Switch defaults in OPTIONS describe the positional CLI. Resolve TOML
+    // defaults separately so invocation() emits the switches it needs.
+    let context = values
+        .entry("engine.context")
+        .or_insert(Value::Integer(262144))
+        .as_integer()
+        .unwrap();
+    values
+        .entry("engine.max_tokens")
+        .or_insert(Value::Integer(context.min(16384)));
+    let attention = values.get("gpu.attention").and_then(Value::as_bool) != Some(false);
+    let fp16_kv = values.get("gpu.fp16_kv").and_then(Value::as_bool) != Some(false);
+    let cached = values.get("cache.vram_mib").and_then(Value::as_integer);
+    let quantized = cached != Some(0)
+        && values.get("engine.expert_mode").and_then(Value::as_str) != Some("fp32");
+    for (key, enabled) in [
+        ("gpu.router", true),
+        ("gpu.weight_copy_stream", true),
+        ("gpu.paired_attention", attention),
+        ("gpu.tiled_attention", attention && fp16_kv),
+        ("gpu.residual", attention && quantized),
+        ("gpu.batch_resident_experts", quantized && cached.is_some()),
+    ] {
+        values.entry(key).or_insert(Value::Boolean(enabled));
+    }
     for &(key, _, kind) in OPTIONS {
         if let Switch(default) = kind {
             values.entry(key).or_insert(Value::Boolean(default));
         }
     }
     for (key, n) in [
-        ("engine.context", 128),
         ("engine.prefill_experts", 6),
         ("engine.disk_keep", 6),
         ("engine.ssd_skip_coverage_pct", 0),
@@ -678,18 +702,19 @@ mod tests {
     }
 
     #[test]
-    fn balanced_and_long_enable_route_history() {
+    fn only_default_r9700_enables_route_history() {
         for file in [
             "configs/r9700.toml",
-            "configs/r9700-long.toml",
-            "configs/r9700-balanced.toml",
+            "configs/r9700-quality.toml",
+            "configs/r9700-fast.toml",
+            "configs/gb10-quality.toml",
             "configs/gb10.toml",
             "configs/gb10-fast.toml",
         ] {
             let base = printed(&["--config", file, "--print-config"]);
             assert_eq!(
                 base["cache"]["route_history"].as_bool(),
-                Some(file.starts_with("configs/r9700"))
+                Some(file == "configs/r9700.toml")
             );
             let enabled = printed(&[
                 "--config",
@@ -748,10 +773,10 @@ mod tests {
     }
 
     #[test]
-    fn direct_hip_preset_uses_a_copied_host_cache() {
+    fn quality_hip_preset_uses_a_copied_host_cache() {
         let Action::Run(args) = run(&[
             "--config",
-            "configs/r9700-direct.toml",
+            "configs/r9700-quality.toml",
             "--model",
             "test.gguf",
         ])
@@ -848,7 +873,15 @@ mod tests {
             .is_err()
         );
         assert!(run(&["--print-config", "--gpu-residual", "--ssd-tail-keep", "6"]).is_err());
-        assert!(run(&["--print-config", "--ssd-tail-keep", "1"]).is_err());
+        assert!(
+            run(&[
+                "--print-config",
+                "--no-gpu-residual",
+                "--ssd-tail-keep",
+                "1"
+            ])
+            .is_err()
+        );
     }
     #[test]
     fn prompt_and_decode_ranks_disable_the_implicit_tail_threshold() {
@@ -871,7 +904,15 @@ mod tests {
         assert_eq!(fast["engine"]["tail_skip_w"].as_float(), Some(0.));
         assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
         assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
-        let prefill = printed(&["--config", "configs/gb10-prefill.toml", "--print-config"]);
+        let prefill = printed(&[
+            "--config",
+            "configs/gb10-fast.toml",
+            "--disk-keep",
+            "2",
+            "--disk-skip-below",
+            "0.20",
+            "--print-config",
+        ]);
         let mut expected = fast;
         expected["engine"]["disk_keep"] = Value::Integer(2);
         expected["engine"]["disk_skip_below"] = Value::Float(0.20);
@@ -1000,7 +1041,7 @@ mod tests {
         assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
         assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(22080));
         let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
-        assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(512));
+        assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(4096));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
         assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));
         assert!(!g["io"]["io_uring"].as_bool().unwrap());
@@ -1008,65 +1049,96 @@ mod tests {
     }
 
     #[test]
-    fn long_text_keeps_balanced_geometry_and_full_prefill_routes() {
-        let mut expected = printed(&["--config", "configs/r9700-balanced.toml", "--print-config"]);
-        expected["engine"]["skip_interior"] = Value::Boolean(true);
-        expected["engine"]["ssd_tail_keep"] = Value::Integer(2);
-        expected["engine"]["ssd_skip_coverage_pct"] = Value::Integer(60);
-        let long = printed(&["--config", "configs/r9700-long.toml", "--print-config"]);
-        assert_eq!(long, expected);
-        assert_eq!(
-            long,
-            printed(&["--config", "configs/r9700.toml", "--print-config"])
-        );
-        assert_eq!(long["engine"]["prefill_experts"].as_integer(), Some(6));
-        assert_eq!(long["engine"]["disk_keep"].as_integer(), Some(6));
+    fn config_defaults_and_explicit_disables_reach_the_engine() {
+        let cfg = printed(&["--print-config"]);
+        assert_eq!(cfg["engine"]["context"].as_integer(), Some(262144));
+        assert_eq!(cfg["engine"]["max_tokens"].as_integer(), Some(16384));
+        let Action::Run(args) =
+            run(&["--model", "test", "--context", "512", "--no-gpu-router"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(args[2], "512");
+        for flag in [
+            "--gpu-residual",
+            "--paired-gpu-attention",
+            "--tiled-gpu-attention",
+            "--weight-copy-stream",
+        ] {
+            assert!(args.iter().any(|a| a == flag));
+        }
+        assert!(!args.iter().any(|a| a == "--gpu-router"));
+        for flag in ["--no-fp16-kv", "--no-gpu-attention"] {
+            let cfg = printed(&["--print-config", flag]);
+            assert_eq!(cfg["gpu"]["tiled_attention"].as_bool(), Some(false));
+        }
+        for flags in [
+            &["--expert-mode", "fp32"][..],
+            &["--vram-cache-mib", "0"],
+            &["--no-gpu-attention"],
+        ] {
+            let cfg = printed(&[&["--print-config"][..], flags].concat());
+            assert_eq!(cfg["gpu"]["residual"].as_bool(), Some(false));
+        }
     }
 
     #[test]
-    fn r9700_preserves_balanced_and_other_presets() {
-        let mut base = printed(&["--config", "configs/r9700-classic.toml", "--print-config"]);
-        assert_eq!(base["engine"]["prefill_chunk"].as_integer(), Some(8192));
-        assert_eq!(base["cache"]["vram_mib"].as_integer(), Some(24640));
-        let mut balanced = base.clone();
-        balanced["engine"]["prefill_chunk"] = Value::Integer(16384);
-        balanced["cache"]["vram_mib"] = Value::Integer(22080);
-        balanced["engine"]["host_tail_keep"] = Value::Integer(4);
-        balanced["gpu"]["wmma_dense"] = Value::Boolean(true);
-        balanced["gpu"]["wmma_experts"] = Value::Boolean(true);
-        assert_eq!(base["cache"]["route_history"].as_bool(), Some(false));
-        let previous = balanced.clone();
-        balanced["cache"]["route_history"] = Value::Boolean(true);
-        let path = "configs/r9700-balanced.toml";
-        assert_eq!(
-            previous,
-            printed(&["--config", path, "--no-route-history", "--print-config"])
-        );
-        assert_eq!(balanced, printed(&["--config", path, "--print-config"]));
-        let fast = printed(&["--config", "configs/r9700-fast.toml", "--print-config"]);
-        assert_eq!(base["engine"]["prefill_experts"].as_integer(), Some(6));
-        assert_eq!(base["gpu"]["wmma_dense"].as_bool(), Some(false));
-        assert_eq!(base["gpu"]["wmma_experts"].as_bool(), Some(false));
-        assert_eq!(base["engine"]["ssd_tail_keep"].as_integer(), Some(1));
-        assert_eq!(base["engine"]["host_tail_keep"].as_integer(), Some(2));
-        assert_eq!(
-            base["engine"]["ssd_skip_coverage_pct"].as_integer(),
-            Some(0)
-        );
-        assert_eq!(base["speculative"]["fast_verify"].as_bool(), Some(true));
-        let mut low_io = base.clone();
-        low_io["engine"]["ssd_skip_coverage_pct"] = Value::Integer(15);
-        assert_eq!(
-            low_io,
-            printed(&["--config", "configs/r9700-low-io.toml", "--print-config"])
-        );
-        base["engine"]["prefill_experts"] = Value::Integer(4);
-        base["gpu"]["wmma_dense"] = Value::Boolean(true);
-        base["gpu"]["wmma_experts"] = Value::Boolean(true);
-        assert_eq!(base, fast);
-        let prefill = printed(&["--config", "configs/r9700-prefill.toml", "--print-config"]);
-        assert_eq!(prefill["engine"]["prefill_experts"].as_integer(), Some(3));
-        assert_eq!(prefill["engine"]["ssd_tail_keep"].as_integer(), Some(0));
+    fn preset_routing_and_geometry() {
+        for (machine, normal, quality, fast) in
+            [("r9700", 16384, 8192, 8192), ("gb10", 4096, 512, 512)]
+        {
+            for (suffix, chunk) in [("", normal), ("-quality", quality), ("-fast", fast)] {
+                let path = format!("configs/{machine}{suffix}.toml");
+                let cfg = printed(&["--config", &path, "--print-config"]);
+                let engine = &cfg["engine"];
+                assert_eq!(engine["prefill_chunk"].as_integer(), Some(chunk));
+                assert_eq!(engine["skip_interior"].as_bool(), Some(suffix.is_empty()));
+                assert_eq!(engine["tail_skip_w"].as_float(), Some(0.0));
+                assert_eq!(
+                    engine["prefill_experts"].as_integer(),
+                    Some(if suffix == "-fast" && machine == "r9700" {
+                        4
+                    } else {
+                        6
+                    })
+                );
+                assert_eq!(
+                    engine["disk_keep"].as_integer(),
+                    Some(if suffix == "-fast" && machine == "gb10" {
+                        3
+                    } else {
+                        6
+                    })
+                );
+                let ranks = match (machine, suffix) {
+                    ("r9700", "") => (2, 4, 60),
+                    ("r9700", "-fast") => (1, 2, 0),
+                    ("gb10", "-fast") => (1, 0, 15),
+                    _ => (0, 0, 0),
+                };
+                assert_eq!(
+                    (
+                        engine["ssd_tail_keep"].as_integer().unwrap(),
+                        engine["host_tail_keep"].as_integer().unwrap(),
+                        engine["ssd_skip_coverage_pct"].as_integer().unwrap()
+                    ),
+                    ranks
+                );
+                assert_eq!(
+                    cfg["speculative"]["fast_verify"].as_bool(),
+                    Some(suffix != "-quality")
+                );
+                if suffix == "-quality" {
+                    assert!(
+                        !cfg["speculative"]
+                            .as_table()
+                            .unwrap()
+                            .contains_key("dspark_width")
+                    );
+                    assert_eq!(engine["prompt_skip"].as_bool(), Some(false));
+                }
+            }
+        }
     }
 
     #[cfg(any(feature = "cuda", feature = "hip"))]

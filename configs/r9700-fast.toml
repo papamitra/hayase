@@ -1,10 +1,14 @@
-# R9700 fast prefill. Approximate prefill and decode may change output.
-extends = "r9700-classic.toml"
+# Approximate both prefill and decode.
+extends = "r9700.toml"
 
 [engine]
-# Keep the four largest routed weights in long Q8 prefill batches.
+prefill_chunk = 8192
 prefill_experts = 4
+skip_interior = false
+ssd_tail_keep = 1
+host_tail_keep = 2
+ssd_skip_coverage_pct = 0
 
-[gpu]
-wmma_dense = true
-wmma_experts = true
+[cache]
+vram_mib = 24640
+route_history = false

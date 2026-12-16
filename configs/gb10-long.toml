@@ -1,7 +1,0 @@
-# Long text on GB10. Preserve all six routes in every computed layer.
-extends = "gb10-quality.toml"
-
-[engine]
-prefill_chunk = 4096
-prompt_skip = true
-skip_interior = true

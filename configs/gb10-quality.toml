@@ -1,21 +1,15 @@
-# Keep every routed expert on GB10, including on cache misses.
-# Supply paths.model, paths.expert_profile and paths.dspark separately.
-extends = "gb10.toml"
-
+# Full routing with small batches. No DSpark checkpoint required.
 [engine]
-prefill_chunk = 2048
+prefill_chunk = 512
+tail_skip_w = 0.0
 
 [cache]
-warm_expert_cache = true
+vram_mib = 97100
+vram_headroom_mib = 8192
 
 [gpu]
-resident_experts_first = true
-batch_resident_experts = true
-fuse_expert_gate_up = true
+batch_resident_experts = false
 
-[speculative]
-fast_verify = true
-dspark_cache_mib = 5000
-dspark_width = 5
-dspark_confidence = 0.50
-dspark_backoff = 0
+[io]
+direct_expert_reads = true
+weight_read_threads = 12

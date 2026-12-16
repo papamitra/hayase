@@ -1,12 +1,22 @@
-extends = "common.toml"
+# Default with DSpark and a warm expert cache. Keep all six routes.
+extends = "gb10-quality.toml"
 
 [engine]
-prefill_chunk = 512
+prefill_chunk = 4096
+prompt_skip = true
+skip_interior = true
 
 [cache]
-vram_mib = 97100
-vram_headroom_mib = 8192
+warm_expert_cache = true
 
-[io]
-direct_expert_reads = true
-weight_read_threads = 12
+[gpu]
+resident_experts_first = true
+batch_resident_experts = true
+fuse_expert_gate_up = true
+
+[speculative]
+fast_verify = true
+dspark_cache_mib = 5000
+dspark_width = 5
+dspark_confidence = 0.50
+dspark_backoff = 0

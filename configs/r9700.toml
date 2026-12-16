@@ -1,2 +1,27 @@
-# Default R9700 preset. Use r9700-balanced.toml for the previous policy.
-extends = "r9700-long.toml"
+# Default with DSpark. Keep all six routes in computed prefill layers.
+extends = "r9700-quality.toml"
+
+[engine]
+prefill_chunk = 16384
+prompt_skip = true
+skip_interior = true
+# Fetch disk experts through rank two below 60% local coverage.
+ssd_tail_keep = 2
+host_tail_keep = 4
+ssd_skip_coverage_pct = 60
+
+[cache]
+vram_mib = 22080
+route_history = true
+
+[gpu]
+wmma_dense = true
+wmma_experts = true
+
+[speculative]
+fast_verify = true
+dspark_cache_mib = 1241
+dspark_host_cache_mib = 4300
+dspark_width = 4
+dspark_confidence = 0.45
+dspark_backoff = 0

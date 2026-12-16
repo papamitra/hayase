@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Inference presets.** Both GPUs now have default, quality and fast presets. Use the default for the former long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For the previous GB10 default select quality. For the former GB10 quality settings add `--prefill-chunk 2048 --no-prompt-skip --no-skip-interior` to the new default. Update references to removed files. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.
+
 - **DeepSeek V4.1 prompts.** The server and CLI now accept `engine.bos_policy` or `--bos-policy` to replace the initial BOS with a space (`space`) or skip it (`omit`). The default `model` preserves existing behavior.
 
 - **R9700 inference.** Hayase now selects six of 384 experts within one GPU wave, reads groups of four logits for greedy selection and reduces data movement in residual calculations. These optimizations adapt [Plasm](https://github.com/ROCm/plasm) techniques to the HIP backend. DSpark passes its short Markov input directly to the GPU kernel, avoiding a blocking copy during drafting. Presets and quantization are unchanged.

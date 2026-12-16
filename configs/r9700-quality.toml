@@ -1,0 +1,15 @@
+# Full routing, including disk-only experts. Requires an expert profile,
+# direct I/O and io_uring. No DSpark checkpoint required.
+[engine]
+prefill_chunk = 8192
+tail_skip_w = 0.0
+
+[cache]
+vram_mib = 24640
+vram_headroom_mib = 1024
+host_expert_mib = 100352
+
+[io]
+io_uring = true
+direct_expert_reads = true
+expert_read_ahead = true

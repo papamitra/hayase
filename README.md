@@ -29,7 +29,7 @@ DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1
 
 **PP32K** averaged **379.58 tok/s** across the three prompts (98,304 tokens divided by total prefill time). Only the Japanese prompt produced output. Its **decode rate was 18.03 tok/s** over the 127 tokens after the first, measured inside the engine. Python and English both predicted EOS immediately, so no decode rate is available for those prompts.
 
-Settings matched [gb10-long](configs/gb10-long.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression disabled, DSpark width 5 and greedy decoding capped at 128 tokens.
+Settings matched [gb10](configs/gb10.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression disabled, DSpark width 5 and greedy decoding capped at 128 tokens.
 
 **Short-context accuracy.** Mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
 
@@ -56,14 +56,22 @@ cargo build --locked --release --features cuda,server --bin hayase-server --targ
 export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
 export HAYASE_CHAT_TEMPLATE=/path/to/chat_template.jinja
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase-server --config configs/gb10-fast.toml \
+./target/release/hayase-server --config configs/gb10.toml \
   --model "$first_shard" --stream-json "$tokenizer" \
   --expert-profile "$profile" --dspark "$draft"
 ```
 
-To keep all six routed experts on GB10, use `configs/gb10-quality.toml` in the command above. It processes prompts in chunks of 2,048 tokens and checks up to five DSpark proposals at a time. Hayase warms the cache at startup. A routing profile built from representative public or synthetic inputs can reduce SSD reads on the first request.
+### Presets
 
-For long text, `configs/gb10-long.toml` extends `gb10-quality.toml` with 4,096-token batches. It skips upper-layer work outside the dependency window of the retained state. This requires more workspace. For tighter memory budgets, use `gb10-quality.toml`.
+| Use | R9700 | GB10 | DSpark |
+|---|---|---|---|
+| Default, long prompts | [r9700.toml](configs/r9700.toml) | [gb10.toml](configs/gb10.toml) | Required |
+| Accuracy baseline | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | Optional |
+| Speed with approximate routing | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | Required |
+
+Both defaults use the former long presets. On GB10 the default processes 4,096-token chunks, keeps all six routes and verifies up to five DSpark proposals. For the previous GB10 default use `gb10-quality.toml` and omit `--dspark "$draft"` above. Both quality presets disable expert pruning while retaining weight quantization and Q8 arithmetic.
+
+The default inherits quality, and fast inherits the default. `--config auto` selects the default for the compiled backend. Configured runs default to a 262,144-token context and a 16,384-token output limit capped by the context. See [local.toml.example](configs/local.toml.example) for overrides and inspect resolved settings with `hayase --config configs/local.toml --print-config`.
 
 On GB10, add `--io-uring` to use registered buffers for on-demand expert reads during decoding and draft verification. Parallel prompt reads use separate spare buffers when available. This option requires direct expert reads, kernel support for io_uring and sufficient locked memory. If registration fails at startup, leave it off.
 
@@ -115,19 +123,19 @@ Example fields for a client such as SillyTavern
 
 With a routed Q8 cache, `--disk-keep 3 --disk-skip-below 0.15` protects the top three routes and any route carrying at least 15% of the normalized weight. Hayase skips an uncached expert only if all uses in the current batch fall below both thresholds. Shared experts and cached experts are retained. The remaining weights keep their original scale.
 
-CUDA keeps all six routes by default. HIP defaults to `--tail-skip-w 0.02` with cached Q8. Use `--tail-skip-w 0` to disable that threshold. Using `--disk-keep 2` alone protects only the top two ranks on cache misses. This approximation applies to prompt processing, decoding and target verification. Outputs can vary with cache contents and batch boundaries. It cannot be combined with `--max-cold-share`. In TOML, use `disk_keep` and `disk_skip_below` under `[engine]`. The `--timing` summary counts skipped uses in `skipped_disk_routes`, including rejected verification positions.
+Without a preset, CUDA keeps all six routes by default. HIP defaults to `--tail-skip-w 0.02` with cached Q8. Use `--tail-skip-w 0` to disable that threshold. Using `--disk-keep 2` alone protects only the top two ranks on cache misses. This approximation applies to prompt processing, decoding and target verification. Outputs can vary with cache contents and batch boundaries. It cannot be combined with `--max-cold-share`. In TOML, use `disk_keep` and `disk_skip_below` under `[engine]`. The `--timing` summary counts skipped uses in `skipped_disk_routes`, including rejected verification positions.
 
 With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-skip-coverage-pct` threshold) takes precedence for single-token batches and speculative verification. Multi-token prompt batches continue to use `--disk-keep` and `--disk-skip-below`.
 
 `configs/gb10-fast.toml` opts into approximate decoding with DSpark. Supply the model, expert profile and draft checkpoint paths. During decoding and verification, Hayase keeps all cached routes. If they cover at least 15% of the six routed weights at a position, it skips every disk-only route there. Otherwise it also protects any expert ranked first anywhere in the verification window. The shared expert is always computed. The 15% threshold does **not** cap the discarded weight.
 
-For faster prompt processing, `configs/gb10-prefill.toml` extends `gb10-fast.toml`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To reproduce the earlier four-route experiment, use `--config configs/gb10-fast.toml --prefill-experts 4`.
+For the former GB10 prefill settings, use `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To reproduce the earlier four-route experiment, use `--config configs/gb10-fast.toml --prefill-experts 4`.
 
 ## Expert cache and experimental inference options
 
-R9700 defaults to `configs/r9700-long.toml` with `auto` or `configs/r9700.toml`. It enables `--skip-interior` without moving chunk boundaries. A prompt that fits in one chunk cannot benefit from this skip. During decode and verification, eligible local experts covering at least 60% of the routed weight allow all disk reads for that position to be skipped. Below that threshold, disk-only experts through rank two are eligible. Batched verification can share experts across positions.
+The R9700 default (`configs/r9700.toml`) enables `--skip-interior` without moving chunk boundaries. A prompt that fits in one chunk cannot benefit from this skip. During decode and verification, eligible local experts covering at least 60% of the routed weight allow all disk reads for that position to be skipped. Below that threshold, disk-only experts through rank two are eligible. Batched verification can share experts across positions.
 
-R9700 balanced and long enable route history by default. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other options below are off in all presets except for `--skip-interior` in long. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
+The R9700 default enables route history. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other options below are off in all presets except for `--skip-interior` in the two default presets. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
 
 | CLI | TOML key | Behavior |
 | --- | --- | --- |

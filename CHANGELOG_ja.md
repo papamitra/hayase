@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **推論プリセット**　両機種を無印・quality・fastに整理しました。旧longは無印に、旧R9700 directはSSD経路の省略を無効にしたqualityに移行します。GB10の無印とCUDAのautoはDSparkが必須になりました。旧GB10無印を使う場合はqualityに変更してください。旧GB10 quality相当は無印に `--prefill-chunk 2048 --no-prompt-skip --no-skip-interior` を追加します。削除されたファイルへの参照は更新してください。共通のGPU最適化とトークン上限をRust側に移したため、独自TOMLでは `--print-config` で省略項目を確認してください。
+
 - **DeepSeek V4.1の入力**　サーバーとCLIで `engine.bos_policy` または `--bos-policy` を指定し、先頭のBOSを半角スペースに置き換える（`space`）か、省略する（`omit`）かを選べます。既定の `model` は従来どおりです。
 
 - **R9700の推論**　[Plasm](https://github.com/ROCm/plasm) の手法をHIP向けに移植しました。384個から6個のexpertを選ぶ処理をGPUの1ウェーブ内で完結させ、greedy選択ではlogitsを4個ずつ読み出します。残差処理のデータ移動も減らしました。DSparkのMarkov補正では短い入力をGPUカーネルに直接渡し、候補生成中の転送待ちを1回省きます。プリセットと量子化方式は従来どおりです。
