@@ -355,6 +355,11 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
             }
         }
     }
+    // A shared preset can request server sampling. Batch inference is greedy.
+    // Keep explicit CLI overrides so invalid flags still reach validation.
+    if !server && !print {
+        values.remove("speculative.dspark_gumbel");
+    }
     values.extend(overrides);
     if server {
         values
@@ -757,6 +762,31 @@ mod tests {
     }
 
     #[test]
+    fn gb10_tuning_is_scoped_to_default_and_server_sampling() {
+        for (suffix, tuned) in [("", true), ("-fast", false), ("-quality", false)] {
+            let path = format!("configs/gb10{suffix}.toml");
+            let cfg = printed(&["--config", &path, "--print-config"]);
+            assert_eq!(cfg["speculative"]["dspark_gumbel"].as_bool(), Some(tuned));
+            for server in [false, true] {
+                let args = ["--config", &path, "--model", "test", "--dspark", "draft"];
+                let Action::Run(argv) =
+                    resolve_for(args.map(OsString::from).into(), server).unwrap()
+                else {
+                    panic!("expected model invocation")
+                };
+                for flag in ["--compact-q4", "--io-uring"] {
+                    assert_eq!(argv.iter().any(|a| a == flag), tuned);
+                }
+                assert_eq!(argv.iter().any(|a| a == "--dspark-gumbel"), tuned && server);
+                assert!(
+                    argv.windows(2)
+                        .any(|w| w == ["--decode-experts", if tuned { "5" } else { "6" }])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn prefix_reuse_defaults_to_server_only() {
         for (server, disable, expected) in [
             (false, false, false),
@@ -1073,7 +1103,7 @@ mod tests {
         assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(4096));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
         assert_eq!(g["io"]["weight_read_threads"].as_integer(), Some(12));
-        assert!(!g["io"]["io_uring"].as_bool().unwrap());
+        assert!(g["io"]["io_uring"].as_bool().unwrap());
         assert!(r["io"]["io_uring"].as_bool().unwrap());
     }
 
@@ -1142,7 +1172,7 @@ mod tests {
                 let ranks = match (machine, suffix) {
                     ("r9700", "") => (2, 4, 60),
                     ("r9700", "-fast") => (1, 2, 0),
-                    ("gb10", "-fast") => (1, 0, 15),
+                    ("gb10", "" | "-fast") => (1, 0, 15),
                     _ => (0, 0, 0),
                 };
                 assert_eq!(

@@ -2,7 +2,7 @@
 
 ## Six-turn streaming sessions
 
-GB10 was measured on 2026-12-17 at `bea611a`. R9700 results are unchanged from 2026-12-16 at `3652bf9`. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
+GB10 was measured on 2026-12-17 at `bea611a`. R9700 results are unchanged from 2026-12-16 at `3652bf9`. The tables and CSV retain the names used for those runs. **GB10 Tuned is now the default.** The GB10 Default rows describe the previous six-route preset. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
 
 | GPU | Configuration | Turns | Output tokens | First prefill (tok/s) | Session TPS (tok/s) | Per-turn range | DSpark acceptance |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -31,12 +31,14 @@ On GB10, including the initial wait on every turn gives **13.65 tok/s** for Defa
 ### Conditions
 
 - Each configuration ran in a fresh server. The first turn counts and there was no warm-up. The default and fast presets used the same hardware, model files and placement profiles as the independent prompts below. Both used the DSpark Q2K-Q4K draft and their shipped routing settings.
-- GB10 Tuned uses [Default](configs/gb10.toml) with the six additional flags below. It enables io_uring, shared Gumbel sampling and Q4 copies for short projections. It can skip SSD reads at 15% coverage and caps routed experts at five during decode and verification. These settings can change the output and reduce accuracy. Tuned uses command-line overrides for this test.
+- GB10 Tuned used the previous default with the six additional flags below. The current [gb10.toml](configs/gb10.toml) includes these settings. It enables io_uring, shared Gumbel sampling and Q4 copies for short projections. It can skip SSD reads at 15% coverage and caps routed experts at five during decode and verification. These settings can change the output and reduce accuracy.
 - One conversation per server with KV reuse enabled. The six turns cover project orientation, design, Python implementation, a simulated test failure, a CLI extension and a follow-up question. The failure report is synthetic. The client did not execute generated code.
 - Each configuration received the same system message and user inputs. Prior responses were passed back to the model in memory. Histories can vary between runs. The template can omit prior thinking, so the reused prefix can be shorter than the previous prompt.
 - Official Jinja template, original BOS, thinking on (auto), custom sampling with default temperature and top-p of 1.0, seed 1214 through 1219, ABL1 disabled. The output limits were 128, 256, 512, 256, 512 and 256 tokens. Reaching a limit can interrupt reasoning or an answer. The benchmark does not score correctness.
 
 ### Reproduction
+
+For the commands below, use the preset files from the measured commit for each GPU. On a current checkout, run GB10 Tuned with `--config configs/gb10.toml` and no extra tuning flags. To reproduce the older GB10 Default settings, add `--no-io-uring --no-dspark-gumbel --no-compact-q4 --ssd-tail-keep 0 --ssd-skip-coverage-pct 0 --decode-experts 6`.
 
 Run from the repository root with the variables described under [Reproducing throughput](#reproducing-throughput). The template file `chat_template.jinja` must be beside the tokenizer. The optional [counter patch](benchmarks/session-counters.patch) adds prefill time and draft counters to stderr in a disposable build. The API timing works without it. Both builds included the counter patch. To collect those counters, apply it with `git apply benchmarks/session-counters.patch` before building in a disposable checkout.
 
@@ -62,7 +64,7 @@ The [client](tools/session_bench.py) prints startup time separately and then one
 
 ## Independent prompts without KV reuse
 
-Measured on 2026-12-16 with Hayase `40a69a4`. The following tables cover single-stream inference with a loaded model, a warmed expert cache and **no KV reuse**. Rates include storage waits.
+Measured on 2026-12-16 with Hayase `40a69a4`. Use that revision’s presets for this historical comparison. The following tables cover single-stream inference with a loaded model, a warmed expert cache and **no KV reuse**. Rates include storage waits.
 
 **Partial run.** Testing stopped early to restore both services. We use the first 20 measured requests from trial 1 that completed on all four configurations, in the same order. Each length has 10 prompts per configuration. All 80 responses reached the 256-token limit. The other completed requests are excluded to keep the comparison paired. There are no repeat trials in these tables. This run did not measure KL, cold-start API latency or conversation continuation.
 

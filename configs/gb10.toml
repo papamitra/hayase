@@ -1,20 +1,29 @@
-# Default with DSpark and a warm expert cache. Keep all six routes.
+# Tuned for Flash 1214 UD-IQ1_M. Full prefill routing, approximate decode.
 extends = "gb10-quality.toml"
 
 [engine]
 prefill_chunk = 4096
 prompt_skip = true
 skip_interior = true
+ssd_tail_keep = 1
+ssd_skip_coverage_pct = 15
+decode_experts = 5
+
+[io]
+io_uring = true
 
 [cache]
 warm_expert_cache = true
 
 [gpu]
+compact_q4 = true
 resident_experts_first = true
 batch_resident_experts = true
 fuse_expert_gate_up = true
 
 [speculative]
+# Shared draws apply only to server sampling.
+dspark_gumbel = true
 fast_verify = true
 dspark_cache_mib = 5000
 dspark_width = 5

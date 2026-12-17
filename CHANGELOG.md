@@ -4,25 +4,27 @@
 
 ## Unreleased
 
+- **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Fast and Quality are unchanged. The [README](README.md) lists the flags to restore the previous default.
+
 - **GB10 decoding.** Hayase now rearranges the resident Q6_K output weights at startup for more efficient reads and preloads groups of products during refusal suppression. Both changes preserve the stored values and accumulation order.
 
 - Small IQ1_S expert batches on GB10 now reuse inputs across two rows or decode each weight block once for up to four token positions that use the same expert. The weight format and accumulation order are unchanged.
 
 - **GB10 expert routing.** Short Q8 batches send routing information with the activation kernel. When routes are skipped, small batches can ignore unused slots during reduction, saving a buffer clear and preserving the addition order.
 
-- **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. Aligned weight reads and fewer unpacking instructions speed up these projections without changing the quantization. With ranked SSD filtering, `--decode-experts` can further limit expert computation. Both trade accuracy for speed and are disabled by default.
+- **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. Aligned weight reads and fewer unpacking instructions speed up these projections without changing the quantization. With ranked SSD filtering, `--decode-experts` can further limit expert computation. GB10 Default enables both.
 
 - **GB10 Engram.** Short verification windows can share one Engram projection across up to six positions. Existing projection cache entries still take precedence.
 
-- **GB10 sampling.** The CUDA server can share Gumbel noise between DSpark and the target to improve proposal acceptance. Enable `--dspark-gumbel` for unfiltered temperature-1 sampling without penalties. This changes fixed-seed output and is off by default.
+- **GB10 sampling.** The CUDA server can share Gumbel noise between DSpark and the target to improve proposal acceptance. GB10 Default enables `--dspark-gumbel` for unfiltered temperature-1 sampling without penalties. This changes fixed-seed output. Use `--no-dspark-gumbel` to disable it.
 
 - **GB10 Engram reads.** With parallel weight reads enabled, Hayase can fetch Engram rows through io_uring while earlier layers run. If the ring cannot be created, Hayase keeps using its worker threads.
 
 - **GB10 projections.** Short Q6_K projections now overlap weight loads when processing five or six positions together. The weight format and accumulation order are unchanged.
 
-- **GB10 sampling.** With the default full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding and the fast preset keep the previous stopping rule.
+- **GB10 sampling.** With full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding and the fast preset keep the previous stopping rule.
 
-- **Inference presets.** Both GPUs now have default, quality and fast presets. Use the default for the former long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For the previous GB10 default select quality. For the former GB10 quality settings add `--prefill-chunk 2048 --no-prompt-skip --no-skip-interior` to the new default. Update references to removed files. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.
+- **Inference presets.** Both GPUs now have default, quality and fast presets. Use R9700 default for the former R9700 long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For full routing without DSpark use GB10 Quality. Update references to removed files. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.
 
 - **DeepSeek V4.1 prompts.** The server and CLI now accept `engine.bos_policy` or `--bos-policy` to replace the initial BOS with a space (`space`) or skip it (`omit`). The default `model` preserves existing behavior.
 

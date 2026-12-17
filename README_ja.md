@@ -23,13 +23,13 @@ GB10 1台でDeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/D
 
 | 設定 | 1ターン目の出力開始まで | 生成中（tok/s） | 応答待ち込み（tok/s） |
 |---|---:|---:|---:|
-| 無印 | 15.20 秒 | **17.80** | 13.65 |
+| 無印（旧Tuned） | 15.10 秒 | **25.43** | 17.87 |
 | Fast | 22.48 秒 | **19.45** | 13.83 |
-| Tuned | 15.10 秒 | **25.43** | 17.87 |
+| 旧無印 | 15.20 秒 | **17.80** | 13.65 |
 
 生成中の速度は、各ターンの最初の思考または本文の受信から配信終了までの合計時間で生成数を割った値です。応答待ち込みには各リクエストの送信から最初の受信までの時間も含めます。どちらもモデルのロード時間とターン間の休止を除きます。
 
-Tunedは無印にQ4投影、最大5経路のexpert制限などを加えた実験設定で、精度が下がる場合があります。[計測条件、再現手順、過去の4K・32K測定](BENCHMARK.md)を参照してください。
+現行の無印は、計測時にTunedと呼んだ設定です。Q4投影と生成時の最大5経路制限で精度が下がる場合があります。[計測条件、再現手順、過去の4K・32K測定](BENCHMARK.md)を参照してください。
 
 **以前の精度測定**　全6経路を使った `f536b3c` の別試験では、[Anemoneの1214参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) からHayaseへの平均KLは **0.1040 nats**、Top-1一致率は **483/512（94.34%）** でした。速度計測と同じく拒否抑制を無効にし、Sparkのコード・数学・散文・要約各1件の先頭128位置で、教師のトークン列を与えて全語彙のlogitsを比較しました。投機生成は使っていません。参照値はAnemoneが公式重みから計算したもので、長文での精度はこの4件では評価できません。
 
@@ -69,11 +69,11 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 | 精度比較 | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | 不要 |
 | 速度優先・近似あり | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | 必須 |
 
-両機種とも無印が従来のlongです。GB10の無印は4,096トークン単位で入力を処理し、全6経路を保ち、DSparkで最大5件を検証します。旧GB10無印の動作を保つには `gb10-quality.toml` を選び、上の例から `--dspark "$draft"` を外してください。qualityは両機種ともexpertの省略を無効にします。重みの量子化やQ8演算はそのままです。
+GB10の無印は4,096トークン単位の入力処理で全6経路を使い、生成と投機検証では最大5経路に絞ります。DSparkの候補は最大5件です。両機種ともQualityはexpertを省略せず、重みの量子化とQ8演算は維持します。
 
 無印はqualityを、fastは無印を継承します。`--config auto` はビルド対象の無印を選びます。設定ファイル使用時の既定はコンテキスト262,144、最大出力16,384（コンテキスト長が上限）です。個別設定は [local.toml.example](configs/local.toml.example) を参考に作成し、`hayase --config configs/local.toml --print-config` で上書き後の値を確認できます。
 
-GB10では `--io-uring` を追加すると、生成・投機検証時に不足したexpertを登録済みの固定バッファに読み込みます。入力処理時は空きバッファがあれば別枠で並列に先読みします。直接読み出し、カーネルのio_uring対応、十分なメモリロック上限が必要です。起動時に登録に失敗する環境ではこのオプションを外してください。
+GB10の無印では `--io-uring` が有効です。生成・投機検証時に不足したexpertを登録済みの固定バッファに読み込みます。入力処理時は空きバッファがあれば別枠で並列に先読みします。直接読み出し、カーネルのio_uring対応、十分なメモリロック上限が必要です。起動時に登録に失敗する環境では `--no-io-uring` を指定してください。
 
 DeepSeek V4.1のプロンプトを公式の [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) で組み立てるには、`cuda,deepseek-recipe` または `hip,deepseek-recipe` でビルドし、`HAYASE_CHAT_BACKEND=recipe` を設定します。Jinjaファイルは不要です。バックエンド未指定時は `HAYASE_CHAT_TEMPLATE` があれば従来のJinjaを使い、なければ組み込みのRecipeを使います。Recipeでは本文中の特殊トークンと同じ文字列を通常の文字として扱うため、入力ID列が変わる場合があります。推論と出力の解析は引き続きHayaseが行います。
 
@@ -144,18 +144,18 @@ R9700の無印は履歴キャッシュを使います。`--no-route-history` ま
 | `--layer-lookahead` | `io.layer_lookahead` | expertプロファイルと直近の入力から必要な重みを予測し、Attention前に読み出します。GPU残差処理が必要です。HIPはio_uringとexpert先読みを有効にして入力幅2,048以上、CUDAはio_uringを無効にして並列直接読み出しと入力幅512以上を使います。予測が外れるとI/Oが増えます。 |
 | `--route-history` | `cache.route_history` | 直近のルーティング重みでexpertキャッシュの置換対象を選びます。履歴はエンジン終了まで保持します。 |
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |
-| `--compact-q4` | `gpu.compact_q4` | CUDA専用。常駐するQ6_KのAttention投影とDSparkの候補出力層を起動時に4bitに複製し、1〜6位置の処理に使います。DSpark併用時は約2.8 GiBを追加で確保します。本体の出力層は元の重みを使います。Q8_1のAttentionが必要です。既定は無効です。 |
-| `--decode-experts N` | `engine.decode_experts` | 1トークン処理と投機検証で、`--ssd-tail-keep` による選別後、位置ごとに寄与の大きい順に最大N個の経路を残します。重みは再配分しません。既定の6では追加の省略はありません。6未満には `--ssd-tail-keep` が必要で、精度が下がる可能性があります。 |
-| `--dspark-gumbel` | `speculative.dspark_gumbel` | DSparkを使うCUDAサーバー専用。温度1でフィルターとペナルティが無効な場合に候補と本体の乱数を共有します。既定は無効です。 |
+| `--compact-q4` | `gpu.compact_q4` | CUDA専用。常駐するQ6_KのAttention投影とDSparkの候補出力層を起動時に4bitに複製し、1〜6位置の処理に使います。DSpark併用時は約2.8 GiBを追加で確保します。本体の出力層は元の重みを使います。Q8_1のAttentionが必要です。GB10の無印では有効です。 |
+| `--decode-experts N` | `engine.decode_experts` | 1トークン処理と投機検証で、`--ssd-tail-keep` による選別後、位置ごとに寄与の大きい順に最大N個の経路を残します。重みは再配分しません。GB10の無印は5です。6では追加の省略はありません。6未満には `--ssd-tail-keep` が必要で、精度が下がる可能性があります。 |
+| `--dspark-gumbel` | `speculative.dspark_gumbel` | DSparkを使うCUDAサーバー専用。温度1でフィルターとペナルティが無効な場合に候補と本体の乱数を共有します。GB10の無印では有効です。 |
 | `--wide-iq-gate` | `gpu.wide_iq_gate` | R9700で `--wmma-experts` と併用すると、IQ2_XXSとIQ1_Sのgate/upを融合する129位置以上の処理にWMMAを使います。丸め順が変わり、生成結果が変わる場合があります。 |
 | `--iq-reuse` | `gpu.iq_reuse` | HIPで少数行を処理するときに量子化重みを再利用します。 |
 | `--cluster-index` | `engine.cluster_index` | HIPで24,576位置、CUDAで16,384位置を超えると上位層のAttentionの候補を2,048ブロックから1,024に絞る近似です。 |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | SSD上の一部のIQ expertについて符号・スケールと作業領域のRAM予算をMiBで指定します。expertプロファイルと匿名一時ファイル（`O_TMPFILE`）を作れる`TMPDIR`が必要です。補正データ用に予算の2倍までの空きを確保してください。寄与の低い経路では絶対値を近似します。 |
 
-GB10でFlash 1214 UD-IQ1_MとDSparkを使う場合、`configs/gb10.toml` を指定したサーバー起動コマンドの末尾に次のオプションを付けると、速度優先の実験設定になります。キャッシュにある経路が重みの15%しかカバーしない場合でもSSD読み出しを省き、さらに常駐分も含めて最大5経路に絞ります。この2つの省略と4bit化で元モデルとの出力分布の差が大きくなることがあります。プリセットに戻すには次の指定をすべて外してください。
+GB10の無印では、常駐expertが寄与の15%以上をカバーすればSSD読み出しを省けます。以前の無印（全6経路、DSparkあり）に戻すには、`--config configs/gb10.toml` に次の指定を追加してください。
 
 ```sh
---io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 5
+--no-io-uring --no-dspark-gumbel --no-compact-q4 --ssd-tail-keep 0 --ssd-skip-coverage-pct 0 --decode-experts 6
 ```
 
 `--dspark-gumbel` を有効にすると、候補モデルと本体は生成位置と語彙IDごとに同じ乱数から作ったノイズをスコアに加えます。各トークンの決定は本体が行います。同じシードでも生成列が変わるため、再現時は設定をそろえてください。greedy、温度1以外、フィルターやペナルティが有効な場合は従来どおりです。

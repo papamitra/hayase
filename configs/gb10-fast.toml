@@ -7,9 +7,15 @@ prompt_skip = false
 skip_interior = false
 disk_keep = 3
 disk_skip_below = 0.15
-ssd_tail_keep = 1
-ssd_skip_coverage_pct = 15
+decode_experts = 6
+
+[io]
+io_uring = false
+
+[gpu]
+compact_q4 = false
 
 [speculative]
+dspark_gumbel = false
 dspark_width = 4
 dspark_confidence = 0.60

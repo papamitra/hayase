@@ -23,13 +23,13 @@ On one GB10, we ran a six-turn synthetic chat and coding session with DeepSeek V
 
 | Configuration | Time to first delta (turn 1) | Streaming (tok/s) | Including waits (tok/s) |
 |---|---:|---:|---:|
-| Default | 15.20 s | **17.80** | 13.65 |
+| Default (formerly Tuned) | 15.10 s | **25.43** | 17.87 |
 | Fast | 22.48 s | **19.45** | 13.83 |
-| Tuned | 15.10 s | **25.43** | 17.87 |
+| Previous default | 15.20 s | **17.80** | 13.65 |
 
 Streaming speed divides total output tokens by the combined time from the first reasoning or answer delta to the end of each stream. The last column also includes the wait for the first delta on every turn. Both exclude model loading and pauses between turns.
 
-Tuned adds Q4 projections, a five-expert cap and other experimental settings to Default. These changes can reduce accuracy. See [benchmark settings, reproduction steps and earlier 4K and 32K results](BENCHMARK.md).
+The current default uses the settings measured as Tuned. Q4 projections and the five-expert cap during generation can reduce accuracy. See [benchmark settings, reproduction steps and earlier 4K and 32K results](BENCHMARK.md).
 
 **Earlier accuracy test.** With all six routes enabled at `f536b3c`, mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
 
@@ -69,11 +69,11 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 | Accuracy baseline | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | Optional |
 | Speed with approximate routing | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | Required |
 
-Both defaults use the former long presets. On GB10 the default processes 4,096-token chunks, keeps all six routes and verifies up to five DSpark proposals. For the previous GB10 default use `gb10-quality.toml` and omit `--dspark "$draft"` above. Both quality presets disable expert pruning while retaining weight quantization and Q8 arithmetic.
+GB10 Default keeps all six expert routes during prefill in 4,096-token chunks. It uses at most five routed experts during decode and verification and checks up to five DSpark proposals. Both Quality presets disable expert pruning while retaining weight quantization and Q8 arithmetic.
 
 The default inherits quality, and fast inherits the default. `--config auto` selects the default for the compiled backend. Configured runs default to a 262,144-token context and a 16,384-token output limit capped by the context. See [local.toml.example](configs/local.toml.example) for overrides and inspect resolved settings with `hayase --config configs/local.toml --print-config`.
 
-On GB10, add `--io-uring` to use registered buffers for on-demand expert reads during decoding and draft verification. Parallel prompt reads use separate spare buffers when available. This option requires direct expert reads, kernel support for io_uring and sufficient locked memory. If registration fails at startup, leave it off.
+GB10 Default enables `--io-uring` to use registered buffers for on-demand expert reads during decoding and draft verification. Parallel prompt reads use separate spare buffers when available. This option requires direct expert reads, kernel support for io_uring and sufficient locked memory. If registration fails at startup, pass `--no-io-uring`.
 
 To render DeepSeek V4.1 prompts with the official [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), build with `cuda,deepseek-recipe` or `hip,deepseek-recipe` and set `HAYASE_CHAT_BACKEND=recipe`. No Jinja file is needed. With this build, leaving the backend unset selects Jinja when `HAYASE_CHAT_TEMPLATE` is present and Recipe otherwise. Recipe treats literal special-token spellings in message text as ordinary text, which can change input IDs. Hayase still runs inference and parses the output.
 
@@ -144,18 +144,18 @@ The R9700 default enables route history. Use `--no-route-history` or set `route_
 | `--layer-lookahead` | `io.layer_lookahead` | Predict missing experts before attention using the expert profile and recent prompt batches. Requires GPU residuals. Use HIP with io_uring, expert read ahead and chunks ≥2048, or CUDA with parallel direct reads, no io_uring and chunks ≥512. Incorrect predictions can increase I/O. |
 | `--route-history` | `cache.route_history` | Use recent routing weights to choose eviction victims in the routed cache. History lasts for the engine lifetime. |
 | `--cost-draft` | `speculative.cost_draft` | Adjust the DSpark proposal cap per request using measured time per committed token. Requires a draft checkpoint. |
-| `--compact-q4` | `gpu.compact_q4` | CUDA only. At startup, allocate about 2.8 GiB with DSpark for 4-bit copies of resident Q6_K attention projections and the proposal head. Use them for batches of 1–6 positions. The target output head retains its original weights. Requires Q8_1 attention. Off by default. |
-| `--decode-experts N` | `engine.decode_experts` | Cap the remaining routed experts per position after `--ssd-tail-keep` filtering, keeping the largest contributions without rescaling. Applies to single-token steps and speculative verification. The default of 6 leaves routes unchanged. Smaller values require `--ssd-tail-keep` and can reduce accuracy. |
-| `--dspark-gumbel` | `speculative.dspark_gumbel` | CUDA server with DSpark only. Share random draws between the draft and target at temperature 1 with no filtering or penalties. Off by default. |
+| `--compact-q4` | `gpu.compact_q4` | CUDA only. At startup, allocate about 2.8 GiB with DSpark for 4-bit copies of resident Q6_K attention projections and the proposal head. Use them for batches of 1–6 positions. The target output head retains its original weights. Requires Q8_1 attention. Enabled in GB10 Default. |
+| `--decode-experts N` | `engine.decode_experts` | Cap the remaining routed experts per position after `--ssd-tail-keep` filtering, keeping the largest contributions without rescaling. Applies to single-token steps and speculative verification. GB10 Default uses 5. A cap of 6 leaves routes unchanged. Smaller values require `--ssd-tail-keep` and can reduce accuracy. |
+| `--dspark-gumbel` | `speculative.dspark_gumbel` | CUDA server with DSpark only. Share random draws between the draft and target at temperature 1 with no filtering or penalties. Enabled in GB10 Default. |
 | `--wide-iq-gate` | `gpu.wide_iq_gate` | On R9700 with `--wmma-experts`, use WMMA for fused IQ2_XXS and IQ1_S gate/up batches above 128 positions. This changes rounding and may change generated tokens. |
 | `--iq-reuse` | `gpu.iq_reuse` | Reuse packed weights across short groups of rows on HIP. |
 | `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |
 
-For an experimental GB10 setup with Flash 1214 UD-IQ1_M and DSpark, start from `configs/gb10.toml` and append the options below to the server command. The low coverage threshold can skip SSD reads even when cached routes cover only 15% of the routed weight. The five-expert cap also drops resident routes. Both choices and the Q4 copies can increase divergence from the original model. Remove the entire group to restore the preset.
+GB10 Default can skip SSD reads when resident experts cover at least 15% of the routed weight. To restore the previous six-route default with DSpark, append these flags to `--config configs/gb10.toml`.
 
 ```sh
---io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 5
+--no-io-uring --no-dspark-gumbel --no-compact-q4 --ssd-tail-keep 0 --ssd-skip-coverage-pct 0 --decode-experts 6
 ```
 
 With `--dspark-gumbel`, the draft and target add the same random noise to each vocabulary score at a given generation position. The target still decides every token. This changes the token sequence for a fixed seed. Use the same setting when replaying a request. Greedy decoding, other temperatures, active filters and penalties retain the usual sampling path.
