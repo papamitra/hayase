@@ -19,19 +19,15 @@ We tested the 1214 checkpoint with UD-IQ2_XXS on R9700 and UD-IQ1_M on GB10.
 
 ## GB10 performance
 
-On one GB10, we ran a six-turn synthetic chat and coding session with DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) at `bea611a`. Each configuration ran once in a fresh server with no warm-up, KV reuse enabled and refusal suppression disabled. Each session started with 4,090 input tokens and generated 1,920 tokens.
+We measured DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) on one GB10 using the [default settings](configs/gb10.toml) with refusal suppression disabled.
 
-| Configuration | Time to first delta (turn 1) | Streaming (tok/s) | Including waits (tok/s) |
-|---|---:|---:|---:|
-| Default (formerly Tuned) | 15.10 s | **25.43** | 17.87 |
-| Fast | 22.48 s | **19.45** | 13.83 |
-| Previous default | 15.20 s | **17.80** | 13.65 |
+| First prefill | Time to first delta | Streaming | Including waits | Mean KL |
+|---:|---:|---:|---:|---:|
+| 270.9 tok/s | 15.10 s | **25.43 tok/s** | 17.87 tok/s | 0.1522 nats |
 
-Streaming speed divides total output tokens by the combined time from the first reasoning or answer delta to the end of each stream. The last column also includes the wait for the first delta on every turn. Both exclude model loading and pauses between turns.
+**Speed.** One synthetic chat and coding session ran without warm-up. Prefill covers the first 4,090-token prompt. Streaming covers 1,920 output tokens across six turns with KV reuse, timed from the first reasoning or answer delta to the end of each stream. The wait-inclusive rate also counts the time to the first delta on every turn. Both rates exclude model loading. See [benchmark conditions and reproduction steps](BENCHMARK.md).
 
-The current default uses the settings measured as Tuned. Q4 projections and the five-expert cap during generation can reduce accuracy. See [benchmark settings, reproduction steps and earlier 4K and 32K results](BENCHMARK.md).
-
-**Earlier accuracy test.** With all six routes enabled at `f536b3c`, mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
+**Accuracy.** A separate test measured KL divergence from [Anemone’s 1214 reference distribution](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase. We compared full-vocabulary probabilities at the first 128 teacher-forced positions in each of four cases covering coding, math, prose and summarization. Top-1 agreement was 466/512 (91.02%). These cases do not measure long-context accuracy.
 
 ## Build
 
@@ -67,7 +63,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 |---|---|---|---|
 | Default, long prompts | [r9700.toml](configs/r9700.toml) | [gb10.toml](configs/gb10.toml) | Required |
 | Accuracy baseline | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | Optional |
-| Speed with approximate routing | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | Required |
+| Approximate prefill and decode | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | Required |
 
 GB10 Default keeps all six expert routes during prefill in 4,096-token chunks. It uses at most five routed experts during decode and verification and checks up to five DSpark proposals. Both Quality presets disable expert pruning while retaining weight quantization and Q8 arithmetic.
 
@@ -129,7 +125,7 @@ With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-ski
 
 `configs/gb10-fast.toml` opts into approximate decoding with DSpark. Supply the model, expert profile and draft checkpoint paths. During decoding and verification, Hayase keeps all cached routes. If they cover at least 15% of the six routed weights at a position, it skips every disk-only route there. Otherwise it also protects any expert ranked first anywhere in the verification window. The shared expert is always computed. The 15% threshold does **not** cap the discarded weight.
 
-For the former GB10 prefill settings, use `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To reproduce the earlier four-route experiment, use `--config configs/gb10-fast.toml --prefill-experts 4`.
+To protect the top two routes during GB10 prefill, use `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To cap prefill at four routes, use `--config configs/gb10-fast.toml --prefill-experts 4`.
 
 ## Expert cache and experimental inference options
 
@@ -152,7 +148,7 @@ The R9700 default enables route history. Use `--no-route-history` or set `route_
 | `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |
 
-GB10 Default can skip SSD reads when resident experts cover at least 15% of the routed weight. To restore the previous six-route default with DSpark, append these flags to `--config configs/gb10.toml`.
+GB10 Default can skip SSD reads when resident experts cover at least 15% of the routed weight. To use all six routes with DSpark and the original Q6_K projections, append these flags to `--config configs/gb10.toml`.
 
 ```sh
 --no-io-uring --no-dspark-gumbel --no-compact-q4 --ssd-tail-keep 0 --ssd-skip-coverage-pct 0 --decode-experts 6

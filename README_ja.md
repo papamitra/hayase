@@ -19,19 +19,15 @@ Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://gith
 
 ## GB10の性能
 
-GB10 1台でDeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) を使い、会話とコード作成を含む合成セッションを各設定で6ターン計測しました（`bea611a`）。各設定でサーバーを起動し、事前のウォームアップなしで各1回実行しました。初回入力は4,090トークン、生成は計1,920トークンです。KVを再利用し、拒否抑制は無効にしました。
+GB10 1台でDeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) を[既定設定](configs/gb10.toml)で測定しました。拒否抑制は無効です。
 
-| 設定 | 1ターン目の出力開始まで | 生成中（tok/s） | 応答待ち込み（tok/s） |
-|---|---:|---:|---:|
-| 無印（旧Tuned） | 15.10 秒 | **25.43** | 17.87 |
-| Fast | 22.48 秒 | **19.45** | 13.83 |
-| 旧無印 | 15.20 秒 | **17.80** | 13.65 |
+| 初回Prefill | 初回の出力開始まで | 生成中 | 応答待ち込み | 平均KL |
+|---:|---:|---:|---:|---:|
+| 270.9 tok/s | 15.10秒 | **25.43 tok/s** | 17.87 tok/s | 0.1522 nats |
 
-生成中の速度は、各ターンの最初の思考または本文の受信から配信終了までの合計時間で生成数を割った値です。応答待ち込みには各リクエストの送信から最初の受信までの時間も含めます。どちらもモデルのロード時間とターン間の休止を除きます。
+**速度**　会話とコード作成を含む合成セッションをウォームアップなしで1回実行しました。初回Prefillは4,090トークン、生成はKVを再利用した6ターンの合計1,920トークンです。生成速度は思考を含む最初の出力から配信終了までの合計時間で計算しました。応答待ち込みには各ターンの出力開始までの時間も含めます。モデルのロード時間は除きます。[計測条件と再現手順](BENCHMARK.md)
 
-現行の無印は、計測時にTunedと呼んだ設定です。Q4投影と生成時の最大5経路制限で精度が下がる場合があります。[計測条件、再現手順、過去の4K・32K測定](BENCHMARK.md)を参照してください。
-
-**以前の精度測定**　全6経路を使った `f536b3c` の別試験では、[Anemoneの1214参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) からHayaseへの平均KLは **0.1040 nats**、Top-1一致率は **483/512（94.34%）** でした。速度計測と同じく拒否抑制を無効にし、Sparkのコード・数学・散文・要約各1件の先頭128位置で、教師のトークン列を与えて全語彙のlogitsを比較しました。投機生成は使っていません。参照値はAnemoneが公式重みから計算したもので、長文での精度はこの4件では評価できません。
+**精度**　別試験で[Anemoneの1214参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden)からHayaseへのKLダイバージェンスを測定しました。コード・数学・散文・要約の各1件で教師のトークン列を与え、先頭128位置の全語彙の確率を比較しました。Top-1一致率は466/512（91.02%）です。長文での精度は評価していません。
 
 ## ビルド
 
@@ -67,7 +63,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 |---|---|---|---|
 | 既定・長文 | [r9700.toml](configs/r9700.toml) | [gb10.toml](configs/gb10.toml) | 必須 |
 | 精度比較 | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | 不要 |
-| 速度優先・近似あり | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | 必須 |
+| 入力処理と生成の両方で近似 | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | 必須 |
 
 GB10の無印は4,096トークン単位の入力処理で全6経路を使い、生成と投機検証では最大5経路に絞ります。DSparkの候補は最大5件です。両機種ともQualityはexpertを省略せず、重みの量子化とQ8演算は維持します。
 
@@ -129,7 +125,7 @@ Q8のexpertキャッシュを使う場合、`--disk-keep 3 --disk-skip-below 0.1
 
 `configs/gb10-fast.toml` でDSparkを使う近似デコードを選べます。モデル、expertの配置表、ドラフト重みのパスを別途指定してください。デコードと投機検証ではキャッシュにある経路をすべて残します。各位置で6経路の重み合計のうちキャッシュが15%以上を占める場合、その位置ではSSDだけにある経路をすべて省きます。15%未満なら、検証区間のいずれかの位置で1位になったexpertも残します。共有expertは常に計算します。省略する重みが15%を超えることがあります。
 
-旧GB10 prefill設定は `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20` で再現できます。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10-fast.toml` と同じです。以前の4経路版は `--config configs/gb10-fast.toml --prefill-experts 4` で再現できます。
+GB10の入力処理時に上位2経路を保護するには `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20` を指定します。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10-fast.toml` と同じです。入力処理で最大4経路に絞るには `--config configs/gb10-fast.toml --prefill-experts 4` を指定します。
 
 ## expertキャッシュと実験用の推論設定
 
@@ -152,7 +148,7 @@ R9700の無印は履歴キャッシュを使います。`--no-route-history` ま
 | `--cluster-index` | `engine.cluster_index` | HIPで24,576位置、CUDAで16,384位置を超えると上位層のAttentionの候補を2,048ブロックから1,024に絞る近似です。 |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | SSD上の一部のIQ expertについて符号・スケールと作業領域のRAM予算をMiBで指定します。expertプロファイルと匿名一時ファイル（`O_TMPFILE`）を作れる`TMPDIR`が必要です。補正データ用に予算の2倍までの空きを確保してください。寄与の低い経路では絶対値を近似します。 |
 
-GB10の無印では、常駐expertが寄与の15%以上をカバーすればSSD読み出しを省けます。以前の無印（全6経路、DSparkあり）に戻すには、`--config configs/gb10.toml` に次の指定を追加してください。
+GB10の無印では、常駐expertが寄与の15%以上をカバーすればSSD読み出しを省けます。DSparkを使いながら全6経路と元のQ6_K投影を使うには、`--config configs/gb10.toml` に次の指定を追加してください。
 
 ```sh
 --no-io-uring --no-dspark-gumbel --no-compact-q4 --ssd-tail-keep 0 --ssd-skip-coverage-pct 0 --decode-experts 6
