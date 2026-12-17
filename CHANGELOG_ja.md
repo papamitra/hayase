@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **DeepSeek V4.1のexpert配置**　`--ds41-import-counts` で手元の使用回数表をキャッシュ配置用のプロファイルに変換できます。`--dspark-skip-from` と `--dspark-cold-count` を併用すると、DSparkの検証時に順位が低く使用頻度も低いexpertのうち、SSDにしかないものだけを省きます。出力やSSD読み出し量が変わる場合があります。プリセットの既定値は変わりません。
+
 - **DeepSeek V4.1の投機デコード**　`--trigram-draft` を指定すると、直近の3トークンと同じ並びを履歴からさかのぼって探し、続くトークンを候補にします。候補数の上限は標準で5トークンです。DSparkを使ったときも一致率を更新します。既定では無効で、`--adaptive-ngram` とは併用できません。
 
 - **GB10の既定設定**　`gb10.toml` とCUDAの `--config auto` にTunedを採用しました。入力処理は全6経路、生成と投機検証は最大5経路です。Q4投影とSSD読み出しの省略で精度が下がる場合があります。io_uringの登録に失敗する場合は `--no-io-uring` を指定してください。FastとQualityは従来どおりです。旧無印への戻し方は[README](README_ja.md)を参照してください。

@@ -57,6 +57,18 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+### 手元のexpert使用回数表を取り込む
+
+DeepSeek V4.1 Flashの版とexpertの番号が一致する表を用意します。各行は層番号（0〜39）に続けて、expert ID順に384個の使用回数（符号なし32ビット整数）を空白で区切ります。Hayaseは表を同梱せず、自動取得もしません。
+
+```sh
+./target/release/hayase --ds41-import-counts "$first_shard" /path/to/expert_counts.txt ./routing.local.json
+```
+
+変換すると対象のGGUFに合わせたプロファイルを新規作成します。`--expert-profile ./routing.local.json` を指定すると、VRAMとRAMに配置するexpertの優先順位に使用回数を反映します。GGUFのレイアウトが変わったら再変換してください。回数表だけでは元のモデルを識別できません。
+
+Q8 expertモードでDSparkの検証時に省略条件を試すには、例として `--dspark-skip-from 4 --dspark-cold-count 64` を追加します。TOMLでは `speculative.dspark_skip_from` と `speculative.dspark_cold_count` です。DSparkの検証時だけプリセットの省略規則を置き換えます。この例ではルーターの順位が4位以下で、層内の使用回数が下位64件に入り、VRAMにもRAMにもない経路だけを省きます。同数ならIDの大きい方を低頻度とします。順位は1〜6、件数は1〜383です。出力が変わったりSSD読み出しが増えたりする場合があります。両方とも省略すると従来の規則を使います。
+
 ### プリセット
 
 | 用途 | R9700 | GB10 | DSpark |

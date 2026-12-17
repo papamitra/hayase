@@ -203,6 +203,19 @@ fn keep_strongest(routes: &mut [(usize, f32); TOP_EXPERTS], keep: usize) {
     }
 }
 
+fn prune_mapped(
+    entries: &mut Vec<(usize, PrefillUse)>,
+    skip_from: usize,
+    cold: &[bool; EXPERTS],
+    cached: impl Fn(usize) -> bool,
+) {
+    // Slot zero is shared. The other slots still have their one-based router rank.
+    entries.retain(|&(key, u)| {
+        let rank = u.slot as usize % (TOP_EXPERTS + 1);
+        key == 0 || rank < skip_from || !cold[key - 1] || cached(key - 1)
+    });
+}
+
 // Decide per token, before grouping: an expert shared by two verification
 // rows may have very different weights in each. Preserve the original slots
 // and scales so no probability mass is redistributed to surviving experts.
@@ -565,13 +578,14 @@ impl DeepSeek41<'_> {
         if self.gpu.sampling() {
             return Err(io::Error::other("greedy verification during sampling"));
         }
-        self.verify_target(token, candidates)
+        self.verify_target(token, candidates, false)
     }
 
     pub(super) fn verify_target(
         &mut self,
         token: u32,
         candidates: &[u32],
+        from_dspark: bool,
     ) -> io::Result<VerifiedDraft> {
         let residual = self.uses_gpu_residual();
         if candidates.is_empty()
@@ -597,6 +611,12 @@ impl DeepSeek41<'_> {
             && residual
             && width < self.verify_times.len()
             && (0..LAYERS).all(|l| self.supports_verification_batch(l, width));
+        // Copy proposals must keep the ordinary verification policy.
+        let saved = if from_dspark {
+            None
+        } else {
+            self.dspark_cold_experts.take()
+        };
         let original = self.fast_verify;
         let timer = if tune {
             self.fast_verify = self.verify_times[width].batch();
@@ -696,6 +716,9 @@ impl DeepSeek41<'_> {
             // Device KV beyond this position is masked and overwritten on reuse.
         }
         self.fast_verify = original;
+        if !from_dspark {
+            self.dspark_cold_experts = saved;
+        }
         if let Some(timer) = timer
             && result.is_ok()
         {
@@ -1180,15 +1203,16 @@ impl DeepSeek41<'_> {
         let routes = routed + 1;
         let mut entries = Vec::with_capacity(tokens * routes);
         // V4.1 uses scored routes here. Draft experts have a separate plan.
-        let share = if tokens == 1 || verification {
+        let masked = verification && self.dspark_cold_experts.is_some();
+        let share = if !masked && (tokens == 1 || verification) {
             self.tail_skip_w
         } else {
             0.0
         };
-        let decode_ranked = self.ssd_tail_keep > 0 && (tokens == 1 || verification);
+        let decode_ranked = !masked && self.ssd_tail_keep > 0 && (tokens == 1 || verification);
         let mut disk = self
             .disk_tail
-            .filter(|_| !decode_ranked)
+            .filter(|_| !masked && !decode_ranked)
             .map(DiskBatch::new);
         for token in 0..tokens {
             let mut selected = route(self, token)?;
@@ -1210,7 +1234,11 @@ impl DeepSeek41<'_> {
                 self.gpu.has_cached_expert((layer, id))
             });
         }
-        if decode_ranked {
+        if let Some((rank, map)) = self.dspark_cold_experts.as_ref().filter(|_| verification) {
+            prune_mapped(&mut entries, *rank, map.layer(layer), |id| {
+                self.gpu.has_cached_expert((layer, id))
+            });
+        } else if decode_ranked {
             prune_ranked_tail(
                 &mut entries,
                 self.ssd_tail_keep,
@@ -1245,7 +1273,7 @@ impl DeepSeek41<'_> {
                 profile.skipped_cold_experts += (before - experts.len()) as u64;
             }
         }
-        if self.max_cold_share > 0.0 {
+        if !masked && self.max_cold_share > 0.0 {
             let skipped = prune_cold(&uses, &mut experts, tokens, self.max_cold_share, |route| {
                 self.gpu.has_cached_expert(route)
             });
@@ -1260,6 +1288,23 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[test]
+    fn cold_map_preserves_shared_cached_and_unlisted_routes() {
+        let mut entries = Vec::new();
+        let mut cold = [false; EXPERTS];
+        cold[..3].fill(true);
+        let choices = [(0, 0.02), (1, 0.4), (2, 0.1), (3, 0.2), (4, 0.1), (5, 0.18)];
+        for row in 0..2 {
+            append_routes(&mut entries, row, &choices, 0., |_| false);
+        }
+        prune_mapped(&mut entries, 2, &cold, |id| id == 2);
+        assert_eq!(
+            entries.iter().map(|(_, u)| u.slot).collect::<Vec<_>>(),
+            [0, 1, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13]
+        );
+        assert_eq!(entries[1].1.scale, 0.02);
+    }
 
     #[test]
     fn prompt_histogram_preserves_weight_bits_and_slots() {

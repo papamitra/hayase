@@ -35,6 +35,19 @@ impl Profile {
         }
     }
 
+    pub(super) fn coldest(&self, count: usize) -> ColdExperts {
+        let mut mask = vec![[false; EXPERTS]; LAYERS];
+        for (row, counts) in mask.iter_mut().zip(&self.counts) {
+            let mut ids = std::array::from_fn::<_, EXPERTS, _>(|id| id);
+            // Prefer lower IDs for placement when frequencies tie.
+            ids.sort_unstable_by_key(|&id| (counts[id], std::cmp::Reverse(id)));
+            for &id in &ids[..count] {
+                row[id] = true;
+            }
+        }
+        ColdExperts(mask)
+    }
+
     pub(super) fn host_counts(&self) -> &[Vec<u32>] {
         self.host_counts.as_deref().unwrap_or(&self.counts)
     }
@@ -66,7 +79,7 @@ fn routing_layout(model: &Gguf) -> io::Result<u64> {
     Ok(hash)
 }
 
-pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_FILE_BYTES as u64 + 1)
@@ -74,9 +87,67 @@ pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(invalid("routing profile exceeds 1 MiB"));
     }
-    let profile: Profile = serde_json::from_slice(&bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
+    parse(&read_bytes(path)?, routing_layout(model)?)
+}
+
+pub(super) struct ColdExperts(Vec<[bool; EXPERTS]>);
+
+impl ColdExperts {
+    pub(super) fn layer(&self, layer: usize) -> &[bool; EXPERTS] {
+        &self.0[layer]
+    }
+}
+
+pub(super) fn import(model: &Gguf, input: &Path, output: &Path) -> io::Result<()> {
+    let counts = parse_counts(&read_bytes(input)?)?;
+    write(model, output, counts)
+}
+
+fn parse_counts(bytes: &[u8]) -> io::Result<Vec<Vec<u32>>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("expert counts must be UTF-8"))?;
+    let mut counts = vec![Vec::new(); LAYERS];
+    for (line, row) in text.lines().enumerate() {
+        let mut fields = row.split_ascii_whitespace();
+        let Some(id) = fields.next() else { continue };
+        let error = || {
+            invalid(format!(
+                "expected a unique layer ID (0..{LAYERS}) and {EXPERTS} unsigned counts on line {}",
+                line + 1
+            ))
+        };
+        let layer = id.parse::<usize>().map_err(|_| error())?;
+        let values = counts
+            .get_mut(layer)
+            .filter(|v| v.is_empty())
+            .ok_or_else(error)?;
+        values.reserve(EXPERTS);
+        for _ in 0..EXPERTS {
+            values.push(
+                fields
+                    .next()
+                    .ok_or_else(error)?
+                    .parse::<u32>()
+                    .map_err(|_| error())?,
+            );
+        }
+        if fields.next().is_some() {
+            return Err(error());
+        }
+    }
+    if let Some(layer) = counts.iter().position(Vec::is_empty) {
+        return Err(invalid(format!("missing expert counts for layer {layer}")));
+    }
+    Ok(counts)
+}
+
+fn parse(bytes: &[u8], layout: u64) -> io::Result<Profile> {
+    let profile: Profile = serde_json::from_slice(bytes)?;
     if profile.version != VERSION
-        || profile.routing_layout != routing_layout(model)?
+        || profile.routing_layout != layout
         || !valid_counts(&profile.counts)
         || profile
             .host_counts
@@ -104,4 +175,56 @@ pub(super) fn write(model: &Gguf, path: &Path, counts: Vec<Vec<u32>>) -> io::Res
         .mode(0o600)
         .open(path)?
         .write_all(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> String {
+        (0..LAYERS)
+            .rev()
+            .map(|i| format!("{i}\t{i}{}\r\n", " 0".repeat(EXPERTS - 1)))
+            .collect()
+    }
+
+    #[test]
+    fn counts_rank_both_caches_and_json_remains_layout_checked() {
+        let p = Profile {
+            version: VERSION,
+            routing_layout: 7,
+            counts: parse_counts(table().as_bytes()).unwrap(),
+            host_counts: None,
+            placement: None,
+        };
+        assert_eq!(p.cache_profile().counts.unwrap()[3][0], 3);
+        assert_eq!(p.host_counts()[LAYERS - 1][0], (LAYERS - 1) as u32);
+        assert!(p.placement.is_none());
+        let mask = p.coldest(2);
+        assert!(mask.layer(1)[EXPERTS - 1] && mask.layer(1)[EXPERTS - 2]);
+        assert_eq!(mask.layer(1).iter().filter(|&&v| v).count(), 2);
+        assert!(!mask.layer(1)[0]);
+        let json = serde_json::to_vec(&p).unwrap();
+        assert!(parse(&json, 8).is_err());
+        assert_eq!(parse(&json, 7).unwrap().counts, p.counts);
+    }
+
+    #[test]
+    fn counts_reject_invalid_rows() {
+        let t = table();
+        let (_, rest) = t.split_once('\n').unwrap();
+        assert!(parse_counts(rest.as_bytes()).is_err());
+        for row in [
+            "0 0",
+            "40 0",
+            "39 -1",
+            "39 4294967296",
+            "39 x",
+            "39",
+            "39 1 2",
+        ] {
+            let text = format!("{row}{}\n{rest}", " 0".repeat(EXPERTS - 1));
+            assert!(parse_counts(text.as_bytes()).is_err());
+        }
+    }
 }

@@ -6,3 +6,5 @@
 
 /configs/*.local.toml
 /configs/local.toml
+expert_counts.txt
+routing.local.json

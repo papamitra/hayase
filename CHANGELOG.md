@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek V4.1 expert placement.** Convert local hit counts with `--ds41-import-counts` and use the resulting profile for cache placement. The optional `--dspark-skip-from` and `--dspark-cold-count` pair limits DSpark verification skips to low-ranked, infrequently used experts available only on disk. Output and SSD reads may change. Preset defaults are unchanged.
+
 - **DeepSeek V4.1 speculative decoding.** Use `--trigram-draft` to find the latest match for the last three tokens in the request history and propose up to five following tokens by default. Hayase updates match rates even when DSpark takes over. This option is off by default and cannot be combined with `--adaptive-ngram`.
 
 - **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Fast and Quality are unchanged. The [README](README.md) lists the flags to restore the previous default.

@@ -28,6 +28,20 @@ use tokenizers::Tokenizer;
 
 const DEFAULT_DSPARK_BACKOFF: usize = 4;
 
+pub(in crate::models) fn import_counts(
+    args: &mut impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    let (Some(model), Some(counts), Some(output), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err(super::invalid(
+            "usage: hayase --ds41-import-counts MODEL.gguf COUNTS.txt OUTPUT.json",
+        ));
+    };
+    let model = Gguf::open(Path::new(&model))?;
+    routing_profile::import(&model, Path::new(&counts), Path::new(&output))
+}
+
 // Avoid copying arbitrary metadata into timing logs.
 fn trace_model(version: Option<&str>) -> &'static str {
     match version {
@@ -195,6 +209,8 @@ pub(in crate::models) fn run_session(
     let mut adaptive_iq = 0;
     let mut host_cache_limit = 0;
     let mut host_expert_file_pages = false;
+    let mut cold_count = None;
+    let mut skip_from = None;
     let mut placements = None;
     let mut counts_output = None;
     let mut weight_copy_stream = false;
@@ -356,6 +372,8 @@ pub(in crate::models) fn run_session(
             || arg == "--dspark-cache-mib"
             || arg == "--dspark-host-cache-mib"
             || arg == "--dspark-confidence"
+            || arg == "--dspark-cold-count"
+            || arg == "--dspark-skip-from"
             || arg == "--dspark-width"
             || arg == "--dspark-backoff"
             || arg == "--ssd-tail-keep"
@@ -630,6 +648,23 @@ pub(in crate::models) fn run_session(
                     .filter(|value| (0.0..=1.0).contains(value))
                     .ok_or("--dspark-confidence requires a number from 0 to 1")?,
             );
+        } else if arg == "--dspark-cold-count" || arg == "--dspark-skip-from" {
+            let (slot, max) = if arg == "--dspark-cold-count" {
+                (&mut cold_count, EXPERTS - 1)
+            } else {
+                (&mut skip_from, super::TOP_EXPERTS)
+            };
+            *slot = Some(
+                args.next()
+                    .and_then(|v| v.to_str()?.parse::<usize>().ok())
+                    .filter(|v| (1..=max).contains(v))
+                    .ok_or_else(|| {
+                        format!(
+                            "{} requires an integer from 1 to {max}",
+                            arg.to_string_lossy()
+                        )
+                    })?,
+            );
         } else if arg == "--dspark-width" {
             max_draft_width = Some(
                 args.next()
@@ -797,6 +832,15 @@ pub(in crate::models) fn run_session(
             "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
                 .into(),
         );
+    }
+    super::super::config::validate_cold_policy(
+        skip_from.is_some(),
+        cold_count.is_some(),
+        placements.is_some(),
+        draft_path.is_some(),
+    )?;
+    if skip_from.is_some() && expert_mode != ExpertMode::Q8 {
+        return Err("--dspark-skip-from requires Q8 expert mode".into());
     }
     if prefill_experts < super::TOP_EXPERTS
         && (expert_mode != ExpertMode::Q8 || cache_limit == Some(0) || max_cold_share.is_some())
@@ -974,6 +1018,15 @@ pub(in crate::models) fn run_session(
         .as_deref()
         .map(|path| routing_profile::read(&model, Path::new(path)))
         .transpose()?;
+    let cold_experts = skip_from.zip(cold_count).map(|(rank, count)| {
+        (
+            rank,
+            placements
+                .as_ref()
+                .expect("validated profile")
+                .coldest(count),
+        )
+    });
     let draft_weights = draft_path
         .as_deref()
         .map(|path| dspark::DraftCheckpoint::open(Path::new(path)))
@@ -1084,6 +1137,7 @@ pub(in crate::models) fn run_session(
     engine.gpu.wmma_dense = wmma_dense;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
+    engine.dspark_cold_experts = cold_experts;
     engine.fast_verify = fast_verify;
     engine.auto_verify = auto_verify;
     if cost_draft && draft_weights.is_none() {
@@ -2065,7 +2119,7 @@ fn generate(
         let (tokens, count, phase, accepted_now) = if candidates.is_empty() {
             (vec![engine.forward_pick(token)?], 1, "decode", 0)
         } else {
-            let draft = engine.verify_target(token, candidates)?;
+            let draft = engine.verify_target(token, candidates, from_dspark)?;
             verification_rounds += 1;
             drafted += candidates.len();
             accepted += draft.accepted;

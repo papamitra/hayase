@@ -57,6 +57,18 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+### Import a local expert frequency table
+
+For DeepSeek V4.1 Flash, supply a local table for the same model revision and expert numbering. Each row contains a layer ID (0–39) and 384 unsigned 32-bit hit counts in expert ID order, separated by whitespace. No table is bundled or downloaded.
+
+```sh
+./target/release/hayase --ds41-import-counts "$first_shard" /path/to/expert_counts.txt ./routing.local.json
+```
+
+The importer creates a new profile for the target GGUF layout. Pass `--expert-profile ./routing.local.json` to rank experts for VRAM and RAM placement. Repeat the conversion for a different layout. The counts alone cannot identify the source model.
+
+For experimental DSpark verification with Q8 expert mode, add both `--dspark-skip-from 4 --dspark-cold-count 64` (TOML keys `speculative.dspark_skip_from` and `speculative.dspark_cold_count`). These are example values. During DSpark verification this replaces the preset's route pruning. A route is skipped only if its one-based router rank is 4 or worse, its expert is among the 64 least used in that layer, and it is absent from both VRAM and RAM. Larger expert IDs are considered colder on ties. Valid ranges are 1–6 and 1–383. This can change output and increase SSD traffic. Omit both flags to retain the preset's policy.
+
 ### Presets
 
 | Use | R9700 | GB10 | DSpark |

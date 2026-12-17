@@ -45,11 +45,15 @@ fn dispatch_legacy(
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     match command.and_then(OsStr::to_str) {
-        Some(flag @ ("--ds41" | "--ds41-text" | "--ds41-batch")) => {
+        Some(flag @ ("--ds41-import-counts" | "--ds41" | "--ds41-text" | "--ds41-batch")) => {
             #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
             {
                 use deepseek41::cli::InputMode;
 
+                if flag == "--ds41-import-counts" {
+                    deepseek41::cli::import_counts(args)?;
+                    return Ok(true);
+                }
                 let mode = match flag {
                     "--ds41-text" => InputMode::Text,
                     "--ds41-batch" => InputMode::Batch,

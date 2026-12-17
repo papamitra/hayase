@@ -181,6 +181,16 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "dspark-confidence",
         Fraction(1.0),
     ),
+    (
+        "speculative.dspark_skip_from",
+        "dspark-skip-from",
+        Number(1, 6),
+    ),
+    (
+        "speculative.dspark_cold_count",
+        "dspark-cold-count",
+        Number(1, 383),
+    ),
     ("speculative.dspark_width", "dspark-width", Number(1, 5)),
     (
         "speculative.dspark_backoff",
@@ -392,6 +402,21 @@ pub(super) fn disk_policy_active(
     Ok(active)
 }
 
+pub(super) fn validate_cold_policy(
+    rank: bool,
+    count: bool,
+    profile: bool,
+    dspark: bool,
+) -> Result<()> {
+    if !rank && !count {
+        return Ok(());
+    }
+    if !(rank && count && profile && dspark) {
+        return Err("DSpark expert filtering requires --dspark-skip-from, --dspark-cold-count, --expert-profile and --dspark".into());
+    }
+    Ok(())
+}
+
 fn fraction(value: &Value) -> f64 {
     value
         .as_float()
@@ -432,6 +457,12 @@ fn defaults(values: &mut Settings) -> Result<bool> {
             values.entry(key).or_insert(Value::Boolean(default));
         }
     }
+    validate_cold_policy(
+        values.contains_key("speculative.dspark_skip_from"),
+        values.contains_key("speculative.dspark_cold_count"),
+        values.contains_key("paths.expert_profile"),
+        values.contains_key("paths.dspark"),
+    )?;
     let adaptive = values["speculative.adaptive_ngram"].as_bool() == Some(true);
     let trigram = values["speculative.trigram_draft"].as_bool() == Some(true);
     if adaptive && trigram {
@@ -627,6 +658,32 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn cold_policy_requires_profile_rank_count_and_dspark() {
+        let mut args = vec![
+            "--print-config",
+            "--dspark",
+            "draft",
+            "--dspark-skip-from",
+            "4",
+            "--dspark-cold-count",
+            "64",
+        ];
+        assert!(run(&args).is_err());
+        args.extend(["--expert-profile", "profile.json"]);
+        assert!(run(&args).is_ok());
+        for i in [1, 3, 5, 7] {
+            let mut incomplete = args.clone();
+            incomplete.drain(i..i + 2);
+            assert!(run(&incomplete).is_err());
+        }
+        for (i, bad) in [(4, "0"), (4, "7"), (6, "0"), (6, "384")] {
+            let mut invalid = args.clone();
+            invalid[i] = bad;
+            assert!(run(&invalid).is_err());
+        }
     }
 
     #[test]
