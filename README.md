@@ -19,19 +19,19 @@ We tested the 1214 checkpoint with UD-IQ2_XXS on R9700 and UD-IQ1_M on GB10.
 
 ## GB10 performance
 
-DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) on one GB10, commit `f536b3c`. Each synthetic prompt ran once in a single stream, with a warm expert cache and no KV reuse. Rates include SSD waits and exclude model loading.
+On one GB10, we ran a six-turn synthetic chat and coding session with DeepSeek V4.1 Flash 1214 [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) at `bea611a`. Each configuration ran once in a fresh server with no warm-up, KV reuse enabled and refusal suppression disabled. Each session started with 4,090 input tokens and generated 1,920 tokens.
 
-| Input | Prefill (32,768 tokens) | Decode after prefill | Output tokens |
+| Configuration | Time to first delta (turn 1) | Streaming (tok/s) | Including waits (tok/s) |
 |---|---:|---:|---:|
-| Python | 378.91 tok/s | — | 0 |
-| Japanese | 381.41 tok/s | 18.03 tok/s | 128 |
-| English | 378.44 tok/s | — | 0 |
+| Default | 15.20 s | **17.80** | 13.65 |
+| Fast | 22.48 s | **19.45** | 13.83 |
+| Tuned | 15.10 s | **25.43** | 17.87 |
 
-**PP32K** averaged **379.58 tok/s** across the three prompts (98,304 tokens divided by total prefill time). Only the Japanese prompt produced output. Its **decode rate was 18.03 tok/s** over the 127 tokens after the first, measured inside the engine. Python and English both predicted EOS immediately, so no decode rate is available for those prompts.
+Streaming speed divides total output tokens by the combined time from the first reasoning or answer delta to the end of each stream. The last column also includes the wait for the first delta on every turn. Both exclude model loading and pauses between turns.
 
-Settings matched [gb10](configs/gb10.toml) with a 99,500 MiB cache budget and io_uring enabled. The benchmark used a 262,144-token context, 4,096-token prefill chunks, all six expert routes, refusal suppression disabled, DSpark width 5 and greedy decoding capped at 128 tokens.
+Tuned adds Q4 projections, a five-expert cap and other experimental settings to Default. These changes can reduce accuracy. See [benchmark settings, reproduction steps and earlier 4K and 32K results](BENCHMARK.md).
 
-**Short-context accuracy.** Mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
+**Earlier accuracy test.** With all six routes enabled at `f536b3c`, mean KL divergence from [Anemone’s 1214 reference](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) to Hayase was **0.1040 nats**. Top-1 agreement was **483/512 (94.34%)**. With refusal suppression disabled, this separate test used the first 128 teacher-forced positions of each of four Spark cases (coding, math, prose and summary), with full-vocabulary logits and no speculative decoding. Anemone computed the reference from the original weights. These four examples do not measure long-context accuracy.
 
 ## Build
 
@@ -152,10 +152,10 @@ The R9700 default enables route history. Use `--no-route-history` or set `route_
 | `--cluster-index` | `engine.cluster_index` | Approximate upper-layer attention by probing 1,024 blocks instead of 2,048 beyond 24,576 positions on HIP or 16,384 on CUDA. |
 | `--adaptive-iq-mib 512` | `cache.adaptive_iq_mib` | Set a RAM budget in MiB for signs, scales and scratch for selected disk-only IQ experts. Requires an expert profile and a writable `TMPDIR` supporting anonymous temporary files (`O_TMPFILE`). Allow up to twice the budget for temporary refinement data. Low-weight routes can use approximate magnitudes. |
 
-For an experimental GB10 setup with Flash 1214 UD-IQ1_M and DSpark, start from `configs/gb10.toml` and append the options below to the server command. The low coverage threshold can skip SSD reads even when cached routes cover only 15% of the routed weight. The four-expert cap also drops resident routes. Both choices and the Q4 copies can increase divergence from the original model. Remove the entire group to restore the preset.
+For an experimental GB10 setup with Flash 1214 UD-IQ1_M and DSpark, start from `configs/gb10.toml` and append the options below to the server command. The low coverage threshold can skip SSD reads even when cached routes cover only 15% of the routed weight. The five-expert cap also drops resident routes. Both choices and the Q4 copies can increase divergence from the original model. Remove the entire group to restore the preset.
 
 ```sh
---io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 4
+--io-uring --dspark-gumbel --compact-q4 --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 5
 ```
 
 With `--dspark-gumbel`, the draft and target add the same random noise to each vocabulary score at a given generation position. The target still decides every token. This changes the token sequence for a fixed seed. Use the same setting when replaying a request. Greedy decoding, other temperatures, active filters and penalties retain the usual sampling path.

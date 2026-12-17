@@ -2,38 +2,43 @@
 
 ## Six-turn streaming sessions
 
-Measured on 2026-12-16. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
+GB10 was measured on 2026-12-17 at `bea611a`. R9700 results are unchanged from 2026-12-16 at `3652bf9`. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
 
-| GPU | Preset | Turns | Output tokens | First prefill (tok/s) | Session TPS (tok/s) | Per-turn range | DSpark acceptance |
+| GPU | Configuration | Turns | Output tokens | First prefill (tok/s) | Session TPS (tok/s) | Per-turn range | DSpark acceptance |
 |---|---|---:|---:|---:|---:|---:|---:|
 | R9700 | Default | 6 | 1,920 | 565.9 | **28.39** | 25.44–33.17 | 47.2% |
 | R9700 | Fast | 6 | 1,920 | 649.6 | **28.72** | 26.05–32.73 | 42.1% |
-| GB10 | Default | 6 | 1,920 | 257.7 | **15.31** | 14.27–16.31 | 47.4% |
-| GB10 | Fast | 6 | 1,920 | 171.7 | **17.79** | 17.03–20.51 | 54.7% |
+| GB10 | Default | 6 | 1,920 | 269.2 | **17.80** | 16.09–19.34 | 63.6% |
+| GB10 | Fast | 6 | 1,920 | 182.0 | **19.45** | 18.54–22.45 | 54.7% |
+| GB10 | Tuned | 6 | 1,920 | 270.9 | **25.43** | 23.99–29.60 | 57.3% |
 
 **Session TPS** is the sum of API completion tokens divided by the sum of the six streaming intervals. Each interval starts at the first nonempty reasoning or answer delta and ends at the SSE `[DONE]` event. The first token counts in the numerator. This includes thinking, client-side stream handling and any SSD stalls during generation. It excludes the initial wait on each request and time between requests. A capped turn may end before an answer is complete.
 
 The range shows the slowest and fastest turn in each session. PP measures only the first prompt, from the start of engine prefill through the first prediction and prefix checkpoint. DSpark acceptance is the total accepted draft tokens divided by total proposed tokens. See [per-turn timings and counters](benchmarks/session-1214.csv).
 
-Each first prompt had 4,090 tokens. All 24 turns reached the output cap. Every follow-up reused some KV state. The times below run from sending a request to receiving the first reasoning or answer delta. The last column includes all follow-up turns, including the larger simulated test report.
+Each first prompt had 4,090 tokens. All 30 turns reached the output cap. Every follow-up reused some KV state. The times below run from sending a request to receiving the first reasoning or answer delta. The last column includes all follow-up turns, including the larger simulated test report.
 
-| GPU | Preset | First turn (s) | Median of turns 2–6 (s) |
+| GPU | Configuration | First turn (s) | Median of turns 2–6 (s) |
 |---|---|---:|---:|
 | R9700 | Default | 7.23 | 2.55 |
 | R9700 | Fast | 6.30 | 1.97 |
-| GB10 | Default | 15.88 | 2.61 |
-| GB10 | Fast | 23.82 | 2.45 |
+| GB10 | Default | 15.20 | 2.56 |
+| GB10 | Fast | 22.48 | 2.40 |
+| GB10 | Tuned | 15.10 | 2.52 |
+
+On GB10, including the initial wait on every turn gives **13.65 tok/s** for Default, **13.83 tok/s** for Fast and **17.87 tok/s** for Tuned. This divides total output by the sum of `first_ns + decode_ns` across all six requests. Model loading and time between turns are excluded.
 
 ### Conditions
 
-- Each preset ran in a fresh server. The first turn counts and there was no warm-up. The default and fast presets used the same hardware, model files and placement profiles as the independent prompts below. Both used the DSpark Q2K-Q4K draft and their shipped routing settings.
+- Each configuration ran in a fresh server. The first turn counts and there was no warm-up. The default and fast presets used the same hardware, model files and placement profiles as the independent prompts below. Both used the DSpark Q2K-Q4K draft and their shipped routing settings.
+- GB10 Tuned uses [Default](configs/gb10.toml) with the six additional flags below. It enables io_uring, shared Gumbel sampling and Q4 copies for short projections. It can skip SSD reads at 15% coverage and caps routed experts at five during decode and verification. These settings can change the output and reduce accuracy. Tuned uses command-line overrides for this test.
 - One conversation per server with KV reuse enabled. The six turns cover project orientation, design, Python implementation, a simulated test failure, a CLI extension and a follow-up question. The failure report is synthetic. The client did not execute generated code.
 - Each configuration received the same system message and user inputs. Prior responses were passed back to the model in memory. Histories can vary between runs. The template can omit prior thinking, so the reused prefix can be shorter than the previous prompt.
 - Official Jinja template, original BOS, thinking on (auto), custom sampling with default temperature and top-p of 1.0, seed 1214 through 1219, ABL1 disabled. The output limits were 128, 256, 512, 256, 512 and 256 tokens. Reaching a limit can interrupt reasoning or an answer. The benchmark does not score correctness.
 
 ### Reproduction
 
-Run from the repository root with the variables described under [Reproducing throughput](#reproducing-throughput). The template file `chat_template.jinja` must be beside the tokenizer. The optional [counter patch](benchmarks/session-counters.patch) adds prefill time and draft counters to stderr in a disposable build. The API timing works without it. The measured binary used the inference code at `3652bf9` with this patch.
+Run from the repository root with the variables described under [Reproducing throughput](#reproducing-throughput). The template file `chat_template.jinja` must be beside the tokenizer. The optional [counter patch](benchmarks/session-counters.patch) adds prefill time and draft counters to stderr in a disposable build. The API timing works without it. Both builds included the counter patch. To collect those counters, apply it with `git apply benchmarks/session-counters.patch` before building in a disposable checkout.
 
 ```bash
 cargo build --release --locked --target-dir target --features "$BACKEND,deepseek-recipe" --bin hayase --bin hayase-server
@@ -43,12 +48,19 @@ for suffix in "" -fast; do
     --config "configs/$GPU$suffix.toml" --model "$MODEL" \
     --expert-profile "$PROFILE" --dspark "$DRAFT"
 done
+
+if [ "$GPU" = gb10 ]; then
+  python3 tools/session_bench.py "$TOKENIZER" session-inputs.json \
+    --config configs/gb10.toml --model "$MODEL" \
+    --expert-profile "$PROFILE" --dspark "$DRAFT" \
+    --io-uring --dspark-gumbel --compact-q4 \
+    --ssd-tail-keep 1 --ssd-skip-coverage-pct 15 --decode-experts 5
+fi
 ```
 
 The [client](tools/session_bench.py) prints startup time separately and then one JSON timing record per turn. Compute `1e9 * sum(output) / sum(decode_ns)`. The six user inputs have SHA-256 `5cf7bb5731add12c29a9c64cc1e5e4b738cf8ab5abd7a286d03616635fe8c9fa`.
 
 ## Independent prompts without KV reuse
-
 
 Measured on 2026-12-16 with Hayase `40a69a4`. The following tables cover single-stream inference with a loaded model, a warmed expert cache and **no KV reuse**. Rates include storage waits.
 
