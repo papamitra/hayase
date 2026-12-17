@@ -968,7 +968,6 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     return RUNTIME(GetLastError)();
 }
 
-#if defined(__HIP__)
 extern "C" int ds_gpu_quantize_routed_q8_1(
     const float* input, void* packed, unsigned columns, unsigned tokens,
     PrefillExpertUse* dst, const PrefillExpertUse* uses, unsigned count) {
@@ -981,7 +980,6 @@ extern "C" int ds_gpu_quantize_routed_q8_1(
     quantize_routed_q8_1<<<grid, Threads>>>(input, static_cast<ExpertQ8Block*>(packed), blocks, dst, routes, count);
     return RUNTIME(GetLastError)();
 }
-#endif
 
 static int launch_quantize_expert_q8(
     const float* input, void* packed, unsigned columns, unsigned tokens, bool q8_1) {
@@ -1589,6 +1587,32 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
 #undef LAUNCH
     return RUNTIME(GetLastError)();
 }
+
+#if !defined(__HIP__)
+// Decode masks are in output-slot order, independent of expert grouping.
+// Add positive zero for holes, just like reading the cleared buffer.
+__global__ void sum_short_routes(float* output, const float* parts, unsigned width,
+                                 unsigned routes, uint64_t active) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const unsigned first = blockIdx.y * routes;
+    const auto* row = parts + first * width + i;
+    active >>= first;
+    float sum = (active & 1) ? row[0] : 0.f;
+    for (unsigned rank = 1; rank < routes; ++rank)
+        sum += (active & (1ull << rank)) ? row[rank * width] : 0.f;
+    output[blockIdx.y * width + i] = sum;
+}
+
+extern "C" int ds_gpu_sum_short_routes(float* output, const float* parts, unsigned width,
+                                        unsigned tokens, unsigned routes, uint64_t active) {
+    if (!width || !tokens || !routes || uint64_t(tokens) * routes > 64)
+        return cudaErrorInvalidValue;
+    sum_short_routes<<<dim3((width - 1) / Threads + 1, tokens), Threads>>>(
+        output, parts, width, routes, active);
+    return cudaGetLastError();
+}
+#endif
 
 template <bool ScaleOutput>
 __global__ void sum_prefill_experts(float* output, const float* parts, const float* scales, unsigned width,

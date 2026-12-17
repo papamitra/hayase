@@ -59,7 +59,6 @@ __global__ void quantize_expert_q8(const float* input, ExpertQ8Block* output, un
     pack_expert_block<Q8_1>(input, output, blocks);
 }
 
-#if defined(__HIP__)
 struct ShortRoutes {
     PrefillExpertUse rows[42];
 };
@@ -71,7 +70,6 @@ __global__ void quantize_routed_q8_1(const float* input, ExpertQ8Block* output, 
         dst[threadIdx.x] = routes.rows[threadIdx.x];
     pack_expert_block<true>(input, output, blocks);
 }
-#endif
 
 __device__ __forceinline__ int dot_four_bytes(uint32_t a, uint32_t b, int sum) {
 #if defined(__HIP__) && defined(__gfx1201__) && __has_builtin(__builtin_amdgcn_sudot4)

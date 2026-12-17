@@ -56,7 +56,6 @@ struct Q8ExpertPair {
 const _: () = assert!(size_of::<Q8ExpertPair>() == 56);
 
 unsafe extern "C" {
-    #[cfg(feature = "hip")]
     fn ds_gpu_quantize_routed_q8_1(
         input: *const c_void,
         output: *mut c_void,
@@ -150,6 +149,15 @@ unsafe extern "C" {
         tokens: u32,
     ) -> i32;
     fn ds_gpu_zero(dst: *mut c_void, bytes: usize) -> i32;
+    #[cfg(feature = "cuda")]
+    fn ds_gpu_sum_short_routes(
+        output: *mut c_void,
+        parts: *const c_void,
+        width: u32,
+        tokens: u32,
+        routes: u32,
+        active: u64,
+    ) -> i32;
     fn ds_gpu_sum_prefill_experts(
         output: *mut c_void,
         parts: *const c_void,
@@ -524,8 +532,20 @@ impl PackedMatvec {
         let chunk = batch.chunk;
         let dim = batch.dim;
         // Pruning preserves slot numbers and the original router summation order.
-        // Clear gaps so a skipped slot never contributes a previous token's result.
-        if experts.iter().map(|work| work.uses.len()).sum::<usize>() < uses.len() {
+        // The padded tail of uses is not live. Only ranges in the plan count.
+        let sparse = experts.iter().map(|work| work.uses.len()).sum::<usize>() < uses.len();
+        let masked =
+            cfg!(feature = "cuda") && sparse && uses.len() <= 64 && output_scales.is_none();
+        #[cfg(feature = "cuda")]
+        let active = if masked {
+            experts
+                .iter()
+                .flat_map(|work| &uses[work.uses.clone()])
+                .fold(0u64, |mask, u| mask | (1u64 << u.slot))
+        } else {
+            0
+        };
+        if sparse && !masked {
             let bytes = uses.len() * dim * size_of::<f32>();
             batch
                 .contributions
@@ -840,6 +860,17 @@ impl PackedMatvec {
             self.cpu_routes += 1;
         }
         self.launch("sum prefill expert contributions", |_| unsafe {
+            #[cfg(feature = "cuda")]
+            if masked {
+                return ds_gpu_sum_short_routes(
+                    out,
+                    buffers.contributions,
+                    dim as u32,
+                    n as u32,
+                    routes as u32,
+                    active,
+                );
+            }
             ds_gpu_sum_prefill_experts(
                 out,
                 buffers.contributions,
@@ -1508,7 +1539,6 @@ impl PackedMatvec {
         let dim = buffers.dim;
         // Pass small routing tables by value with the Q8 launch to avoid a
         // blocking copy between the router and the expert kernels.
-        #[cfg(feature = "hip")]
         if let Some([packed, _]) = buffers
             .q8
             .filter(|_| !self.legacy_expert_q8 && uses.len() <= 42)
@@ -1688,9 +1718,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "hip")]
     #[test]
-    #[ignore = "requires HIP"]
+    #[ignore = "requires the configured GPU"]
     fn inline_routes_preserve_q8_blocks_and_slots() -> io::Result<()> {
         let read = |b: &Buffer| -> io::Result<Vec<u32>> {
             let mut dst = vec![0u32; b.bytes / 4];
@@ -2857,19 +2886,31 @@ mod tests {
     #[test]
     #[ignore = "requires the configured GPU"]
     fn skipped_slots_never_reuse_old_contributions() -> io::Result<()> {
-        let old = [f32::NAN; 12];
-        let bytes = size_of_val(&old);
+        check_skipped_slots(2, 3, 0b011101)?;
+        check_skipped_slots(6, 7, 0x155_5555_5555)?;
+        check_skipped_slots(8, 8, 0x8101_0307_0f1f_3f7f)
+    }
+
+    fn check_skipped_slots(tokens: usize, routes: usize, active: u64) -> io::Result<()> {
+        let old = vec![f32::NAN; 2 * tokens * routes];
+        let bytes = size_of_val(old.as_slice());
         let parts = Buffer::new(bytes)?;
-        let output = Buffer::new(4 * size_of::<f32>())?;
-        let mut result = [0.0f32; 4];
+        let output = Buffer::new(2 * tokens * size_of::<f32>())?;
+        let mut result = vec![0.0f32; 2 * tokens];
+        let mut expected = vec![0.0f32; 2 * tokens];
         unsafe {
             check(
                 "upload previous batch",
                 ds_gpu_upload(parts.address, old.as_ptr().cast(), bytes),
             )?;
-            check("clear contributions", ds_gpu_zero(parts.address, bytes))?;
-            let pair = [2.0f32, 3.0];
-            for slot in [0, 2, 3, 4] {
+            for slot in 0..tokens * routes {
+                if active & (1u64 << slot) == 0 {
+                    continue;
+                }
+                let pair = [slot as f32 + 1., -0.13 * slot as f32];
+                for i in 0..2 {
+                    expected[2 * (slot / routes) + i] += pair[i];
+                }
                 check(
                     "upload active slot",
                     ds_gpu_upload(
@@ -2879,6 +2920,34 @@ mod tests {
                     ),
                 )?;
             }
+            #[cfg(feature = "cuda")]
+            {
+                check(
+                    "mask pruned slots",
+                    ds_gpu_sum_short_routes(
+                        output.address,
+                        parts.address,
+                        2,
+                        tokens as u32,
+                        routes as u32,
+                        active,
+                    ),
+                )?;
+                check(
+                    "read masked slots",
+                    ds_gpu_download(result.as_mut_ptr().cast(), output.address, output.bytes),
+                )?;
+                assert_eq!(result, expected);
+            }
+            for slot in 0..tokens * routes {
+                if active & (1u64 << slot) == 0 {
+                    let size = size_of::<[f32; 2]>();
+                    check(
+                        "clear missing slot",
+                        ds_gpu_zero(parts.at(slot * size), size),
+                    )?;
+                }
+            }
             check(
                 "sum pruned slots",
                 ds_gpu_sum_prefill_experts(
@@ -2886,20 +2955,16 @@ mod tests {
                     parts.address,
                     std::ptr::null(),
                     2,
-                    2,
-                    3,
+                    tokens as u32,
+                    routes as u32,
                 ),
             )?;
             check(
                 "read pruned slots",
-                ds_gpu_download(
-                    result.as_mut_ptr().cast(),
-                    output.address,
-                    size_of_val(&result),
-                ),
+                ds_gpu_download(result.as_mut_ptr().cast(), output.address, output.bytes),
             )?;
         }
-        assert_eq!(result, [4.0, 6.0, 4.0, 6.0]);
+        assert_eq!(result, expected);
         Ok(())
     }
 }

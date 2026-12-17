@@ -8,6 +8,8 @@
 
 - Small IQ1_S expert batches on GB10 now reuse inputs across two rows or share weight decoding across two token positions. The weight format and accumulation order are unchanged.
 
+- **GB10 expert routing.** Short Q8 batches send routing information with the activation kernel. When routes are skipped, small batches can ignore unused slots during reduction, saving a buffer clear and preserving the addition order.
+
 - **Optional approximate decoding.** CUDA can use 4-bit copies of attention and draft output matrices for short batches with `--compact-q4`. Aligned weight reads and fewer unpacking instructions speed up these projections without changing the quantization. With ranked SSD filtering, `--decode-experts` can further limit expert computation. Both trade accuracy for speed and are disabled by default.
 
 - **GB10 Engram.** Short verification windows can share one Engram projection across up to six positions. Existing projection cache entries still take precedence.
