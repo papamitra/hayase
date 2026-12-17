@@ -1490,7 +1490,14 @@ static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block
 template <unsigned Kind, unsigned Elements, unsigned Bytes>
 static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const ExpertQ8Block* input,
                                 float* output, unsigned rows, unsigned columns, bool down) {
-    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+    // GB10 also reuses an IQ1_S block across three or four verification
+    // positions. Keep the smaller kernels for batches without repeated pairs.
+#if defined(__HIP__)
+    constexpr bool merge_iq1 = false;
+#else
+    constexpr bool merge_iq1 = Kind == 19;
+#endif
+    if constexpr (merge_iq1 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
         // Only adjacent pairs of the same expert can share the unpack. Preserve
         // the hidden row numbers and the per-token output slots chosen by Rust.
         Q8MergedBatch batch{};
