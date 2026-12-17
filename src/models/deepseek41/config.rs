@@ -143,6 +143,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.tiled_attention", "tiled-gpu-attention", OFF),
     ("gpu.residual", "gpu-residual", OFF),
     ("gpu.residual_prefill", "gpu-residual-prefill", OFF),
+    ("speculative.trigram_draft", "trigram-draft", OFF),
     ("speculative.adaptive_ngram", "adaptive-ngram", OFF),
     (
         "speculative.dspark_resident_only",
@@ -431,6 +432,11 @@ fn defaults(values: &mut Settings) -> Result<bool> {
             values.entry(key).or_insert(Value::Boolean(default));
         }
     }
+    let adaptive = values["speculative.adaptive_ngram"].as_bool() == Some(true);
+    let trigram = values["speculative.trigram_draft"].as_bool() == Some(true);
+    if adaptive && trigram {
+        return Err("trigram_draft conflicts with adaptive_ngram".into());
+    }
     for (key, n) in [
         ("engine.prefill_experts", 6),
         ("engine.decode_experts", 6),
@@ -441,11 +447,7 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         ("engine.prefill_chunk", 1),
         (
             "speculative.ngram_draft",
-            if values["speculative.adaptive_ngram"].as_bool() == Some(true) {
-                5
-            } else {
-                0
-            },
+            if adaptive || trigram { 5 } else { 0 },
         ),
     ] {
         values.entry(key).or_insert(Value::Integer(n));
@@ -625,6 +627,24 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn trigram_draft_is_opt_in() {
+        let spec = |args: &[&str]| printed(args)["speculative"].clone();
+        assert_eq!(
+            spec(&["--print-config"])["ngram_draft"].as_integer(),
+            Some(0)
+        );
+        let cfg = spec(&["--print-config", "--trigram-draft"]);
+        assert_eq!(cfg["ngram_draft"].as_integer(), Some(5));
+        assert_eq!(cfg["trigram_draft"].as_bool(), Some(true));
+        assert_eq!(
+            spec(&["--print-config", "--trigram-draft", "--ngram-draft", "2"])["ngram_draft"]
+                .as_integer(),
+            Some(2)
+        );
+        assert!(run(&["--print-config", "--trigram-draft", "--adaptive-ngram"]).is_err());
     }
 
     #[test]

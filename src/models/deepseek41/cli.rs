@@ -13,6 +13,7 @@ use std::{
 mod draft_cost;
 #[cfg(feature = "teacher-bench")]
 mod teacher;
+mod trigram;
 use super::dspark;
 use super::{
     CONTEXT, DeepSeek41, EXPERTS, ExpertMode, LAYERS, MAX_CONTEXT, MAX_WEIGHT_READ_THREADS,
@@ -230,6 +231,7 @@ pub(in crate::models) fn run_session(
     let mut tensor_prefill = false;
     let mut prefill_chunk = 1;
     let mut adaptive_ngram = false;
+    let mut trigram_draft = false;
     let mut compact_q4 = false;
     let mut dspark_gumbel = false;
     let mut dspark_resident_only = false;
@@ -326,6 +328,7 @@ pub(in crate::models) fn run_session(
             || arg == "--gpu-residual-prefill"
             || arg == "--context"
             || arg == "--prefill-chunk"
+            || arg == "--trigram-draft"
             || arg == "--adaptive-ngram"
             || arg == "--compact-q4"
             || arg == "--dspark-gumbel"
@@ -559,6 +562,8 @@ pub(in crate::models) fn run_session(
             expert_mode = Some(ExpertMode::Q8);
         } else if arg == "--legacy-expert-q8" {
             legacy_expert_q8 = true;
+        } else if arg == "--trigram-draft" {
+            trigram_draft = true;
         } else if arg == "--adaptive-ngram" {
             adaptive_ngram = true;
         } else if arg == "--compact-q4" {
@@ -702,7 +707,14 @@ pub(in crate::models) fn run_session(
     if wave32_matvec == Some(true) && !cfg!(feature = "hip") {
         return Err("--wave32-matvec requires a HIP build for gfx1201".into());
     }
-    let ngram_draft = ngram_draft.unwrap_or(if adaptive_ngram { 5 } else { 0 });
+    if adaptive_ngram && trigram_draft {
+        return Err("--trigram-draft conflicts with --adaptive-ngram".into());
+    }
+    let ngram_draft = ngram_draft.unwrap_or(if adaptive_ngram || trigram_draft {
+        5
+    } else {
+        0
+    });
     if ngram_draft > 0 && counts_output.is_some() {
         return Err("--ngram-draft and --expert-profile-out cannot be used together".into());
     }
@@ -1420,6 +1432,7 @@ pub(in crate::models) fn run_session(
         };
         ready.extend(precision_and_buffers);
         let Json::Object(policies) = json!({
+            "trigram_draft": trigram_draft,
             "adaptive_ngram": adaptive_ngram,
             "dspark_resident_only": dspark_resident_only,
             "auto_verify": auto_verify,
@@ -1480,6 +1493,7 @@ pub(in crate::models) fn run_session(
         eos,
         skip_interior,
         adaptive_ngram,
+        trigram_draft,
         ngram_draft,
         cost_draft,
         dspark_width,
@@ -1797,6 +1811,7 @@ struct GenerationSettings {
     eos: u32,
     skip_interior: bool,
     adaptive_ngram: bool,
+    trigram_draft: bool,
     ngram_draft: usize,
     cost_draft: bool,
     dspark_width: usize,
@@ -1848,6 +1863,7 @@ fn generate(
         eos,
         skip_interior,
         adaptive_ngram,
+        trigram_draft,
         ngram_draft,
         cost_draft,
         dspark_width,
@@ -1955,6 +1971,7 @@ fn generate(
     let mut accepted = 0;
     engine.batch_verifications = 0;
     let mut acceptance = Acceptance::default();
+    let mut trigram = (trigram_draft && ngram_draft > 0).then(trigram::Trigram::new);
     let mut ngram_drafted = 0;
     let mut ngram_accepted = 0;
     let mut dspark_attempts = 0;
@@ -1997,11 +2014,17 @@ fn generate(
         let started = trace.as_ref().map(|_| Instant::now());
         let position = engine.history.len();
         let remaining = limit - generated.len() - 1;
-        let repeated = lookup_draft(&lookup, remaining.min(ngram_draft), eos);
-        let repeated = if adaptive_ngram {
-            &repeated[..acceptance.width(repeated.len())]
+        let max = remaining.min(ngram_draft);
+        let proposal = match &mut trigram {
+            Some(index) => index.lookup(&lookup, max, eos),
+            None => lookup_draft(&lookup, max, eos),
+        };
+        let repeated = if let Some(index) = &trigram {
+            &proposal[..index.width(proposal.len())]
+        } else if adaptive_ngram {
+            &proposal[..acceptance.width(proposal.len())]
         } else {
-            repeated
+            proposal
         };
         let from_ngram = !repeated.is_empty();
         let wants_dspark = !from_ngram && remaining != 0 && drafter.is_some();
@@ -2047,7 +2070,9 @@ fn generate(
             drafted += candidates.len();
             accepted += draft.accepted;
             if from_ngram {
-                acceptance.observe(candidates.len(), draft.accepted);
+                if adaptive_ngram {
+                    acceptance.observe(candidates.len(), draft.accepted);
+                }
                 ngram_drafted += candidates.len();
                 ngram_accepted += draft.accepted;
             }
@@ -2077,6 +2102,9 @@ fn generate(
                 0
             };
             next_dspark = engine.history.len() + dspark_delay;
+        }
+        if let Some(index) = &mut trigram {
+            index.observe(proposal, &tokens);
         }
         token = *tokens.last().expect("target token");
         if ngram_draft != 0 {
