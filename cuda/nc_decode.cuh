@@ -24,14 +24,20 @@ __global__ void embed(const B* table, const unsigned* token, float* streams) {
 
 __global__ void read_streams(const float* s, const B* logits, const B* weight, float* x) {
     float a=sigmoid(logits[0]), b=sigmoid(logits[1]), c=sigmoid(logits[2]);
-    float ss=0;
-    for (int i=threadIdx.x; i<3072; i+=256) {
+    float ss=0, values[12];
+    #pragma unroll
+    for (int j=0; j<12; ++j) {
+        int i=threadIdx.x+j*256;
         float u=a*s[i]+b*s[i+3072]+c*s[i+6144];
-        x[i]=u;
+        values[j]=u;
         ss+=u*u;
     }
     float inv=rsqrtf(block_sum(ss)/3072.f+1e-5f);
-    for (int i=threadIdx.x;i<3072;i+=256) x[i]*=inv*__bfloat162float(weight[i]);
+    #pragma unroll
+    for (int j=0; j<12; ++j) {
+        int i=threadIdx.x+j*256;
+        x[i]=values[j]*(inv*__bfloat162float(weight[i]));
+    }
 }
 __global__ void write_streams(float* s,const B* retention,const B* write,
                               const float* u,const float* extra) {
@@ -126,11 +132,21 @@ __global__ void attend(const float* cache,const float* q,float* y,unsigned count
     y[head*256+i]=out/denom;
 }
 
-__global__ void argmax(const float* logits,unsigned* token) {
+template<bool Final>
+__global__ void argmax(const float* logits,unsigned* token,const unsigned* partial) {
     __shared__ float best[256];
     __shared__ unsigned ids[256];
-    unsigned t=threadIdx.x, id=t;
-    for(unsigned j=t+256;j<262144;j+=256) if(logits[j]>logits[id]) id=j;
+    unsigned t=threadIdx.x, id;
+    if constexpr (Final) {
+        id=partial[t];
+    } else {
+        id=blockIdx.x*1024+t;
+        float value=logits[id];
+        #pragma unroll
+        for(unsigned j=blockIdx.x*1024+t+256;j<(blockIdx.x+1)*1024;j+=256) {
+            if(logits[j]>value) { id=j; value=logits[j]; }
+        }
+    }
     best[t]=logits[id];ids[t]=id;
     for(int d=128;d;d>>=1){
         __syncthreads();
@@ -138,7 +154,7 @@ __global__ void argmax(const float* logits,unsigned* token) {
             best[t]=best[t+d];ids[t]=ids[t+d];
         }
     }
-    if(!t) *token=ids[0];
+    if(!t) token[blockIdx.x]=ids[0];
 }
 } // namespace nc
 
@@ -177,6 +193,7 @@ struct Scratch {
     float ffn[12288], narrow[768], scores[512], weights[10], hidden[40960], parts[7680];
     int ids[10];
     float logits[262144];
+    unsigned partial[256];
     unsigned position;
 };
 struct History {
@@ -255,7 +272,8 @@ extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,
                           nc::Scratch* s,float* streams,unsigned* token) {
     nc::read_streams<<<1,256>>>(streams,read,scale,s->x);
     nc::mv<262144,3072>(head,s->x,s->logits);
-    nc::argmax<<<1,256>>>(s->logits,token);
+    nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
+    nc::argmax<true><<<1,256>>>(s->logits,token,s->partial);
     return cudaGetLastError();
 }
 extern "C" int nc_copy_logits(const nc::Scratch* s, float* host) {

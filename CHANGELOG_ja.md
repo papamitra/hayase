@@ -3,8 +3,9 @@
 [英語版](CHANGELOG.md)
 
 ## 未リリース
+- GB10のNCでFP4専用復号命令と語彙選択の並列化によりgreedy生成を高速化。
 
-- NCの `--stats` でトークン数、ロードとトークン化後から初回出力までの時間、初回出力後の生成速度を標準エラーへ表示。
+- NCの `--stats` でトークン数、ロードとトークン化後から初回出力までの時間、全出力トークン数を初回出力から終了までの秒数で割った生成速度を標準エラーへ表示。
 
 - 任意の `model-nemochonk` feature で `--nc-probe MODEL_DIR` による第14層ルーターの確認を追加。GB10では `cuda` と `--experts` で選択されたexpertの計算経路も検証可能。実験的なGPU常駐のgreedy生成は `--nc MODEL_DIR --prompt TEXT` で合計2048トークンまで。
 - CUDAのNC生成とexpert検証では、任意の `--uncensor FILE` で経路出力に3方向の補正を適用可能。未編集の重みを使用してください。

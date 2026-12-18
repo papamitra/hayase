@@ -3,13 +3,14 @@
 [日本語](CHANGELOG_ja.md)
 
 ## Unreleased
+- NC on GB10 uses native FP4 unpacking and parallel vocabulary selection for faster greedy generation.
 
 - The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 14 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Experimental GPU-resident greedy text generation uses `--nc MODEL_DIR --prompt TEXT` with at most 2048 total tokens.
 - With CUDA, NC generation and the expert probe accept an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
 - Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
 - NC accepts a single `--chat TEXT` message and `--reasoning-effort low|high|max` (default high).
 - Add `--graph` to replay separate CUDA graphs for NC input and generation.
-- NC `--stats` reports token counts, time to first token after loading and tokenization, and decode speed after the first token on stderr.
+- NC `--stats` reports token counts, time to first token after loading and tokenization, and total emitted tokens divided by elapsed time from first output to completion on stderr.
 
 ## 0.3.3 (2026-12-18)
 

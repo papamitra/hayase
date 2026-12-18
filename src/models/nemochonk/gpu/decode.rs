@@ -523,7 +523,6 @@ pub(in crate::models) fn run(
         session.step(Some(*id), i + 1 == ids.len())?;
     }
     let mut first = None;
-    let mut last = start;
     let mut emitted = 0usize;
     for i in 0..count {
         if i > 0 {
@@ -538,18 +537,20 @@ pub(in crate::models) fn run(
         }
         out.flush()?;
         if stats {
-            last = std::time::Instant::now();
-            first.get_or_insert(last);
+            first.get_or_insert_with(std::time::Instant::now);
             emitted += 1;
         }
     }
     if stats {
+        let end = std::time::Instant::now();
         eprintln!("NC input={} emitted={emitted}", ids.len());
         if let Some(first) = first {
+            let elapsed = end - first;
             eprintln!("TTFT {:.3} s", (first - start).as_secs_f64());
-            if last > first {
-                let rate = (emitted - 1) as f64 / (last - first).as_secs_f64();
-                eprintln!("decode {rate:.2} tok/s");
+            // Match tools/session_bench.py: count all emitted tokens, time from first flush to end.
+            if emitted > 1 && !elapsed.is_zero() {
+                let rate = emitted as f64 / elapsed.as_secs_f64();
+                eprintln!("decode {rate:.2} tok/s decode_ns={}", elapsed.as_nanos());
             }
         }
     }
@@ -559,6 +560,114 @@ pub(in crate::models) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires NC_MODEL and NC_TASKS synthetic JSON array"]
+    fn nc_session_speed() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let tasks: [String; 6] = serde_json::from_reader(std::fs::File::open(
+            std::env::var_os("NC_TASKS").ok_or("NC_TASKS")?,
+        )?)?;
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let mut loader = Loader::open(root)?;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let mut total = 0;
+        let mut duration = Duration::ZERO;
+        for (turn, limit) in [32, 64, 128, 64, 128, 64].into_iter().enumerate() {
+            let start = Instant::now();
+            let ids = if turn == 0 {
+                t.chat(&tasks[turn], "high")?
+            } else {
+                let mut ids = vec![2, 3];
+                ids.extend(t.encode(&tasks[turn])?);
+                ids.push(4);
+                ids
+            };
+            for (i, id) in ids.iter().enumerate() {
+                engine.step(Some(*id), i + 1 == ids.len())?;
+            }
+            let mut first = None;
+            let mut emitted = 0;
+            for i in 0..limit {
+                if i > 0 {
+                    engine.step(None, true)?;
+                }
+                let id = engine.token.words()?[0];
+                match id {
+                    34 | 35 => (),
+                    0..1000 => break,
+                    _ => {
+                        std::hint::black_box(t.token_bytes(id)?);
+                    }
+                }
+                first.get_or_insert_with(Instant::now);
+                emitted += 1;
+            }
+            let end = Instant::now();
+            let first = first.ok_or("empty turn")?;
+            duration += end - first;
+            total += emitted;
+            eprintln!(
+                "turn={} input={} output={emitted} ttft={:.3} decode_ns={}",
+                turn + 1,
+                ids.len(),
+                (first - start).as_secs_f64(),
+                (end - first).as_nanos()
+            );
+            if emitted == limit && turn < 5 {
+                engine.step(None, false)?;
+            }
+        }
+        eprintln!(
+            "total={total} decode_s={:.6} tps={:.3}",
+            duration.as_secs_f64(),
+            total as f64 / duration.as_secs_f64()
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires NC_MODEL and a local NC_REFERENCE file"]
+    fn nc_fixed_sequence() -> Result<()> {
+        use std::io::Read;
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let reference = std::env::var_os("NC_REFERENCE").ok_or("NC_REFERENCE")?;
+        let record = std::env::var_os("NC_RECORD_REFERENCE").is_some();
+        let mut file = if record {
+            std::fs::File::create_new(reference)?
+        } else {
+            std::fs::File::open(reference)?
+        };
+        let mut loader = Loader::open(Path::new(&path))?;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let mut gpu = vec![0f32; 262144];
+        let mut expected = vec![0u8; 262144 * 4];
+        for i in 0..32 {
+            engine.step(Some(if i == 0 { 1 } else { 1000 + i * 7919 }), true)?;
+            ok(unsafe { nc_copy_logits(engine.scratch.0, gpu.as_mut_ptr()) })?;
+            assert!(gpu.iter().all(|v| v.is_finite()));
+            let bytes: Vec<_> = gpu.iter().flat_map(|v| v.to_le_bytes()).collect();
+            if record {
+                file.write_all(&bytes)?;
+            } else {
+                file.read_exact(&mut expected)?;
+                assert!(bytes == expected, "logits differ at position {i}");
+            }
+            let best = gpu.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(
+                Some(engine.token.words()?[0] as usize),
+                gpu.iter().position(|&v| v == best)
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn edit_mapping() {
         assert_eq!(edit_index(12), None);

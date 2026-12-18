@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
 
 namespace {
 __device__ float warp_sum(float x) {
@@ -43,11 +44,6 @@ __global__ void select_routes(const float* scores, const float* bias, int* ids, 
 }
 
 // Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
-__device__ float fp4(unsigned v) {
-    constexpr float levels[] = {0,.5f,1,1.5f,2,3,4,6};
-    return (v & 8) ? -levels[v & 7] : levels[v & 7];
-}
-
 template<int Rows, int Cols>
 __global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
@@ -58,8 +54,12 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
     float sum = 0;
     for (int i=threadIdx.x%32; i<Cols/2; i+=32) {
         unsigned pair = matrix[row*(Cols/2)+i];
-        float dot = fp4(pair)*x[2*i] + fp4(pair>>4)*x[2*i+1];
-        sum = fmaf(dot, ldexpf(1.f, int(scale[i/16])-127), sum);
+        // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
+        float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
+        float dot = fmaf(v.y,x[2*i+1],__fmul_rn(v.x,x[2*i]));
+        unsigned e = scale[i/16];
+        float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
+        sum = fmaf(dot, factor, sum);
     }
     sum = warp_sum(sum);
     if (threadIdx.x%32 == 0) y[slot*Rows+row] = sum;
