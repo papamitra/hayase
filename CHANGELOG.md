@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- On GB10, NC can draft one or two tokens with the native MTP weights using `--mtp 1` or `--mtp 2`. Greedy verification uses the full vocabulary. MTP is off by default.
+- On GB10, NC can draft one or two tokens with `--mtp 1` or `--mtp 2`. Only drafts use a context-based shortlist. The main model verifies them against the full vocabulary. Use `--graph` to overlap expert reads with the main computation. MTP stays off by default.
 - On GB10, NC now stores eligible BF16 tiles in 12 bits and packs groups of eight MXFP4 scales into 32 bits without rounding. It overlaps weight loads with decoding and uses TMA for the output head. The checkpoint is unchanged. `--inspect` estimates storage before compaction and `--stats` reports allocated model bytes.
 - NC shares fixed weights across groups of 32, 16 or 4 prompt tokens while preserving recurrent update order.
 - NC on GB10 uses interleaved expert weights, native FP4 unpacking and parallel vocabulary selection for faster greedy generation.

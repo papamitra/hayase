@@ -1,6 +1,16 @@
 // Single sequence. Up to 2048 keys the sparse indexer selects the entire prefix.
 namespace nc {
 using B = __nv_bfloat16;
+struct alignas(128) Scratch {
+    float x[3072], skip[3072], update[3072], extra[3072];
+    float q[4096], k[9216], v[4608], gate[1536], beta[72], decay[24], attention[4096];
+    float ffn[12288], narrow[768], scores[512], weights[10], hidden[40960], parts[7680];
+    int ids[10];
+    float logits[262144];
+    unsigned partial[256];
+    unsigned position;
+};
+
 __device__ float sigmoid(float v) { return 1.f/(1.f+expf(-v)); }
 __device__ float block_sum(float v) {
     __shared__ float parts[8];
@@ -17,6 +27,7 @@ __device__ float block_sum(float v) {
 }
 
 __global__ void read_streams(const float* s, const B* logits, const B* weight, float* x) {
+    s+=blockIdx.x*9216;x+=blockIdx.x*(sizeof(Scratch)/4);
     float a=sigmoid(logits[0]), b=sigmoid(logits[1]), c=sigmoid(logits[2]);
     float ss=0, values[12];
     #pragma unroll
@@ -36,6 +47,7 @@ __global__ void read_streams(const float* s, const B* logits, const B* weight, f
 __global__ void write_streams(float* s,const B* retention,const B* write,
                               const float* u,const float* extra) {
     unsigned i=blockIdx.x*256+threadIdx.x;
+    s+=blockIdx.y*9216; u+=blockIdx.y*(sizeof(Scratch)/4);if(extra) extra+=blockIdx.y*(sizeof(Scratch)/4);
     float v=u[i]+(extra ? extra[i] : 0.f);
     for(int j=0;j<3;++j){
         float keep=1.f-.1f*sigmoid(-__bfloat162float(retention[j]));
@@ -43,20 +55,22 @@ __global__ void write_streams(float* s,const B* retention,const B* write,
     }
 }
 
+struct History {
+    float q[3072*3], k[9216*3], v[4608*3], state[24*64*128];
+};
 // Causal depthwise convolution, with the newest activation at tap 3.
-__global__ void conv(float* x,const B* w,float* history) {
-    int i=blockIdx.x*256+threadIdx.x;
-    float* h=history+3*i;
+__device__ void conv(float* x,const B* w,const float* src,float* dst,int i) {
+    const float* h=src+3*i; dst+=3*i;
     float v=x[i]*__bfloat162float(w[4*i+3]);
     for(int j=0;j<3;++j) v+=h[j]*__bfloat162float(w[4*i+j]);
-    h[0]=h[1];h[1]=h[2];h[2]=x[i];
+    dst[0]=h[1];dst[1]=h[2];dst[2]=x[i];
     x[i]=v*sigmoid(v);
 }
 
 __device__ float warp_all(float v) { return __shfl_sync(0xffffffff,warp_sum(v),0); }
 // One warp per value channel. Apply decay once and three successive delta
 // updates, then query the resulting 128-dimensional state.
-__global__ void delta(float* state,const float* q,const float* k,const float* v,
+__device__ void delta(const float* state,float* next,const float* q,const float* k,const float* v,
                        const float* beta,const float* decay,const B* a,const B* bias,
                        const float* gate,float* y) {
     int channel=blockIdx.x*4+threadIdx.x/32, head=channel/64, lane=threadIdx.x%32;
@@ -81,13 +95,36 @@ __global__ void delta(float* state,const float* q,const float* k,const float* v,
     for(int i=0;i<4;++i){
         float u=q[head*128+lane+32*i];
         dot+=u*s[i];ss+=u*u;
-        state[lane+32*i]=s[i];
+        next[channel*128+lane+32*i]=s[i];
     }
     float result=warp_all(dot)*rsqrtf(128.f*(warp_all(ss)+1e-6f));
     if(!lane) y[channel]=result*gate[channel]*sigmoid(gate[channel]);
 }
+// During verification each prefix state is also the next step's input.
+// Write it directly to the rollback slot, and the last one to the live state.
+template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc::B* k,const nc::B* v,History* h) {
+    int i=blockIdx.x*256+threadIdx.x;
+    const History* prev=h;
+    #pragma unroll 1
+    for(int j=0;j<Batch;j++) {
+        History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
+        if(i<3072)conv(s[j].q,q,prev->q,next->q,i);
+        else if(i<12288)conv(s[j].k,k,prev->k,next->k,i-3072);
+        else conv(s[j].v,v,prev->v,next->v,i-12288);
+        prev=next;
+    }
+}
+template<int Batch> __global__ void delta_scan(Scratch* s,const B* a,const B* bias,History* h) {
+    const History* prev=h;
+    #pragma unroll 1
+    for(int j=0;j<Batch;j++) {
+        History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
+        delta(prev->state,next->state,s[j].q,s[j].k,s[j].v,s[j].beta,s[j].decay,a,bias,s[j].gate,s[j].attention);
+        prev=next;
+    }
+}
 __global__ void group_norm(float* y,const B* w){
-    int i=blockIdx.x*64+threadIdx.x;
+    y+=blockIdx.y*(sizeof(Scratch)/4);int i=blockIdx.x*64+threadIdx.x;
     float a=y[i], b=y[i+32];
     float inv=rsqrtf(warp_all(a*a+b*b)/64.f+1e-5f);
     y[i]=a*inv*__bfloat162float(w[i]);
@@ -196,18 +233,6 @@ struct Feed {
     const B *down,*norm,*up;
     const unsigned char *first,*second;
     unsigned compact_in,compact_out;
-};
-struct alignas(128) Scratch {
-    float x[3072], skip[3072], update[3072], extra[3072];
-    float q[4096], k[9216], v[4608], gate[1536], beta[72], decay[24], attention[4096];
-    float ffn[12288], narrow[768], scores[512], weights[10], hidden[40960], parts[7680];
-    int ids[10];
-    float logits[262144];
-    unsigned partial[256];
-    unsigned position;
-};
-struct History {
-    float q[3072*3], k[9216*3], v[4608*3], state[24*64*128];
 };
 // Stage the 384-byte core in place. An exceptional tile preserves its
 // fourth 128-byte plane in a separate pool. Indices below 256 encode the exponent base.
@@ -324,13 +349,15 @@ extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count) {
     unpack_test<<<count/256,32>>>(data,out,count);
     return cudaGetLastError();
 }
-template<int Batch,int N,int K,bool Sigmoid=false>
-__global__ void packed_dense(const unsigned* w,const float* x,float* y) {
+template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false>
+__global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
     const unsigned* flags=w+N*K/8*3;
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
-    constexpr bool bulk=N==262144 && Batch<=2;
+    int dest=row;
+    if constexpr(Selected) row=ids[row];
+    constexpr bool bulk=N==262144 && Batch<=3;
     __shared__ __align__(128) unsigned rows[4][bulk ? K/256*96 : 1];
     __shared__ unsigned long long barriers[4];
     int warp=threadIdx.x/32;
@@ -353,7 +380,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y) {
     float sums[Batch]={};
     // Issue loads for the next group before unpacking this one. Resolve
     // exception addresses early, without changing the FP32 accumulation order.
-    if constexpr(Batch<=2 && K%1024==0 && !bulk) {
+    if constexpr(Batch<=3 && K%1024==0 && !bulk) {
         constexpr int P=4,T=K/256;
         unsigned a[P],c[P],d[P],tag[P],extra[P];
         auto fetch=[&](int i,int j){
@@ -396,7 +423,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y) {
     }
     for(int t=0;t<Batch;t++) {
         float result=warp_sum(sums[t]);
-        if(!l)y[t*stride+row]=Sigmoid ? sigmoid(result) : result;
+        if(!l)y[t*stride+dest]=Sigmoid ? sigmoid(result) : result;
     }
 }
 template<int N,int K> void mv(const B* w,const float* x,float* y) {
@@ -419,7 +446,8 @@ template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
                          float* streams,float* memory,unsigned pos) {
     using namespace nc;
-    for(int j=0;j<Batch;j++) m->residual.input(streams+j*9216,s[j].x);
+    if constexpr(Batch==1) m->residual.input(streams,s->x);
+    else read_streams<<<Batch,256>>>(streams,m->residual.read,m->residual.scale,s->x);
     if (m->cq) {
         auto* h=reinterpret_cast<History*>(memory);
         batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
@@ -428,21 +456,9 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
         batch_mv<Batch,72,3072>(m->beta,s->x,s->beta);
         batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
-        for(int j=0;j<Batch;j++) {
-            conv<<<12,256>>>(s[j].q,m->cq,h->q);
-            conv<<<36,256>>>(s[j].k,m->ck,h->k);
-            conv<<<18,256>>>(s[j].v,m->cv,h->v);
-            delta<<<384,128>>>(h->state,s[j].q,s[j].k,s[j].v,s[j].beta,s[j].decay,m->a,m->bias,s[j].gate,s[j].attention);
-            group_norm<<<24,32>>>(s[j].attention,m->norm);
-            // Widths 2 and 3 are exclusive to speculative verification.
-            // Save the post-token state including convolution history at each possible rejection.
-            if constexpr(Batch==2 || Batch==3) {
-                if(j+1<Batch) {
-                    auto err=cudaMemcpyAsync(h+j+1,h,sizeof(History),cudaMemcpyDeviceToDevice);
-                    if(err!=cudaSuccess) return err;
-                }
-            }
-        }
+        conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
+        delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
+        group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
         batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
         const unsigned* current = pos==~0u ? &s->position : nullptr;
@@ -451,15 +467,14 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         batch_mv<Batch,256,3072>(m->k,s->x,s->k);
         batch_mv<Batch,256,3072>(m->v,s->x,s->v);
         for(int j=0;j<Batch;j++) {
-            save_kv<<<1,256>>>(memory,s[j].k,s[j].v,pos+j,current);
-            attend<<<16,256>>>(memory,s[j].q,s[j].attention,pos+j+1,current);
+            save_kv<<<1,256>>>(memory,s[j].k,s[j].v,pos+j,current?&s[j].position:nullptr);
+            attend<<<16,256>>>(memory,s[j].q,s[j].attention,pos+j+1,current?&s[j].position:nullptr);
         }
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
-    for(int j=0;j<Batch;j++) {
-        edit->apply(s[j].update);
-        m->residual.output(streams+j*9216,s[j].update);
-    }
+    for(int j=0;j<Batch;j++) edit->apply(s[j].update);
+    if constexpr(Batch==1) m->residual.output(streams,s->update);
+    else write_streams<<<dim3(12,Batch),256>>>(streams,m->residual.keep,m->residual.write,s->update,nullptr);
     return cudaGetLastError();
 }
 extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
@@ -468,46 +483,85 @@ extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
 }
 // Single-token and batched paths use the same bank layout and dot order.
 template<int Rows,int Cols,int Stride>
-void expert_project(dim3 grid,const unsigned char* bank,bool compact,
+void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool compact,
                     const int* ids,const float* input,float* output) {
-    if(compact) project<Rows,Cols,Stride,true><<<grid,128>>>(bank,ids,input,output);
-    else project<Rows,Cols,Stride><<<grid,128>>>(bank,ids,input,output);
+    if(compact) project<Rows,Cols,Stride,true><<<grid,128,0,stream>>>(bank,ids,input,output);
+    else project<Rows,Cols,Stride><<<grid,128,0,stream>>>(bank,ids,input,output);
+}
+namespace nc {
+// Only needed to describe the fork and join during graph capture.
+struct Fork {
+    cudaStream_t stream=nullptr;
+    cudaEvent_t start=nullptr,done=nullptr;
+    cudaError_t init() {
+        if(auto e=cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking))return e;
+        if(auto e=cudaEventCreateWithFlags(&start,cudaEventDisableTiming))return e;
+        return cudaEventCreateWithFlags(&done,cudaEventDisableTiming);
+    }
+    void clear() {
+        if(start) cudaEventDestroy(start);
+        if(done) cudaEventDestroy(done);
+        if(stream) cudaStreamDestroy(stream);
+        *this={};
+    }
+};
+static thread_local Fork branch;
+}
+// Routing reads the pre-mixer shortcut, so its weights can stream in while
+// the main branch runs attention/GDP and the shared FFN. Each branch owns
+// disjoint Scratch fields until the join before the residual write.
+template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
+    using namespace nc;
+    constexpr int step=sizeof(Scratch)/4;
+    cudaStream_t route=branch.stream?branch.stream:cudaStreamPerThread;
+    if(branch.stream){
+        if(auto e=cudaEventRecord(branch.start,cudaStreamPerThread))return e;
+        if(auto e=cudaStreamWaitEvent(route,branch.start))return e;
+    }
+    packed_dense<Batch,512,3072,true><<<128,128,0,route>>>(
+        reinterpret_cast<const unsigned*>(f->router),s->skip,s->scores);
+    packed_dense<Batch,768,3072><<<192,128,0,route>>>(
+        reinterpret_cast<const unsigned*>(f->down),s->skip,s->narrow);
+    select_routes<step><<<dim3(1,Batch),32,0,route>>>(s->scores,f->bias,s->ids,s->weights);
+    // Keep the same strip of rows hot across all prompt routes.
+    constexpr int stride=Batch==1?0:sizeof(Scratch)/4;
+    dim3 first=Batch==1?dim3(1024,10):dim3(16,10*Batch,64);
+    dim3 second=Batch==1?dim3(192,10):dim3(4,10*Batch,48);
+    expert_project<4096,768,stride>(first,route,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
+    activate<step><<<dim3(160,Batch),256,0,route>>>(s->hidden);
+    expert_project<768,4096,stride>(second,route,f->second,f->compact_out,s->ids,s->hidden,s->parts);
+    reduce<step><<<dim3(3,Batch),256,0,route>>>(s->parts,s->weights,s->narrow);
+    norm<step><<<dim3(1,Batch),256,0,route>>>(s->narrow,f->norm);
+    packed_dense<Batch,3072,768><<<768,128,0,route>>>((const unsigned*)f->up,s->narrow,s->extra);
+    if(branch.stream) {
+        if(auto e=cudaEventRecord(branch.done,route))return e;
+    }
+    return cudaGetLastError();
 }
 template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch* s,float* streams) {
     using namespace nc;
-    for(int j=0;j<Batch;j++) f->residual.input(streams+j*9216,s[j].x);
+    if constexpr(Batch==1) f->residual.input(streams,s->x);
+    else read_streams<<<Batch,256>>>(streams,f->residual.read,f->residual.scale,s->x);
+    constexpr int step=sizeof(Scratch)/4;
     if (f->router) {
+        if constexpr(Batch==1) {
+            if(int err=route_early<Batch>(f,s))return err;
+        }
         batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
-        for(int j=0;j<Batch;j++) activate<<<16,256>>>(s[j].ffn);
+        activate<step><<<dim3(16,Batch),256>>>(s->ffn);
         batch_mv<Batch,3072,4096>(f->out,s->ffn,s->update);
-        packed_dense<Batch,512,3072,true><<<128,128>>>(
-            reinterpret_cast<const unsigned*>(f->router),s->skip,s->scores);
-        batch_mv<Batch,768,3072>(f->down,s->skip,s->narrow);
-        for(int j=0;j<Batch;j++) {
-            select_routes<<<1,32>>>(s[j].scores,f->bias,s[j].ids,s[j].weights);
+        if(branch.stream) {
+            if(auto e=cudaStreamWaitEvent(cudaStreamPerThread,branch.done))return e;
         }
-        // Keep the same strip of rows hot across all prompt routes.
-        constexpr int stride=Batch==1?0:sizeof(Scratch)/4;
-        dim3 first=Batch==1?dim3(1024,10):dim3(16,10*Batch,64);
-        dim3 second=Batch==1?dim3(192,10):dim3(4,10*Batch,48);
-        expert_project<4096,768,stride>(first,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
-        for(int j=0;j<Batch;j++) activate<<<160,256>>>(s[j].hidden);
-        expert_project<768,4096,stride>(second,f->second,f->compact_out,s->ids,s->hidden,s->parts);
-        for(int j=0;j<Batch;j++) reduce<<<3,256>>>(s[j].parts,s[j].weights,s[j].narrow);
-        for(int j=0;j<Batch;j++) {
-            norm<<<1,256>>>(s[j].narrow,f->norm);
-        }
-        batch_mv<Batch,3072,768>(f->up,s->narrow,s->extra);
         for(int j=0;j<Batch;j++) edit->apply(s[j].extra);
     } else {
         batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
-        for(int j=0;j<Batch;j++) activate<<<48,256>>>(s[j].ffn);
+        activate<step><<<dim3(48,Batch),256>>>(s->ffn);
         batch_mv<Batch,3072,12288>(f->out,s->ffn,s->update);
     }
-    for(int j=0;j<Batch;j++) {
-        edit->apply(s[j].update);
-        f->residual.output(streams+j*9216,s[j].update,f->router?s[j].extra:nullptr);
-    }
+    for(int j=0;j<Batch;j++) edit->apply(s[j].update);
+    if constexpr(Batch==1) f->residual.output(streams,s->update,f->router?s->extra:nullptr);
+    else write_streams<<<dim3(12,Batch),256>>>(streams,f->residual.keep,f->residual.write,s->update,f->router?s->extra:nullptr);
     return cudaGetLastError();
 }
 extern "C" int nc_mixer(const nc::Mixer* m,const nc::Edit* e,nc::Scratch* s,float* r,float* memory,unsigned pos) {
@@ -518,9 +572,10 @@ extern "C" int nc_feed(const nc::Feed* f,const nc::Edit* e,nc::Scratch* s,float*
 }
 template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos) {
-    if(pos>2048-PromptWidth) return cudaErrorInvalidValue;
-    if(f && f->router) for(int j=0;j<PromptWidth;j++) {
-        if(int err=nc_shortcut(f,s+j,r+j*9216)) return err;
+    if(pos!=~0u && pos>2048-PromptWidth) return cudaErrorInvalidValue;
+    if(f && f->router) {
+        nc::read_streams<<<PromptWidth,256>>>(r,f->shortcut,f->scale,s->skip);
+        if(int err=route_early<PromptWidth>(f,s))return err;
     }
     if(m) {
         if(int err=mixer<PromptWidth>(m,e,s,r,memory,pos)) return err;
@@ -553,22 +608,26 @@ extern "C" int nc_copy_logits(const nc::Scratch* s, float* host) {
 // Captures use the per-thread stream. Keep the position in device storage so
 // the same graph may execute at any point within the bounded KV allocation.
 namespace nc {
-__global__ void set_position(unsigned* position,unsigned pos) { *position=pos; }
+__global__ void set_position(Scratch* s,unsigned pos) { s[threadIdx.x].position=pos+threadIdx.x; }
 }
 extern "C" int nc_begin_graph() {
-    return cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal);
+    auto err=nc::branch.init();
+    if(!err) err=cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal);
+    if(err) nc::branch.clear();
+    return err;
 }
 extern "C" int nc_end_graph(cudaGraphExec_t* result) {
     cudaGraph_t graph=nullptr;
     auto err=cudaStreamEndCapture(cudaStreamPerThread,&graph);
+    nc::branch.clear();
     if(err!=cudaSuccess) return err;
     if(result) err=cudaGraphInstantiate(result,graph,0);
     cudaGraphDestroy(graph);
     return err;
 }
-extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos) {
-    if(pos>=2048) return cudaErrorInvalidValue;
-    nc::set_position<<<1,1>>>(&work->position,pos);
+extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos,unsigned width) {
+    if(pos>=2048 || !width || width>3 || pos+width>2048) return cudaErrorInvalidValue;
+    nc::set_position<<<1,width>>>(work,pos);
     return cudaGraphLaunch(graph,cudaStreamPerThread);
 }
 extern "C" void nc_destroy_graph(cudaGraphExec_t graph) {
@@ -581,7 +640,35 @@ struct Mtp {
     Mixer mixer;
     Feed feed;
     float *cache,*last,*draft;
+    unsigned *list;
 };
+// Drafts only. Combine recent context, one local winner per vocabulary
+// group from the prior target pass, and a prefix of the tokenizer vocabulary.
+// The target always checks every vocabulary row and resolves ties normally.
+constexpr unsigned Context=2048, Groups=4096, Prefix=4096;
+constexpr unsigned DraftRows=Context+Groups+Prefix;
+static_assert(DraftRows%1024==0 && DraftRows<=262144);
+extern "C" unsigned nc_draft_rows() { return DraftRows; }
+__global__ void recent(unsigned* list,unsigned pos,const unsigned* id) {
+    list[pos]=*id;
+}
+__global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
+    unsigned t=blockIdx.x*256+threadIdx.x;
+    if(t<Context) list[Context+t]=(t<=pos && t>0)?list[t]:0;
+    if(t<Prefix) list[2*Context+Groups+t]=t;
+    if(t<Groups) {
+        unsigned best=t;
+        for(unsigned i=1;i<64;i++) {
+            unsigned j=t+i*Groups;
+            if(logits[j]>logits[best]) best=j;
+        }
+        list[2*Context+t]=best;
+    }
+}
+__global__ void map_token(unsigned* ids,unsigned i,const unsigned* list) {
+    // Preserve the proposal when verification overwrites ids[0..depth].
+    ids[i]=ids[3+i]=list[ids[i]];
+}
 void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s) {
     nc::embed<1><<<12,32>>>(embed,id,s->x);
     plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
@@ -595,7 +682,8 @@ template<int N> void verify_logits(const B* head,Scratch* s) {
 extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
                              nc::Scratch* s,unsigned pos) {
     using namespace nc;
-    if(pos>=2048) return cudaErrorInvalidValue;
+    if(pos>=Context-1) return cudaErrorInvalidValue;
+    recent<<<1,1>>>(m->list,pos+1,id);
     mtp_input(m,embed,id,m->last,s);
     plain_norm<<<1,256>>>(m->draft,m->mixer.residual.scale,s->x);
     mv<256,3072>(m->mixer.k,s->x,s->k);
@@ -610,25 +698,29 @@ extern "C" int nc_mtp_remember(const nc::Mtp* m,const nc::B* read,const nc::B* n
 extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,
                             unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth) {
     using namespace nc;
-    if(depth<1 || depth>2 || pos>2048-depth) return cudaErrorInvalidValue;
+    constexpr unsigned rows=DraftRows;
+    if(depth<1 || depth>2 || pos>=Context-depth) return cudaErrorInvalidValue;
     Edit no_edit{};
+    recent<<<1,1>>>(m->list,pos+1,ids);
+    shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);
     for(unsigned i=0;i<depth;i++) {
         mtp_input(m,embed,ids+i,i?m->draft:m->last,s);
         plain_norm<<<1,256>>>(m->draft,m->feed.scale,s->skip);
         if(int err=mixer<1>(&m->mixer,&no_edit,s,m->draft,m->cache,pos+i)) return err;
         if(int err=feed<1>(&m->feed,&no_edit,s,m->draft)) return err;
         plain_norm<<<1,256>>>(m->draft,m->norm,s->x);
-        mv<262144,3072>(head,s->x,s->logits);
-        nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
+        packed_dense<1,262144,3072,false,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
+        if(auto err=cudaMemsetAsync(s->partial+rows/1024,0,4*(256-rows/1024))) return err;
+        nc::argmax<false><<<rows/1024,256>>>(s->logits,s->partial,nullptr);
         nc::argmax<true><<<1,256>>>(s->logits,ids+i+1,s->partial);
+        map_token<<<1,1>>>(ids,i+1,m->list+Context);
     }
     return cudaGetLastError();
 }
 extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,
                               nc::Scratch* s,float* streams,unsigned* ids,unsigned width) {
-    if(width!=2 && width!=3) return cudaErrorInvalidValue;
-    for(unsigned i=0;i<width;i++)
-        nc::read_streams<<<1,256>>>(streams+9216*i,read,norm,s[i].x);
+    if(width<2 || width>3) return cudaErrorInvalidValue;
+    nc::read_streams<<<width,256>>>(streams,read,norm,s->x);
     if(width==2) nc::verify_logits<2>(head,s);
     else nc::verify_logits<3>(head,s);
     for(unsigned i=0;i<width;i++){

@@ -22,7 +22,10 @@ __global__ void dense(const __nv_bfloat16* w, const float* x, float* scores) {
 }
 
 // Bias affects ranking only. Keep the original sigmoid for normalization.
+template<int Step=0>
 __global__ void select_routes(const float* scores, const float* bias, int* ids, float* weights) {
+    unsigned off=blockIdx.y*Step;
+    scores+=off; ids+=off; weights+=off;
     int lane = threadIdx.x;
     float best[16];
     for (int j=0; j<16; ++j) best[j] = scores[j*32+lane] + bias[j*32+lane];
@@ -162,12 +165,17 @@ extern "C" int nc_w1(const unsigned char* bank, const int* ids, const float* x, 
 }
 
 namespace {
+template<int Step=0>
 __global__ void activate(float* x) {
+    x+=blockIdx.y*Step;
     unsigned i = blockIdx.x * 256 + threadIdx.x;
     float v = 16.f * tanhf(fmaxf(0.f, x[i]) / 16.f);
     x[i] = v*v;
 }
+template<int Step=0>
 __global__ void reduce(const float* parts, const float* weights, float* out) {
+    unsigned off=blockIdx.y*Step;
+    parts+=off; weights+=off; out+=off;
     unsigned i = blockIdx.x * 256 + threadIdx.x;
     float sum = 0;
     for (int k=0; k<10; ++k) sum = fmaf(parts[k*768+i],weights[k],sum);
@@ -183,7 +191,9 @@ extern "C" int nc_down(const unsigned char* bank, const int* ids, const float* w
 }
 
 namespace {
+template<int Step=0>
 __global__ void norm(float* x, const __nv_bfloat16* weight) {
+    x+=blockIdx.y*Step;
     __shared__ float sums[8];
     int i = threadIdx.x;
     float sq = 0;

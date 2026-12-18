@@ -57,7 +57,7 @@ struct Adjustment {
 unsafe extern "C" {
     fn nc_begin_graph() -> i32;
     fn nc_end_graph(graph: *mut Ptr) -> i32;
-    fn nc_replay(graph: Ptr, work: Ptr, pos: u32) -> i32;
+    fn nc_replay(graph: Ptr, work: Ptr, pos: u32, width: u32) -> i32;
     fn nc_destroy_graph(graph: Ptr);
 
     fn nc_prompt_stage(
@@ -400,8 +400,8 @@ impl Graph {
         ok(status)?;
         Ok(Self(exec))
     }
-    fn replay(&self, work: &Buffer, pos: u32) -> Result<()> {
-        ok(unsafe { nc_replay(self.0, work.0, pos) })
+    fn replay(&self, work: &Buffer, pos: u32, width: u32) -> Result<()> {
+        ok(unsafe { nc_replay(self.0, work.0, pos, width) })
     }
 }
 impl Drop for Graph {
@@ -411,6 +411,7 @@ impl Drop for Graph {
 }
 struct Session {
     // Drop graphs before freeing any allocation they reference.
+    batch_graphs: [Option<Graph>; 2],
     graphs: Option<[Option<Graph>; 2]>,
     model: Model,
     scratch: Buffer,
@@ -420,6 +421,8 @@ struct Session {
     proposed: usize,
     #[cfg(test)]
     decode_calls: usize,
+    #[cfg(test)]
+    verified_batches: usize,
     pos: u32,
 }
 impl Session {
@@ -436,6 +439,7 @@ impl Session {
         l.bytes = 0;
         Ok(Self {
             graphs: None,
+            batch_graphs: [None, None],
             model: l.bind(edits)?,
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
@@ -444,6 +448,8 @@ impl Session {
             proposed: 0,
             #[cfg(test)]
             decode_calls: 0,
+            #[cfg(test)]
+            verified_batches: 0,
             pos: 0,
         })
     }
@@ -459,6 +465,42 @@ impl Session {
             0,
             &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
         )?;
+        self.run_batch(width, false)
+    }
+    fn run_batch(&mut self, width: usize, drafted: bool) -> Result<()> {
+        if width < 2
+            || self.pos as usize + width > 2048
+            || (width <= 3 && width > self.model.depth + 1)
+        {
+            return Err("invalid NC verification width or position".into());
+        }
+        if width <= 3 && self.graphs.is_some() {
+            let index = width - 2;
+            if self.batch_graphs[index].is_none() {
+                self.batch_graphs[index] =
+                    Some(Graph::capture(|| self.enqueue_batch(width, u32::MAX))?);
+            }
+            self.batch_graphs[index].as_ref().unwrap().replay(
+                &self.scratch,
+                self.pos,
+                width as u32,
+            )?;
+        } else {
+            self.enqueue_batch(width, self.pos)?;
+        }
+        if self.model.mtp.is_some() {
+            for j in 0..width {
+                // The first slot already contains the exact KV from draft step 0.
+                if j != 0 || !drafted {
+                    self.prime(j)?;
+                }
+                self.remember(j)?;
+            }
+        }
+        self.pos += width as u32;
+        Ok(())
+    }
+    fn enqueue_batch(&self, width: usize, pos: u32) -> Result<()> {
         unsafe {
             for j in 0..width {
                 ok(nc_start(
@@ -481,18 +523,11 @@ impl Session {
                     self.scratch.0,
                     self.streams.0,
                     stage.state,
-                    self.pos,
+                    pos,
                     width as u32,
                 ))?;
             }
         }
-        if self.model.mtp.is_some() {
-            for j in 0..width {
-                self.prime(j)?;
-                self.remember(j)?;
-            }
-        }
-        self.pos += width as u32;
         Ok(())
     }
     fn prompt(&mut self, mut ids: &[u32]) -> Result<()> {
@@ -521,10 +556,10 @@ impl Session {
         let index = usize::from(predict);
         match &self.graphs {
             Some(graphs) => match &graphs[index] {
-                Some(exec) => exec.replay(&self.scratch, self.pos)?,
+                Some(exec) => exec.replay(&self.scratch, self.pos, 1)?,
                 None => {
                     let exec = Graph::capture(|| self.enqueue(predict, u32::MAX))?;
-                    exec.replay(&self.scratch, self.pos)?;
+                    exec.replay(&self.scratch, self.pos, 1)?;
                     self.graphs.as_mut().unwrap()[index] = Some(exec);
                 }
             },
@@ -771,6 +806,8 @@ mod tests {
             engine.model._buffers.iter().map(|b| b.1).sum::<usize>()
         );
         engine.graphs = Some([None, None]);
+        let compare = engine.model.depth > 0 && std::env::var_os("NC_COMPARE_GREEDY").is_some();
+        let mut turns = Vec::new();
         let mut total = 0;
         let mut duration = Duration::ZERO;
         for (turn, limit) in [32, 64, 128, 64, 128, 64].into_iter().enumerate() {
@@ -785,7 +822,11 @@ mod tests {
             };
             engine.prompt(&ids)?;
             let mut first = None;
+            let mut output = Vec::with_capacity(limit);
             let emitted = engine.generate(limit, |id| {
+                if compare {
+                    output.push(id);
+                }
                 if id >= 1000 {
                     std::hint::black_box(t.token_bytes(id)?);
                 }
@@ -793,6 +834,9 @@ mod tests {
                 Ok(())
             })?;
             let end = Instant::now();
+            if compare {
+                turns.push((ids.clone(), limit, output));
+            }
             let first = first.ok_or("empty turn")?;
             duration += end - first;
             total += emitted;
@@ -814,6 +858,33 @@ mod tests {
             duration.as_secs_f64(),
             total as f64 / duration.as_secs_f64()
         );
+        if compare {
+            // Compare in memory only. Do not print or persist token IDs.
+            engine.pos = 0;
+            engine.model.depth = 0;
+            engine.model.mtp = None;
+            for stage in &engine.model.stages {
+                if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
+                    ok(unsafe { cudaMemset(stage.state, 0, nc_history_bytes()) })?;
+                }
+            }
+            for (turn, (ids, limit, expected)) in turns.iter().enumerate() {
+                engine.prompt(ids)?;
+                let mut n = 0;
+                let emitted = engine.generate(*limit, |id| {
+                    if expected.get(n) != Some(&id) {
+                        return Err("NC greedy mismatch".into());
+                    }
+                    n += 1;
+                    Ok(())
+                })?;
+                assert_eq!(emitted, expected.len());
+                if emitted == *limit && turn + 1 < turns.len() {
+                    engine.step(None, false)?;
+                }
+            }
+            eprintln!("NC greedy match {total} tokens");
+        }
         Ok(())
     }
     #[test]
@@ -990,7 +1061,7 @@ mod tests {
                     .flat_map(|x| x.to_le_bytes())
                     .collect::<Vec<_>>(),
             )?;
-            graph.replay(&scratch, pos)?;
+            graph.replay(&scratch, pos, 1)?;
             assert!(replay.words()? == streams.words()?);
         }
         Ok(())

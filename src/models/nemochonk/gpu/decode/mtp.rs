@@ -11,8 +11,10 @@ pub(super) struct Mtp {
     cache: Ptr,
     last: Ptr,
     draft: Ptr,
+    list: Ptr,
 }
 unsafe extern "C" {
+    fn nc_draft_rows() -> u32;
     fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32) -> i32;
     fn nc_mtp_remember(m: &Mtp, read: Ptr, norm: Ptr, streams: Ptr) -> i32;
     fn nc_mtp_draft(m: &Mtp, embed: Ptr, head: Ptr, ids: Ptr, s: Ptr, pos: u32, depth: u32) -> i32;
@@ -45,6 +47,7 @@ impl Loader {
             cache: self.alloc(2048 * 512 * 4)?,
             last: self.alloc(3072 * 4)?,
             draft: self.alloc(3072 * 4)?,
+            list: self.alloc(4 * (2048 + unsafe { nc_draft_rows() } as usize))?,
         }))
     }
 }
@@ -90,8 +93,7 @@ impl Session {
         }
         Ok(())
     }
-    pub(super) fn verify(&mut self, ids: &[u32]) -> Result<()> {
-        self.prompt_batch(ids)?;
+    fn verify_head(&self, width: usize) -> Result<()> {
         ok(unsafe {
             nc_verify_head(
                 self.model.read,
@@ -100,7 +102,7 @@ impl Session {
                 self.scratch.0,
                 self.streams.0,
                 self.token.0,
-                ids.len() as u32,
+                width as u32,
             )
         })
     }
@@ -163,10 +165,14 @@ impl Session {
                     depth as u32,
                 )
             })?;
-            let ids = self.token.words()?;
-            self.verify(&ids[..=depth])?;
+            self.run_batch(depth + 1, true)?;
+            self.verify_head(depth + 1)?;
+            #[cfg(test)]
+            {
+                self.verified_batches += 1;
+            }
             actual = self.token.words()?;
-            accepted = prefix(&ids[1..=depth], &actual);
+            accepted = prefix(&actual[4..4 + depth], &actual);
             self.proposed += depth;
             self.accepted += accepted;
             self.rollback(depth, accepted)?;
@@ -195,6 +201,7 @@ fn nc_mtp_rollback() -> Result<()> {
     loader.depth = 2;
     loader.bind(None)?;
     let mut session = Session::new(loader, None)?;
+    session.graphs = Some([None, None]);
     let ids: Vec<u32> = (0..32)
         .map(|i| if i == 0 { 1 } else { 1000 + i * 7919 })
         .collect();
@@ -205,7 +212,8 @@ fn nc_mtp_rollback() -> Result<()> {
         if i + depth >= ids.len() {
             break;
         }
-        session.verify(&ids[i..=i + depth])?;
+        session.prompt_batch(&ids[i..=i + depth])?;
+        session.verify_head(depth + 1)?;
         for j in 0..=depth {
             ok(unsafe {
                 nc_copy_logits(
@@ -273,9 +281,12 @@ impl Session {
         if let Some(m) = &model.mtp {
             draft = (size(m.linear) + mixer(&m.mixer) + feed(&m.feed) + routed(&m.feed))
                 * self.proposed;
-            draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v)) * positions;
+            draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v))
+                * (positions - self.verified_batches);
         }
-        let head = size(model.head) * (calls + self.proposed);
+        // The selected subset uses the mean encoded row size as an estimate.
+        let head = size(model.head) * calls
+            + size(model.head) * unsafe { nc_draft_rows() } as usize / 262144 * self.proposed;
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
