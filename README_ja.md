@@ -164,7 +164,7 @@ R9700の無印は履歴キャッシュを使います。`--no-route-history` ま
 | `--cost-draft` | `speculative.cost_draft` | 確定トークンあたりの実測時間でDSparkの候補数上限をリクエストごとに調整します。ドラフト重みが必要です。 |
 | `--compact-q4` | `gpu.compact_q4` | CUDA専用。常駐するQ6_KのAttention投影とDSparkの候補出力層を起動時に4bitに複製し、1〜6位置の処理に使います。DSpark併用時は約2.8 GiBを追加で確保します。本体の出力層は元の重みを使います。Q8_1のAttentionが必要です。GB10の無印では有効です。 |
 | `--decode-experts N` | `engine.decode_experts` | 1トークン処理と投機検証で、`--ssd-tail-keep` による選別後、位置ごとに寄与の大きい順に最大N個の経路を残します。重みは再配分しません。GB10の無印は5です。6では追加の省略はありません。6未満には `--ssd-tail-keep` が必要で、精度が下がる可能性があります。 |
-| `--dspark-gumbel` | `speculative.dspark_gumbel` | DSparkを使うCUDAサーバー専用。温度1でフィルターとペナルティが無効な場合に候補と本体の乱数を共有します。GB10の無印では有効です。 |
+| `--dspark-gumbel` | `speculative.dspark_gumbel` | DSparkを使うサーバー専用。温度1でフィルターとペナルティが無効な場合に候補と本体の乱数を共有します。R9700とGB10の無印で有効です。 |
 | `--wide-iq-gate` | `gpu.wide_iq_gate` | R9700で `--wmma-experts` と併用すると、IQ2_XXSとIQ1_Sのgate/upを融合する129位置以上の処理にWMMAを使います。丸め順が変わり、生成結果が変わる場合があります。 |
 | `--iq-reuse` | `gpu.iq_reuse` | HIPで少数行を処理するときに量子化重みを再利用します。 |
 | `--cluster-index` | `engine.cluster_index` | HIPで24,576位置、CUDAで16,384位置を超えると上位層のAttentionの候補を2,048ブロックから1,024に絞る近似です。 |

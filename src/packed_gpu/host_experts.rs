@@ -15,7 +15,7 @@ use super::{
 };
 
 pub(super) fn host_cache_budget(limit: usize) -> usize {
-    let headroom = if cfg!(feature = "hip") { 16 } else { 32 } << 30;
+    let headroom = if cfg!(feature = "hip") { 14 } else { 32 } << 30;
     let available = host_available().saturating_sub(headroom);
     let limit = if cfg!(feature = "hip") {
         limit.min(108 << 30)

@@ -786,8 +786,8 @@ pub(in crate::models) fn run_session(
     {
         return Err("--compact-q4 requires CUDA and resident Q8_1 attention".into());
     }
-    if dspark_gumbel && (!cfg!(feature = "cuda") || draft_path.is_none() || !serving) {
-        return Err("--dspark-gumbel requires the CUDA server and --dspark".into());
+    if dspark_gumbel && (draft_path.is_none() || !serving) {
+        return Err("--dspark-gumbel requires the server and --dspark".into());
     }
     if draft_confidence.is_some() && draft_path.is_none() {
         return Err("--dspark-confidence requires --dspark".into());
@@ -1157,7 +1157,6 @@ pub(in crate::models) fn run_session(
         fp16_index,
     )?;
     engine.gpu.sampler = sampler;
-    #[cfg(feature = "cuda")]
     if let Some(sampler) = &mut engine.gpu.sampler {
         sampler.shared_gumbel = dspark_gumbel;
     }

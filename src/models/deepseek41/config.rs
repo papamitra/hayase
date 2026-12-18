@@ -931,6 +931,27 @@ mod tests {
     }
 
     #[test]
+    fn r9700_host_cache_and_gumbel_are_scoped_to_default() {
+        for (suffix, tuned) in [("", true), ("-fast", false), ("-quality", false)] {
+            let path = format!("configs/r9700{suffix}.toml");
+            let cfg = printed(&["--config", &path, "--print-config"]);
+            assert_eq!(
+                cfg["cache"]["host_expert_mib"].as_integer(),
+                Some(if tuned { 103424 } else { 100352 })
+            );
+            for server in [false, true] {
+                let args = ["--config", &path, "--model", "test", "--dspark", "draft"];
+                let Action::Run(argv) =
+                    resolve_for(args.map(OsString::from).into(), server).unwrap()
+                else {
+                    panic!("expected model invocation")
+                };
+                assert_eq!(argv.iter().any(|a| a == "--dspark-gumbel"), tuned && server);
+            }
+        }
+    }
+
+    #[test]
     fn gb10_tuning_is_scoped_to_default_and_server_sampling() {
         for (suffix, tuned) in [("", true), ("-fast", false), ("-quality", false)] {
             let path = format!("configs/gb10{suffix}.toml");

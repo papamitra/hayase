@@ -1,11 +1,20 @@
+// Shared Gumbel-Max coupling from Daliri, Musco and Suresh:
+// https://arxiv.org/abs/2408.07978
+// Only the sampler is coupled. Window-dependent expert pruning can still
+// change target logits, so drafter invariance is not guaranteed.
 // For unfiltered temperature-one requests, share a Gumbel variate per
 // (position, vocabulary ID) between proposal and target. Neither the draft
 // width nor a rejected suffix consumes random numbers for future positions.
 namespace sampling {
 __device__ void warp_max(float& score, unsigned& id) {
     for (int d = 16; d; d >>= 1) {
+#if defined(__HIP__)
+        float other = __shfl_down(score, d);
+        unsigned key = __shfl_down(id, d);
+#else
         float other = __shfl_down_sync(~0u, score, d);
         unsigned key = __shfl_down_sync(~0u, id, d);
+#endif
         if (other > score || (other == score && key < id)) {
             score = other;
             id = key;
@@ -63,15 +72,15 @@ __global__ void gumbel_max(Scratch s, const float* logits, const float* bias,
 }
 } // namespace sampling
 
-extern "C" int ds_cuda_gumbel(const float* logits, const float* bias, unsigned* data,
+extern "C" int ds_gpu_gumbel(const float* logits, const float* bias, unsigned* data,
                                unsigned n, uint64_t seed, uint64_t position) {
     using namespace sampling;
-    if (!n || n > 262144) return cudaErrorInvalidValue;
+    if (!n || n > 262144) return RUNTIME(ErrorInvalidValue);
     Scratch s(data, n);
     unsigned blocks = (n + Tile - 1) / Tile;
     gumbel_max<false><<<blocks, Tile>>>(s, logits, bias, n, seed, position);
-    auto status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
+    auto status = RUNTIME(GetLastError)();
+    if (status != RUNTIME(Success)) return status;
     gumbel_max<true><<<1, Tile>>>(s, nullptr, nullptr, blocks, seed, position);
-    return cudaGetLastError();
+    return RUNTIME(GetLastError)();
 }

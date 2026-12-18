@@ -141,6 +141,4 @@ extern "C" int ds_gpu_sample(const float* logits, unsigned* data, size_t bytes, 
     return RUNTIME(GetLastError)();
 }
 
-#if !defined(__HIP__)
-#include "../cuda/gumbel.cuh"
-#endif
+#include "gumbel.h"

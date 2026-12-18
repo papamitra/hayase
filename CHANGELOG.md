@@ -4,7 +4,9 @@
 
 ## Unreleased
 
-- **R9700 Default.** The VRAM weight budget increases by 512 MiB to 22,592 MiB, leaving 512 MiB of configured headroom. Expert placement and output may change. Fast and Quality keep their previous budgets.
+- **R9700 sampling.** Default shares Gumbel noise between the server and DSpark for unfiltered temperature-1 sampling without penalties. This can improve draft acceptance and changes fixed-seed output. Use `--no-dspark-gumbel` for the previous sampler.
+
+- **R9700 memory.** Default raises the host expert cache limit to 101 GiB and adds 512 MiB to the VRAM weight budget, now 22,592 MiB with 512 MiB of headroom. HIP reserves 14 GiB of host memory when sizing the cache, down from 16 GiB. Expert placement and output may change.
 
 - **DeepSeek V4.1 expert profiles.** Collect prefill routing by domain and role with `--expert-stats-out`. The offline tools can merge separately collected corpora, including Strata-DS inputs, and export counts or STRP v1 rankings for `--expert-profile`.
 

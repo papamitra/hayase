@@ -21,8 +21,7 @@ struct Options {
 }
 
 unsafe extern "C" {
-    #[cfg(feature = "cuda")]
-    fn ds_cuda_gumbel(
+    fn ds_gpu_gumbel(
         logits: *const c_void,
         bias: *const c_void,
         scratch: *mut c_void,
@@ -44,7 +43,6 @@ pub(crate) struct Sampler {
     workspace: Buffer,
     vocab: u32,
     options: Option<Options>,
-    #[cfg(feature = "cuda")]
     pub(crate) shared_gumbel: bool,
 }
 
@@ -61,7 +59,6 @@ impl Sampler {
             workspace: Buffer::new(bytes)?,
             vocab: vocab as u32,
             options: None,
-            #[cfg(feature = "cuda")]
             shared_gumbel: false,
         })
     }
@@ -123,7 +120,6 @@ impl PackedMatvec {
         self.sampler.as_ref().is_some_and(|s| s.options.is_some())
     }
 
-    #[cfg(feature = "cuda")]
     fn unfiltered_options(&self) -> Option<Options> {
         let o = self.sampler.as_ref()?.options?;
         if o.temperature != 1.
@@ -139,14 +135,12 @@ impl PackedMatvec {
         Some(o)
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn shared_gumbel(&self) -> bool {
         self.sampler.as_ref().is_some_and(|s| s.shared_gumbel)
             && self.unfiltered_options().is_some()
     }
 
     /// A biased row is a draft preview. Only the target commits a position.
-    #[cfg(feature = "cuda")]
     pub(crate) fn gumbel_pick(
         &mut self,
         row: usize,
@@ -175,7 +169,7 @@ impl PackedMatvec {
         let result = sampler.workspace.at(stride);
         let logits = self.output.at(row * stride);
         self.launch("Gumbel sample", |_| unsafe {
-            ds_cuda_gumbel(
+            ds_gpu_gumbel(
                 logits,
                 bias,
                 scratch,
@@ -223,7 +217,6 @@ impl PackedMatvec {
             debug_assert_eq!(row, 0);
             return self.greedy_output(None, vocab);
         }
-        #[cfg(feature = "cuda")]
         if self.shared_gumbel() {
             return self.gumbel_pick(row, vocab, None);
         }
@@ -255,9 +248,8 @@ impl PackedMatvec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA GPU"]
+    #[ignore = "requires the configured GPU"]
     fn gpu_sampling_gumbel_previews_and_fallback() -> io::Result<()> {
         // More than one final reduction pass, and an incomplete final tile.
         const N: usize = 129280;
@@ -274,6 +266,7 @@ mod tests {
             ..Default::default()
         };
         gpu.start_sampling(policy, &[])?;
+        #[cfg(feature = "cuda")]
         assert!(gpu.unfiltered_draw(0).is_none());
         let previews = (0..5)
             .map(|i| gpu.gumbel_pick(i % 2, N, Some((&bias, i))))

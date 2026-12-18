@@ -965,7 +965,8 @@ impl Drafter<'_> {
             self.context
                 .gpu
                 .enqueue_rows(self.context.model, MARKOV_OUTPUT, 0, &markov, VOCAB)?;
-            #[cfg(feature = "cuda")]
+            // https://arxiv.org/abs/2408.07978 — shared Gumbel-Max sampling.
+            // Preview the target's noise at this offset without advancing it.
             let preview = if target.gpu.shared_gumbel() {
                 Some(
                     target
@@ -975,8 +976,6 @@ impl Drafter<'_> {
             } else {
                 None
             };
-            #[cfg(feature = "hip")]
-            let preview: Option<u32> = None;
             previous = match preview {
                 Some(id) => id,
                 None => self

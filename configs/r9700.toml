@@ -16,6 +16,7 @@ ssd_skip_coverage_pct = 60
 [cache]
 vram_mib = 22592
 vram_headroom_mib = 512
+host_expert_mib = 103424
 route_history = true
 
 [gpu]
@@ -23,6 +24,7 @@ wmma_dense = true
 wmma_experts = true
 
 [speculative]
+dspark_gumbel = true
 fast_verify = true
 dspark_cache_mib = 1241
 dspark_host_cache_mib = 4300
