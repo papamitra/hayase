@@ -96,6 +96,29 @@ python -m unittest
   supplied slot counts. It does not simulate cache replacement. For speed and
   quality comparisons keep the same independent test inputs and filtering.
 
+## Use one frequency threshold across layers
+
+The `cold-map` command lists experts selected on fewer than 0.25% of tokens
+by default. The rate counts a hit in any of the six router slots once per
+token. An expert exactly at the threshold stays off the list. Each layer
+can have a different number of listed experts, including zero.
+
+```sh
+python convert.py cold-map "$run/master.json" "$run/pooled.json" --below-pct 0.25
+python convert.py cold-map "$run/master.json" "$run/equal.json" --below-pct 0.25 \
+    --group coding --group creative --group roleplay
+```
+
+The first command pools all tokens. The second averages the three group
+rates equally. Each `--group` pools one or more comma-separated domain
+prefixes, such as `strata/chat,strata/questions`. Only the named groups
+participate. They must be disjoint and present in the master. To include
+the full Strata-DS corpus as a fourth group, use the merged master and
+append `--group strata`.
+
+Pass the resulting file to `--dspark-cold-map`. This optional filter can
+change output. It does not set initial cache placement.
+
 ## Add the complete public Strata-DS input set
 
 To add the [Strata-DS routing corpus](https://github.com/Jackwwg83/Strata-DS/tree/94130fa9f04a97f0851b659676d78071eadb0ed4/ds41/proto/corpus)

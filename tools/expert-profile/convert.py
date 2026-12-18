@@ -5,6 +5,7 @@ import csv
 import json
 import math
 import struct
+from fractions import Fraction
 from pathlib import Path
 
 L, E, K = 40, 384, 6
@@ -120,6 +121,41 @@ def select(master, domain="all", side="both"):
     return n, counts
 
 
+def cold_map(master, percent, groups=()):
+    """Use a strict per-token selection rate, averaging named groups equally."""
+    if not 0 < percent <= 100:
+        raise ValueError("expected a percentage in (0, 100]")
+    for group in master["groups"].values():
+        validate(group)
+    parts = []
+    used = set()
+    for group in groups:
+        subset = {}
+        for prefix in group.split(","):
+            matches = {
+                k: v for k, v in master["groups"].items() if k.startswith(prefix + "/")
+            }
+            if not matches or used.intersection(matches):
+                raise ValueError(f"missing or overlapping domain: {prefix}")
+            used.update(matches)
+            subset.update(matches)
+        parts.append(select({**master, "groups": subset}))
+    if not parts:
+        parts.append(select(master))
+    # Integer comparisons keep experts exactly on the threshold.
+    common = math.lcm(*(n for n, _ in parts))
+    cutoff = Fraction(str(percent)) * common * len(parts) / 100
+    weights = [(common // n, rows) for n, rows in parts]
+    return [
+        [
+            e
+            for e in range(E)
+            if sum(w * rows[layer][e] for w, rows in weights) < cutoff
+        ]
+        for layer in range(L)
+    ]
+
+
 def strp(counts):
     # Same tie handling as tools/ds41/make_profile.py: interleave unseen IDs.
     pairs = [(l, e) for l in range(L) for e in range(E)]
@@ -180,6 +216,16 @@ if __name__ == "__main__":
     join.add_argument("base", type=Path)
     join.add_argument("addition", type=Path)
     join.add_argument("output", type=Path)
+    cold = sub.add_parser("cold-map", help="export a variable-size DSpark cold map")
+    cold.add_argument("master", type=Path)
+    cold.add_argument("output", type=Path)
+    cold.add_argument("--below-pct", type=Fraction, default=Fraction(1, 4))
+    cold.add_argument(
+        "--group",
+        action="append",
+        default=[],
+        help="comma-separated domain prefixes, repeat for equal weights",
+    )
     out = sub.add_parser("export")
     out.add_argument("master", type=Path)
     out.add_argument("format", choices=["strp", "counts", "cold64", "csv"])
@@ -187,7 +233,11 @@ if __name__ == "__main__":
     out.add_argument("--domain", default="all")
     out.add_argument("--side", default="both", choices=["both", "prompt", "answer"])
     args = parser.parse_args()
-    if args.command == "merge":
+    if args.command == "cold-map":
+        rows = cold_map(json.loads(args.master.read_text()), args.below_pct, args.group)
+        args.output.write_text(json.dumps(rows) + "\n")
+        print(sum(map(len, rows)), "cold experts")
+    elif args.command == "merge":
         data = merge(
             json.loads(args.base.read_text()), json.loads(args.addition.read_text())
         )

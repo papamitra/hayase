@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from compare import compare, ranking
-from convert import E, K, L, export, merge, select, strp, validate
+from convert import E, K, L, cold_map, export, merge, select, strp, validate
 from prepare import coding_tag
 
 
@@ -36,6 +36,24 @@ def fixture():
 
 
 class ProfileTest(unittest.TestCase):
+    def test_cold_map_threshold(self):
+        data = fixture()
+        data["groups"] = {"a/prompt": group(200), "b/answer": group(800)}
+        # Move one selection to expert 6 in layer zero only.
+        a = data["groups"]["a/prompt"]
+        row = [dict(entry, ranks=entry["ranks"][:]) for entry in a["layers"][0]]
+        a["layers"][0] = row
+        row[0]["ranks"][0] -= 1
+        row[6]["ranks"][0] += 1
+        self.assertIn(6, cold_map(data, 0.25)[0])  # pooled: 1/1000
+        self.assertIn(6, cold_map(data, 0.25, ["a,b"])[0])
+        equal = cold_map(data, 0.25, ["a", "b"])
+        self.assertNotIn(6, equal[0])  # equal: exactly 0.25%
+        self.assertIn(6, equal[1])
+        for groups in (["a", "a"], ["missing"]):
+            with self.assertRaises(ValueError):
+                cold_map(data, 0.25, groups)
+
     def test_counts_and_conservation(self):
         master = fixture()
         for part in master["groups"].values():

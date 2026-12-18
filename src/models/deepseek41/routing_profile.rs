@@ -161,9 +161,6 @@ impl ColdExperts {
         }
         let mut mask = vec![[false; EXPERTS]; LAYERS];
         for (row, ids) in mask.iter_mut().zip(rows) {
-            if ids.len() != 64 {
-                return Err(invalid("DSpark cold map requires 64 IDs per layer"));
-            }
             for id in ids {
                 if id >= EXPERTS || row[id] {
                     return Err(invalid("duplicate or out-of-range DSpark cold expert"));
@@ -267,8 +264,11 @@ fn cold_map_checks_each_layer() {
         rows[1][0] = id;
         assert!(parse(&rows).is_err());
     }
-    rows[1].remove(0);
-    assert!(parse(&rows).is_err());
+    rows[1].clear();
+    rows[2] = (0..101).collect();
+    let map = parse(&rows).unwrap();
+    assert!(map.layer(1).iter().all(|&flag| !flag));
+    assert_eq!(map.layer(2).iter().filter(|&&flag| flag).count(), 101);
 }
 
 #[cfg(test)]
