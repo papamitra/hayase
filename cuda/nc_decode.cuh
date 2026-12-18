@@ -345,7 +345,31 @@ struct Feed {
     const B *down,*norm,*up;
     const unsigned char *first,*second;
     unsigned compact_in,compact_out;
+    const unsigned char* offsets;
 };
+// W2 columns span different exponents. Bias each column before packing.
+// Addition/subtraction wraps modulo 2^16, including signed zero and subnormals.
+// No floating point operation touches a shifted bit pattern.
+__global__ void center_columns(unsigned short* data,unsigned char* offsets,unsigned width){
+    unsigned lane=threadIdx.x%32,warp=threadIdx.x/32,col=blockIdx.x*32+lane;
+    __shared__ unsigned sums[8][32];
+    unsigned sum=0;
+    for(unsigned r=warp;r<3072;r+=8)sum+=(data[r*width+col]>>7)&255;
+    sums[warp][lane]=sum;
+    __syncthreads();
+    sum=0;
+    for(int i=0;i<8;i++)sum+=sums[i][lane];
+    unsigned mean=(sum+1536)/3072;
+    unsigned delta=(mean-120u)<<7;
+    // Consecutive bytes contain the eight columns consumed by one lane.
+    if(!warp) offsets[col/256*256+lane*8+(col/32)%8]=mean;
+    for(unsigned r=warp;r<3072;r+=8)data[r*width+col]-=delta;
+}
+extern "C" int nc_center_columns(unsigned short* data,unsigned char* offsets,unsigned width){
+    if(width!=4096 && width!=12288)return cudaErrorInvalidValue;
+    center_columns<<<width/32,256>>>(data,offsets,width);
+    return cudaGetLastError();
+}
 // Stage the 384-byte core in place. An exceptional tile preserves its
 // fourth 128-byte plane in a separate pool. Indices below 256 encode the exponent base.
 __global__ void pack(const unsigned short* w,unsigned* dst,unsigned* index,int count) {
@@ -450,19 +474,26 @@ __global__ void embed(const B* table,const unsigned* token,float* streams) {
         streams[j*3072+tile*256+k*32+l]=values[k];
 }
 
+__device__ __forceinline__ float uncenter(float v,uint2 offsets,int k) {
+    unsigned mean=((k<4?offsets.x:offsets.y)>>(k%4*8))&255;
+    return __uint_as_float(__float_as_uint(v)+((mean-120u)<<23));
+}
 // Exercise the same warp layout as packed_dense without rounding through a dot product.
-__global__ void unpack_test(const unsigned* data,unsigned* out,int count) {
+__global__ void unpack_test(const unsigned* data,unsigned* out,int count,const uint2* offsets,int width) {
     int tile=blockIdx.x,lane=threadIdx.x;
     float v[8];
     unpack_tile(data,data+count/8*3,tile,lane,v);
-    for(int j=0;j<8;j++) out[tile*256+j*32+lane]=__float_as_uint(v[j]);
+    for(int j=0;j<8;j++){
+        if(offsets) v[j]=uncenter(v[j],offsets[(tile%(width/256))*32+lane],j);
+        out[tile*256+j*32+lane]=__float_as_uint(v[j]);
+    }
 }
-extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count) {
-    unpack_test<<<count/256,32>>>(data,out,count);
+extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count,const uint2* offsets,int width) {
+    unpack_test<<<count/256,32>>>(data,out,count,offsets,width);
     return cudaGetLastError();
 }
-template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false>
-__global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr) {
+template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false>
+__global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
     const unsigned* flags=w+N*K/8*3;
@@ -489,6 +520,10 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
         asm volatile("{ .reg .pred p; wait_row: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0; @!p bra wait_row; }"
                      :: "r"(bar) : "memory");
     }
+    auto bias=[&](int tile) {
+        if constexpr(Centered) return reinterpret_cast<const uint2*>(offsets)[tile*32+l];
+        else return uint2{};
+    };
     float sums[Batch]={};
     // Issue loads for the next group before unpacking this one. Resolve
     // exception addresses early, without changing the FP32 accumulation order.
@@ -512,8 +547,10 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
                 if(j+P<T)fetch(i,j+P+i);
                 float v[8];
                 restore(A,C,D,base,extra[i],v);
+                auto off=bias(j+i);
                 #pragma unroll
                 for(int k=0;k<8;k++) {
+                    if constexpr(Centered) v[k]=uncenter(v[k],off,k);
                     #pragma unroll
                     for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+(j+i)*256+k*32+l],sums[t]);
                 }
@@ -526,8 +563,10 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
             float v[8];
             if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
             else unpack_tile(w,flags,b,l,v);
+            auto off=bias(j);
             #pragma unroll
             for(int k=0;k<8;k++) {
+                if constexpr(Centered) v[k]=uncenter(v[k],off,k);
                 #pragma unroll
                 for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+j*256+k*32+l],sums[t]);
             }
@@ -777,7 +816,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         }
         batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
         activate<step><<<dim3(16,Batch),256>>>(s->ffn);
-        batch_mv<Batch,3072,4096>(f->out,s->ffn,s->update);
+        packed_dense<Batch,3072,4096,false,false,true><<<768,128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         if(branch.stream) {
             if(auto e=cudaStreamWaitEvent(cudaStreamPerThread,branch.done))return e;
         }
@@ -785,7 +824,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
     } else {
         batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
         activate<step><<<dim3(48,Batch),256>>>(s->ffn);
-        batch_mv<Batch,3072,12288>(f->out,s->ffn,s->update);
+        packed_dense<Batch,3072,12288,false,false,true><<<768,128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
     if constexpr(Batch==1) f->residual.output(streams,s->update,f->router?s->extra:nullptr);

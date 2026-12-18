@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- NC on GB10 now stores a per-column exponent offset for BF16 feed-forward output matrices. This reduces the number of tiles requiring full-width storage and restores the original weight bits before use.
 - GB10 NC computes attention for multiple positions in parallel and reads expert output weights in contiguous groups of 128 rows. Neither change modifies checkpoint precision.
 - The GB10 NC session benchmark can match the six DeepSeek prompt length targets and output limits using `tools/nc_session_tasks.py --ds` with `NC_DS_BENCH=1`. This experimental greedy test measures internal generation time. The CLI context limit is unchanged.
 - On GB10, NC skips reading expert output weights for pairs of zero activations while preserving the order of nonzero products.

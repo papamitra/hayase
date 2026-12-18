@@ -55,6 +55,7 @@ struct Feed {
     second: Ptr,
     compact_in: u32,
     compact_out: u32,
+    offsets: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -81,6 +82,7 @@ unsafe extern "C" {
     fn nc_check_scales(bank: Ptr, flag: Ptr, host: *mut u32) -> i32;
     fn nc_transpose_down(bank: Ptr, dst: Ptr, compact: u32) -> i32;
     fn nc_shrink_scales(bank: Ptr, dst: Ptr) -> i32;
+    fn nc_center_columns(data: Ptr, offsets: Ptr, width: u32) -> i32;
     fn nc_compact(src: Ptr, dst: Ptr, count: i32) -> i32;
     fn nc_pack_bf16(p: Ptr, count: i32, words: *mut u32) -> i32;
     fn nc_temp_bytes() -> usize;
@@ -192,12 +194,21 @@ impl Loader {
         Ok(dst)
     }
     fn packed(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
+        self.packed_columns(key, shape, null_mut())
+    }
+    fn packed_columns(&mut self, key: &str, shape: &[usize], offsets: Ptr) -> Result<Ptr> {
         let count = shape.iter().product::<usize>();
         let size = 2 * count + 4 * (count / 256 + 1);
         let dst = self.alloc(size)?;
         self.copy(key, "BF16", shape, dst, 0)?;
         if !self.upload {
             return Ok(dst);
+        }
+        if !offsets.is_null() {
+            if !matches!(shape, [3072, 4096 | 12288]) {
+                return Err("unexpected W2 size".into());
+            }
+            ok(unsafe { nc_center_columns(dst, offsets, shape[1] as u32) })?;
         }
         let staging = self.buffers.pop().unwrap();
         self.bytes -= size;
@@ -323,10 +334,16 @@ impl Loader {
         } else {
             ("ffn.ffn", 12288)
         };
+        let offsets = self.alloc(width)?;
         let mut f = Feed {
+            offsets,
             residual: self.connection(&format!("{p}.ffn"))?,
             input: self.packed(&format!("{p}.{name}.w1.weight"), &[width, 3072])?,
-            output: self.packed(&format!("{p}.{name}.w2.weight"), &[3072, width])?,
+            output: self.packed_columns(
+                &format!("{p}.{name}.w2.weight"),
+                &[3072, width],
+                offsets,
+            )?,
             ..Feed::default()
         };
         if moe {
@@ -814,7 +831,7 @@ mod tests {
     #[ignore = "requires GB10"]
     fn nc_bf16_roundtrip() -> Result<()> {
         unsafe extern "C" {
-            fn nc_unpack_test(data: Ptr, out: Ptr, count: i32) -> i32;
+            fn nc_unpack_test(data: Ptr, out: Ptr, count: i32, offsets: Ptr, width: i32) -> i32;
         }
         // All bit patterns, mixed fallback tiles and all 4096 compact codes
         // at each of the eight positions within a lane.
@@ -838,9 +855,32 @@ mod tests {
         let out = Buffer::new(4 * count)?;
         data.put(0, &bytes)?;
         let data = Loader::compact(&data, count)?;
-        ok(unsafe { nc_unpack_test(data.0, out.0, count as i32) })?;
+        ok(unsafe { nc_unpack_test(data.0, out.0, count as i32, null_mut(), 0) })?;
         for (a, b) in values.iter().zip(out.words()?) {
             assert_eq!(u32::from(*a) << 16, b);
+        }
+        // Exercise shifted columns with every BF16 pattern, plus tiles
+        // that pack after centering widely different adjacent exponents.
+        let width = 4096;
+        let count = 3072 * width;
+        let expected = |i: usize| {
+            if i <= 65535 {
+                i as u16
+            } else {
+                ((i % 256) as u16) << 7
+            }
+        };
+        let bytes: Vec<_> = (0..count).flat_map(|i| expected(i).to_le_bytes()).collect();
+        let data = Buffer::new(bytes.len() + 4 * (count / 256 + 1))?;
+        data.put(0, &bytes)?;
+        let offsets = Buffer::new(width)?;
+        ok(unsafe { nc_center_columns(data.0, offsets.0, width as u32) })?;
+        let packed = Loader::compact(&data, count)?;
+        assert!(packed.1 < bytes.len());
+        let out = Buffer::new(count * 4)?;
+        ok(unsafe { nc_unpack_test(packed.0, out.0, count as i32, offsets.0, width as i32) })?;
+        for (i, word) in out.words()?.into_iter().enumerate() {
+            assert_eq!((expected(i) as u32) << 16, word);
         }
         Ok(())
     }

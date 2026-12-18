@@ -273,7 +273,7 @@ impl Session {
                 .sum::<usize>()
         };
         let feed = |f: &Feed| {
-            [f.input, f.output, f.router, f.down, f.up]
+            [f.input, f.output, f.router, f.down, f.up, f.offsets]
                 .map(size)
                 .iter()
                 .sum::<usize>()
