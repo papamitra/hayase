@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Documentation.** The README now covers server setup and a short R9700 benchmark. Detailed options are in the [configuration guide](CONFIGURATION.md).
+
 - **R9700 accuracy.** Default keeps RAM experts through rank five and reads more SSD experts during decode and verification. This can improve accuracy at the cost of speed and additional disk reads. Update the binary with the preset. Older binaries require an integer for `ssd_skip_coverage_pct`. Use `--host-tail-keep 4 --ssd-skip-coverage-pct 60` to restore the previous routing limits.
 
 - **R9700 DSpark.** Default now limits draft length using cumulative confidence (0.35). This can change verification batches and output. Restore the previous rule with `--no-dspark-cumulative --dspark-confidence 0.55`.
@@ -24,7 +26,7 @@
 
 - **DeepSeek V4.1 speculative decoding.** Use `--trigram-draft` to find the latest match for the last three tokens in the request history and propose up to five following tokens by default. Hayase updates match rates even when DSpark takes over. This option is off by default and cannot be combined with `--adaptive-ngram`.
 
-- **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Quality is unchanged. The [README](README.md) lists the flags to restore the previous default.
+- **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Quality is unchanged. The [configuration guide](CONFIGURATION.md) lists the flags to restore the previous default.
 
 - **GB10 decoding.** Hayase now rearranges the resident Q6_K output weights at startup for more efficient reads and preloads groups of products during refusal suppression. Both changes preserve the stored values and accumulation order.
 
@@ -99,11 +101,11 @@
 - **Dual SSDs** now recover more quickly when an outdated speed estimate sends most expert reads to one drive. On R9700 with the dynamic expert cache and drive speed estimates reset for each of 15 synthetic prompts, total prefill time fell from 41.30 to 40.80 seconds. Output was identical.
 - **Speculative decoding** on R9700 batches query and KV projections, uses a lookup table for IQ2_S signs and reuses Q8_0 weights across draft tokens. Sharing weights reduces repeated reads during verification without changing the order of the arithmetic.
 - **DSpark** reuses CPU buffers and normalizes multiple rows together. On R9700, the faster Markov projection cut total draft time from 2.712 to 2.624 seconds across 15 synthetic prompts. Proposed tokens, confidence scores and generated output matched.
-- **R9700 benchmarks** now report prefill, decode and mean KL for the default, fast and direct presets on four public inputs. [Compare the presets](README.md#preset-benchmarks).
+- **R9700 benchmarks** now report prefill, decode and mean KL for the default, fast and direct presets on four public inputs. [Compare the presets](https://github.com/papamitra/hayase/blob/0.2.3/README.md#preset-benchmarks).
 
 ## 0.2.2 (2026-12-14)
 
 - **Long prompts and generation.** Hayase reduces GPU synchronization on R9700 and GB10. On R9700, it also batches DSpark verification and prefetches Engram data. In a synthetic test with 3,000-token prompts, prefetching reduced average prefill time from 9.85 to 9.44 seconds.
 - **Faster startup.** R9700 can load experts from 2 SSDs in parallel with direct I/O and `--expert-mirror`. Startup time fell from 65.79 to 58.78 seconds in a dual-SSD test.
-- **Preset comparisons.** The optional `teacher-bench` feature lets you compare prefill and decode speeds alongside KL divergence from a reference model. See the [benchmark results](README.md#preset-benchmarks).
+- **Preset comparisons.** The optional `teacher-bench` feature lets you compare prefill and decode speeds alongside KL divergence from a reference model. See the [benchmark results](https://github.com/papamitra/hayase/blob/0.2.2/README.md#preset-benchmarks).
 - **HIP default.** Hayase now defaults to `HSA_ENABLE_MWAITX=0` to reduce CPU wait latency. This may increase power use. Set `HSA_ENABLE_MWAITX=1` to restore power-saving behavior.
