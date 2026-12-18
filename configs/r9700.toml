@@ -8,10 +8,10 @@ expert_profile = "builtin:strata-ds"
 prefill_chunk = 16384
 prompt_skip = true
 skip_interior = true
-# Fetch disk experts through rank two below 60% local coverage.
+# A cold map filters more SSD routes during verification, so allow more reads.
 ssd_tail_keep = 2
-host_tail_keep = 4
-ssd_skip_coverage_pct = 60
+host_tail_keep = 5
+ssd_skip_coverage_pct = { default = 75, with_cold_map = 85 }
 
 [cache]
 vram_mib = 22592

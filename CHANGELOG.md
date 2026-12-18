@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 accuracy.** Default keeps RAM experts through rank five and reads more SSD experts during decode and verification. This can improve accuracy at the cost of speed and additional disk reads. Update the binary with the preset. Older binaries require an integer for `ssd_skip_coverage_pct`. Use `--host-tail-keep 4 --ssd-skip-coverage-pct 60` to restore the previous routing limits.
+
 - **R9700 DSpark.** Default now limits draft length using cumulative confidence (0.35). This can change verification batches and output. Restore the previous rule with `--no-dspark-cumulative --dspark-confidence 0.55`.
 
 - **R9700 decode.** Short batches now sum expert outputs and update the residual streams in one GPU kernel. This saves an intermediate write and a kernel launch while preserving the order of additions.

@@ -150,7 +150,9 @@ To protect the top two routes during GB10 prefill, use `--config configs/gb10.to
 
 ## Expert cache and experimental inference options
 
-The R9700 default (`configs/r9700.toml`) enables `--skip-interior` without moving chunk boundaries. A prompt that fits in one chunk cannot benefit from this skip. During decode and verification, eligible local experts covering at least 60% of the routed weight allow all disk reads for that position to be skipped. Below that threshold, disk-only experts through rank two are eligible. Batched verification can share experts across positions.
+The R9700 default (`configs/r9700.toml`) enables `--skip-interior` without moving chunk boundaries. A prompt that fits in one chunk cannot benefit from this skip. During decode and verification, Hayase keeps VRAM experts and RAM experts through rank five. If they cover less than 75% of the routed weight at a position, disk-only experts through rank two are eligible. With `--dspark-cold-map`, the threshold rises to 85% because the map can exclude additional routes. Rank uses the best rank across the verification window.
+
+In TOML, `engine.ssd_skip_coverage_pct = { default = 75, with_cold_map = 85 }` selects the threshold by map presence. Any supplied map selects the second value, regardless of its contents. An integer or `--ssd-skip-coverage-pct N` sets a fixed threshold. Use `--print-config` to check the resolved value.
 
 The R9700 default enables route history. Use `--no-route-history` or set `route_history = false` under `[cache]` to restore the 0.3.1 eviction policy. The other options below are off in all presets except for `--skip-interior` in the two default presets. Cache-dependent pruning and batched verification can change outputs when cache contents or batch boundaries change.
 

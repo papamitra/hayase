@@ -46,6 +46,7 @@ enum Kind {
     Text,
 }
 use Kind::*;
+const SSD_COVERAGE: &str = "engine.ssd_skip_coverage_pct";
 const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
 pub(super) const DEFAULT_TAIL_SKIP_W: f64 = if cfg!(feature = "hip") { 0.02 } else { 0.0 };
 pub(super) const MAX_PREFILL_CHUNK: usize = 16384;
@@ -86,11 +87,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("engine.decode_experts", "decode-experts", Number(1, 6)),
     ("engine.ssd_tail_keep", "ssd-tail-keep", Number(0, 5)),
     ("engine.host_tail_keep", "host-tail-keep", Number(0, 5)),
-    (
-        "engine.ssd_skip_coverage_pct",
-        "ssd-skip-coverage-pct",
-        Number(0, 100),
-    ),
+    (SSD_COVERAGE, "ssd-skip-coverage-pct", Number(0, 100)),
     ("engine.tail_skip_w", "tail-skip-w", Fraction(0.15)),
     ("engine.max_cold_share", "max-cold-share", Fraction(0.15)),
     ("engine.disk_keep", "disk-keep", Number(1, 6)),
@@ -205,6 +202,16 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
 fn set(values: &mut Settings, key: &'static str, kind: Kind, value: Value) -> Result<()> {
     let valid = match kind {
         Switch(_) | Toggle => value.is_bool(),
+        Number(lo, hi) if key == SSD_COVERAGE && value.is_table() => {
+            let table = value.as_table().unwrap();
+            table.len() == 2
+                && ["default", "with_cold_map"].iter().all(|k| {
+                    table
+                        .get(*k)
+                        .and_then(Value::as_integer)
+                        .is_some_and(|v| (lo..=hi).contains(&v))
+                })
+        }
         Number(lo, hi) => value.as_integer().is_some_and(|v| {
             (lo..=hi).contains(&v)
                 && match key {
@@ -437,6 +444,16 @@ fn fraction(value: &Value) -> f64 {
 }
 
 fn defaults(values: &mut Settings) -> Result<bool> {
+    // Resolve after inheritance and CLI overrides. The engine and --print-config
+    // both receive the selected integer, including when the map is a CLI path.
+    if let Some(Value::Table(pair)) = values.get(SSD_COVERAGE) {
+        let field = if values.contains_key("paths.dspark_cold_map") {
+            "with_cold_map"
+        } else {
+            "default"
+        };
+        values.insert(SSD_COVERAGE, pair[field].clone());
+    }
     values
         .entry("engine.bos_policy")
         .or_insert_with(|| Value::String("model".into()));
@@ -496,7 +513,7 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         ("engine.prefill_experts", 6),
         ("engine.decode_experts", 6),
         ("engine.disk_keep", 6),
-        ("engine.ssd_skip_coverage_pct", 0),
+        (SSD_COVERAGE, 0),
         ("engine.ssd_tail_keep", 0),
         ("engine.host_tail_keep", 0),
         ("engine.prefill_chunk", 1),
@@ -564,7 +581,7 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     if disk == 0 && values["engine.decode_experts"].as_integer() != Some(6) {
         return Err("decode_experts below 6 requires ssd_tail_keep".into());
     }
-    if disk == 0 && values["engine.ssd_skip_coverage_pct"].as_integer().unwrap() > 0 {
+    if disk == 0 && values[SSD_COVERAGE].as_integer().unwrap() > 0 {
         return Err("ssd_skip_coverage_pct requires ssd_tail_keep".into());
     }
     let keep = values["engine.disk_keep"].as_integer().unwrap() as usize;
@@ -726,6 +743,28 @@ mod tests {
     }
 
     #[test]
+    fn conditional_coverage_validates_both_branches() {
+        for fields in [
+            "default=75",
+            "default=75, with_cold_map=101",
+            "default=-1, with_cold_map=80",
+            "default=75, other=85",
+            "default=75, with_cold_map=85, extra=1",
+        ] {
+            let doc: Table = toml::from_str(&format!("pct = {{{fields}}}")).unwrap();
+            assert!(
+                set(
+                    &mut Settings::new(),
+                    SSD_COVERAGE,
+                    Number(0, 100),
+                    doc["pct"].clone()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn r9700_verification_map_requires_ranked_dspark() {
         let mut args = vec![
             "--config",
@@ -737,6 +776,16 @@ mod tests {
         assert!(run(&args).is_err());
         args.extend(["--dspark", "draft"]);
         let cfg = printed(&args);
+        assert_eq!(
+            cfg["engine"]["ssd_skip_coverage_pct"].as_integer(),
+            Some(85)
+        );
+        let mut custom = args.clone();
+        custom.extend(["--ssd-skip-coverage-pct", "60"]);
+        assert_eq!(
+            printed(&custom)["engine"]["ssd_skip_coverage_pct"].as_integer(),
+            Some(60)
+        );
         assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(3));
         assert_eq!(
             cfg["speculative"]["dspark_confidence"].as_float(),
@@ -1355,7 +1404,7 @@ mod tests {
                 assert_eq!(engine["prefill_experts"].as_integer(), Some(6));
                 assert_eq!(engine["disk_keep"].as_integer(), Some(6));
                 let ranks = match (machine, suffix) {
-                    ("r9700", "") => (2, 4, 60),
+                    ("r9700", "") => (2, 5, 75),
                     ("gb10", "") => (1, 0, 15),
                     _ => (0, 0, 0),
                 };
