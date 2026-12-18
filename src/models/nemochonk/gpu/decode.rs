@@ -465,6 +465,48 @@ mod tests {
         assert_eq!(edit_index(64), None);
     }
     #[test]
+    #[ignore = "requires NC shard 1, GB10 and the NumPy attention reference"]
+    fn nc_attention() -> Result<()> {
+        let file = std::env::var_os("NC_SHARD").ok_or("NC_SHARD")?;
+        let reference = std::fs::read(std::env::var_os("NC_ATTENTION").ok_or("NC_ATTENTION")?)?;
+        let steps = [0, 1, 7, 8, 31, 255, 256, 2047];
+        assert_eq!(reference.len(), steps.len() * 9216 * 4);
+        let mut l = Loader {
+            shards: vec![Shard::open(Path::new(&file))?],
+            buffers: vec![],
+            upload: true,
+            bytes: 0,
+        };
+        let mixer = l.mixer("layers.12", false)?;
+        let edit = Adjustment::default();
+        let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
+        let cache = Buffer::new(2048 * 512 * 4)?;
+        ok(unsafe { cudaMemset(cache.0, 0, cache.1) })?;
+        for (pos, expected) in steps.into_iter().zip(reference.chunks_exact(9216 * 4)) {
+            let input: Vec<_> = (0..9216)
+                .map(|i| ((i * 29 + pos * 17) % 251) as f32 / 128. - 125. / 128.)
+                .collect();
+            let streams = Buffer::floats(&input)?;
+            ok(unsafe { nc_mixer(&mixer, &edit, scratch.0, streams.0, cache.0, pos) })?;
+            compare(&streams, expected)?;
+        }
+        Ok(())
+    }
+    fn compare(streams: &Buffer, expected: &[u8]) -> Result<()> {
+        let mut err = 0.;
+        let mut energy = 0.;
+        assert_eq!(streams.1, expected.len());
+        for (bits, r) in streams.words()?.into_iter().zip(expected.chunks_exact(4)) {
+            let value = f64::from(f32::from_le_bytes(r.try_into()?));
+            err += (f64::from(f32::from_bits(bits)) - value).powi(2);
+            energy += value * value;
+        }
+        let rel = (err / energy).sqrt();
+        eprintln!("relative L2 {rel:e}");
+        assert!(rel < 1e-4);
+        Ok(())
+    }
+    #[test]
     #[ignore = "requires the NC first shard, GB10 and CPU reference"]
     fn nc_recurrent_prefix() -> Result<()> {
         let file = std::env::var_os("NC_SHARD").ok_or("NC_SHARD")?;
@@ -502,20 +544,7 @@ mod tests {
                     }
                 })?;
                 let start = (step * 3 + op) * 9216 * 4;
-                let mut err = 0.;
-                let mut energy = 0.;
-                for (bits, r) in streams
-                    .words()?
-                    .into_iter()
-                    .zip(reference[start..].chunks_exact(4))
-                {
-                    let value = f64::from(f32::from_le_bytes(r.try_into()?));
-                    err += (f64::from(f32::from_bits(bits)) - value).powi(2);
-                    energy += value * value;
-                }
-                let rel = (err / energy).sqrt();
-                eprintln!("{step} {op} {rel:e}");
-                assert!(rel < 1e-4);
+                compare(&streams, &reference[start..start + 9216 * 4])?;
             }
         }
         Ok(())
