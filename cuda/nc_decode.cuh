@@ -160,13 +160,27 @@ __global__ void argmax(const float* logits,unsigned* token,const unsigned* parti
 } // namespace nc
 
 namespace nc {
+// MTP uses a single residual and plain RMSNorm rather than wide residuals.
+__global__ void plain_norm(const float* x,const B* scale,float* y) {
+    float ss=0;
+    for(int i=threadIdx.x;i<3072;i+=256) ss+=x[i]*x[i];
+    float inv=rsqrtf(block_sum(ss)/3072.f+1e-5f);
+    for(int i=threadIdx.x;i<3072;i+=256) y[i]=x[i]*(inv*__bfloat162float(scale[i]));
+}
+__global__ void plain_add(float* x,const float* update,const float* extra) {
+    int i=blockIdx.x*256+threadIdx.x;
+    x[i]+=update[i];
+    if(extra) x[i]+=extra[i];
+}
 struct Connection {
     const B *read, *scale, *keep, *write;
     void input(float* streams,float* x) const {
-        read_streams<<<1,256>>>(streams,read,scale,x);
+        if(read) read_streams<<<1,256>>>(streams,read,scale,x);
+        else plain_norm<<<1,256>>>(streams,scale,x);
     }
     void output(float* streams,float* x,float* extra=nullptr) const {
-        write_streams<<<12,256>>>(streams,keep,write,x,extra);
+        if(write) write_streams<<<12,256>>>(streams,keep,write,x,extra);
+        else plain_add<<<12,256>>>(streams,x,extra);
     }
 };
 struct Edit {
@@ -325,6 +339,14 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             conv<<<18,256>>>(s[j].v,m->cv,h->v);
             delta<<<384,128>>>(h->state,s[j].q,s[j].k,s[j].v,s[j].beta,s[j].decay,m->a,m->bias,s[j].gate,s[j].attention);
             group_norm<<<24,32>>>(s[j].attention,m->norm);
+            // Widths 2 and 3 are exclusive to speculative verification.
+            // Save the post-token state including convolution history at each possible rejection.
+            if constexpr(Batch==2 || Batch==3) {
+                if(j+1<Batch) {
+                    auto err=cudaMemcpyAsync(h+j+1,h,sizeof(History),cudaMemcpyDeviceToDevice);
+                    if(err!=cudaSuccess) return err;
+                }
+            }
         }
         batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
@@ -410,6 +432,8 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
     switch(width) {
+    case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
+    case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);
     case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);
     case 16: return prompt_stage<16>(m,f,e,s,r,memory,pos);
     case 4: return prompt_stage<4>(m,f,e,s,r,memory,pos);
@@ -451,4 +475,75 @@ extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos) {
 }
 extern "C" void nc_destroy_graph(cudaGraphExec_t graph) {
     cudaGraphExecDestroy(graph);
+}
+
+namespace nc {
+struct Mtp {
+    const B *linear,*norm_e,*norm_h,*norm;
+    Mixer mixer;
+    Feed feed;
+    float *cache,*last,*draft;
+};
+__global__ void embed_one(const B* w,const unsigned* id,float* out) {
+    int i=blockIdx.x*256+threadIdx.x;
+    out[i]=__bfloat162float(w[size_t(*id)*3072+i]);
+}
+void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s) {
+    embed_one<<<12,256>>>(embed,id,s->x);
+    plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
+    plain_norm<<<1,256>>>(h,m->norm_h,s->ffn+3072);
+    mv<3072,6144>(m->linear,s->ffn,m->draft);
+}
+template<int N> void verify_logits(const B* head,Scratch* s) {
+    batch_mv<N,262144,3072>(head,s->x,s->logits);
+}
+}
+extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
+                             nc::Scratch* s,unsigned pos) {
+    using namespace nc;
+    if(pos>=2048) return cudaErrorInvalidValue;
+    mtp_input(m,embed,id,m->last,s);
+    plain_norm<<<1,256>>>(m->draft,m->mixer.residual.scale,s->x);
+    mv<256,3072>(m->mixer.k,s->x,s->k);
+    mv<256,3072>(m->mixer.v,s->x,s->v);
+    save_kv<<<1,256>>>(m->cache,s->k,s->v,pos,nullptr);
+    return cudaGetLastError();
+}
+extern "C" int nc_mtp_remember(const nc::Mtp* m,const nc::B* read,const nc::B* norm,const float* streams) {
+    nc::read_streams<<<1,256>>>(streams,read,norm,m->last);
+    return cudaGetLastError();
+}
+extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,
+                            unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth) {
+    using namespace nc;
+    if(depth<1 || depth>2 || pos>2048-depth) return cudaErrorInvalidValue;
+    Edit no_edit{};
+    for(unsigned i=0;i<depth;i++) {
+        mtp_input(m,embed,ids+i,i?m->draft:m->last,s);
+        plain_norm<<<1,256>>>(m->draft,m->feed.scale,s->skip);
+        if(int err=mixer<1>(&m->mixer,&no_edit,s,m->draft,m->cache,pos+i)) return err;
+        if(int err=feed<1>(&m->feed,&no_edit,s,m->draft)) return err;
+        plain_norm<<<1,256>>>(m->draft,m->norm,s->x);
+        mv<262144,3072>(head,s->x,s->logits);
+        nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
+        nc::argmax<true><<<1,256>>>(s->logits,ids+i+1,s->partial);
+    }
+    return cudaGetLastError();
+}
+extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,
+                              nc::Scratch* s,float* streams,unsigned* ids,unsigned width) {
+    if(width!=2 && width!=3) return cudaErrorInvalidValue;
+    for(unsigned i=0;i<width;i++)
+        nc::read_streams<<<1,256>>>(streams+9216*i,read,norm,s[i].x);
+    if(width==2) nc::verify_logits<2>(head,s);
+    else nc::verify_logits<3>(head,s);
+    for(unsigned i=0;i<width;i++){
+        nc::argmax<false><<<256,256>>>(s[i].logits,s[i].partial,nullptr);
+        nc::argmax<true><<<1,256>>>(s[i].logits,ids+i,s[i].partial);
+    }
+    return cudaGetLastError();
+}
+extern "C" int nc_restore_gdp(nc::History* h,unsigned accepted) {
+    if(accepted>1) return cudaErrorInvalidValue;
+    return cudaMemcpyAsync(h,h+accepted+1,sizeof(*h),cudaMemcpyDeviceToDevice);
 }

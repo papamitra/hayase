@@ -1,4 +1,5 @@
 //! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
+mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
 use super::{Buffer, MATRIX, Ptr, Result, Shard, ok};
 use std::{io::Write, os::unix::fs::FileExt, path::Path, ptr::null_mut};
@@ -85,6 +86,8 @@ struct Stage {
     state: Ptr,
 }
 struct Model {
+    depth: usize,
+    mtp: Option<mtp::Mtp>,
     embedding: Ptr,
     stages: Vec<Stage>,
     read: Ptr,
@@ -96,6 +99,7 @@ struct Model {
 // Bind the same typed plan twice. First validate every extent and compute
 // the allocation size, then upload directly into its final device layout.
 struct Loader {
+    depth: usize,
     shards: Vec<Shard>,
     buffers: Vec<Buffer>,
     upload: bool,
@@ -110,6 +114,7 @@ impl Loader {
             shards,
             buffers: vec![],
             bytes: 0,
+            depth: 0,
             upload: false,
         })
     }
@@ -197,6 +202,12 @@ impl Loader {
         Ok(dst)
     }
     fn connection(&mut self, p: &str) -> Result<Connection> {
+        if p.starts_with("mtp_layers.") {
+            return Ok(Connection {
+                scale: self.bf(&format!("{p}_norm.weight"), &[3072])?,
+                ..Default::default()
+            });
+        }
         Ok(Connection {
             read: self.bf(&format!("{p}_connection.reader.read_logit"), &[3])?,
             scale: self.bf(&format!("{p}_norm.weight"), &[3072])?,
@@ -255,7 +266,9 @@ impl Loader {
             ..Feed::default()
         };
         if moe {
-            f.shortcut = self.bf(&format!("{p}.shortcut_moe_reader.read_logit"), &[3])?;
+            if p != "mtp_layers.0" {
+                f.shortcut = self.bf(&format!("{p}.shortcut_moe_reader.read_logit"), &[3])?;
+            }
             f.scale = self.bf(&format!("{p}.shortcut_moe_pre_norm.weight"), &[3072])?;
             f.router = self.packed(&format!("{p}.gate.weight"), &[512, 3072])?;
             f.bias = self.alloc(512 * 4)?;
@@ -301,7 +314,7 @@ impl Loader {
             if op != b'-' {
                 stage.mixer = Some(self.mixer(&p, op == b'M')?);
                 let n = if op == b'M' {
-                    unsafe { nc_history_bytes() }
+                    unsafe { nc_history_bytes() * (1 + self.depth) }
                 } else {
                     2048 * 512 * 4
                 };
@@ -317,6 +330,8 @@ impl Loader {
             stages.push(stage);
         }
         Ok(Model {
+            depth: self.depth,
+            mtp: self.bind_mtp()?,
             embedding,
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
@@ -371,6 +386,8 @@ struct Session {
     scratch: Buffer,
     streams: Buffer,
     token: Buffer,
+    accepted: usize,
+    proposed: usize,
     pos: u32,
 }
 impl Session {
@@ -391,12 +408,14 @@ impl Session {
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
             token: Buffer::new(4 * width)?,
+            accepted: 0,
+            proposed: 0,
             pos: 0,
         })
     }
     fn prompt_batch(&mut self, ids: &[u32]) -> Result<()> {
         let width = ids.len();
-        if !matches!(width, 4 | 16 | 32)
+        if !(matches!(width, 4 | 16 | 32) || (width >= 2 && width <= self.model.depth + 1))
             || self.pos as usize + width > 2048
             || ids.iter().any(|&v| v >= 262144)
         {
@@ -433,6 +452,12 @@ impl Session {
                 ))?;
             }
         }
+        if self.model.mtp.is_some() {
+            for j in 0..width {
+                self.prime(j)?;
+                self.remember(j)?;
+            }
+        }
         self.pos += width as u32;
         Ok(())
     }
@@ -458,6 +483,7 @@ impl Session {
             }
             self.token.put(0, &id.to_le_bytes())?;
         }
+        self.prime(0)?;
         let index = usize::from(predict);
         match &self.graphs {
             Some(graphs) => match &graphs[index] {
@@ -470,6 +496,7 @@ impl Session {
             },
             None => self.enqueue(predict, self.pos)?,
         }
+        self.remember(0)?;
         self.pos += 1;
         Ok(())
     }
@@ -506,8 +533,9 @@ pub(in crate::models) fn run(
 ) -> Result<()> {
     let dir = args
         .next()
-        .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--uncensor FILE]")?;
+        .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--mtp 0|1|2] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
+    let mut depth = None;
     let mut inspect = false;
     let mut graph = false;
     let mut stats = false;
@@ -518,6 +546,14 @@ pub(in crate::models) fn run(
     let mut edits = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
+            Some("--mtp") if depth.is_none() => {
+                depth = Some(match args.next().as_deref().and_then(|x| x.to_str()) {
+                    Some("0") => 0,
+                    Some("1") => 1,
+                    Some("2") => 2,
+                    _ => return Err("expected --mtp 0|1|2".into()),
+                })
+            }
             Some("--inspect") => inspect = true,
             Some("--graph") => graph = true,
             Some("--stats") => stats = true,
@@ -570,6 +606,7 @@ pub(in crate::models) fn run(
         return Err("unsupported NC architecture".into());
     }
     let mut l = Loader::open(dir)?;
+    l.depth = depth.unwrap_or(0);
     let plan = l.bind(edits.as_deref())?;
     if inspect {
         writeln!(
@@ -600,26 +637,27 @@ pub(in crate::models) fn run(
     let start = std::time::Instant::now();
     session.prompt(&ids)?;
     let mut first = None;
-    let mut emitted = 0usize;
-    for i in 0..count {
-        if i > 0 {
-            session.step(None, true)?;
-        }
-        let id = session.token.words()?[0];
+    let emitted = session.generate(count, |id| {
         match id {
             34 => out.write_all(b"<think>")?,
             35 => out.write_all(b"</think>")?,
-            0..1000 => break,
+
             _ => out.write_all(t.token_bytes(id)?)?,
         }
         out.flush()?;
         if stats {
             first.get_or_insert_with(std::time::Instant::now);
-            emitted += 1;
         }
-    }
+        Ok(())
+    })?;
     if stats {
         let end = std::time::Instant::now();
+        if depth.unwrap_or(0) > 0 {
+            eprintln!(
+                "MTP accepted={} proposed={}",
+                session.accepted, session.proposed
+            );
+        }
         eprintln!("NC input={} emitted={emitted}", ids.len());
         if let Some(first) = first {
             let elapsed = end - first;
@@ -682,6 +720,12 @@ mod tests {
         )?)?;
         let t = Tekken::load(&root.join("tekken.json"))?;
         let mut loader = Loader::open(root)?;
+        loader.depth = std::env::var("NC_MTP_DEPTH")
+            .unwrap_or_else(|_| "0".into())
+            .parse()?;
+        if loader.depth > 2 {
+            return Err("invalid depth".into());
+        }
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
         engine.graphs = Some([None, None]);
@@ -699,22 +743,13 @@ mod tests {
             };
             engine.prompt(&ids)?;
             let mut first = None;
-            let mut emitted = 0;
-            for i in 0..limit {
-                if i > 0 {
-                    engine.step(None, true)?;
-                }
-                let id = engine.token.words()?[0];
-                match id {
-                    34 | 35 => (),
-                    0..1000 => break,
-                    _ => {
-                        std::hint::black_box(t.token_bytes(id)?);
-                    }
+            let emitted = engine.generate(limit, |id| {
+                if id >= 1000 {
+                    std::hint::black_box(t.token_bytes(id)?);
                 }
                 first.get_or_insert_with(Instant::now);
-                emitted += 1;
-            }
+                Ok(())
+            })?;
             let end = Instant::now();
             let first = first.ok_or("empty turn")?;
             duration += end - first;
@@ -730,6 +765,7 @@ mod tests {
                 engine.step(None, false)?;
             }
         }
+        eprintln!("accepted={} proposed={}", engine.accepted, engine.proposed);
         eprintln!(
             "total={total} decode_s={:.6} tps={:.3}",
             duration.as_secs_f64(),
@@ -884,6 +920,7 @@ mod tests {
             buffers: vec![],
             upload: true,
             bytes: 0,
+            depth: 0,
         };
         let mixer = l.mixer("layers.12", false)?;
         let edit = Adjustment::default();
@@ -940,6 +977,7 @@ mod tests {
             buffers: vec![],
             upload: true,
             bytes: 0,
+            depth: 0,
         };
         let a = l.mixer("layers.0", true)?;
         let f = l.feed("layers.1", false)?;

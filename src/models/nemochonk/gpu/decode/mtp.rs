@@ -1,0 +1,225 @@
+use super::*;
+
+#[repr(C)]
+pub(super) struct Mtp {
+    linear: Ptr,
+    norm_e: Ptr,
+    norm_h: Ptr,
+    norm: Ptr,
+    mixer: Mixer,
+    feed: Feed,
+    cache: Ptr,
+    last: Ptr,
+    draft: Ptr,
+}
+unsafe extern "C" {
+    fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32) -> i32;
+    fn nc_mtp_remember(m: &Mtp, read: Ptr, norm: Ptr, streams: Ptr) -> i32;
+    fn nc_mtp_draft(m: &Mtp, embed: Ptr, head: Ptr, ids: Ptr, s: Ptr, pos: u32, depth: u32) -> i32;
+    fn nc_verify_head(
+        read: Ptr,
+        norm: Ptr,
+        head: Ptr,
+        s: Ptr,
+        streams: Ptr,
+        ids: Ptr,
+        width: u32,
+    ) -> i32;
+    fn nc_restore_gdp(h: Ptr, accepted: u32) -> i32;
+}
+impl Loader {
+    pub(super) fn bind_mtp(&mut self) -> Result<Option<Mtp>> {
+        if self.depth == 0 {
+            return Ok(None);
+        }
+        if self.depth > 2 {
+            return Err("NC MTP depth must be 0, 1 or 2".into());
+        }
+        Ok(Some(Mtp {
+            linear: self.packed("mtp_linear.weight", &[3072, 6144])?,
+            norm_e: self.bf("mtp_norm_e.weight", &[3072])?,
+            norm_h: self.bf("mtp_norm_h.weight", &[3072])?,
+            norm: self.bf("mtp_norm.weight", &[3072])?,
+            mixer: self.mixer("mtp_layers.0", false)?,
+            feed: self.feed("mtp_layers.0", true)?,
+            cache: self.alloc(2048 * 512 * 4)?,
+            last: self.alloc(3072 * 4)?,
+            draft: self.alloc(3072 * 4)?,
+        }))
+    }
+}
+fn stop(id: u32) -> bool {
+    id < 1000 && !matches!(id, 34 | 35)
+}
+fn prefix(proposed: &[u32], actual: &[u32]) -> usize {
+    proposed
+        .iter()
+        .zip(actual)
+        .take_while(|(a, b)| a == b && !stop(**a))
+        .count()
+}
+impl Session {
+    // MTP slot t pairs the target hidden state at t with the embedding at t+1.
+    pub(super) fn prime(&self, j: usize) -> Result<()> {
+        if let Some(m) = &self.model.mtp {
+            let pos = self.pos + j as u32;
+            if pos > 0 {
+                ok(unsafe {
+                    nc_mtp_prime(
+                        m,
+                        self.model.embedding,
+                        self.token.0.byte_add(j * 4),
+                        self.scratch.0,
+                        pos - 1,
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn remember(&self, j: usize) -> Result<()> {
+        if let Some(m) = &self.model.mtp {
+            ok(unsafe {
+                nc_mtp_remember(
+                    m,
+                    self.model.read,
+                    self.model.norm,
+                    self.streams.0.byte_add(j * 9216 * 4),
+                )
+            })?;
+        }
+        Ok(())
+    }
+    pub(super) fn verify(&mut self, ids: &[u32]) -> Result<()> {
+        self.prompt_batch(ids)?;
+        ok(unsafe {
+            nc_verify_head(
+                self.model.read,
+                self.model.norm,
+                self.model.head,
+                self.scratch.0,
+                self.streams.0,
+                self.token.0,
+                ids.len() as u32,
+            )
+        })
+    }
+    // KV tails are overwritten at the next step. GDP state needs a real checkpoint.
+    pub(super) fn rollback(&mut self, depth: usize, accepted: usize) -> Result<()> {
+        if accepted < depth {
+            for stage in &self.model.stages {
+                if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
+                    ok(unsafe { nc_restore_gdp(stage.state, accepted as u32) })?;
+                }
+            }
+            self.pos -= (depth - accepted) as u32;
+            self.remember(accepted)?;
+        }
+        Ok(())
+    }
+    pub(super) fn generate(
+        &mut self,
+        limit: usize,
+        mut emit: impl FnMut(u32) -> Result<()>,
+    ) -> Result<usize> {
+        let mut n = 0;
+        let mut actual = self.token.words()?;
+        let mut accepted = 0;
+        loop {
+            for &id in &actual[..=accepted] {
+                if stop(id) {
+                    return Ok(n);
+                }
+                emit(id)?;
+                n += 1;
+            }
+            if n == limit {
+                return Ok(n);
+            }
+            let depth = self
+                .model
+                .depth
+                .min(limit - n - 1)
+                .min(2048usize.saturating_sub(self.pos as usize + 1));
+            if depth == 0 {
+                self.step(None, true)?;
+                actual = self.token.words()?;
+                accepted = 0;
+                continue;
+            }
+            let m = self.model.mtp.as_ref().ok_or("missing MTP weights")?;
+            ok(unsafe {
+                nc_mtp_draft(
+                    m,
+                    self.model.embedding,
+                    self.model.head,
+                    self.token.0,
+                    self.scratch.0,
+                    self.pos - 1,
+                    depth as u32,
+                )
+            })?;
+            let ids = self.token.words()?;
+            self.verify(&ids[..=depth])?;
+            actual = self.token.words()?;
+            accepted = prefix(&ids[1..=depth], &actual);
+            self.proposed += depth;
+            self.accepted += accepted;
+            self.rollback(depth, accepted)?;
+            if accepted > 0 {
+                self.token.put(0, &actual[accepted].to_le_bytes())?;
+            }
+        }
+    }
+}
+#[test]
+fn nc_prefix() {
+    assert_eq!(prefix(&[1001, 1002], &[1001, 1002]), 2);
+    assert_eq!(prefix(&[1001, 1002], &[1003, 1002]), 0);
+    assert_eq!(prefix(&[34, 2], &[34, 2]), 1);
+}
+
+#[test]
+#[ignore = "requires NC_MODEL and NC_REFERENCE from nc_fixed_sequence"]
+fn nc_mtp_rollback() -> Result<()> {
+    unsafe extern "C" {
+        fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+    }
+    let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+    let expected = std::fs::read(std::env::var_os("NC_REFERENCE").ok_or("NC_REFERENCE")?)?;
+    let mut loader = Loader::open(Path::new(&path))?;
+    loader.depth = 2;
+    loader.bind(None)?;
+    let mut session = Session::new(loader, None)?;
+    let ids: Vec<u32> = (0..32)
+        .map(|i| if i == 0 { 1 } else { 1000 + i * 7919 })
+        .collect();
+    let mut gpu = vec![0f32; 262144];
+    // Force each branch on fixed teacher inputs and check the continuation too.
+    for (depth, accepted) in [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)].into_iter().cycle() {
+        let i = session.pos as usize;
+        if i + depth >= ids.len() {
+            break;
+        }
+        session.verify(&ids[i..=i + depth])?;
+        for j in 0..=depth {
+            ok(unsafe {
+                nc_copy_logits(
+                    session.scratch.0.byte_add(j * nc_temp_bytes()),
+                    gpu.as_mut_ptr(),
+                )
+            })?;
+            let start = (i + j) * gpu.len() * 4;
+            assert!(
+                gpu.iter()
+                    .zip(expected[start..start + gpu.len() * 4].chunks_exact(4))
+                    .all(|(v, b)| v.to_le_bytes() == b),
+                "logits mismatch at {} width {}",
+                i + j,
+                depth + 1
+            );
+        }
+        session.rollback(depth, accepted)?;
+    }
+    Ok(())
+}

@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On GB10, NC can draft one or two tokens with the native MTP weights using `--mtp 1` or `--mtp 2`. Greedy verification uses the full vocabulary. MTP is off by default.
 - NC reads eligible BF16 tiles in a lossless 12-bit layout on GB10. The checkpoint and allocated weight capacity stay unchanged.
 - NC shares fixed weights across groups of 32, 16 or 4 prompt tokens while preserving recurrent update order.
 - NC on GB10 uses interleaved expert weights, native FP4 unpacking and parallel vocabulary selection for faster greedy generation.
