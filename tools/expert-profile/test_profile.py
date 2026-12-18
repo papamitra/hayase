@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from compare import compare, ranking
-from convert import E, K, L, export, select, strp, validate
+from convert import E, K, L, export, merge, select, strp, validate
 from prepare import coding_tag
 
 
@@ -87,6 +87,25 @@ class ProfileTest(unittest.TestCase):
             path.write_bytes(broken)
             with self.assertRaises(ValueError):
                 ranking(path)
+
+    def test_merge_weights_by_token_and_rejects_overlap(self):
+        base = fixture()
+        base.update(
+            model="test", quantization="test", measure="prefill", recipe={"tokens": 25}
+        )
+        extra = {
+            **base,
+            "recipe": {"tokens": 11},
+            "groups": {"strata/chat/prompt": group(11)},
+        }
+        combined = merge(base, extra)
+        self.assertEqual(combined["recipe"]["tokens"], 36)
+        self.assertEqual(select(combined)[1][0][0], 36)
+        self.assertEqual(select(combined, "strata")[0], 11)
+        with self.assertRaises(ValueError):
+            merge(base, base)
+        with self.assertRaises(ValueError):
+            merge(base, {**extra, "quantization": "other"})
 
     def test_tags(self):
         def tag(user, answer):

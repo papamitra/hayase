@@ -95,3 +95,28 @@ python -m unittest
 * `compare.py` reports top-set overlap and static in-sample coverage at the
   supplied slot counts. It does not simulate cache replacement. For speed and
   quality comparisons keep the same independent test inputs and filtering.
+
+## Add the complete public Strata-DS input set
+
+To add the [Strata-DS routing corpus](https://github.com/Jackwwg83/Strata-DS/tree/94130fa9f04a97f0851b659676d78071eadb0ed4/ds41/proto/corpus)
+to a completed 300k run, process just the extra data. The downloader pins the two
+JSONL files in [strata.json](strata.json). It does not download routing traces.
+Use the same model, quantization and full prefill settings for both runs.
+
+```sh
+python download.py --strata
+python prepare.py --strata
+add=.local/strata-1214-15000
+python generate.py "$add" --hayase ../../target/release/hayase --model "$first_shard"
+mkdir -p .local/combined
+python convert.py merge "$run/master.json" "$add/master.json" .local/combined/master.json
+python convert.py export .local/combined/master.json strp .local/combined/mixed.bin
+```
+
+All 28 documents and six prompts are tokenized with the 1214 tokenizer. Raw
+documents use an EOS separator. The six questions are inputs only. This recipe
+keeps the full documents, including text beyond the original report's 4,096-token
+limit. With 15,000-token windows the extra input is 102,446 tokens, giving
+402,446 tokens overall. This will produce a different ranking from the original
+Strata-DS traces. Merging preserves disjoint group labels, raw counts and both
+recipes. Overlapping labels and mismatched model or quantization are rejected.

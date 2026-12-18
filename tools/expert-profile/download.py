@@ -15,8 +15,11 @@ def digest(path):
         return hashlib.file_digest(src, "sha256").hexdigest()
 
 
+STRATA = json.loads((ROOT / "strata.json").read_text())
+
+
 def inputs(group, download=False):
-    repo, rev, _, files = SOURCES[group]
+    repo, rev, _, files = (STRATA if group in STRATA else SOURCES)[group]
     prefix = "" if group == "tokenizer" else "datasets/"
     for name, sha in files.items():
         path = DATA / group / Path(name).name
@@ -24,6 +27,8 @@ def inputs(group, download=False):
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".part")
             url = f"https://huggingface.co/{prefix}{repo}/resolve/{rev}/{name}"
+            if repo.startswith("https://raw.githubusercontent.com/"):
+                url = f"{repo}/{rev}/{name}"
             subprocess.run(
                 ["curl", "-fsSL", "--retry", "3", "-C", "-", "-o", tmp, url], check=True
             )
@@ -36,6 +41,13 @@ def inputs(group, download=False):
 
 
 if __name__ == "__main__":
-    for group in SOURCES:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--strata", action="store_true")
+    args = parser.parse_args()
+    for group in (
+        {"tokenizer": SOURCES["tokenizer"], **STRATA} if args.strata else SOURCES
+    ):
         for file in inputs(group, True):
             print(group, file.stat().st_size, "verified", flush=True)

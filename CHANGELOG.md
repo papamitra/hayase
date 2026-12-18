@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **DeepSeek V4.1 expert profiles.** Collect full prefill routing statistics by domain and message role with `--expert-stats-out`. The offline tools export portable counts and STRP v1 rankings, which can be loaded directly with `--expert-profile`. Existing defaults are unchanged by this option.
+- **DeepSeek V4.1 expert profiles.** Collect prefill routing by domain and role with `--expert-stats-out`. The offline tools can merge separately collected corpora, including Strata-DS inputs, and export counts or STRP v1 rankings for `--expert-profile`.
 
 - **R9700 DSpark.** Default now proposes up to 3 tokens at confidence 0.55 (previously 4 at 0.45). Fast is unchanged. An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output.
 

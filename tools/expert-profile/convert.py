@@ -64,6 +64,38 @@ def pack(directory, model, quantization):
     }
 
 
+def merge(base, addition):
+    """Join independently profiled, disjoint labels with no frequency rescaling."""
+    for field in (
+        "version",
+        "model",
+        "quantization",
+        "measure",
+        "num_layers",
+        "num_experts",
+        "top_k",
+    ):
+        if base[field] != addition[field]:
+            raise ValueError("incompatible profiles: " + field)
+    if base["groups"].keys() & addition["groups"].keys():
+        raise ValueError("overlapping labels")
+    groups = base["groups"] | addition["groups"]
+    for group in groups.values():
+        validate(group)
+    recipes = [base["recipe"], addition["recipe"]]
+    total = sum(g["tokens"] for g in groups.values())
+    if any(
+        sum(g["tokens"] for g in m["groups"].values()) != m["recipe"]["tokens"]
+        for m in (base, addition)
+    ):
+        raise ValueError("component token count mismatch")
+    return {
+        **base,
+        "groups": groups,
+        "recipe": {"tokens": total, "components": recipes},
+    }
+
+
 def select(master, domain="all", side="both"):
     if (
         master["version"],
@@ -144,6 +176,10 @@ if __name__ == "__main__":
     build.add_argument("directory", type=Path)
     build.add_argument("--model", required=True)
     build.add_argument("--quantization", required=True)
+    join = sub.add_parser("merge")
+    join.add_argument("base", type=Path)
+    join.add_argument("addition", type=Path)
+    join.add_argument("output", type=Path)
     out = sub.add_parser("export")
     out.add_argument("master", type=Path)
     out.add_argument("format", choices=["strp", "counts", "cold64", "csv"])
@@ -151,7 +187,14 @@ if __name__ == "__main__":
     out.add_argument("--domain", default="all")
     out.add_argument("--side", default="both", choices=["both", "prompt", "answer"])
     args = parser.parse_args()
-    if args.command == "pack":
+    if args.command == "merge":
+        data = merge(
+            json.loads(args.base.read_text()), json.loads(args.addition.read_text())
+        )
+        with args.output.open("x") as f:
+            json.dump(data, f, separators=(",", ":"))
+            f.write("\n")
+    elif args.command == "pack":
         data = pack(args.directory, args.model, args.quantization)
         (args.directory / "master.json").write_text(
             json.dumps(data, separators=(",", ":")) + "\n"

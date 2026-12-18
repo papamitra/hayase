@@ -1,0 +1,11 @@
+{
+  "strata": [
+    "https://raw.githubusercontent.com/Jackwwg83/Strata-DS",
+    "94130fa9f04a97f0851b659676d78071eadb0ed4",
+    "see upstream and embedded source licenses",
+    {
+      "ds41/proto/corpus/docs.jsonl": "6b4200864235574fca8ac17ce90a9c34799fcf720855e48ce7496b114344b5de",
+      "ds41/proto/corpus/prompts.jsonl": "ee56ca4ba8a90da8c8ff19d5a4922c7431d558af942b1141aa1e29d74bea3021"
+    }
+  ]
+}
