@@ -236,7 +236,7 @@ fn nc_mtp_rollback() -> Result<()> {
     Ok(())
 }
 
-// Matrix payload requested after the first token of each turn. Count one
+// Dense-equivalent matrix payload after the first token of each turn. Count one
 // read per batched projection, but one set of routed experts per position.
 // This is not a DRAM counter: it excludes vector weights, embeddings, KV,
 // recurrent state, activations, cache effects and transaction granularity.
@@ -291,7 +291,7 @@ impl Session {
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
             eprintln!(
-                "matrix payload (logical) outputs={emitted} calls={calls} positions={positions} GB/token={:.4} fixed={:.4} experts={:.4} head={:.4} draft_excl_head={:.4} GB/s={:.2}",
+                "matrix payload (logical, before zero skipping) outputs={emitted} calls={calls} positions={positions} GB/token={:.4} fixed={:.4} experts={:.4} head={:.4} draft_excl_head={:.4} GB/s={:.2}",
                 per(bytes),
                 per(fixed),
                 per(experts),

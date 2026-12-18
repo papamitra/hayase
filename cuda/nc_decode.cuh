@@ -481,10 +481,87 @@ extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
     nc::read_streams<<<1,256>>>(streams,f->shortcut,f->scale,s->skip);
     return cudaGetLastError();
 }
+// Transpose both planes so one warp can skip a zero input pair for 64 rows.
+template<bool Compact>
+__global__ void transpose_down(const unsigned char* src,unsigned char* dst) {
+    src+=size_t(blockIdx.y)*RawBytes;
+    dst+=size_t(blockIdx.y)*(Compact?CompactBytes:RawBytes);
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    dst[i%2048*768+i/2048]=src[i];
+    if constexpr(Compact) {
+        if(i<768*16){
+            const auto scales=src+Payload+i*8;
+            unsigned lo=255;
+            for(int k=0;k<8;k++)lo=min(lo,unsigned(scales[k]));
+            unsigned word=lo<<24;
+            for(int k=0;k<8;k++)word|=(scales[k]-lo)<<(3*k);
+            reinterpret_cast<unsigned*>(dst+Payload)[i%16*768+i/16]=word;
+        }
+    } else if(i<768*128)dst[Payload+i%128*768+i/128]=src[Payload+i];
+}
+extern "C" int nc_transpose_down(const unsigned char* src,unsigned char* dst,unsigned compact) {
+    if(compact) transpose_down<true><<<dim3(Payload/256,512),256>>>(src,dst);
+    else transpose_down<false><<<dim3(Payload/256,512),256>>>(src,dst);
+    return cudaGetLastError();
+}
+template<int Stride,bool Compact>
+__global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
+    int t=blockIdx.y/10,slot=blockIdx.y%10;
+    unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
+    unsigned row=blockIdx.x*64+lane*2;
+    auto base=bank+size_t(ids[t*Stride+slot])*(Compact?CompactBytes:RawBytes);
+    auto w=(const unsigned short*)(base+row);
+    __shared__ unsigned scales[Compact?1024:1];
+    if constexpr(Compact){
+        unsigned r=threadIdx.x%64, tile=threadIdx.x/64;
+        scales[tile*64+r/2+(r%2)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*64+r];
+        __syncthreads();
+    }
+    auto s=w+Payload/2;
+    auto a=(const float2*)(x+t*Stride+slot*4096);
+    float acc[2]={};
+    // All lanes in the warp need the same activation pair. Fetch all
+    // 64 pairs before the loop, then visit only set bits, in dot order.
+    float2 lo=a[lane*32+col],hi=a[(lane+32)*32+col];
+    unsigned masks[]={__ballot_sync(~0u,lo.x!=0 || lo.y!=0),
+                      __ballot_sync(~0u,hi.x!=0 || hi.y!=0)};
+    #pragma unroll
+    for(int half=0;half<2;half++){
+      float2 source=half?hi:lo;
+      for(unsigned mask=masks[half];mask;mask&=mask-1){
+        unsigned j=__ffs(mask)-1;
+        unsigned i=(half*32+j)*32+col;
+        float2 v={__shfl_sync(~0u,source.x,j),__shfl_sync(~0u,source.y,j)};
+        unsigned pair=w[i*384],sc=Compact?0:s[i/16*384];
+        #pragma unroll
+        for(int k=0;k<2;k++){
+            auto p=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
+            unsigned e=(sc>>(8*k))&255;
+            if constexpr(Compact){
+                unsigned code=scales[i/128*64+k*32+lane];
+                e=(code>>24)+((code>>(i/16%8*3))&7);
+            }
+            acc[k]=fmaf(fmaf(p.y,v.y,__fmul_rn(p.x,v.x)),__uint_as_float(e?e<<23:0x00400000u),acc[k]);
+        }
+      }
+    }
+    __shared__ float tmp[64][33];
+    for(int k=0;k<2;k++)tmp[lane*2+k][col]=acc[k];
+    __syncthreads();
+    for(int k=0;k<2;k++){
+        float sum=warp_sum(tmp[col*2+k][lane]);
+        if(!lane)y[t*Stride+slot*768+blockIdx.x*64+col*2+k]=sum;
+    }
+}
 // Single-token and batched paths use the same bank layout and dot order.
 template<int Rows,int Cols,int Stride>
 void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool compact,
                     const int* ids,const float* input,float* output) {
+    if constexpr(Cols==4096) {
+        if(compact) sparse_down<Stride,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        else sparse_down<Stride,false><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        return;
+    }
     if(compact) project<Rows,Cols,Stride,true><<<grid,128,0,stream>>>(bank,ids,input,output);
     else project<Rows,Cols,Stride><<<grid,128,0,stream>>>(bank,ids,input,output);
 }

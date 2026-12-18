@@ -71,6 +71,7 @@ unsafe extern "C" {
         width: u32,
     ) -> i32;
     fn nc_check_scales(bank: Ptr, flag: Ptr, host: *mut u32) -> i32;
+    fn nc_transpose_down(bank: Ptr, dst: Ptr, compact: u32) -> i32;
     fn nc_shrink_scales(bank: Ptr, dst: Ptr) -> i32;
     fn nc_compact(src: Ptr, dst: Ptr, count: i32) -> i32;
     fn nc_pack_bf16(p: Ptr, count: i32, words: *mut u32) -> i32;
@@ -217,10 +218,18 @@ impl Loader {
             )?;
         }
         if self.upload {
-            ok(unsafe { super::nc_interleave(dst) })?;
             let flag = Buffer::new(4)?;
             let mut invalid = 0;
             ok(unsafe { nc_check_scales(dst, flag.0, &mut invalid) })?;
+            if cols == 4096 {
+                let raw = self.buffers.pop().unwrap();
+                self.bytes -= raw.1;
+                let compact = u32::from(invalid == 0);
+                let transposed = self.alloc(if compact == 1 { 512 * 4096 * 396 } else { raw.1 })?;
+                ok(unsafe { nc_transpose_down(raw.0, transposed, compact) })?;
+                return Ok((transposed, compact));
+            }
+            ok(unsafe { super::nc_interleave(dst) })?;
             if invalid == 0 {
                 let raw = self.buffers.pop().unwrap();
                 self.bytes -= raw.1;
