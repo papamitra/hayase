@@ -1267,7 +1267,12 @@ mod tests {
         ]);
         assert_eq!(r["engine"]["prefill_chunk"].as_integer(), Some(1024));
         assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
-        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(22080));
+        assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(22592));
+        assert_eq!(r["cache"]["vram_headroom_mib"].as_integer(), Some(512));
+        for preset in ["configs/r9700-fast.toml", "configs/r9700-quality.toml"] {
+            let other = printed(&["--config", preset, "--print-config"]);
+            assert_eq!(other["cache"]["vram_headroom_mib"].as_integer(), Some(1024));
+        }
         let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
         assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(4096));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);

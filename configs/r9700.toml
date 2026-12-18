@@ -14,7 +14,8 @@ host_tail_keep = 4
 ssd_skip_coverage_pct = 60
 
 [cache]
-vram_mib = 22080
+vram_mib = 22592
+vram_headroom_mib = 512
 route_history = true
 
 [gpu]

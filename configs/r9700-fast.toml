@@ -11,6 +11,7 @@ ssd_skip_coverage_pct = 0
 
 [cache]
 vram_mib = 24640
+vram_headroom_mib = 1024
 route_history = false
 
 [speculative]

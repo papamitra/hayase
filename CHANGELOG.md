@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 Default.** The VRAM weight budget increases by 512 MiB to 22,592 MiB, leaving 512 MiB of configured headroom. Expert placement and output may change. Fast and Quality keep their previous budgets.
+
 - **DeepSeek V4.1 expert profiles.** Collect prefill routing by domain and role with `--expert-stats-out`. The offline tools can merge separately collected corpora, including Strata-DS inputs, and export counts or STRP v1 rankings for `--expert-profile`.
 
 - **R9700 DSpark.** Default now proposes up to 3 tokens at confidence 0.55 (previously 4 at 0.45). Fast is unchanged. An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output. The map accepts different numbers of IDs per layer, so you can apply one selection-rate threshold across layers. Existing 64-ID rows still work.
