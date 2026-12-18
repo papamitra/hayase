@@ -59,7 +59,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 ### R9700 startup placement
 
-Default and Fast include the [Strata-DS ranking](src/models/deepseek41/strata/README.md). On R9700, omit `--expert-profile "$profile"` from the example above or pass `--expert-profile builtin:strata-ds`. An explicit local JSON profile takes precedence and uses the previous placement policy. GB10 and R9700 Quality defaults are unchanged.
+R9700 Default includes the [Strata-DS ranking](src/models/deepseek41/strata/README.md). On R9700, omit `--expert-profile "$profile"` from the example above or pass `--expert-profile builtin:strata-ds`. An explicit local JSON profile takes precedence and uses the previous placement policy. GB10 and R9700 Quality defaults are unchanged.
 
 Use the [offline profile tools](tools/expert-profile/README.md) to collect routing frequencies by domain and export your own STRP v1 file. Pass its path with `--expert-profile` for global placement.
 
@@ -87,11 +87,10 @@ For experimental DSpark verification with Q8 expert mode, add both `--dspark-ski
 |---|---|---|---|
 | Default, long prompts | [r9700.toml](configs/r9700.toml) | [gb10.toml](configs/gb10.toml) | Required |
 | Accuracy baseline | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | Optional |
-| Approximate prefill and decode | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | Required |
 
 GB10 Default keeps all six expert routes during prefill in 4,096-token chunks. It uses at most five routed experts during decode and verification and checks up to five DSpark proposals. Both Quality presets disable expert pruning while retaining weight quantization and Q8 arithmetic.
 
-The default inherits quality, and fast inherits the default. `--config auto` selects the default for the compiled backend. Configured runs default to a 262,144-token context and a 16,384-token output limit capped by the context. See [local.toml.example](configs/local.toml.example) for overrides and inspect resolved settings with `hayase --config configs/local.toml --print-config`.
+Default inherits Quality. `--config auto` selects the default for the compiled backend. Configured runs default to a 262,144-token context and a 16,384-token output limit capped by the context. See [local.toml.example](configs/local.toml.example) for overrides and inspect resolved settings with `hayase --config configs/local.toml --print-config`.
 
 GB10 Default enables `--io-uring` to use registered buffers for on-demand expert reads during decoding and draft verification. Parallel prompt reads use separate spare buffers when available. This option requires direct expert reads, kernel support for io_uring and sufficient locked memory. If registration fails at startup, pass `--no-io-uring`.
 
@@ -147,9 +146,7 @@ Without a preset, CUDA keeps all six routes by default. HIP defaults to `--tail-
 
 With both policies enabled, `--ssd-tail-keep` (including its optional `--ssd-skip-coverage-pct` threshold) takes precedence for single-token batches and speculative verification. Multi-token prompt batches continue to use `--disk-keep` and `--disk-skip-below`.
 
-`configs/gb10-fast.toml` opts into approximate decoding with DSpark. Supply the model, expert profile and draft checkpoint paths. During decoding and verification, Hayase keeps all cached routes. If they cover at least 15% of the six routed weights at a position, it skips every disk-only route there. Otherwise it also protects any expert ranked first anywhere in the verification window. The shared expert is always computed. The 15% threshold does **not** cap the discarded weight.
-
-To protect the top two routes during GB10 prefill, use `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decoding and draft verification retain the routing rules of `gb10-fast.toml`. To cap prefill at four routes, use `--config configs/gb10-fast.toml --prefill-experts 4`.
+To protect the top two routes during GB10 prefill, use `--config configs/gb10.toml --disk-keep 2 --disk-skip-below 0.20`. Multi-token prompt batches keep all cached routes. Hayase reads an uncached expert if any position ranks it first or second or gives it at least 20% of the routed weight. This approximation can change generated text. Decode and verification keep the default routing policy.
 
 ## Expert cache and experimental inference options
 

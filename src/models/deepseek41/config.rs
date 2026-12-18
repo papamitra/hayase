@@ -888,10 +888,8 @@ mod tests {
         for file in [
             "configs/r9700.toml",
             "configs/r9700-quality.toml",
-            "configs/r9700-fast.toml",
             "configs/gb10-quality.toml",
             "configs/gb10.toml",
-            "configs/gb10-fast.toml",
         ] {
             let base = printed(&["--config", file, "--print-config"]);
             assert_eq!(
@@ -933,7 +931,7 @@ mod tests {
 
     #[test]
     fn r9700_host_cache_and_gumbel_are_scoped_to_default() {
-        for (suffix, tuned) in [("", true), ("-fast", false), ("-quality", false)] {
+        for (suffix, tuned) in [("", true), ("-quality", false)] {
             let path = format!("configs/r9700{suffix}.toml");
             let cfg = printed(&["--config", &path, "--print-config"]);
             assert_eq!(
@@ -955,7 +953,7 @@ mod tests {
 
     #[test]
     fn gb10_tuning_is_scoped_to_default_and_server_sampling() {
-        for (suffix, tuned) in [("", true), ("-fast", false), ("-quality", false)] {
+        for (suffix, tuned) in [("", true), ("-quality", false)] {
             let path = format!("configs/gb10{suffix}.toml");
             let cfg = printed(&["--config", &path, "--print-config"]);
             assert_eq!(cfg["speculative"]["dspark_gumbel"].as_bool(), Some(tuned));
@@ -1149,22 +1147,28 @@ mod tests {
             .is_err()
         );
         assert!(run(&["--print-config", "--disk-skip-below", "0.15"]).is_err());
-        let fast = printed(&["--config", "configs/gb10-fast.toml", "--print-config"]);
-        assert_eq!(fast["engine"]["disk_keep"].as_integer(), Some(3));
-        assert_eq!(fast["engine"]["ssd_tail_keep"].as_integer(), Some(1));
-        assert_eq!(fast["engine"]["tail_skip_w"].as_float(), Some(0.));
-        assert_eq!(fast["speculative"]["fast_verify"].as_bool(), Some(true));
-        assert_eq!(fast["engine"]["prefill_experts"].as_integer(), Some(6));
+        let base = printed(&[
+            "--config",
+            "configs/gb10.toml",
+            "--disk-keep",
+            "3",
+            "--print-config",
+        ]);
+        assert_eq!(base["engine"]["disk_keep"].as_integer(), Some(3));
+        assert_eq!(base["engine"]["ssd_tail_keep"].as_integer(), Some(1));
+        assert_eq!(base["engine"]["tail_skip_w"].as_float(), Some(0.));
+        assert_eq!(base["speculative"]["fast_verify"].as_bool(), Some(true));
+        assert_eq!(base["engine"]["prefill_experts"].as_integer(), Some(6));
         let prefill = printed(&[
             "--config",
-            "configs/gb10-fast.toml",
+            "configs/gb10.toml",
             "--disk-keep",
             "2",
             "--disk-skip-below",
             "0.20",
             "--print-config",
         ]);
-        let mut expected = fast;
+        let mut expected = base;
         expected["engine"]["disk_keep"] = Value::Integer(2);
         expected["engine"]["disk_skip_below"] = Value::Float(0.20);
         assert_eq!(prefill, expected);
@@ -1198,7 +1202,9 @@ mod tests {
         let Action::Print(text) = run(&[
             "--print-config",
             "--config",
-            "configs/gb10-fast.toml",
+            "configs/gb10.toml",
+            "--disk-keep",
+            "3",
             "--prefill-experts",
             "3",
         ])
@@ -1292,10 +1298,8 @@ mod tests {
         assert_eq!(r["gpu"]["router"].as_bool(), Some(false));
         assert_eq!(r["cache"]["vram_mib"].as_integer(), Some(22592));
         assert_eq!(r["cache"]["vram_headroom_mib"].as_integer(), Some(512));
-        for preset in ["configs/r9700-fast.toml", "configs/r9700-quality.toml"] {
-            let other = printed(&["--config", preset, "--print-config"]);
-            assert_eq!(other["cache"]["vram_headroom_mib"].as_integer(), Some(1024));
-        }
+        let other = printed(&["--config", "configs/r9700-quality.toml", "--print-config"]);
+        assert_eq!(other["cache"]["vram_headroom_mib"].as_integer(), Some(1024));
         let g = printed(&["--config", "configs/gb10.toml", "--print-config"]);
         assert_eq!(g["engine"]["prefill_chunk"].as_integer(), Some(4096));
         assert_eq!(g["engine"]["context"], r["engine"]["context"]);
@@ -1340,36 +1344,19 @@ mod tests {
 
     #[test]
     fn preset_routing_and_geometry() {
-        for (machine, normal, quality, fast) in
-            [("r9700", 16384, 8192, 8192), ("gb10", 4096, 512, 512)]
-        {
-            for (suffix, chunk) in [("", normal), ("-quality", quality), ("-fast", fast)] {
+        for (machine, normal, quality) in [("r9700", 16384, 8192), ("gb10", 4096, 512)] {
+            for (suffix, chunk) in [("", normal), ("-quality", quality)] {
                 let path = format!("configs/{machine}{suffix}.toml");
                 let cfg = printed(&["--config", &path, "--print-config"]);
                 let engine = &cfg["engine"];
                 assert_eq!(engine["prefill_chunk"].as_integer(), Some(chunk));
                 assert_eq!(engine["skip_interior"].as_bool(), Some(suffix.is_empty()));
                 assert_eq!(engine["tail_skip_w"].as_float(), Some(0.0));
-                assert_eq!(
-                    engine["prefill_experts"].as_integer(),
-                    Some(if suffix == "-fast" && machine == "r9700" {
-                        4
-                    } else {
-                        6
-                    })
-                );
-                assert_eq!(
-                    engine["disk_keep"].as_integer(),
-                    Some(if suffix == "-fast" && machine == "gb10" {
-                        3
-                    } else {
-                        6
-                    })
-                );
+                assert_eq!(engine["prefill_experts"].as_integer(), Some(6));
+                assert_eq!(engine["disk_keep"].as_integer(), Some(6));
                 let ranks = match (machine, suffix) {
                     ("r9700", "") => (2, 4, 60),
-                    ("r9700", "-fast") => (1, 2, 0),
-                    ("gb10", "" | "-fast") => (1, 0, 15),
+                    ("gb10", "") => (1, 0, 15),
                     _ => (0, 0, 0),
                 };
                 assert_eq!(
@@ -1411,24 +1398,23 @@ mod tests {
 
     #[test]
     fn r9700_builtin_ranking_allows_local_overrides() {
-        for preset in ["configs/r9700.toml", "configs/r9700-fast.toml"] {
-            let cfg = printed(&["--config", preset, "--print-config"]);
-            assert_eq!(
-                cfg["paths"]["expert_profile"].as_str(),
-                Some("builtin:strata-ds")
-            );
-            let local = printed(&[
-                "--config",
-                preset,
-                "--expert-profile",
-                "local.json",
-                "--print-config",
-            ]);
-            assert_eq!(
-                local["paths"]["expert_profile"].as_str(),
-                Some("local.json")
-            );
-        }
+        let preset = "configs/r9700.toml";
+        let cfg = printed(&["--config", preset, "--print-config"]);
+        assert_eq!(
+            cfg["paths"]["expert_profile"].as_str(),
+            Some("builtin:strata-ds")
+        );
+        let local = printed(&[
+            "--config",
+            preset,
+            "--expert-profile",
+            "local.json",
+            "--print-config",
+        ]);
+        assert_eq!(
+            local["paths"]["expert_profile"].as_str(),
+            Some("local.json")
+        );
         for preset in ["configs/r9700-quality.toml", "configs/gb10.toml"] {
             let cfg = printed(&["--config", preset, "--print-config"]);
             assert!(

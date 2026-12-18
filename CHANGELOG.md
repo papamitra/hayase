@@ -14,15 +14,15 @@
 
 - **DeepSeek V4.1 expert profiles.** Collect prefill routing by domain and role with `--expert-stats-out`. The offline tools can merge separately collected corpora, including Strata-DS inputs, and export counts or STRP v1 rankings for `--expert-profile`.
 
-- **R9700 DSpark.** Default now proposes up to 3 tokens at confidence 0.55 (previously 4 at 0.45). Fast is unchanged. An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output. The map accepts different numbers of IDs per layer, so you can apply one selection-rate threshold across layers. Existing 64-ID rows still work.
+- **R9700 DSpark.** Default now proposes up to 3 tokens per round (previously 4). An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output. The map accepts different numbers of IDs per layer, so you can apply one selection-rate threshold across layers. Existing 64-ID rows still work.
 
-- **R9700 startup placement.** Default and Fast use the bundled Strata-DS ranking across all layers to fill VRAM and RAM. All VRAM expert slots are replaceable. SSD reads and output may change. Pass a local JSON file with `--expert-profile` to keep the previous placement policy.
+- **R9700 startup placement.** Default uses the bundled Strata-DS ranking across all layers to fill VRAM and RAM. All VRAM expert slots are replaceable. SSD reads and output may change. Pass a local JSON file with `--expert-profile` to keep the previous placement policy.
 
 - **DeepSeek V4.1 expert placement.** Convert local hit counts with `--ds41-import-counts` and use the resulting profile for cache placement. The optional `--dspark-skip-from` and `--dspark-cold-count` pair limits DSpark verification skips to low-ranked, infrequently used experts available only on disk. Output and SSD reads may change.
 
 - **DeepSeek V4.1 speculative decoding.** Use `--trigram-draft` to find the latest match for the last three tokens in the request history and propose up to five following tokens by default. Hayase updates match rates even when DSpark takes over. This option is off by default and cannot be combined with `--adaptive-ngram`.
 
-- **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Fast and Quality are unchanged. The [README](README.md) lists the flags to restore the previous default.
+- **GB10 defaults.** `gb10.toml` and CUDA `--config auto` now use the Tuned settings. Prefill keeps six routes. Decode and verification use at most five. Q4 projections and skipped SSD reads may reduce accuracy. If io_uring registration fails, pass `--no-io-uring`. Quality is unchanged. The [README](README.md) lists the flags to restore the previous default.
 
 - **GB10 decoding.** Hayase now rearranges the resident Q6_K output weights at startup for more efficient reads and preloads groups of products during refusal suppression. Both changes preserve the stored values and accumulation order.
 
@@ -40,9 +40,9 @@
 
 - **GB10 projections.** Short Q6_K projections now overlap weight loads when processing five or six positions together. The weight format and accumulation order are unchanged.
 
-- **GB10 sampling.** With full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding and the fast preset keep the previous stopping rule.
+- **GB10 sampling.** With full routing and unfiltered temperature-1 sampling, DSpark previews the next target draws to stop proposing unlikely matches earlier. The target still selects every token. Greedy decoding keeps the previous stopping rule.
 
-- **Inference presets.** Both GPUs now have default, quality and fast presets. Use R9700 default for the former R9700 long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For full routing without DSpark use GB10 Quality. Update references to removed files. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.
+- **Inference presets.** Both GPUs now offer Default and Quality. Replace references to `r9700-fast.toml` and `gb10-fast.toml` in `--config` and `extends` with `r9700.toml` and `gb10.toml`, respectively. Individual tuning options remain available. Use R9700 default for the former R9700 long preset and R9700 quality for direct with disk pruning disabled. The GB10 default and CUDA auto now require DSpark. For full routing without DSpark use GB10 Quality. Shared GPU optimizations and token limits now default in Rust, so check omitted settings in custom TOML files with `--print-config`.
 
 - **DeepSeek V4.1 prompts.** The server and CLI now accept `engine.bos_policy` or `--bos-policy` to replace the initial BOS with a space (`space`) or skip it (`omit`). The default `model` preserves existing behavior.
 
@@ -55,8 +55,6 @@
 - **GB10 text prefill.** CUDA now batches routing results for wide prompts with all six experts enabled. The optional `configs/gb10-long.toml` preset uses 4,096-token batches and skips upper-layer computations that cannot affect the retained state. It needs more workspace than `gb10-quality.toml`.
 
 - **GB10 IQ1_S experts.** CUDA now decodes eight weights with two byte permutations during prompt processing and generation. The lookup table takes half the space and preserves the original signed values and accumulation order.
-
-- **GB10 inference.** The optional `configs/gb10-quality.toml` preset keeps all six routed experts for prompt processing, decoding and draft verification. It uses 2,048-token prompt batches and up to five DSpark proposals. Provide a routing profile and DSpark weights as for `gb10-fast.toml`. Cache misses can increase SSD reads.
 
 - **DeepSeek V4.1 Flash 1214.** Hayase can now read the IQ4_NL Engram table in UD-IQ1_M GGUF shards. Both GPU backends unpack the selected rows directly from the original weights.
 

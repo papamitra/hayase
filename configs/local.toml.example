@@ -10,9 +10,9 @@ extends = "auto"
 # Data paths are relative to the working directory.
 [paths]
 model = "weights/first-shard.gguf"
-# R9700 Default and Fast use builtin:strata-ds. Set a local profile for GB10 or Quality.
+# R9700 Default uses builtin:strata-ds. Set a local profile for GB10 or Quality.
 # expert_profile = "weights/expert-profile.json"
-# Default and fast require DSpark. For a full-routing baseline without it,
+# Default requires DSpark. For a full-routing baseline without it,
 # use extends = "r9700-quality.toml" or "gb10-quality.toml" and omit dspark.
 dspark = "weights/draft.gguf"
 # uncensor = "weights/direction.abl1"

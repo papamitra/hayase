@@ -59,7 +59,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 ### R9700の初期配置
 
-DefaultとFastは、[Strata-DSの順位表](src/models/deepseek41/strata/README.md)を内蔵しています。上の例でR9700を使う場合は `--expert-profile "$profile"` を省けます。明示する場合は `--expert-profile builtin:strata-ds` を指定します。手元のJSONを指定すると、従来の配置方式とその表を使います。GB10とR9700 Qualityの既定は変わりません。
+R9700 Defaultは、[Strata-DSの順位表](src/models/deepseek41/strata/README.md)を内蔵しています。上の例でR9700を使う場合は `--expert-profile "$profile"` を省けます。明示する場合は `--expert-profile builtin:strata-ds` を指定します。手元のJSONを指定すると、従来の配置方式とその表を使います。GB10とR9700 Qualityの既定は変わりません。
 
 [頻度表作成ツール](tools/expert-profile/README.md) で分野別の使用頻度を集計し、STRP v1形式に変換できます。自作した順位表のパスを `--expert-profile` で指定すると全層を通した順位で配置します。
 
@@ -87,11 +87,10 @@ Q8 expertモードでDSparkの検証時に省略条件を試すには、例と�
 |---|---|---|---|
 | 既定・長文 | [r9700.toml](configs/r9700.toml) | [gb10.toml](configs/gb10.toml) | 必須 |
 | 精度比較 | [r9700-quality.toml](configs/r9700-quality.toml) | [gb10-quality.toml](configs/gb10-quality.toml) | 不要 |
-| 入力処理と生成の両方で近似 | [r9700-fast.toml](configs/r9700-fast.toml) | [gb10-fast.toml](configs/gb10-fast.toml) | 必須 |
 
 GB10の無印は4,096トークン単位の入力処理で全6経路を使い、生成と投機検証では最大5経路に絞ります。DSparkの候補は最大5件です。両機種ともQualityはexpertを省略せず、重みの量子化とQ8演算は維持します。
 
-無印はqualityを、fastは無印を継承します。`--config auto` はビルド対象の無印を選びます。設定ファイル使用時の既定はコンテキスト262,144、最大出力16,384（コンテキスト長が上限）です。個別設定は [local.toml.example](configs/local.toml.example) を参考に作成し、`hayase --config configs/local.toml --print-config` で上書き後の値を確認できます。
+無印はQualityを継承します。`--config auto` はビルド対象の無印を選びます。設定ファイル使用時の既定はコンテキスト262,144、最大出力16,384（コンテキスト長が上限）です。個別設定は [local.toml.example](configs/local.toml.example) を参考に作成し、`hayase --config configs/local.toml --print-config` で上書き後の値を確認できます。
 
 GB10の無印では `--io-uring` が有効です。生成・投機検証時に不足したexpertを登録済みの固定バッファに読み込みます。入力処理時は空きバッファがあれば別枠で並列に先読みします。直接読み出し、カーネルのio_uring対応、十分なメモリロック上限が必要です。起動時に登録に失敗する環境では `--no-io-uring` を指定してください。
 
@@ -147,9 +146,7 @@ Q8のexpertキャッシュを使う場合、`--disk-keep 3 --disk-skip-below 0.1
 
 両方の設定を指定すると、単一トークンの処理と投機候補の検証では `--ssd-tail-keep` と任意の `--ssd-skip-coverage-pct` を優先します。複数トークンの入力処理には引き続き `--disk-keep` と `--disk-skip-below` を使います。
 
-`configs/gb10-fast.toml` でDSparkを使う近似デコードを選べます。モデル、expertの配置表、ドラフト重みのパスを別途指定してください。デコードと投機検証ではキャッシュにある経路をすべて残します。各位置で6経路の重み合計のうちキャッシュが15%以上を占める場合、その位置ではSSDだけにある経路をすべて省きます。15%未満なら、検証区間のいずれかの位置で1位になったexpertも残します。共有expertは常に計算します。省略する重みが15%を超えることがあります。
-
-GB10の入力処理時に上位2経路を保護するには `--config configs/gb10-fast.toml --disk-keep 2 --disk-skip-below 0.20` を指定します。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わることがあります。デコードと投機検証の経路選択は `gb10-fast.toml` と同じです。入力処理で最大4経路に絞るには `--config configs/gb10-fast.toml --prefill-experts 4` を指定します。
+GB10の入力処理で上位2経路を保護するには `--config configs/gb10.toml --disk-keep 2 --disk-skip-below 0.20` を指定します。複数トークンの入力バッチではキャッシュにある経路をすべて残します。SSD上のexpertは、いずれかの位置で上位2件に入るか、経路の重みの合計に占める割合が20%以上なら読み込みます。この近似で生成結果が変わる場合があります。生成と投機検証では無印の経路選択を維持します。
 
 ## expertキャッシュと実験用の推論設定
 
