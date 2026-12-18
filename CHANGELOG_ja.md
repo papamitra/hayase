@@ -7,6 +7,7 @@
 - 任意の `model-nemochonk` feature で `--nc-probe MODEL_DIR` による第14層ルーターの確認を追加。GB10では `cuda` と `--experts` で選択されたexpertの計算経路も検証可能。実験的なGPU常駐のgreedy生成は `--nc MODEL_DIR --prompt TEXT` で合計2048トークンまで。
 - CUDAのNC生成とexpert検証では、任意の `--uncensor FILE` で経路出力に3方向の補正を適用可能。未編集の重みを使用してください。
 - `--nc-probe MODEL_DIR --tokenizer` でTekkenの通常テキストのID列とバイト復元を確認可能。
+- NCでは単発の `--chat TEXT` と `--reasoning-effort low|high|max`（既定はhigh）を指定可能。
 
 ## 0.3.3 (2026-12-18)
 

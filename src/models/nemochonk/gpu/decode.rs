@@ -378,16 +378,27 @@ pub(in crate::models) fn run(
 ) -> Result<()> {
     let dir = args
         .next()
-        .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT [--max-tokens N] [--uncensor FILE]")?;
+        .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
     let mut inspect = false;
     let mut prompt = None;
+    let mut chat = false;
+    let mut effort = None;
     let mut count = 32usize;
     let mut edits = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--inspect") => inspect = true,
-            Some("--prompt") if prompt.is_none() => {
+            Some("--reasoning-effort") if effort.is_none() => {
+                effort = Some(
+                    args.next()
+                        .ok_or("missing reasoning effort")?
+                        .into_string()
+                        .map_err(|_| "invalid reasoning effort")?,
+                )
+            }
+            Some("--prompt" | "--chat") if prompt.is_none() => {
+                chat = flag == "--chat";
                 prompt = Some(
                     args.next()
                         .ok_or("missing prompt")?
@@ -411,8 +422,11 @@ pub(in crate::models) fn run(
             _ => return Err("invalid NC argument".into()),
         }
     }
+    if !chat && effort.is_some() {
+        return Err("--reasoning-effort requires --chat".into());
+    }
     if inspect == prompt.is_some() {
-        return Err("choose either --inspect or --prompt".into());
+        return Err("choose --inspect, --prompt or --chat".into());
     }
     let params: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(dir.join("params.json"))?)?;
@@ -436,8 +450,14 @@ pub(in crate::models) fn run(
     }
     drop(plan);
     let t = Tekken::load(&dir.join("tekken.json"))?;
-    let mut ids = vec![1];
-    ids.extend(t.encode(&prompt.unwrap())?);
+    let text = prompt.unwrap();
+    let ids = if chat {
+        t.chat(&text, effort.as_deref().unwrap_or("high"))?
+    } else {
+        let mut ids = vec![1];
+        ids.extend(t.encode(&text)?);
+        ids
+    };
     if count == 0 || count > 2048 || ids.len() + count > 2048 {
         return Err("NC requires 1+ output tokens and at most 2048 total".into());
     }
@@ -450,10 +470,13 @@ pub(in crate::models) fn run(
             session.step(None, true)?;
         }
         let id = session.token.words()?[0];
-        if id < 1000 {
-            break;
+        match id {
+            34 => out.write_all(b"<think>")?,
+            35 => out.write_all(b"</think>")?,
+            0..1000 => break,
+            _ => out.write_all(t.token_bytes(id)?)?,
         }
-        out.write_all(t.token_bytes(id)?)?;
+        out.flush()?;
     }
     Ok(())
 }
