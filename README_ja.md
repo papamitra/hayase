@@ -2,12 +2,12 @@
 
 [English](README.md) · [設定ガイド](CONFIGURATION_ja.md) · [変更履歴](CHANGELOG_ja.md)
 
-HayaseはDeepSeek V4.1 Flash 1214向けの実験的なRust製推論エンジンです。Linux（x86_64・aarch64）上でGPUメモリ、システムRAM、NVMe SSDを使って推論します。
+HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジンです。
 
-| GPU | 動作確認済みGGUF | メモリ | ビルド |
+| GPU | 動作確認済みモデル | メモリ | ビルド |
 |---|---|---|---|
-| Radeon AI PRO R9700 | [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) | 128 GB 統合メモリ | CUDA 13 |
+| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 
 ## R9700のベンチマーク
 
@@ -21,7 +21,25 @@ Ryzen 5 7500F、NVMe SSD 1台、UD-IQ2_XXS、[無印](configs/r9700.toml)で測�
 - **生成速度**は会話とコード作成を含む合成6ターンを2回測定した値です。KVを再利用し、各回1,920トークンを生成しました。各ターンの初動待ちを含めると20.12 tok/sです。
 - **KL**は[Anemoneの参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden)と全語彙の確率を比較した値です。18問、計2,080地点で参照モデルのトークン列を入力しました。
 
-## OpenAI互換サーバーの起動
+## GB10の簡易ベンチマーク
+
+**生成速度 45.21〜45.66 tok/s**。公式NC重みで合成6ターンを2回測定しました。各回1,920トークン、最初の入力は4,091トークンです。各ターンの初動待ちとHTTP通信は含みません。最初の入力から初回予測まではモデル読み込み後に約26秒でした。
+
+重みの圧縮は**ロスレス**です。公式のBF16重みとMXFP4の倍率を元のビット列に復元します。greedy、推論強度high、MTP 2、CUDA Graph、拒否抑制なしで測定し、投機なしのHayaseと全1,920トークンが一致しました。
+
+## GB10でNCを起動
+
+公式の重みと `tekken.json` を同じディレクトリに置きます。
+
+```sh
+cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+./target/release/hayase --nc /path/to/NC --serve --graph --mtp 2
+```
+
+NCは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、greedy、同時1件、入力と出力の合計は最大32,768トークンです。温度とtop_pは生成に反映されません。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
+
+## R9700でDeepSeekのOpenAI互換サーバーを起動
 
 RustとGPU用の開発ツールをインストールします。GGUFの全分割ファイルを同じディレクトリに置き、公式の[トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)と同じモデル用のDSpark重みを用意してください。以下のパスを置き換え、リポジトリのルートで実行します。
 
@@ -36,8 +54,6 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
-
-GB10では `hip` を `cuda` に置き換え、起動コマンドに `--expert-profile /path/to/profile.json` を追加します。R9700用の配置表は同梱しています。
 
 `http://127.0.0.1:8091/health` で起動を確認できます。`/v1/models` と `/v1/chat/completions` には `HAYASE_API_KEY` をBearerトークンとして指定してください。思考モードは既定で有効です。
 

@@ -9,9 +9,9 @@ pub(super) struct Mtp {
     mixer: Mixer,
     feed: Feed,
     cache: Ptr,
-    last: Ptr,
+    pub(super) last: Ptr,
     draft: Ptr,
-    list: Ptr,
+    pub(super) list: Ptr,
 }
 unsafe extern "C" {
     fn nc_keep_second(kv: Ptr, keys: Ptr, dest: u32) -> i32;
@@ -163,6 +163,14 @@ impl Session {
     pub(super) fn generate(
         &mut self,
         limit: usize,
+        emit: impl FnMut(u32) -> Result<()>,
+    ) -> Result<usize> {
+        self.generate_chat(limit, false, emit)
+    }
+    pub(super) fn generate_chat(
+        &mut self,
+        limit: usize,
+        tools: bool,
         mut emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<usize> {
         let mut n = 0;
@@ -173,7 +181,7 @@ impl Session {
         let mut accepted = 0;
         loop {
             for &id in &actual[..=accepted] {
-                if stop(id) {
+                if stop(id) && !(tools && matches!(id, 9 | 32)) {
                     return Ok(n);
                 }
                 emit(id)?;

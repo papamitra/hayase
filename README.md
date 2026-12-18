@@ -2,12 +2,12 @@
 
 [日本語](README_ja.md) · [Configuration](CONFIGURATION.md) · [Changelog](CHANGELOG.md)
 
-Hayase is an experimental Rust inference engine for DeepSeek V4.1 Flash 1214 on Linux (x86_64 and aarch64). It runs the model across GPU memory, system RAM and NVMe storage.
+Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
-| GPU | Tested GGUF | Memory | Build |
+| GPU | Tested model | Memory | Build |
 |---|---|---|---|
-| Radeon AI PRO R9700 | [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ1_M) | 128 GB unified | CUDA 13 |
+| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 
 ## R9700 benchmark
 
@@ -21,7 +21,25 @@ Ryzen 5 7500F, one NVMe SSD, UD-IQ2_XXS, [Default](configs/r9700.toml), DSpark a
 - **Streaming** excludes the wait for each first token and covers two runs of a six-turn synthetic chat and coding session with prefix reuse and 1,920 output tokens per run. Including the initial wait on each turn gives 20.12 tok/s.
 - **KL** compares full-vocabulary probabilities against [Anemone](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) at 2,080 teacher-forced positions across 18 prompts.
 
-## Start the OpenAI-compatible server
+## GB10 quick benchmark
+
+**45.21–45.66 tok/s** across two synthetic six-turn sessions with the official NC weights. Each run generated 1,920 tokens, starting with a 4,091-token prompt. This engine benchmark excludes HTTP and the wait for each turn’s first token. The first turn took about 26 seconds to first prediction after model loading.
+
+Weight compression is **lossless**. Hayase restores the original BF16 weight and MXFP4 scale bits. With greedy decoding, high reasoning effort, MTP depth 2, CUDA Graphs and refusal suppression disabled, all 1,920 output tokens matched Hayase without speculation.
+
+## Run NC on GB10
+
+Place the official checkpoint shards and `tekken.json` in the same directory.
+
+```sh
+cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+./target/release/hayase --nc /path/to/NC --serve --graph --mtp 2
+```
+
+NC serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens. Decoding is greedy and ignores temperature and top_p. For optional refusal suppression, add `--uncensor /path/to/abliteration_edit.safetensors` with a separately supplied edit file.
+
+## Start the DeepSeek OpenAI-compatible server on R9700
 
 Install Rust and the GPU toolkit. Download all GGUF shards to one directory, the official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) and the matching DSpark weights. Run from the repository root with your file paths.
 
@@ -36,8 +54,6 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
-
-For GB10, replace `hip` with `cuda` and add `--expert-profile /path/to/profile.json` to the server command. R9700 includes a placement profile.
 
 Check `GET /health` at `http://127.0.0.1:8091`. Use `HAYASE_API_KEY` as the bearer token for `/v1/models` and `/v1/chat/completions`. Thinking is on by default.
 

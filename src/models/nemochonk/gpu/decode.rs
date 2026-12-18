@@ -1,4 +1,6 @@
 //! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
+#[cfg(feature = "nc-server")]
+mod http;
 mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
 use super::{Buffer, MATRIX, Ptr, Result, Shard, ok};
@@ -666,6 +668,8 @@ pub(in crate::models) fn run(
         .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--mtp 0|1|2] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
     let mut depth = None;
+    #[cfg(feature = "nc-server")]
+    let mut listen = false;
     let mut inspect = false;
     let mut graph = false;
     let mut stats = false;
@@ -684,6 +688,8 @@ pub(in crate::models) fn run(
                     _ => return Err("expected --mtp 0|1|2".into()),
                 })
             }
+            #[cfg(feature = "nc-server")]
+            Some("--serve") => listen = true,
             Some("--inspect") => inspect = true,
             Some("--graph") => graph = true,
             Some("--stats") => stats = true,
@@ -723,8 +729,10 @@ pub(in crate::models) fn run(
     if !chat && effort.is_some() {
         return Err("--reasoning-effort requires --chat".into());
     }
-    if inspect == prompt.is_some() {
-        return Err("choose --inspect, --prompt or --chat".into());
+    #[cfg(not(feature = "nc-server"))]
+    let listen = false;
+    if usize::from(inspect) + usize::from(prompt.is_some()) + usize::from(listen) != 1 {
+        return Err("choose one NC mode: --inspect, --prompt, --chat or --serve".into());
     }
     let params: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(dir.join("params.json"))?)?;
@@ -737,6 +745,9 @@ pub(in crate::models) fn run(
     }
     let mut l = Loader::open(dir)?;
     l.depth = depth.unwrap_or(0);
+    if listen {
+        l.context = 32768;
+    }
     let plan = l.bind(edits.as_deref())?;
     if inspect {
         writeln!(
@@ -749,6 +760,10 @@ pub(in crate::models) fn run(
     }
     drop(plan);
     let t = Tekken::load(&dir.join("tekken.json"))?;
+    #[cfg(feature = "nc-server")]
+    if listen {
+        return http::serve(l, t, edits, graph);
+    }
     let text = prompt.unwrap();
     let ids = if chat {
         t.chat(&text, effort.as_deref().unwrap_or("high"))?
@@ -816,7 +831,7 @@ mod tests {
             fn nc_check_topk(s: Ptr, keys: *const u32, count: u32, result: *mut u32) -> i32;
         }
         let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
-        for count in [2049u32, 4091, 8192, 9216] {
+        for count in [2049u32, 4091, 8192, 9216, 9217, 16384, 32768] {
             for mask in [0, 15, u32::MAX] {
                 let keys: Vec<_> = (0..count)
                     .map(|i| i.wrapping_mul(2654435761) & mask)

@@ -11,6 +11,7 @@ path = "src/server/main.rs"
 required-features = ["server"]
 
 [features]
+nc-server = ["model-nemochonk", "cuda", "dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
 deepseek-recipe = ["model-deepseek41", "server", "dep:deepseek-recipe", "dep:deepseek-recipe-encoding"]
 server = ["dep:serde", "dep:serde_json", "dep:axum", "dep:tokio", "dep:async-stream", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "serde_json/preserve_order"]
 default = ["model-deepseek41"]

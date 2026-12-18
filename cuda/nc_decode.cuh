@@ -10,7 +10,7 @@ struct alignas(128) Scratch {
     unsigned partial[256];
     unsigned position, sibling; // Last verification row may share the previous row's parent.
     float idx_q[512],idx_k[128],idx_input[3072],idx_w[4];
-    unsigned idx_rank[9216],selected[2048];
+    unsigned idx_rank[32768],selected[2048];
 };
 
 __device__ float sigmoid(float v) { return 1.f/(1.f+expf(-v)); }
@@ -179,7 +179,7 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
 // Stable top 2048, score descending with earlier positions winning ties.
 // Emit in sequence order so that dense and sparse reductions have the same ordering.
 // Exclusive scan in thread order. For selection the low and high halves
-// independently count ties and larger keys (at most 9216 of either).
+// independently count ties and larger keys (at most 32768 of either).
 __device__ unsigned index_prefix(unsigned value,unsigned* totals) {
     unsigned lane=threadIdx.x%32,warp=threadIdx.x/32;
     unsigned sum=value;
@@ -225,18 +225,19 @@ __global__ void index_select(Scratch* s,unsigned pos) {
     // A contiguous group per thread removes the cross-warp barriers
     // between successive 256-key windows. Stage coalesced reads first.
     __shared__ unsigned ordered[9216+288];
-    for(unsigned j=t;j<count;j+=256)ordered[j+j/32]=s->idx_rank[j];
+    // Larger contexts stay in global scratch to bound shared memory per block.
+    if(count<=9216)for(unsigned j=t;j<count;j+=256)ordered[j+j/32]=s->idx_rank[j];
     __syncthreads();
     unsigned span=(count+255)/256,start=span*t,end=min(count,start+span);
     unsigned counts=0;
     for(unsigned j=start;j<end;j++) {
-        unsigned k=ordered[j+j/32];
+        unsigned k=count<=9216?ordered[j+j/32]:s->idx_rank[j];
         counts+=(k==pivot)+((k>pivot)<<16);
     }
     unsigned before=index_prefix(counts,hist);
     unsigned ties=before&65535,idx=(before>>16)+min(ties,remaining);
     for(unsigned j=start;j<end;j++) {
-        unsigned k=ordered[j+j/32];
+        unsigned k=count<=9216?ordered[j+j/32]:s->idx_rank[j];
         if(k>pivot || (k==pivot && ties++<remaining))
             s->selected[idx++]=j+(sibling && j+1==count);
     }
@@ -649,7 +650,7 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
 }
 }
 extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,unsigned* result) {
-    if(count<=2048 || count>9216)return cudaErrorInvalidValue;
+    if(count<=2048 || count>32768)return cudaErrorInvalidValue;
     if(auto e=cudaMemcpy(s->idx_rank,keys,count*4,cudaMemcpyHostToDevice))return e;
     nc::index_select<<<1,256>>>(s,count-1);
     if(auto e=cudaGetLastError())return e;
@@ -707,7 +708,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
         const unsigned* current = pos==~0u ? &s->position : nullptr;
-        if(!current && pos>=(m->keys?9216:2048)) return cudaErrorInvalidValue;
+        if(!current && pos>=(m->keys?32768:2048)) return cudaErrorInvalidValue;
         if(m->keys) index_attention<Batch>(m,s,pos);
         if constexpr(Batch<=3) {
             packed_dense<Batch,4096,3072,false,false,false,ProjectionGroup::Attention><<<4608/4,128>>>(
@@ -917,7 +918,7 @@ extern "C" int nc_feed(const nc::Feed* f,const nc::Edit* e,nc::Scratch* s,float*
 }
 template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos) {
-    if(pos!=~0u && pos>9216-PromptWidth) return cudaErrorInvalidValue;
+    if(pos!=~0u && pos>32768-PromptWidth) return cudaErrorInvalidValue;
     if(f && f->router) {
         nc::read_streams<<<PromptWidth,256>>>(r,f->shortcut,f->scale,s->skip);
         if(int err=route_early<PromptWidth>(f,s))return err;
@@ -971,7 +972,7 @@ extern "C" int nc_end_graph(cudaGraphExec_t* result) {
     return err;
 }
 extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos,unsigned width) {
-    if(pos>=9216 || !width || width>3 || pos+width>9216) return cudaErrorInvalidValue;
+    if(pos>=32768 || !width || width>3 || pos+width>32768) return cudaErrorInvalidValue;
     nc::set_position<<<1,width>>>(work,pos);
     return cudaGraphLaunch(graph,cudaStreamPerThread);
 }
@@ -1073,7 +1074,7 @@ template<int N> void verify_logits(const B* head,Scratch* s) {
 extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
                              nc::Scratch* s,unsigned pos) {
     using namespace nc;
-    if(pos>=9216-1) return cudaErrorInvalidValue;
+    if(pos>=32768-1) return cudaErrorInvalidValue;
     recent<<<1,1>>>(m->list,pos+1,id);
     mtp_input(m,embed,id,m->last,s);
     plain_norm<<<1,256>>>(m->draft,m->mixer.residual.scale,s->x);
@@ -1091,7 +1092,7 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
                             unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth,float gap) {
     using namespace nc;
     constexpr unsigned rows=DraftRows;
-    if(depth<1 || depth>2 || pos>=9216-depth) return cudaErrorInvalidValue;
+    if(depth<1 || depth>2 || pos>=32768-depth) return cudaErrorInvalidValue;
     Edit no_edit{};
     recent<<<1,1>>>(m->list,pos+1,ids);
     shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);
