@@ -1,0 +1,6 @@
+{
+ "coding": ["llm-jp/Synthetic-JP-EN-Coding-Dataset","f3b782fde6b6ebe7606b42bddea68cb75cfbb547","Apache-2.0",{"data/train-00000-of-00001.parquet":"aac23bec3167bdc63550c130cdba7cf80bf4e0ddec5259d62eef609ba5910beb"}],
+ "creative": ["Aratako/Japanese-Creative-Writing-39.6k","8513f1bbfa65544d9292dc86b817e7071372361a","MIT",{"data/train-00000-of-00002.parquet":"5b4f4ac96a1d31db913e9ea704d1389293e3fdb737464ff9f9c517a214be4576","data/train-00001-of-00002.parquet":"d9813103fd84bdf822e4a998676a898a6472c8c73ac379c63b98c0e9866c1ed7"}],
+ "roleplay": ["Aratako/Synthetic-JP-10-Turns-Roleplay-Dialogues-Nemotron-4-1k","cf9267ba9dafd0327040d72c99cbf3ece55d44ed","Apache-2.0",{"Synthetic-JP-10-Turns-Roleplay-Dialogues-Nemotron-4-1k.jsonl":"e515da1b18fe7e48ac0afdf5a0f7bac1af4c5dc9844dfdc9ee8a2f8e9ad5e67c"}],
+ "tokenizer":["deepseek-ai/DeepSeek-V4.1-Flash-1214","main","see model card",{"tokenizer.json":"c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"}]
+}

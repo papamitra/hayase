@@ -1,0 +1,2 @@
+pyarrow==26.0.1
+tokenizers==0.22.2

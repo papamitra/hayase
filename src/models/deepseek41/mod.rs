@@ -29,6 +29,7 @@ mod prefill;
 mod prefix;
 mod residual;
 mod routing_profile;
+mod routing_stats;
 mod vision;
 use abl::{Abl1, Output};
 use attention::AttentionHeads;
@@ -526,6 +527,7 @@ pub struct DeepSeek41<'a> {
     history: Vec<u32>,
     cancelled: Arc<AtomicBool>,
     profile: Option<StepProfile>,
+    routing_stats: Option<routing_stats::Stats>,
     routing_counts: Option<Vec<Vec<u32>>>,
     dspark_capture: Option<dspark::TargetCapture>,
     dspark_output_window: usize,
@@ -722,6 +724,7 @@ impl<'a> DeepSeek41<'a> {
             history: Vec::with_capacity(context),
             cancelled: Arc::default(),
             profile: None,
+            routing_stats: None,
             routing_counts: None,
             dspark_capture: None,
             dspark_output_window: 0,

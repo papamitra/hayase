@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek V4.1 expert profiles.** Collect full prefill routing statistics by domain and message role with `--expert-stats-out`. The offline tools export portable counts and STRP v1 rankings, which can be loaded directly with `--expert-profile`. Existing defaults are unchanged by this option.
+
 - **R9700 DSpark.** Default now proposes up to 3 tokens at confidence 0.55 (previously 4 at 0.45). Fast is unchanged. An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output.
 
 - **R9700 startup placement.** Default and Fast use the bundled Strata-DS ranking across all layers to fill VRAM and RAM. All VRAM expert slots are replaceable. SSD reads and output may change. Pass a local JSON file with `--expert-profile` to keep the previous placement policy.

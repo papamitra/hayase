@@ -61,6 +61,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 DefaultとFastは、[Strata-DSの順位表](src/models/deepseek41/strata/README.md)を内蔵しています。上の例でR9700を使う場合は `--expert-profile "$profile"` を省けます。明示する場合は `--expert-profile builtin:strata-ds` を指定します。手元のJSONを指定すると、従来の配置方式とその表を使います。GB10とR9700 Qualityの既定は変わりません。
 
+[頻度表作成ツール](tools/expert-profile/README.md) で分野別の使用頻度を集計し、STRP v1形式に変換できます。自作した順位表のパスを `--expert-profile` で指定すると全層を通した順位で配置します。
+
 R9700 DefaultのDSparkは幅3、信頼度0.55です。検証時に追加で足切りするには `--dspark-cold-map FILE` または `paths.dspark_cold_map` で手元のJSONを指定します。配列は層順の40行で、各行に重複のない64個のexpert ID（0〜383）を並べます。通常の足切り後、DSpark検証時に限り、一覧にある2位以下のSSD専用expertを追加で省きます。出力が変わる場合があります。一覧は任意指定で、同梱していません。`--dspark-skip-from` や `--dspark-cold-count` とは併用できません。
 
 起動時は全層の順位に従ってVRAMを埋め、残りの上位をRAMに載せます。VRAMのexpertはすべて交換可能です。各層に1枠ずつ確保できない場合は従来の層別配分に戻ります。内蔵表には順位だけが入っています。層の先読みやadaptive IQには、使用回数を記録したJSONを指定してください。

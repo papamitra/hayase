@@ -65,6 +65,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.uncensor", "uncensor", Text),
     ("paths.dspark_cold_map", "dspark-cold-map", Text),
     ("paths.expert_profile", "expert-profile", Text),
+    ("paths.expert_stats_out", "expert-stats-out", Text),
     ("paths.expert_profile_out", "expert-profile-out", Text),
     ("paths.expert_mirror", "expert-mirror", Text),
     ("paths.dspark", "dspark", Text),
@@ -379,6 +380,11 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
             .or_insert(Value::Boolean(true));
     }
     let disk = defaults(&mut values)?;
+    if values.contains_key("paths.expert_stats_out")
+        && (server || command != "--ds41-batch" || !tail.is_empty())
+    {
+        return Err("expert_stats_out requires offline --ds41-batch with labeled stdin".into());
+    }
     if print {
         return display(values, disk);
     }
@@ -506,6 +512,25 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         .unwrap_or("q8")
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
+    if values.contains_key("paths.expert_stats_out")
+        && (!q8
+            || [
+                "paths.stream_json",
+                "paths.expert_profile_out",
+                "paths.dspark",
+                "paths.teacher_dir",
+                "engine.max_cold_share",
+            ]
+            .iter()
+            .any(|k| values.contains_key(k))
+            || values["engine.prompt_skip"].as_bool() == Some(true)
+            || values["speculative.ngram_draft"].as_integer() != Some(0)
+            || values["engine.prefill_chunk"].as_integer() == Some(1)
+            || values["engine.prefill_experts"].as_integer() != Some(6)
+            || values["engine.disk_keep"].as_integer() != Some(6))
+    {
+        return Err("expert_stats_out requires batched full Q8 prefill without prompt_skip, speculation, streaming or other profiling outputs".into());
+    }
     if values["engine.prefill_experts"].as_integer() != Some(6)
         && (!q8 || values.contains_key("engine.max_cold_share"))
     {
@@ -675,6 +700,28 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn stats_require_full_offline_prefill() {
+        let args = [
+            "--print-config",
+            "--expert-stats-out",
+            "stats.json",
+            "--prefill-chunk",
+            "8192",
+        ];
+        assert!(run(&args).is_ok());
+        assert!(resolve_for(args.iter().map(OsString::from).collect(), true).is_err());
+        for extra in [
+            &["--prompt-skip"][..],
+            &["--dspark", "draft"],
+            &["--prefill-experts", "4"],
+            &["--expert-profile-out", "a"],
+            &["--stream-json", "tok"],
+        ] {
+            assert!(run(&[&args[..], extra].concat()).is_err());
+        }
     }
 
     #[test]

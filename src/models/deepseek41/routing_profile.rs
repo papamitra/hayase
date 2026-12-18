@@ -98,14 +98,18 @@ pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     if path == Path::new("builtin:strata-ds") {
         return strata_profile(include_bytes!("strata/expert-profile.bin"), layout);
     }
-    parse(&read_bytes(path)?, layout)
+    let bytes = read_bytes(path)?;
+    if bytes.starts_with(b"STRP") {
+        return strata_profile(&bytes, layout);
+    }
+    parse(&bytes, layout)
 }
 
 // STRP v1 stores both a permutation and its inverse. The scores below encode
 // order only; never use them as observed counts for frequency-based prediction.
 fn strata_profile(bytes: &[u8], layout: u64) -> io::Result<Profile> {
     const N: usize = LAYERS * EXPERTS;
-    let error = || invalid("invalid bundled Strata-DS ranking");
+    let error = || invalid("invalid STRP v1 ranking");
     if bytes.len() != 24 + 8 * N || &bytes[..4] != b"STRP" {
         return Err(error());
     }

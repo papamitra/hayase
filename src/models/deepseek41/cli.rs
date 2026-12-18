@@ -213,6 +213,7 @@ pub(in crate::models) fn run_session(
     let mut cold_count = None;
     let mut skip_from = None;
     let mut placements = None;
+    let mut stats_output = None;
     let mut counts_output = None;
     let mut weight_copy_stream = false;
     let mut gpu_router = false;
@@ -304,6 +305,7 @@ pub(in crate::models) fn run_session(
             || arg == "--host-expert-file-pages"
             || arg == "--dspark-cold-map"
             || arg == "--expert-profile"
+            || arg == "--expert-stats-out"
             || arg == "--expert-profile-out"
             || arg == "--weight-copy-stream"
             || arg == "--gpu-router"
@@ -426,6 +428,11 @@ pub(in crate::models) fn run_session(
             populate_host_pages = true;
         } else if arg == "--io-uring" {
             io_uring = true;
+        } else if arg == "--expert-stats-out" {
+            if stats_output.is_some() {
+                return Err("pass --expert-stats-out only once".into());
+            }
+            stats_output = Some(args.next().ok_or("--expert-stats-out requires a path")?);
         } else if arg == "--expert-mirror" {
             expert_mirror = Some(std::path::PathBuf::from(
                 args.next().ok_or("--expert-mirror requires a directory")?,
@@ -839,6 +846,21 @@ pub(in crate::models) fn run_session(
             "--tensor-core-prefill requires CUDA, --prefill-chunk >= 8 and grouped Q8 attention"
                 .into(),
         );
+    }
+    if stats_output.is_some()
+        && (mode != InputMode::Batch
+            || serving
+            || stream_tokenizer.is_some()
+            || counts_output.is_some()
+            || draft_path.is_some()
+            || ngram_draft > 0
+            || prompt_skip
+            || prefill_experts != super::TOP_EXPERTS
+            || disk_keep != super::TOP_EXPERTS
+            || expert_mode != ExpertMode::Q8
+            || max_cold_share.is_some())
+    {
+        return Err("--expert-stats-out requires offline batch, full Q8 routing, no prompt skip, no speculative decoding or count output".into());
     }
     super::super::config::validate_cold_policy(
         skip_from.is_some(),
@@ -1563,6 +1585,13 @@ pub(in crate::models) fn run_session(
         ready.insert("disk_keep".into(), json!(disk_keep));
         ready.insert("disk_skip_below".into(), json!(disk_skip_below));
         trace.emit("ready", Json::Object(ready))?;
+    }
+    if let Some(path) = stats_output {
+        return Ok(super::routing_stats::collect(
+            &mut engine,
+            Path::new(&path),
+            context,
+        )?);
     }
     let settings = GenerationSettings {
         sampling: Default::default(),

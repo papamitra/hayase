@@ -61,6 +61,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 Default and Fast include the [Strata-DS ranking](src/models/deepseek41/strata/README.md). On R9700, omit `--expert-profile "$profile"` from the example above or pass `--expert-profile builtin:strata-ds`. An explicit local JSON profile takes precedence and uses the previous placement policy. GB10 and R9700 Quality defaults are unchanged.
 
+Use the [offline profile tools](tools/expert-profile/README.md) to collect routing frequencies by domain and export your own STRP v1 file. Pass its path with `--expert-profile` for global placement.
+
 R9700 Default uses DSpark width 3 and confidence 0.55. To apply an additional verification filter, pass `--dspark-cold-map FILE` or set `paths.dspark_cold_map`. Supply a local JSON array of 40 rows in layer order, each containing 64 distinct expert IDs (0–383). After normal tail pruning, DSpark verification also skips listed SSD-only routes ranked second or lower. This can change output. The map is optional and not bundled. It cannot be combined with `--dspark-skip-from` or `--dspark-cold-count`.
 
 Hayase fills VRAM in global rank order, then fills RAM from the remaining experts. Every VRAM expert can be replaced. If the ranked allocation would leave a layer without a slot, Hayase falls back to the previous per-layer allocation. The bundled table contains ranks only. Layer lookahead and adaptive IQ require a JSON profile with measured counts.

@@ -1,0 +1,102 @@
+"""Run with python -m unittest from tools/expert-profile."""
+
+import struct
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from compare import compare, ranking
+from convert import E, K, L, export, select, strp, validate
+from prepare import coding_tag
+
+
+def group(tokens):
+    row = [
+        {
+            "ranks": [tokens if e == i else 0 for i in range(K)],
+            "share": tokens / K if e < K else 0,
+        }
+        for e in range(E)
+    ]
+    return {"tokens": tokens, "layers": [row] * L}
+
+
+def fixture():
+    return {
+        "version": 1,
+        "num_layers": L,
+        "num_experts": E,
+        "top_k": K,
+        "groups": {
+            "coding/ja/python/prompt": group(3),
+            "coding/ja/python/answer": group(5),
+            "creative/answer": group(17),
+        },
+    }
+
+
+class ProfileTest(unittest.TestCase):
+    def test_counts_and_conservation(self):
+        master = fixture()
+        for part in master["groups"].values():
+            validate(part)
+        n, row = select(master)
+        self.assertEqual((n, sum(row[0])), (25, 25 * K))
+        self.assertEqual(select(master, "coding")[0], 8)
+        self.assertEqual(select(master, "coding/ja", "answer")[0], 5)
+        with self.assertRaises(ValueError):
+            select(master, "coding/en")
+        part = group(1)
+        part["layers"][0][0]["ranks"][0] = 0
+        with self.assertRaises(ValueError):
+            validate(part)
+
+    def test_strp_roundtrip(self):
+        _, rows = select(fixture())
+        rows[2][300] = 100
+        data = strp(rows)
+        self.assertEqual(
+            struct.unpack_from("<4s5I", data), (b"STRP", 1, L, E, L * E, L * E)
+        )
+        order = list(struct.iter_unpack("<HH", data[24 : 24 + 4 * L * E]))
+        self.assertEqual(order[0], (2, 300))
+        self.assertEqual(order[-2:], [(L - 2, E - 1), (L - 1, E - 1)])
+        inverse = struct.unpack(f"<{L * E}I", data[24 + 4 * L * E :])
+        for idx, (layer, expert) in enumerate(order):
+            self.assertEqual(inverse[layer * E + expert], idx)
+
+    def test_exports(self):
+        with TemporaryDirectory() as tmp:
+            for fmt in ("csv", "counts", "cold64", "strp"):
+                path = Path(tmp) / fmt
+                export(fixture(), path, fmt, "all", "both")
+                self.assertGreater(path.stat().st_size, 0)
+            self.assertEqual(len((Path(tmp) / "counts").read_text().splitlines()), L)
+
+    def test_comparison(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.bin"
+            path.write_bytes(strp(select(fixture())[1]))
+            order = ranking(path)
+            (result,) = compare(fixture(), order, order[::-1], [K * L], "all", "both")
+            self.assertEqual(result["common"], 0)
+            self.assertEqual(result["left_pct"], 100)
+            self.assertEqual(result["right_pct"], 0)
+            broken = bytearray(path.read_bytes())
+            broken[24:28] = broken[28:32]
+            path.write_bytes(broken)
+            with self.assertRaises(ValueError):
+                ranking(path)
+
+    def test_tags(self):
+        def tag(user, answer):
+            return coding_tag(
+                [
+                    {"role": "user", "content": user},
+                    {"role": "assistant", "content": answer},
+                ]
+            )
+
+        self.assertEqual(tag("例を示して", "\x60\x60\x60py\n"), "coding/ja/python")
+        self.assertEqual(tag("write code", "\x60\x60\x60c++\n"), "coding/en/cpp")
+        self.assertEqual(tag("question", "no code"), "coding/en/other")

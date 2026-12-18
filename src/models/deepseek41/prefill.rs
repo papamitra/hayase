@@ -1092,6 +1092,11 @@ impl DeepSeek41<'_> {
             self.gpu
                 .start_prompt_shared(self.model, &names.expert(None, 1.0), rows, strength)?;
             let (uses, experts) = prompt_plan(&names, &choices, counts)?;
+            if let Some(stats) = &mut self.routing_stats {
+                for &picks in &choices {
+                    stats.record(layer, &Self::weighted_routes(picks)?)?;
+                }
+            }
             if let Some(profile) = &mut self.routing_counts {
                 for (total, n) in profile[layer].iter_mut().zip(counts) {
                     *total = total.saturating_add(n as u32);
@@ -1231,6 +1236,9 @@ impl DeepSeek41<'_> {
                 selected.copy_within(weakest + 1.., weakest);
             }
             let selected = &selected[..routed];
+            if let Some(stats) = &mut self.routing_stats {
+                stats.record(layer, selected)?;
+            }
             self.record_routed_experts(layer, selected);
             append_routes(&mut entries, token, selected, share, |id| {
                 self.gpu.has_cached_expert((layer, id))

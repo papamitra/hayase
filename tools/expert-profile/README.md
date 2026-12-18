@@ -1,0 +1,97 @@
+# DeepSeek V4.1 Flash expert profiles
+
+Collect full prefill routes on a public corpus, then change the domain or export
+format without rerunning the model. The raw JSON aggregates retain all six ranks
+and the normalized gate share. Only the final ranking is used for placement.
+The inference-time cache replacement policy stays unchanged.
+
+## R9700 recipe
+
+Run from this directory with Python 3.11+ and a release HIP build. The model
+and tokenizer must match DeepSeek V4.1 Flash 1214. This recipe targets the
+UD-IQ2_XXS checkpoint, 32 GB VRAM and 128 GB RAM. It needs an idle GPU.
+
+```sh
+uv venv .local/venv --python 3.12
+uv pip install --python .local/venv/bin/python -r requirements.txt
+source .local/venv/bin/activate
+python download.py
+python prepare.py --seed 1214 --tokens 300000 --window 15000
+run=.local/1214-300000-15000
+python generate.py "$run" --hayase ../../target/release/hayase --model "$first_shard"
+```
+
+Set `first_shard` to the full path of the first model shard. The 1,800-second
+timeout starts when Hayase launches. It excludes downloads and tokenization.
+For a smaller trial, lower `--tokens` and change the directory accordingly.
+Use a separate directory for each model or recipe. No service is stopped or
+started. All inputs and generated files under `.local/` are ignored by Git.
+
+The downloader checks SHA-256 digests from [sources.json](sources.json).
+The public datasets are [LLM-jp coding](https://huggingface.co/datasets/llm-jp/Synthetic-JP-EN-Coding-Dataset)
+(Apache-2.0, 45% of tokens), [Aratako creative writing](https://huggingface.co/datasets/Aratako/Japanese-Creative-Writing-39.6k)
+(MIT, 30%) and [Aratako roleplay](https://huggingface.co/datasets/Aratako/Synthetic-JP-10-Turns-Roleplay-Dialogues-Nemotron-4-1k)
+(Apache-2.0, 25%). The writing dataset may contain adult material.
+The [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) is downloaded separately.
+
+## Sampling and interpretation
+
+Only the messages column is sampled. Conversations are shuffled, concatenated
+within each domain and split into independent windows, so a window can start or
+end mid-conversation. Each starts with BOS. Role markers, assistant end-of-thinking
+and EOS count toward the budget. System and user messages count as prompt.
+Assistant answers are prefilled from the dataset. These are offline frequencies,
+not measured decode hits or DSpark verification traces. No answer is generated.
+The coding tags use kana in the first question to identify Japanese, default to
+English otherwise, and classify fenced code by language. Missing or ambiguous
+language tags fall into other. Inspect the per-group token counts before using
+rare subgroups for filtering.
+
+The offline option `--expert-stats-out FILE` (TOML `paths.expert_stats_out`)
+consumes one JSON object per line on stdin in batch mode. Each object has equal
+length arrays `ids` (exact token IDs including BOS) and `groups` (integer labels
+0–63). A line must fit one prefill chunk and the context. No BOS is added.
+Use full routing without prompt skip, DSpark, streaming or ABL for the reference
+recipe. The CLI still requires a positive max-tokens value. Progress is written
+to stderr. The output is created only after every layer processed every position.
+
+## Portable master and exports
+
+For separate preparation and inference hosts, transfer batch.jsonl and manifest.json
+together. Verify the batch SHA-256 against the manifest before running the command
+in [generate.py](generate.py). Place stats.json next to the matching manifest.
+The following commands require only the Python standard library.
+
+```sh
+python convert.py pack "$run" --model DeepSeek-V4.1-Flash-1214 --quantization UD-IQ2_XXS
+python convert.py export "$run/master.json" strp "$run/mixed.bin"
+python convert.py export "$run/master.json" counts "$run/expert_counts.txt"
+python convert.py export "$run/master.json" csv "$run/answers.csv" --side answer
+python convert.py export "$run/master.json" strp "$run/python.bin" --domain coding/ja/python
+python convert.py export "$run/master.json" cold64 "$run/cold.local.json" --domain creative
+python compare.py "$run/master.json" ../../src/models/deepseek41/strata/expert-profile.bin "$run/mixed.bin" --slots 1521 11844
+python -m unittest
+```
+
+* `master.json` v1 contains the model, quantization, recipe and groups. A group
+  holds a token denominator and a zero-based 40 × 384 array under `layers`.
+  Each entry has `ranks` (six integer hit counts in router order) and `share`
+  (sum of per-token weights divided by that token's sum of six weights).
+  Frequency in percent is 100 × sum(ranks) / group.tokens. For each layer,
+  the six rank totals must each equal group.tokens, as must the sum of shares
+  within floating point tolerance. The shared expert is excluded.
+* `--domain` selects a label prefix such as coding, coding/ja, creative or
+  roleplay. `--side` selects prompt, answer or both. Combined counts are sums,
+  so groups are weighted by their actual token counts.
+* `strp` writes [STRP v1](../../src/models/deepseek41/strata/README.md).
+  Pass the file directly to Hayase with `--expert-profile PATH` for global
+  placement. Use only with the same expert layout. STRP carries ranks only.
+* `counts` writes a layer ID and 384 space-separated hit counts on each line.
+  For the older placement policy run
+  `hayase --ds41-import-counts MODEL.gguf COUNTS.txt PROFILE.json`.
+* `cold64` writes 64 least-used IDs per layer, breaking ties by higher ID.
+  This is a separate optional approximation for `--dspark-cold-map`.
+  Validate KL independently before changing it.
+* `compare.py` reports top-set overlap and static in-sample coverage at the
+  supplied slot counts. It does not simulate cache replacement. For speed and
+  quality comparisons keep the same independent test inputs and filtering.

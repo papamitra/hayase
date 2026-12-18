@@ -12,3 +12,6 @@ routing.local.json
 # Local DSpark verification maps
 cold.local.json
 unused_64_per_layer.json
+
+/tools/expert-profile/.local/
+/tools/expert-profile/__pycache__/
