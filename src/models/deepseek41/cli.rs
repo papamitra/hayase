@@ -1018,6 +1018,15 @@ pub(in crate::models) fn run_session(
         .as_deref()
         .map(|path| routing_profile::read(&model, Path::new(path)))
         .transpose()?;
+    if placements
+        .as_ref()
+        .is_some_and(|p| p.cache_profile().global_order.is_some())
+        && (layer_lookahead || adaptive_iq > 0)
+    {
+        return Err(
+            "layer lookahead and adaptive IQ require an expert profile with measured counts".into(),
+        );
+    }
     let cold_experts = skip_from.zip(cold_count).map(|(rank, count)| {
         (
             rank,

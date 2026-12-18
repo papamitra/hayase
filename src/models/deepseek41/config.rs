@@ -1290,6 +1290,36 @@ mod tests {
     }
 
     #[test]
+    fn r9700_builtin_ranking_allows_local_overrides() {
+        for preset in ["configs/r9700.toml", "configs/r9700-fast.toml"] {
+            let cfg = printed(&["--config", preset, "--print-config"]);
+            assert_eq!(
+                cfg["paths"]["expert_profile"].as_str(),
+                Some("builtin:strata-ds")
+            );
+            let local = printed(&[
+                "--config",
+                preset,
+                "--expert-profile",
+                "local.json",
+                "--print-config",
+            ]);
+            assert_eq!(
+                local["paths"]["expert_profile"].as_str(),
+                Some("local.json")
+            );
+        }
+        for preset in ["configs/r9700-quality.toml", "configs/gb10.toml"] {
+            let cfg = printed(&["--config", preset, "--print-config"]);
+            assert!(
+                cfg.get("paths")
+                    .and_then(|v| v.get("expert_profile"))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn legacy_arguments_override_paths_without_repeating_flags() {
         let Action::Run(v) = run(&[
             "--config",

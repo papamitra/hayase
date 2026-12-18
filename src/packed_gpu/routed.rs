@@ -35,6 +35,8 @@ pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) counts: Option<&'a [Vec<u32>]>,
     pub(crate) placement: Option<&'a [ExpertLayerPlacement]>,
     pub(crate) warm: bool,
+    /// Initial (layer, expert) order across the whole model, hottest first.
+    pub(crate) global_order: Option<&'a [(usize, usize)]>,
     #[cfg(feature = "cuda")]
     pub(crate) warm_policy: WarmPolicy,
 }
@@ -159,6 +161,25 @@ fn capacities(layouts: &[Layout], counts: Option<&[Vec<u32>]>, budget: usize) ->
     sizes
 }
 
+// Stop at the first expert that does not fit. Each layer needs a slot for
+// misses, so fall back to the regular allocation if this budget is too small.
+fn global_capacities(
+    layouts: &[Layout],
+    order: &[(usize, usize)],
+    mut budget: usize,
+) -> Option<Vec<usize>> {
+    let mut sizes = vec![0; layouts.len()];
+    for &(l, _) in order {
+        let stride = layouts[l].stride;
+        if stride > budget {
+            break;
+        }
+        sizes[l] += 1;
+        budget -= stride;
+    }
+    (!sizes.contains(&0)).then_some(sizes)
+}
+
 fn placement_bytes(layouts: &[Layout], placement: &[ExpertLayerPlacement]) -> io::Result<usize> {
     if placement.len() != layouts.len() {
         return Err(io::Error::other(
@@ -277,6 +298,7 @@ pub(super) struct RoutedWeights {
     preloaded: usize,
     eviction: Eviction,
     profile_placement: bool,
+    pub(super) global_order: Option<Vec<(usize, usize)>>,
 }
 
 impl RoutedWeights {
@@ -354,8 +376,12 @@ impl RoutedWeights {
             .map(|layout| layout.stride)
             .max()
             .unwrap_or(0);
-        let (memory, sizes, applied) = loop {
-            let mut sizes = capacities(&layouts, counts, budget);
+        let (memory, sizes, applied, global) = loop {
+            let global = profile
+                .global_order
+                .and_then(|order| global_capacities(&layouts, order, budget));
+            let use_global = global.is_some();
+            let mut sizes = global.unwrap_or_else(|| capacities(&layouts, counts, budget));
             let default_bytes = layouts
                 .iter()
                 .zip(&sizes)
@@ -373,7 +399,14 @@ impl RoutedWeights {
                 return Ok(None);
             }
             match Buffer::new(bytes) {
-                Ok(buffer) => break (buffer, sizes, applied.map(|(placement, _)| placement)),
+                Ok(buffer) => {
+                    break (
+                        buffer,
+                        sizes,
+                        applied.map(|(placement, _)| placement),
+                        use_global,
+                    );
+                }
                 Err(error) if error.kind() == io::ErrorKind::OutOfMemory => budget = bytes / 2,
                 Err(error) => return Err(error),
             }
@@ -396,6 +429,11 @@ impl RoutedWeights {
             preloaded: 0,
             eviction: Eviction::default(),
             profile_placement: applied.is_some(),
+            global_order: if global {
+                profile.global_order.map(<[_]>::to_vec)
+            } else {
+                None
+            },
         };
         Ok(Some(cache))
     }
@@ -425,7 +463,11 @@ impl RoutedWeights {
             let mut experts = if let Some(placement) = placement {
                 placement[i].pinned_experts.clone()
             } else {
-                let fixed = profile.default_fixed_slots(self.layers[i].slots);
+                let fixed = if self.global_order.is_some() {
+                    0
+                } else {
+                    profile.default_fixed_slots(self.layers[i].slots)
+                };
                 let mut experts = counts
                     .filter(|_| fixed > 0)
                     .map_or_else(Vec::new, |counts| ranked_experts(&counts[i]));
@@ -435,7 +477,7 @@ impl RoutedWeights {
             let fixed = experts.len();
             if unranked {
                 experts.extend(0..self.layers[i].layout.experts);
-            } else if profile.warm
+            } else if (profile.warm || self.global_order.is_some())
                 && let Some(counts) = counts
             {
                 let mut extra = ranked_experts(&counts[i]);
@@ -656,6 +698,20 @@ mod tests {
     }
 
     #[test]
+    fn global_vram_uses_a_prefix_and_falls_back_if_a_layer_is_empty() {
+        let layouts = [4, 8].map(|stride| Layout {
+            stride,
+            sizes: [1; 3],
+            offsets: [0, 1, 2],
+            experts: 3,
+        });
+        let order = [(1, 2), (0, 0), (1, 1), (0, 2), (0, 1), (1, 0)];
+        assert_eq!(global_capacities(&layouts, &order, 16), Some(vec![1, 1]));
+        assert_eq!(global_capacities(&layouts, &order, 20), Some(vec![1, 2]));
+        assert_eq!(global_capacities(&layouts, &order, 11), None);
+    }
+
+    #[test]
     fn calibrated_placement_requires_valid_geometry_and_matching_budget() {
         let layouts = [Layout {
             offsets: [0, ALIGNMENT, 2 * ALIGNMENT],
@@ -707,6 +763,7 @@ mod tests {
             preloaded: 0,
             eviction: Eviction::default(),
             profile_placement: false,
+            global_order: None,
         };
         let lower = cache.claim(0, 0).unwrap();
         cache.complete(lower, true);
@@ -750,6 +807,7 @@ mod tests {
             preloaded: 0,
             eviction: Eviction::default(),
             profile_placement: false,
+            global_order: None,
         };
         let first = cache.claim(0, 0).expect("first slot is free");
         cache.complete(first, true);

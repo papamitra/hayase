@@ -89,6 +89,26 @@ fn place(
     budget: usize,
     reserved_bytes: impl Fn([usize; 3]) -> usize,
 ) -> (Vec<Placement>, usize) {
+    if let Some(order) = &vram.global_order {
+        let mut placements = Vec::new();
+        let mut used = 0;
+        for &(layer, expert) in order {
+            if let Some(sizes) = vram.missing_sizes(layer, expert) {
+                let stride = reserved_bytes(sizes);
+                if stride <= budget - used {
+                    placements.push(Placement {
+                        layer,
+                        expert,
+                        offset: used,
+                        sizes,
+                        stride,
+                    });
+                    used += stride;
+                }
+            }
+        }
+        return (placements, used);
+    }
     let mut ranks = counts
         .iter()
         .enumerate()

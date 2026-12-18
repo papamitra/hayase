@@ -4,7 +4,9 @@
 
 ## 未リリース
 
-- **DeepSeek V4.1のexpert配置**　`--ds41-import-counts` で手元の使用回数表をキャッシュ配置用のプロファイルに変換できます。`--dspark-skip-from` と `--dspark-cold-count` を併用すると、DSparkの検証時に順位が低く使用頻度も低いexpertのうち、SSDにしかないものだけを省きます。出力やSSD読み出し量が変わる場合があります。プリセットの既定値は変わりません。
+- **R9700の初期配置**　DefaultとFastでは、内蔵のStrata-DS順位表で全層のexpertをVRAMとRAMに配置し、VRAMの全枠を交換可能にしました。配置によりSSD読み出し量や出力が変わることがあります。従来の配置を使うには `--expert-profile` で手元のJSONを指定してください。
+
+- **DeepSeek V4.1のexpert配置**　`--ds41-import-counts` で手元の使用回数表をキャッシュ配置用のプロファイルに変換できます。`--dspark-skip-from` と `--dspark-cold-count` を併用すると、DSparkの検証時に順位が低く使用頻度も低いexpertのうち、SSDにしかないものだけを省きます。出力やSSD読み出し量が変わる場合があります。
 
 - **DeepSeek V4.1の投機デコード**　`--trigram-draft` を指定すると、直近の3トークンと同じ並びを履歴からさかのぼって探し、続くトークンを候補にします。候補数の上限は標準で5トークンです。DSparkを使ったときも一致率を更新します。既定では無効で、`--adaptive-ngram` とは併用できません。
 

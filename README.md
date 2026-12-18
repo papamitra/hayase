@@ -57,9 +57,15 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+### R9700 startup placement
+
+Default and Fast include the [Strata-DS ranking](src/models/deepseek41/strata/README.md). On R9700, omit `--expert-profile "$profile"` from the example above or pass `--expert-profile builtin:strata-ds`. An explicit local JSON profile takes precedence and uses the previous placement policy. GB10 and R9700 Quality defaults are unchanged.
+
+Hayase fills VRAM in global rank order, then fills RAM from the remaining experts. Every VRAM expert can be replaced. If the ranked allocation would leave a layer without a slot, Hayase falls back to the previous per-layer allocation. The bundled table contains ranks only. Layer lookahead and adaptive IQ require a JSON profile with measured counts.
+
 ### Import a local expert frequency table
 
-For DeepSeek V4.1 Flash, supply a local table for the same model revision and expert numbering. Each row contains a layer ID (0–39) and 384 unsigned 32-bit hit counts in expert ID order, separated by whitespace. No table is bundled or downloaded.
+For DeepSeek V4.1 Flash, supply a local table for the same model revision and expert numbering. Each row contains a layer ID (0–39) and 384 unsigned 32-bit hit counts in expert ID order, separated by whitespace. Hayase does not bundle or download hit counts.
 
 ```sh
 ./target/release/hayase --ds41-import-counts "$first_shard" /path/to/expert_counts.txt ./routing.local.json
@@ -184,6 +190,6 @@ The bundled vector is mrfakename’s published `abliteration-edit.npz` converted
 
 ## License
 
-Hayase is licensed under the MIT License. The bundled ggml codebooks and refusal suppression vector retain their own copyright and license notices. [Hayase license](LICENSE) · [ggml license](gpu/LICENSE.ggml) · [Vector license](assets/abl/LICENSE)
+Hayase is licensed under the MIT License. The bundled ggml codebooks and refusal suppression vector retain their own copyright and license notices. [Hayase license](LICENSE) · [ggml license](gpu/LICENSE.ggml) · [Vector license](assets/abl/LICENSE) · [Strata-DS](src/models/deepseek41/strata/LICENSE)
 
 [Usage](gpu/README.md)

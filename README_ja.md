@@ -57,9 +57,15 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
   --expert-profile "$profile" --dspark "$draft"
 ```
 
+### R9700の初期配置
+
+DefaultとFastは、[Strata-DSの順位表](src/models/deepseek41/strata/README.md)を内蔵しています。上の例でR9700を使う場合は `--expert-profile "$profile"` を省けます。明示する場合は `--expert-profile builtin:strata-ds` を指定します。手元のJSONを指定すると、従来の配置方式とその表を使います。GB10とR9700 Qualityの既定は変わりません。
+
+起動時は全層の順位に従ってVRAMを埋め、残りの上位をRAMに載せます。VRAMのexpertはすべて交換可能です。各層に1枠ずつ確保できない場合は従来の層別配分に戻ります。内蔵表には順位だけが入っています。層の先読みやadaptive IQには、使用回数を記録したJSONを指定してください。
+
 ### 手元のexpert使用回数表を取り込む
 
-DeepSeek V4.1 Flashの版とexpertの番号が一致する表を用意します。各行は層番号（0〜39）に続けて、expert ID順に384個の使用回数（符号なし32ビット整数）を空白で区切ります。Hayaseは表を同梱せず、自動取得もしません。
+DeepSeek V4.1 Flashの版とexpertの番号が一致する表を用意します。各行は層番号（0〜39）に続けて、expert ID順に384個の使用回数（符号なし32ビット整数）を空白で区切ります。使用回数表は同梱せず、自動取得もしません。
 
 ```sh
 ./target/release/hayase --ds41-import-counts "$first_shard" /path/to/expert_counts.txt ./routing.local.json
@@ -184,6 +190,6 @@ mrfakenameが公開した `abliteration-edit.npz` をAbyssのABL1形式に変換
 
 ## ライセンス
 
-Hayase本体はMITライセンスです。同梱のggmlコードブックと拒否抑制ベクトルには、それぞれの著作権表示とライセンスを添付しています。[Hayase本体](LICENSE) · [ggml](gpu/LICENSE.ggml) · [拒否抑制ベクトル](assets/abl/LICENSE)
+Hayase本体はMITライセンスです。同梱のggmlコードブックと拒否抑制ベクトルには、それぞれの著作権表示とライセンスを添付しています。[Hayase本体](LICENSE) · [ggml](gpu/LICENSE.ggml) · [拒否抑制ベクトル](assets/abl/LICENSE) · [Strata-DS](src/models/deepseek41/strata/LICENSE)
 
 [実行手順](gpu/README.md)

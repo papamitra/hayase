@@ -24,6 +24,8 @@ pub(super) struct Profile {
     host_counts: Option<Vec<Vec<u32>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<Vec<ExpertLayerPlacement>>,
+    #[serde(skip)]
+    global_order: Option<Vec<(usize, usize)>>,
 }
 
 impl Profile {
@@ -31,6 +33,7 @@ impl Profile {
         RoutedCacheProfile {
             counts: Some(&self.counts),
             placement: self.placement.as_deref(),
+            global_order: self.global_order.as_deref(),
             ..Default::default()
         }
     }
@@ -91,7 +94,48 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
-    parse(&read_bytes(path)?, routing_layout(model)?)
+    let layout = routing_layout(model)?;
+    if path == Path::new("builtin:strata-ds") {
+        return strata_profile(include_bytes!("strata/expert-profile.bin"), layout);
+    }
+    parse(&read_bytes(path)?, layout)
+}
+
+// STRP v1 stores both a permutation and its inverse. The scores below encode
+// order only; never use them as observed counts for frequency-based prediction.
+fn strata_profile(bytes: &[u8], layout: u64) -> io::Result<Profile> {
+    const N: usize = LAYERS * EXPERTS;
+    let error = || invalid("invalid bundled Strata-DS ranking");
+    if bytes.len() != 24 + 8 * N || &bytes[..4] != b"STRP" {
+        return Err(error());
+    }
+    let word =
+        |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    if [word(4), word(8), word(12), word(16), word(20)] != [1, LAYERS, EXPERTS, N, N] {
+        return Err(error());
+    }
+    let mut order = Vec::with_capacity(N);
+    let mut counts = vec![vec![0; EXPERTS]; LAYERS];
+    for rank in 0..N {
+        let pair = word(24 + 4 * rank);
+        let (layer, expert) = (pair & 0xffff, pair >> 16);
+        if layer >= LAYERS
+            || expert >= EXPERTS
+            || word(24 + 4 * (N + layer * EXPERTS + expert)) != rank
+        {
+            return Err(error());
+        }
+        order.push((layer, expert));
+        counts[layer][expert] = (N - rank) as u32;
+    }
+    Ok(Profile {
+        version: VERSION,
+        routing_layout: layout,
+        counts,
+        host_counts: None,
+        placement: None,
+        global_order: Some(order),
+    })
 }
 
 pub(super) struct ColdExperts(Vec<[bool; EXPERTS]>);
@@ -166,6 +210,7 @@ pub(super) fn write(model: &Gguf, path: &Path, counts: Vec<Vec<u32>>) -> io::Res
         counts,
         host_counts: None,
         placement: None,
+        global_order: None,
     };
     let mut bytes = serde_json::to_vec(&profile)?;
     bytes.push(b'\n');
@@ -180,6 +225,20 @@ pub(super) fn write(model: &Gguf, path: &Path, counts: Vec<Vec<u32>>) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_ranking_is_complete_and_consistent() {
+        let mut data = include_bytes!("strata/expert-profile.bin").to_vec();
+        let p = strata_profile(&data, 7).unwrap();
+        let order = p.cache_profile().global_order.unwrap();
+        assert_eq!(order.len(), 15360);
+        for (i, &(l, e)) in order.iter().enumerate() {
+            assert_eq!(p.host_counts()[l][e] as usize, order.len() - i);
+        }
+        data.copy_within(24..28, 28);
+        assert!(strata_profile(&data, 7).is_err());
+        assert!(strata_profile(&data[..23], 7).is_err());
+    }
 
     fn table() -> String {
         (0..LAYERS)
@@ -196,6 +255,7 @@ mod tests {
             counts: parse_counts(table().as_bytes()).unwrap(),
             host_counts: None,
             placement: None,
+            global_order: None,
         };
         assert_eq!(p.cache_profile().counts.unwrap()[3][0], 3);
         assert_eq!(p.host_counts()[LAYERS - 1][0], (LAYERS - 1) as u32);

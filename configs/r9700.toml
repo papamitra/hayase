@@ -1,6 +1,9 @@
 # Default with DSpark. Keep all six routes in computed prefill layers.
 extends = "r9700-quality.toml"
 
+[paths]
+expert_profile = "builtin:strata-ds"
+
 [engine]
 prefill_chunk = 16384
 prompt_skip = true
