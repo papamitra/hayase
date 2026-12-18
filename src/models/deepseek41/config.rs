@@ -63,6 +63,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.teacher_dir", "teacher-dir", Text),
     ("paths.stream_json", "stream-json", Text),
     ("paths.uncensor", "uncensor", Text),
+    ("paths.dspark_cold_map", "dspark-cold-map", Text),
     ("paths.expert_profile", "expert-profile", Text),
     ("paths.expert_profile_out", "expert-profile-out", Text),
     ("paths.expert_mirror", "expert-mirror", Text),
@@ -407,7 +408,12 @@ pub(super) fn validate_cold_policy(
     count: bool,
     profile: bool,
     dspark: bool,
+    map: bool,
+    ranked: bool,
 ) -> Result<()> {
+    if map && (rank || count || !dspark || !ranked || !profile) {
+        return Err("--dspark-cold-map requires --dspark, --expert-profile, positive --ssd-tail-keep and six decode routes, and conflicts with --dspark-skip-from and --dspark-cold-count".into());
+    }
     if !rank && !count {
         return Ok(());
     }
@@ -462,6 +468,17 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         values.contains_key("speculative.dspark_cold_count"),
         values.contains_key("paths.expert_profile"),
         values.contains_key("paths.dspark"),
+        values.contains_key("paths.dspark_cold_map"),
+        values
+            .get("engine.ssd_tail_keep")
+            .and_then(Value::as_integer)
+            .unwrap_or(0)
+            > 0
+            && values
+                .get("engine.decode_experts")
+                .and_then(Value::as_integer)
+                .unwrap_or(6)
+                == 6,
     )?;
     let adaptive = values["speculative.adaptive_ngram"].as_bool() == Some(true);
     let trigram = values["speculative.trigram_draft"].as_bool() == Some(true);
@@ -658,6 +675,34 @@ mod tests {
             panic!("expected a dry run")
         };
         toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn r9700_verification_map_requires_ranked_dspark() {
+        let mut args = vec![
+            "--config",
+            "configs/r9700.toml",
+            "--print-config",
+            "--dspark-cold-map",
+            "map.json",
+        ];
+        assert!(run(&args).is_err());
+        args.extend(["--dspark", "draft"]);
+        let cfg = printed(&args);
+        assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(3));
+        assert_eq!(
+            cfg["speculative"]["dspark_confidence"].as_float(),
+            Some(0.55)
+        );
+        for pair in [
+            ["--decode-experts", "5"],
+            ["--dspark-skip-from", "2"],
+            ["--dspark-cold-count", "64"],
+        ] {
+            let mut invalid = args.clone();
+            invalid.extend(pair);
+            assert!(run(&invalid).is_err());
+        }
     }
 
     #[test]

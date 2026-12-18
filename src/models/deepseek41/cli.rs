@@ -209,6 +209,7 @@ pub(in crate::models) fn run_session(
     let mut adaptive_iq = 0;
     let mut host_cache_limit = 0;
     let mut host_expert_file_pages = false;
+    let mut cold_map = None;
     let mut cold_count = None;
     let mut skip_from = None;
     let mut placements = None;
@@ -301,6 +302,7 @@ pub(in crate::models) fn run_session(
             || arg == "--adaptive-iq-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--host-expert-file-pages"
+            || arg == "--dspark-cold-map"
             || arg == "--expert-profile"
             || arg == "--expert-profile-out"
             || arg == "--weight-copy-stream"
@@ -716,9 +718,14 @@ pub(in crate::models) fn run_session(
             } else {
                 host_cache_limit = bytes;
             }
-        } else if arg == "--expert-profile" || arg == "--expert-profile-out" {
+        } else if arg == "--expert-profile"
+            || arg == "--expert-profile-out"
+            || arg == "--dspark-cold-map"
+        {
             let slot = if arg == "--expert-profile" {
                 &mut placements
+            } else if arg == "--dspark-cold-map" {
+                &mut cold_map
             } else {
                 &mut counts_output
             };
@@ -838,6 +845,8 @@ pub(in crate::models) fn run_session(
         cold_count.is_some(),
         placements.is_some(),
         draft_path.is_some(),
+        cold_map.is_some(),
+        ssd_tail_keep > 0 && decode_experts == super::TOP_EXPERTS,
     )?;
     if skip_from.is_some() && expert_mode != ExpertMode::Q8 {
         return Err("--dspark-skip-from requires Q8 expert mode".into());
@@ -1027,15 +1036,21 @@ pub(in crate::models) fn run_session(
             "layer lookahead and adaptive IQ require an expert profile with measured counts".into(),
         );
     }
-    let cold_experts = skip_from.zip(cold_count).map(|(rank, count)| {
-        (
-            rank,
-            placements
-                .as_ref()
-                .expect("validated profile")
-                .coldest(count),
-        )
-    });
+    let cold_experts = if let Some(path) = cold_map {
+        Some(routing_profile::VerificationFilter::AfterTail(
+            routing_profile::ColdExperts::read_map(Path::new(&path))?,
+        ))
+    } else {
+        skip_from.zip(cold_count).map(|(rank, count)| {
+            routing_profile::VerificationFilter::Replace(
+                rank,
+                placements
+                    .as_ref()
+                    .expect("validated profile")
+                    .coldest(count),
+            )
+        })
+    };
     let draft_weights = draft_path
         .as_deref()
         .map(|path| dspark::DraftCheckpoint::open(Path::new(path)))

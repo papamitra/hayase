@@ -8,3 +8,7 @@
 /configs/local.toml
 expert_counts.txt
 routing.local.json
+
+# Local DSpark verification maps
+cold.local.json
+unused_64_per_layer.json

@@ -1203,7 +1203,9 @@ impl DeepSeek41<'_> {
         let routes = routed + 1;
         let mut entries = Vec::with_capacity(tokens * routes);
         // V4.1 uses scored routes here. Draft experts have a separate plan.
-        let masked = verification && self.dspark_cold_experts.is_some();
+        use super::routing_profile::VerificationFilter;
+        let filter = self.dspark_cold_experts.as_ref().filter(|_| verification);
+        let masked = matches!(filter, Some(VerificationFilter::Replace(..)));
         let share = if !masked && (tokens == 1 || verification) {
             self.tail_skip_w
         } else {
@@ -1234,7 +1236,8 @@ impl DeepSeek41<'_> {
                 self.gpu.has_cached_expert((layer, id))
             });
         }
-        if let Some((rank, map)) = self.dspark_cold_experts.as_ref().filter(|_| verification) {
+        let filter = self.dspark_cold_experts.as_ref().filter(|_| verification);
+        if let Some(VerificationFilter::Replace(rank, map)) = filter {
             prune_mapped(&mut entries, *rank, map.layer(layer), |id| {
                 self.gpu.has_cached_expert((layer, id))
             });
@@ -1247,6 +1250,12 @@ impl DeepSeek41<'_> {
                 |id| self.gpu.cached_route(layer, id),
                 |id| self.gpu.has_cached_expert((layer, id)),
             );
+            // Original router slots survive tail pruning. Keep the first route.
+            if let Some(VerificationFilter::AfterTail(map)) = filter {
+                prune_mapped(&mut entries, 2, map.layer(layer), |id| {
+                    self.gpu.has_cached_expert((layer, id))
+                });
+            }
             if self.decode_experts < TOP_EXPERTS {
                 cap_ranked_routes(&mut entries, self.decode_experts);
             }

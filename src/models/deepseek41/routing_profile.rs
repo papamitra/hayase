@@ -140,7 +140,36 @@ fn strata_profile(bytes: &[u8], layout: u64) -> io::Result<Profile> {
 
 pub(super) struct ColdExperts(Vec<[bool; EXPERTS]>);
 
+pub(super) enum VerificationFilter {
+    Replace(usize, ColdExperts),
+    AfterTail(ColdExperts),
+}
+
 impl ColdExperts {
+    pub(super) fn read_map(path: &Path) -> io::Result<Self> {
+        Self::parse_map(&read_bytes(path)?)
+    }
+
+    fn parse_map(bytes: &[u8]) -> io::Result<Self> {
+        let rows: Vec<Vec<usize>> = serde_json::from_slice(bytes)?;
+        if rows.len() != LAYERS {
+            return Err(invalid("DSpark cold map requires one row per layer"));
+        }
+        let mut mask = vec![[false; EXPERTS]; LAYERS];
+        for (row, ids) in mask.iter_mut().zip(rows) {
+            if ids.len() != 64 {
+                return Err(invalid("DSpark cold map requires 64 IDs per layer"));
+            }
+            for id in ids {
+                if id >= EXPERTS || row[id] {
+                    return Err(invalid("duplicate or out-of-range DSpark cold expert"));
+                }
+                row[id] = true;
+            }
+        }
+        Ok(Self(mask))
+    }
+
     pub(super) fn layer(&self, layer: usize) -> &[bool; EXPERTS] {
         &self.0[layer]
     }
@@ -220,6 +249,22 @@ pub(super) fn write(model: &Gguf, path: &Path, counts: Vec<Vec<u32>>) -> io::Res
         .mode(0o600)
         .open(path)?
         .write_all(&bytes)
+}
+
+#[test]
+fn cold_map_checks_each_layer() {
+    let parse = |v: &[Vec<usize>]| ColdExperts::parse_map(&serde_json::to_vec(v).unwrap());
+    let mut rows = vec![(0..64).collect::<Vec<_>>(); LAYERS];
+    rows[1][0] = EXPERTS - 1;
+    let map = parse(&rows).unwrap();
+    assert!(map.layer(0)[0] && !map.layer(1)[0] && map.layer(1)[EXPERTS - 1]);
+    assert!(parse(&rows[1..]).is_err());
+    for id in [1, EXPERTS] {
+        rows[1][0] = id;
+        assert!(parse(&rows).is_err());
+    }
+    rows[1].remove(0);
+    assert!(parse(&rows).is_err());
 }
 
 #[cfg(test)]

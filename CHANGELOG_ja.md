@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **R9700のDSpark**　Defaultの候補幅を4から3、信頼度を0.45から0.55に変更しました。Fastは従来どおりです。任意のローカルファイルを `--dspark-cold-map` で指定すると、検証時のSSD読み出しをさらに削減できます。出力が変わる場合があります。
+
 - **R9700の初期配置**　DefaultとFastでは、内蔵のStrata-DS順位表で全層のexpertをVRAMとRAMに配置し、VRAMの全枠を交換可能にしました。配置によりSSD読み出し量や出力が変わることがあります。従来の配置を使うには `--expert-profile` で手元のJSONを指定してください。
 
 - **DeepSeek V4.1のexpert配置**　`--ds41-import-counts` で手元の使用回数表をキャッシュ配置用のプロファイルに変換できます。`--dspark-skip-from` と `--dspark-cold-count` を併用すると、DSparkの検証時に順位が低く使用頻度も低いexpertのうち、SSDにしかないものだけを省きます。出力やSSD読み出し量が変わる場合があります。

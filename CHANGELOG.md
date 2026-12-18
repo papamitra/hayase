@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark.** Default now proposes up to 3 tokens at confidence 0.55 (previously 4 at 0.45). Fast is unchanged. An optional local `--dspark-cold-map` can further reduce SSD reads during verification and may change output.
+
 - **R9700 startup placement.** Default and Fast use the bundled Strata-DS ranking across all layers to fill VRAM and RAM. All VRAM expert slots are replaceable. SSD reads and output may change. Pass a local JSON file with `--expert-profile` to keep the previous placement policy.
 
 - **DeepSeek V4.1 expert placement.** Convert local hit counts with `--ds41-import-counts` and use the resulting profile for cache placement. The optional `--dspark-skip-from` and `--dspark-cold-count` pair limits DSpark verification skips to low-ranked, infrequently used experts available only on disk. Output and SSD reads may change.

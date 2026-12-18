@@ -12,3 +12,7 @@ ssd_skip_coverage_pct = 0
 [cache]
 vram_mib = 24640
 route_history = false
+
+[speculative]
+dspark_width = 4
+dspark_confidence = 0.45

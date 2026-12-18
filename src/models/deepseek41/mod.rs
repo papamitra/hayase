@@ -504,7 +504,7 @@ pub struct DeepSeek41<'a> {
     q8_engram: bool,
     expert_mode: ExpertMode,
     max_cold_share: f32,
-    dspark_cold_experts: Option<(usize, routing_profile::ColdExperts)>,
+    dspark_cold_experts: Option<routing_profile::VerificationFilter>,
     fast_verify: bool,
     auto_verify: bool,
     lookahead: Option<prefill::Lookahead>,

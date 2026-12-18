@@ -2,7 +2,7 @@
 
 ## Six-turn streaming sessions
 
-GB10 was measured on 2026-12-17 at `bea611a`. R9700 results are unchanged from 2026-12-16 at `3652bf9`. The tables and CSV retain the names used for those runs. **GB10 Tuned is now the default.** The GB10 Default rows describe the previous six-route preset. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
+GB10 was measured on 2026-12-17 at `bea611a`. R9700 results are unchanged from 2026-12-16 at `3652bf9`. The R9700 runs predate the bundled Strata-DS placement and the change to width 3 and confidence 0.55 for Default. They did not use an external DSpark cold map. The tables and CSV retain the names used for those runs. **GB10 Tuned is now the default.** The GB10 Default rows describe the previous six-route preset. This test estimates the cumulative output speed shown in the dsh chat footer. It uses the Hayase OpenAI-compatible API over loopback. The client imitates the timing of dsh 0.3.0-rc.1. The test ran once per configuration with synthetic requests, without the dsh application, external tools or a user workspace.
 
 | GPU | Configuration | Turns | Output tokens | First prefill (tok/s) | Session TPS (tok/s) | Per-turn range | DSpark acceptance |
 |---|---|---:|---:|---:|---:|---:|---:|
