@@ -1,3 +1,5 @@
+#[cfg(feature = "model-nemochonk")]
+mod nemochonk;
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
@@ -16,6 +18,11 @@ pub fn dispatch(
     args: &mut impl Iterator<Item = OsString>,
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "model-nemochonk")]
+    if command == Some(OsStr::new("--nc-probe")) {
+        nemochonk::probe(args, output)?;
+        return Ok(true);
+    }
     #[cfg(feature = "model-deepseek41")]
     if matches!(
         command.and_then(OsStr::to_str),

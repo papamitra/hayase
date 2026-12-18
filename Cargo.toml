@@ -19,6 +19,7 @@ hip = ["dep:libc", "dep:io-uring"]
 cuda = ["dep:libc", "dep:io-uring"]
 packed-gguf = ["dep:rayon", "dep:serde"]
 model-deepseek41 = ["packed-gguf", "dep:serde_json", "dep:toml"]
+model-nemochonk = ["dep:serde_json", "dep:serde"]
 
 [dependencies]
 deepseek-recipe = { version = "0.2.0", optional = true }

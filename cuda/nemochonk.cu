@@ -1,0 +1,127 @@
+// GB10 single-token routing. All buffers are supplied by the model runtime.
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cuda_bf16.h>
+
+namespace {
+__device__ float warp_sum(float x) {
+    for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffff, x, d);
+    return x;
+}
+
+template<int Cols, bool Sigmoid>
+__global__ void dense(const __nv_bfloat16* w, const float* x, float* scores) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    float sum = 0;
+    for (int i = threadIdx.x % 32; i < Cols; i += 32)
+        sum = fmaf(__bfloat162float(w[row*Cols+i]), x[i], sum);
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) scores[row] = Sigmoid ? 1.f / (1.f + expf(-sum)) : sum;
+}
+
+// Bias affects ranking only. Keep the original sigmoid for normalization.
+__global__ void select_routes(const float* scores, const float* bias, int* ids, float* weights) {
+    int lane = threadIdx.x;
+    float best[16];
+    for (int j=0; j<16; ++j) best[j] = scores[j*32+lane] + bias[j*32+lane];
+    float denom = 0;
+    for (int k=0; k<10; ++k) {
+        int id = lane;
+        float value = best[0];
+        for (int j=1; j<16; ++j)
+            if (best[j] > value) { value = best[j]; id = j*32+lane; }
+        for (int d=16; d; d>>=1) {
+            float v = __shfl_xor_sync(0xffffffff, value, d);
+            int i = __shfl_xor_sync(0xffffffff, id, d);
+            if (v > value || (v == value && i < id)) { value = v; id = i; }
+        }
+        if (lane == id % 32) best[id/32] = -CUDART_INF_F;
+        if (lane == 0) { ids[k] = id; weights[k] = scores[id]; denom += scores[id]; }
+    }
+    if (lane == 0)
+        for (int k=0; k<10; ++k) weights[k] *= 3.16f / denom;
+}
+
+// Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
+__device__ float fp4(unsigned v) {
+    constexpr float levels[] = {0,.5f,1,1.5f,2,3,4,6};
+    return (v & 8) ? -levels[v & 7] : levels[v & 7];
+}
+
+template<int Rows, int Cols>
+__global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    int slot = blockIdx.y;
+    const unsigned char* matrix = bank + size_t(ids[slot]) * (4096*408);
+    const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/32);
+    if constexpr (Cols == 4096) x += slot*Cols;
+    float sum = 0;
+    for (int i=threadIdx.x%32; i<Cols/2; i+=32) {
+        unsigned pair = matrix[row*(Cols/2)+i];
+        float dot = fp4(pair)*x[2*i] + fp4(pair>>4)*x[2*i+1];
+        sum = fmaf(dot, ldexpf(1.f, int(scale[i/16])-127), sum);
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x%32 == 0) y[slot*Rows+row] = sum;
+}
+}
+
+extern "C" int nc_route(const __nv_bfloat16* w, const float* x, const float* bias,
+                        float* scratch, int* ids, float* weights) {
+    dense<3072,true><<<128,128>>>(w,x,scratch);
+    select_routes<<<1,32>>>(scratch,bias,ids,weights);
+    return cudaGetLastError();
+}
+extern "C" int nc_w1(const unsigned char* bank, const int* ids, const float* x, float* y) {
+    project<4096,768><<<dim3(1024,10),128>>>(bank,ids,x,y);
+    return cudaGetLastError();
+}
+
+namespace {
+__global__ void activate(float* x) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    float v = 16.f * tanhf(fmaxf(0.f, x[i]) / 16.f);
+    x[i] = v*v;
+}
+__global__ void reduce(const float* parts, const float* weights, float* out) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    float sum = 0;
+    for (int k=0; k<10; ++k) sum = fmaf(parts[k*768+i],weights[k],sum);
+    out[i] = sum;
+}
+}
+extern "C" int nc_down(const unsigned char* bank, const int* ids, const float* weights,
+                        float* hidden, float* parts, float* out) {
+    activate<<<160,256>>>(hidden);
+    project<768,4096><<<dim3(192,10),128>>>(bank,ids,hidden,parts);
+    reduce<<<3,256>>>(parts,weights,out);
+    return cudaGetLastError();
+}
+
+namespace {
+__global__ void norm(float* x, const __nv_bfloat16* weight) {
+    __shared__ float sums[8];
+    int i = threadIdx.x;
+    float sq = 0;
+    for (int j=i; j<768; j+=256) sq = fmaf(x[j], x[j], sq);
+    sq = warp_sum(sq);
+    if (i%32 == 0) sums[i/32] = sq;
+    __syncthreads();
+    if (i < 32) {
+        float total = warp_sum(i < 8 ? sums[i] : 0.f);
+        if (!i) sums[0] = rsqrtf(total/768.f + 1e-5f);
+    }
+    __syncthreads();
+    for (int j=i; j<768; j+=256) x[j] *= sums[0]*__bfloat162float(weight[j]);
+}
+}
+extern "C" int nc_latent_in(const __nv_bfloat16* w, const float* x, float* y) {
+    dense<3072,false><<<192,128>>>(w,x,y);
+    return cudaGetLastError();
+}
+extern "C" int nc_latent_out(const __nv_bfloat16* w, const __nv_bfloat16* scale,
+                             float* x, float* y) {
+    norm<<<1,256>>>(x,scale);
+    dense<768,false><<<768,128>>>(w,x,y);
+    return cudaGetLastError();
+}

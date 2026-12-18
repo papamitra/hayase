@@ -34,6 +34,36 @@ fn main() {
         (false, false) => return,
         (true, true) => panic!("select one of the hip and cuda features"),
     };
+    if env::var_os("CARGO_FEATURE_MODEL_NEMOCHONK").is_some() && backend == "cuda" {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let cuda =
+            PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
+        println!("cargo:rerun-if-changed=cuda/nemochonk.cu");
+        assert!(
+            Command::new(cuda.join("bin/nvcc"))
+                .args([
+                    "-std=c++17",
+                    "-O3",
+                    "-arch=sm_121",
+                    "-Xcompiler=-fPIC",
+                    "--lib",
+                    "cuda/nemochonk.cu",
+                    "-o"
+                ])
+                .arg(out.join("libnc_gpu.a"))
+                .status()
+                .expect("nvcc")
+                .success()
+        );
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            cuda.join("lib64").display()
+        );
+        println!("cargo:rustc-link-lib=static=nc_gpu");
+        println!("cargo:rustc-link-lib=cudart");
+        println!("cargo:rustc-link-lib=stdc++");
+    }
     if env::var_os("CARGO_FEATURE_PACKED_GGUF").is_none() {
         return;
     }

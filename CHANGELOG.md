@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 12 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Full text generation is not available yet.
 ## 0.3.3 (2026-12-18)
 
 - **R9700.** Default uses the bundled Strata-DS ranking, up to 101 GiB for the host expert cache and a 22,592 MiB VRAM weight budget. It keeps RAM experts through rank five and reads more SSD experts to improve accuracy. The SSD coverage threshold is 75% or 85% with a DSpark cold map. Restore the previous routing limits with `--host-tail-keep 4 --ssd-skip-coverage-pct 60`.
