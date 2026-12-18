@@ -155,6 +155,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("speculative.auto_verify", "auto-verify", OFF),
     ("speculative.fast_verify", "fast-verify", OFF),
     ("speculative.cost_draft", "cost-draft", OFF),
+    ("speculative.dspark_cumulative", "dspark-cumulative", OFF),
     ("speculative.dspark_gumbel", "dspark-gumbel", OFF),
     ("cache.route_history", "route-history", OFF),
     ("io.layer_lookahead", "layer-lookahead", OFF),
@@ -739,7 +740,7 @@ mod tests {
         assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(3));
         assert_eq!(
             cfg["speculative"]["dspark_confidence"].as_float(),
-            Some(0.55)
+            Some(0.35)
         );
         for pair in [
             ["--decode-experts", "5"],
@@ -946,6 +947,7 @@ mod tests {
                 else {
                     panic!("expected model invocation")
                 };
+                assert_eq!(argv.iter().any(|a| a == "--dspark-cumulative"), tuned);
                 assert_eq!(argv.iter().any(|a| a == "--dspark-gumbel"), tuned && server);
             }
         }

@@ -16,6 +16,7 @@ host_expert_mib = 100352
 route_history = false
 
 [speculative]
+dspark_cumulative = false
 dspark_gumbel = false
 dspark_width = 4
 dspark_confidence = 0.45

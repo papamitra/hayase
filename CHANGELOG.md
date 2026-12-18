@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark.** Default now limits draft length using cumulative confidence (0.35). This can change verification batches and output. Restore the previous rule with `--no-dspark-cumulative --dspark-confidence 0.55`.
+
 - **R9700 decode.** Short batches now sum expert outputs and update the residual streams in one GPU kernel. This saves an intermediate write and a kernel launch while preserving the order of additions.
 
 - **R9700 sampling.** Default shares Gumbel noise between the server and DSpark for unfiltered temperature-1 sampling without penalties. This can improve draft acceptance and changes fixed-seed output. Use `--no-dspark-gumbel` for the previous sampler.

@@ -29,5 +29,6 @@ fast_verify = true
 dspark_cache_mib = 1241
 dspark_host_cache_mib = 4300
 dspark_width = 3
-dspark_confidence = 0.55
+dspark_cumulative = true
+dspark_confidence = 0.35
 dspark_backoff = 0

@@ -276,6 +276,7 @@ pub(in crate::models) fn run_session(
     let mut draft_cache = None;
     let mut draft_host_cache = None;
     let mut draft_confidence = None;
+    let mut cumulative = false;
     let mut max_draft_width = None;
     let mut max_draft_backoff = None;
     let mut expert_mode = None;
@@ -375,6 +376,7 @@ pub(in crate::models) fn run_session(
             || arg == "--dspark"
             || arg == "--dspark-cache-mib"
             || arg == "--dspark-host-cache-mib"
+            || arg == "--dspark-cumulative"
             || arg == "--dspark-confidence"
             || arg == "--dspark-cold-count"
             || arg == "--dspark-skip-from"
@@ -650,6 +652,8 @@ pub(in crate::models) fn run_session(
                 return Err("pass --dspark only once".into());
             }
             draft_path = Some(args.next().ok_or("--dspark requires a draft GGUF path")?);
+        } else if arg == "--dspark-cumulative" {
+            cumulative = true;
         } else if arg == "--dspark-confidence" {
             draft_confidence = Some(
                 args.next()
@@ -788,6 +792,9 @@ pub(in crate::models) fn run_session(
     }
     if dspark_gumbel && (draft_path.is_none() || !serving) {
         return Err("--dspark-gumbel requires the server and --dspark".into());
+    }
+    if cumulative && draft_path.is_none() {
+        return Err("--dspark-cumulative requires --dspark".into());
     }
     if draft_confidence.is_some() && draft_path.is_none() {
         return Err("--dspark-confidence requires --dspark".into());
@@ -1556,6 +1563,7 @@ pub(in crate::models) fn run_session(
             "dspark": drafter.as_ref().map(|draft| json!({
                 "width": dspark_width,
                 "min_confidence": draft_confidence,
+                "cumulative": cumulative,
                 "max_backoff_tokens": max_draft_backoff,
                 "dense_weight_bytes": draft.weight_bytes(),
                 "resident_expert_batch_bytes": draft.resident_expert_batch_bytes(),
@@ -1604,6 +1612,7 @@ pub(in crate::models) fn run_session(
         cost_draft,
         dspark_width,
         draft_confidence,
+        cumulative,
         max_draft_backoff,
     };
     #[cfg(feature = "teacher-bench")]
@@ -1922,6 +1931,7 @@ struct GenerationSettings {
     cost_draft: bool,
     dspark_width: usize,
     draft_confidence: f32,
+    cumulative: bool,
     max_draft_backoff: usize,
 }
 
@@ -1974,6 +1984,7 @@ fn generate(
         cost_draft,
         dspark_width,
         draft_confidence,
+        cumulative,
         max_draft_backoff,
     } = *settings;
     engine.gpu.start_sampling(sampling, &prompt)?;
@@ -2150,7 +2161,7 @@ fn generate(
             dspark_commit_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
             proposed.extend(
                 draft
-                    .propose(engine, token, width, draft_confidence)?
+                    .propose(engine, token, width, draft_confidence, cumulative)?
                     .iter()
                     .map(|candidate| candidate.token)
                     .take_while(|&id| id != eos),

@@ -671,6 +671,25 @@ pub struct Candidate {
     pub confidence: f32,
 }
 
+// SpecDec++ (https://arxiv.org/abs/2405.19715): only the cumulative
+// stopping rule. Use DSpark scores as conditional acceptance estimates
+// without a trained predictor. Target verification remains unchanged.
+fn proposal_score(previous: f32, confidence: f32, cumulative: bool) -> f32 {
+    if cumulative {
+        previous * confidence
+    } else {
+        confidence
+    }
+}
+
+#[test]
+fn confidence_accumulates_only_within_a_proposal() {
+    let first = proposal_score(1.0, 0.5, true);
+    assert_eq!(first, 0.5);
+    assert_eq!(proposal_score(first, 0.5, true), 0.25);
+    assert_eq!(proposal_score(first, 0.5, false), 0.5);
+}
+
 pub struct Drafter<'a> {
     rows: DraftRows,
     heat: Option<Box<[[f32; EXPERTS]; STAGES]>>,
@@ -802,6 +821,7 @@ impl Drafter<'_> {
         pending: u32,
         count: usize,
         min_confidence: f32,
+        cumulative: bool,
     ) -> io::Result<Vec<Candidate>> {
         if pending as usize >= VOCAB
             || !(1..=BLOCK).contains(&count)
@@ -873,6 +893,7 @@ impl Drafter<'_> {
         }
         let mut previous = pending;
         let mut candidates = Vec::with_capacity(count);
+        let mut score = 1.0;
         let mut markov = [0.0; MARKOV];
         let mut packed_markov = [0; MARKOV * size_of::<u16>()];
         let mut projected = 0..0;
@@ -902,7 +923,8 @@ impl Drafter<'_> {
             if !confidence.is_finite() {
                 return Err(invalid("DSpark returned non-finite confidence"));
             }
-            if confidence < min_confidence {
+            score = proposal_score(score, confidence, cumulative);
+            if score < min_confidence {
                 break;
             }
             // The target samples in descending probability order. Large draws
