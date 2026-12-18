@@ -226,18 +226,28 @@ __global__ void prepare_residual(const float* streams, const float* previous,
 }
 
 // A thread reads and updates the same feature in every stream.
-template <bool Ordered>
+// https://arxiv.org/abs/2505.22758 (FlashFormer). Fuse just the
+// short expert reduction and residual update, preserving router order.
+template <bool Ordered, bool Reduce = false>
 __global__ void expand_residual(float* streams, const float* update,
-    const float* coefficients, unsigned width) {
+    const float* coefficients, unsigned width, unsigned routes, uint64_t active) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const unsigned token = blockIdx.y;
     streams += token * ResidualStreams * width;
-    update += token * width;
+    update += token * (Reduce ? routes : 1) * width;
     coefficients += token * 2 * ResidualStreams * (ResidualStreams + 2);
     float original[ResidualStreams];
     for (unsigned src = 0; src < ResidualStreams; ++src) original[src] = streams[src * width + i];
-    const float delta = update[i];
+    float delta;
+    if constexpr (Reduce) {
+        active >>= token * routes;
+        delta = (active & 1) ? update[i] : 0.f;
+        for (unsigned r = 1; r < routes; ++r)
+            delta += (active & (1ull << r)) ? update[r * width + i] : 0.f;
+    } else {
+        delta = update[i];
+    }
     for (unsigned dst = 0; dst < ResidualStreams; ++dst) {
         float value = __fmul_rn(delta, coefficients[ResidualStreams + dst]);
         for (unsigned src = 0; src < ResidualStreams; ++src) {

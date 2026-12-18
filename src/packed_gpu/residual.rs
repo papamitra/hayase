@@ -439,6 +439,41 @@ impl PackedMatvec {
         Ok(())
     }
 
+    #[cfg(feature = "hip")]
+    pub(super) fn expand_routes(
+        &mut self,
+        part: usize,
+        parts: *const c_void,
+        rows: usize,
+        routes: usize,
+        active: u64,
+    ) -> io::Result<()> {
+        unsafe extern "C" {
+            fn ds_gpu_expand_routes(
+                streams: *mut c_void,
+                parts: *const c_void,
+                coefficients: *const c_void,
+                width: u32,
+                rows: u32,
+                routes: u32,
+                active: u64,
+            ) -> i32;
+        }
+        let state = self.residual();
+        let (dst, coef, width) = (state.streams(0), state.coefficients(0, part), state.width);
+        self.launch("reduce expert routes and expand residual", |_| unsafe {
+            ds_gpu_expand_routes(
+                dst,
+                parts,
+                coef,
+                width as u32,
+                rows as u32,
+                routes as u32,
+                active,
+            )
+        })
+    }
+
     pub(super) fn expand_residual(
         &mut self,
         row: usize,
@@ -514,6 +549,50 @@ mod tests {
             .map(|i| (i % 41) as f32 * 0.03125)
             .collect();
         gpu.upload_activation(gpu.residual().parameters.address, &parameters)?;
+
+        #[cfg(feature = "hip")]
+        for (rows, routes, mask) in [
+            (1, 7, 0x7f_u64),
+            (4, 7, 0x039f7a7),
+            (8, 8, 0x8181818181818181),
+        ] {
+            let values: Vec<_> = (0..rows * routes * WIDTH)
+                .map(|i| {
+                    if mask & (1 << (i / WIDTH)) == 0 {
+                        f32::NAN
+                    } else {
+                        ((i * 101 % 499) as f32 - 249.) / 13.
+                    }
+                })
+                .collect();
+            let parts = buffer(values.len())?;
+            gpu.upload_activation(parts.address, &values)?;
+            let mut delta = vec![0f32; rows * WIDTH];
+            for (slot, v) in values.chunks_exact(WIDTH).enumerate() {
+                let start = slot / routes * WIDTH;
+                for (x, &y) in delta[start..start + WIDTH].iter_mut().zip(v) {
+                    *x += if y.is_nan() { 0. } else { y };
+                }
+            }
+            let updates = buffer(delta.len())?;
+            gpu.upload_activation(updates.address, &delta)?;
+            let streams: Vec<_> = (0..rows * columns).map(|i| (i % 29) as f32 / 11.).collect();
+            gpu.write_residual_streams(0, &streams)?;
+            gpu.prepare_residuals(0..rows, 1, 1e-6, 1e-6)?;
+            gpu.expand_residual(0, rows, 1, updates.address)?;
+            let mut expected = vec![0.; streams.len()];
+            gpu.read_residual_streams(0, &mut expected)?;
+            gpu.write_residual_streams(0, &streams)?;
+            gpu.expand_routes(1, parts.address, rows, routes, mask)?;
+            let mut actual = vec![0.; streams.len()];
+            gpu.read_residual_streams(0, &mut actual)?;
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+            );
+        }
 
         let run = |gpu: &mut PackedMatvec, batch| -> io::Result<Vec<u32>> {
             for row in 0..ROWS {

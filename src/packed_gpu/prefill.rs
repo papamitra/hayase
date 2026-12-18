@@ -264,6 +264,11 @@ impl PrefillScratch {
     }
 }
 
+enum Reduction<'a> {
+    Sum(Option<&'a [f32]>),
+    Residual(usize),
+}
+
 pub(crate) enum SharedExpertEdit<'a> {
     Host(&'a dyn Fn(&mut [f32])),
     Device(f32),
@@ -417,8 +422,20 @@ impl PackedMatvec {
         edit_shared: Option<SharedExpertEdit<'_>>,
         output_scales: Option<&[f32]>,
     ) -> io::Result<Vec<f32>> {
-        let (out, count) =
-            self.enqueue_prefill_experts(model, inputs, uses, experts, edit_shared, output_scales)?;
+        let count = self.enqueue_prefill_experts(
+            model,
+            inputs,
+            uses,
+            experts,
+            edit_shared,
+            Reduction::Sum(output_scales),
+        )?;
+        let out = self
+            .prefill
+            .as_ref()
+            .expect("checked prefill scratch")
+            .output
+            .address;
         let mut result = vec![0.0f32; count];
         self.download_bytes(
             out,
@@ -437,20 +454,21 @@ impl PackedMatvec {
         experts: &[PrefillExpert<'_>],
         shared_strength: f32,
     ) -> io::Result<()> {
-        let rows = match inputs {
-            ExpertInputs::Residual { rows, .. } => rows,
-            ExpertInputs::SharedReady(rows) => rows,
-            _ => return Err(io::Error::other("expected residual inputs")),
-        };
-        let (out, _) = self.enqueue_prefill_experts(
+        if !matches!(
+            inputs,
+            ExpertInputs::Residual { .. } | ExpertInputs::SharedReady(_)
+        ) {
+            return Err(io::Error::other("expected residual inputs"));
+        }
+        self.enqueue_prefill_experts(
             model,
             inputs,
             uses,
             experts,
             Some(SharedExpertEdit::Device(shared_strength)),
-            None,
+            Reduction::Residual(part),
         )?;
-        self.expand_residual(0, rows, part, out)
+        Ok(())
     }
 
     fn enqueue_prefill_experts(
@@ -460,10 +478,9 @@ impl PackedMatvec {
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
         edit_shared: Option<SharedExpertEdit<'_>>,
-        output_scales: Option<&[f32]>,
-    ) -> io::Result<(*mut c_void, usize)> {
-        let result =
-            self.run_prefill_groups(model, inputs, uses, experts, edit_shared, output_scales);
+        reduction: Reduction<'_>,
+    ) -> io::Result<usize> {
+        let result = self.run_prefill_groups(model, inputs, uses, experts, edit_shared, reduction);
         // A failed layer must not leave requests queued for the next prompt.
         while self
             .prefetch
@@ -487,8 +504,8 @@ impl PackedMatvec {
         uses: &[PrefillUse],
         experts: &[PrefillExpert<'_>],
         edit_shared: Option<SharedExpertEdit<'_>>,
-        output_scales: Option<&[f32]>,
-    ) -> io::Result<(*mut c_void, usize)> {
+        reduction: Reduction<'_>,
+    ) -> io::Result<usize> {
         let batch = self
             .prefill
             .as_ref()
@@ -534,9 +551,14 @@ impl PackedMatvec {
         // Pruning preserves slot numbers and the original router summation order.
         // The padded tail of uses is not live. Only ranges in the plan count.
         let sparse = experts.iter().map(|work| work.uses.len()).sum::<usize>() < uses.len();
-        let masked =
-            cfg!(feature = "cuda") && sparse && uses.len() <= 64 && output_scales.is_none();
+        let output_scales = match reduction {
+            Reduction::Sum(scales) => scales,
+            Reduction::Residual(_) => None,
+        };
+        #[cfg(feature = "hip")]
+        let masked = matches!(reduction, Reduction::Residual(_)) && n <= 8 && uses.len() <= 64;
         #[cfg(feature = "cuda")]
+        let masked = sparse && uses.len() <= 64 && output_scales.is_none();
         let active = if masked {
             experts
                 .iter()
@@ -859,6 +881,19 @@ impl PackedMatvec {
             )?;
             self.cpu_routes += 1;
         }
+        if let Some(profile) = &mut self.profile {
+            profile.stats.prefill_expert_groups += experts.len() as u64;
+            profile.stats.prefill_expert_uses += uses.len() as u64;
+            let groups = &mut profile.stats.routed_groups_by_rows;
+            for work in experts[1..].iter().filter(|work| !work.uses.is_empty()) {
+                groups[work.uses.len().min(groups.len()) - 1] += 1;
+            }
+        }
+        #[cfg(feature = "hip")]
+        if masked && let Reduction::Residual(part) = reduction {
+            self.expand_routes(part, buffers.contributions, n, routes, active)?;
+            return Ok(n * dim);
+        }
         self.launch("sum prefill expert contributions", |_| unsafe {
             #[cfg(feature = "cuda")]
             if masked {
@@ -880,15 +915,10 @@ impl PackedMatvec {
                 routes as u32,
             )
         })?;
-        if let Some(profile) = &mut self.profile {
-            profile.stats.prefill_expert_groups += experts.len() as u64;
-            profile.stats.prefill_expert_uses += uses.len() as u64;
-            let groups = &mut profile.stats.routed_groups_by_rows;
-            for work in experts[1..].iter().filter(|work| !work.uses.is_empty()) {
-                groups[work.uses.len().min(groups.len()) - 1] += 1;
-            }
+        if let Reduction::Residual(part) = reduction {
+            self.expand_residual(0, n, part, out)?;
         }
-        Ok((out, n * dim))
+        Ok(n * dim)
     }
 
     fn run_resident_q8_batch<'a>(
@@ -2301,7 +2331,7 @@ mod tests {
                     })
                     .collect();
                 let pass = |gpu: &mut PackedMatvec| -> io::Result<Vec<f32>> {
-                    let (out, len) = gpu.enqueue_prefill_experts(
+                    gpu.sum_prefill_experts(
                         &model,
                         ExpertInputs::Residual {
                             rows: 1,
@@ -2311,10 +2341,7 @@ mod tests {
                         &plan,
                         Some(SharedExpertEdit::Device(0.)),
                         None,
-                    )?;
-                    let mut result = vec![0f32; len];
-                    gpu.download_bytes(out, result.as_mut_ptr().cast(), len * 4)?;
-                    Ok(result)
+                    )
                 };
                 let first = pass(&mut gpu)?;
                 let stats = gpu.take_profile();

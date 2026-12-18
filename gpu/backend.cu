@@ -73,12 +73,23 @@ extern "C" int ds_gpu_expand_residual(float* streams, const float* update,
     // Wide prompt batches must match the host expansion. Keep the decode
     // and draft verification arithmetic unchanged.
     if (ordered)
-        expand_residual<true><<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
+        expand_residual<true><<<blocks, ResidualThreads>>>(streams, update, coefficients, width, 0, 0);
     else
 #endif
-        expand_residual<false><<<blocks, ResidualThreads>>>(streams, update, coefficients, width);
+        expand_residual<false><<<blocks, ResidualThreads>>>(streams, update, coefficients, width, 0, 0);
     return RUNTIME(GetLastError)();
 }
+
+#if defined(__HIP__)
+extern "C" int ds_gpu_expand_routes(float* streams, const float* parts, const float* coefficients,
+                                   unsigned width, unsigned rows, unsigned routes, uint64_t active) {
+    if (!width || !rows || !routes || uint64_t(rows) * routes > 64) return RUNTIME(ErrorInvalidValue);
+    const dim3 blocks((width - 1) / ResidualThreads + 1, rows);
+    expand_residual<false, true><<<blocks, ResidualThreads>>>(
+        streams, parts, coefficients, width, routes, active);
+    return RUNTIME(GetLastError)();
+}
+#endif
 
 extern "C" int ds_gpu_residual_stream_mean(const float* streams, float* output, unsigned width, unsigned rows) {
     if (!width || !rows || rows > 65535) return RUNTIME(ErrorInvalidValue);

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 decode.** Short batches now sum expert outputs and update the residual streams in one GPU kernel. This saves an intermediate write and a kernel launch while preserving the order of additions.
+
 - **R9700 sampling.** Default shares Gumbel noise between the server and DSpark for unfiltered temperature-1 sampling without penalties. This can improve draft acceptance and changes fixed-seed output. Use `--no-dspark-gumbel` for the previous sampler.
 
 - **R9700 memory.** Default raises the host expert cache limit to 101 GiB and adds 512 MiB to the VRAM weight budget, now 22,592 MiB with 512 MiB of headroom. HIP reserves 14 GiB of host memory when sizing the cache, down from 16 GiB. Expert placement and output may change.
