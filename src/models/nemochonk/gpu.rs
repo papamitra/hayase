@@ -5,6 +5,7 @@ unsafe extern "C" {
     fn cudaMalloc(p: *mut Ptr, n: usize) -> i32;
     fn cudaFree(p: Ptr) -> i32;
     fn cudaMemcpy(dst: Ptr, src: *const c_void, n: usize, kind: i32) -> i32;
+    fn nc_interleave(bank: Ptr) -> i32;
     fn nc_route(w: Ptr, x: Ptr, bias: Ptr, scratch: Ptr, ids: Ptr, weights: Ptr) -> i32;
     fn nc_down(bank: Ptr, ids: Ptr, weights: Ptr, hidden: Ptr, parts: Ptr, out: Ptr) -> i32;
     fn nc_latent_in(w: Ptr, x: Ptr, y: Ptr) -> i32;
@@ -75,6 +76,7 @@ fn load_bank(shard: &Shard, down: bool) -> Result<Buffer> {
         shard.read(&format!("{key}_scale"), "U8", &[rows, cols / 32], s)?;
         bank.put(id * MATRIX, &temp)?;
     }
+    ok(unsafe { nc_interleave(bank.0) })?;
     Ok(bank)
 }
 

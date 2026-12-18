@@ -44,30 +44,56 @@ __global__ void select_routes(const float* scores, const float* bias, int* ids, 
         for (int k=0; k<10; ++k) weights[k] *= 3.16f / denom;
 }
 
+// Interleave four successive bytes for each lane. The scale plane is unchanged.
+__global__ void interleave(unsigned char* bank) {
+    int lane=threadIdx.x%32;
+    unsigned char* p=bank+size_t(blockIdx.y)*(4096*408)+blockIdx.x*1024+(threadIdx.x/32)*128;
+    unsigned word=0;
+    for(int j=0;j<4;j++) word|=unsigned(p[lane+32*j])<<(8*j);
+    __syncwarp();
+    reinterpret_cast<unsigned*>(p)[lane]=word;
+}
 // Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
-template<int Rows, int Cols>
+template<int Rows, int Cols, int Stride=0>
 __global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int slot = blockIdx.y;
+    if constexpr (Stride) {
+        int t=slot/10;
+        slot%=10;
+        row+=blockIdx.z*gridDim.x*4;
+        ids+=t*Stride;
+        x+=t*Stride;
+        y+=t*Stride;
+    }
     const unsigned char* matrix = bank + size_t(ids[slot]) * (4096*408);
     const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/32);
     if constexpr (Cols == 4096) x += slot*Cols;
     float sum = 0;
-    for (int i=threadIdx.x%32; i<Cols/2; i+=32) {
-        unsigned pair = matrix[row*(Cols/2)+i];
-        // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
-        float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
-        float2 a = reinterpret_cast<const float2*>(x)[i];
-        float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
-        unsigned e = scale[i/16];
-        float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
-        sum = fmaf(dot, factor, sum);
+    for(int base=threadIdx.x%32;base<Cols/2;base+=128) {
+        unsigned word=reinterpret_cast<const unsigned*>(matrix+row*(Cols/2))[base/128*32+threadIdx.x%32];
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int i=base+j*32;
+            unsigned pair=(word>>(8*j))&255;
+            // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
+            float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
+            float2 a = reinterpret_cast<const float2*>(x)[i];
+            float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
+            unsigned e = scale[i/16];
+            float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
+            sum = fmaf(dot, factor, sum);
+        }
     }
     sum = warp_sum(sum);
     if (threadIdx.x%32 == 0) y[slot*Rows+row] = sum;
 }
 }
 
+extern "C" int nc_interleave(unsigned char* bank) {
+    interleave<<<dim3(1536,512),256>>>(bank);
+    return cudaGetLastError();
+}
 extern "C" int nc_route(const __nv_bfloat16* w, const float* x, const float* bias,
                         float* scratch, int* ids, float* weights) {
     dense<3072,true><<<128,128>>>(w,x,scratch);

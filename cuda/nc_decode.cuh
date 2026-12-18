@@ -267,7 +267,7 @@ extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count) {
     unpack_test<<<count/256,32>>>(data,out,count);
     return cudaGetLastError();
 }
-template<int Batch,int N,int K>
+template<int Batch,int N,int K,bool Sigmoid=false>
 __global__ void packed_dense(const unsigned* w,const float* x,float* y) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
@@ -287,7 +287,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y) {
     }
     for(int t=0;t<Batch;t++) {
         float result=warp_sum(sums[t]);
-        if(!l)y[t*stride+row]=result;
+        if(!l)y[t*stride+row]=Sigmoid ? sigmoid(result) : result;
     }
 }
 template<int N,int K> void mv(const B* w,const float* x,float* y) {
@@ -356,15 +356,29 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
         for(int j=0;j<Batch;j++) activate<<<16,256>>>(s[j].ffn);
         batch_mv<Batch,3072,4096>(f->out,s->ffn,s->update);
+        packed_dense<Batch,512,3072,true><<<128,128>>>(
+            reinterpret_cast<const unsigned*>(f->router),s->skip,s->scores);
+        batch_mv<Batch,768,3072>(f->down,s->skip,s->narrow);
         for(int j=0;j<Batch;j++) {
-            int err=nc_route(f->router,s[j].skip,f->bias,s[j].scores,s[j].ids,s[j].weights);
-            if(err) return err;
-            if((err=nc_latent_in(f->down,s[j].skip,s[j].narrow))) return err;
-            if((err=nc_w1(f->first,s[j].ids,s[j].narrow,s[j].hidden))) return err;
-            if((err=nc_down(f->second,s[j].ids,s[j].weights,s[j].hidden,s[j].parts,s[j].narrow))) return err;
-            if((err=nc_latent_out(f->up,f->norm,s[j].narrow,s[j].extra))) return err;
-            edit->apply(s[j].extra);
+            select_routes<<<1,32>>>(s[j].scores,f->bias,s[j].ids,s[j].weights);
         }
+        if constexpr(Batch==1) {
+            if(int err=nc_w1(f->first,s->ids,s->narrow,s->hidden)) return err;
+            if(int err=nc_down(f->second,s->ids,s->weights,s->hidden,s->parts,s->narrow)) return err;
+        } else {
+            // Keep the same strip of rows hot across all prompt routes.
+            // Every projection still writes its original slot for ordered reduction.
+            constexpr int stride=sizeof(Scratch)/4;
+            project<4096,768,stride><<<dim3(16,10*Batch,64),128>>>(f->first,s->ids,s->narrow,s->hidden);
+            for(int j=0;j<Batch;j++) activate<<<160,256>>>(s[j].hidden);
+            project<768,4096,stride><<<dim3(4,10*Batch,48),128>>>(f->second,s->ids,s->hidden,s->parts);
+            for(int j=0;j<Batch;j++) reduce<<<3,256>>>(s[j].parts,s[j].weights,s[j].narrow);
+        }
+        for(int j=0;j<Batch;j++) {
+            norm<<<1,256>>>(s[j].narrow,f->norm);
+        }
+        batch_mv<Batch,3072,768>(f->up,s->narrow,s->extra);
+        for(int j=0;j<Batch;j++) edit->apply(s[j].extra);
     } else {
         batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
         for(int j=0;j<Batch;j++) activate<<<48,256>>>(s[j].ffn);
@@ -396,6 +410,7 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
     switch(width) {
+    case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);
     case 16: return prompt_stage<16>(m,f,e,s,r,memory,pos);
     case 4: return prompt_stage<4>(m,f,e,s,r,memory,pos);
     default: return cudaErrorInvalidValue;

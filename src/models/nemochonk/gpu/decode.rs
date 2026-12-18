@@ -191,6 +191,9 @@ impl Loader {
                 id * MATRIX + rows * cols / 2,
             )?;
         }
+        if self.upload {
+            ok(unsafe { super::nc_interleave(dst) })?;
+        }
         Ok(dst)
     }
     fn connection(&mut self, p: &str) -> Result<Connection> {
@@ -254,12 +257,12 @@ impl Loader {
         if moe {
             f.shortcut = self.bf(&format!("{p}.shortcut_moe_reader.read_logit"), &[3])?;
             f.scale = self.bf(&format!("{p}.shortcut_moe_pre_norm.weight"), &[3072])?;
-            f.router = self.bf(&format!("{p}.gate.weight"), &[512, 3072])?;
+            f.router = self.packed(&format!("{p}.gate.weight"), &[512, 3072])?;
             f.bias = self.alloc(512 * 4)?;
             self.copy(&format!("{p}.router_biases"), "F32", &[512], f.bias, 0)?;
-            f.down = self.bf(&format!("{p}.routed_expert_down_proj.weight"), &[768, 3072])?;
+            f.down = self.packed(&format!("{p}.routed_expert_down_proj.weight"), &[768, 3072])?;
             f.norm = self.bf(&format!("{p}.routed_expert_norm.weight"), &[768])?;
-            f.up = self.bf(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
+            f.up = self.packed(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
             f.first = self.bank(p, "w1", 4096, 768)?;
             f.second = self.bank(p, "w2", 768, 4096)?;
         }
@@ -374,7 +377,7 @@ impl Session {
     fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
         let (mut free, mut total) = (0, 0);
         ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
-        let width = 16usize;
+        let width = 32usize;
         let scratch = unsafe { nc_temp_bytes() } * width;
         // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
         if l.bytes + scratch + (4usize << 30) > total.min(crate::memory::host_available()) {
@@ -393,7 +396,7 @@ impl Session {
     }
     fn prompt_batch(&mut self, ids: &[u32]) -> Result<()> {
         let width = ids.len();
-        if !matches!(width, 4 | 16)
+        if !matches!(width, 4 | 16 | 32)
             || self.pos as usize + width > 2048
             || ids.iter().any(|&v| v >= 262144)
         {
@@ -434,7 +437,7 @@ impl Session {
         Ok(())
     }
     fn prompt(&mut self, mut ids: &[u32]) -> Result<()> {
-        for width in [16, 4] {
+        for width in [32, 16, 4] {
             while ids.len() > width {
                 self.prompt_batch(&ids[..width])?;
                 ids = &ids[width..];
@@ -758,40 +761,63 @@ mod tests {
         let ids: Vec<u32> = (0..32)
             .map(|i| if i == 0 { 1 } else { 1000 + i * 7919 })
             .collect();
-        for i in 0..32 {
-            let width = if i < 16 { 16 } else { 4 };
-            if !record && i < 24 {
-                if i % width == 0 {
-                    engine.prompt_batch(&ids[i..i + width])?;
+        for pass in 0..if record { 1 } else { 2 } {
+            if pass == 1 {
+                use std::io::Seek;
+                file.rewind()?;
+                engine.pos = 0;
+                for stage in &engine.model.stages {
+                    if let Some(mix) = &stage.mixer {
+                        let size = if mix.cq.is_null() {
+                            2048 * 512 * 4
+                        } else {
+                            unsafe { nc_history_bytes() }
+                        };
+                        ok(unsafe { cudaMemset(stage.state, 0, size) })?;
+                    }
                 }
-                let m = &engine.model;
-                ok(unsafe {
-                    nc_finish(
-                        m.read,
-                        m.norm,
-                        m.head,
-                        engine.scratch.0,
-                        engine.streams.0.byte_add(i % width * 9216 * 4),
-                        engine.token.0,
-                    )
-                })?;
-            } else {
-                engine.step(Some(ids[i]), true)?;
             }
-            ok(unsafe { nc_copy_logits(engine.scratch.0, gpu.as_mut_ptr()) })?;
-            assert!(gpu.iter().all(|v| v.is_finite()));
-            let bytes: Vec<_> = gpu.iter().flat_map(|v| v.to_le_bytes()).collect();
-            if record {
-                file.write_all(&bytes)?;
-            } else {
-                file.read_exact(&mut expected)?;
-                assert!(bytes == expected, "logits differ at position {i}");
+            for i in 0..32 {
+                let width = if pass == 0 {
+                    32
+                } else if i < 16 {
+                    16
+                } else {
+                    4
+                };
+                if !record && (pass == 0 || i < 24) {
+                    if i % width == 0 {
+                        engine.prompt_batch(&ids[i..i + width])?;
+                    }
+                    let m = &engine.model;
+                    ok(unsafe {
+                        nc_finish(
+                            m.read,
+                            m.norm,
+                            m.head,
+                            engine.scratch.0,
+                            engine.streams.0.byte_add(i % width * 9216 * 4),
+                            engine.token.0,
+                        )
+                    })?;
+                } else {
+                    engine.step(Some(ids[i]), true)?;
+                }
+                ok(unsafe { nc_copy_logits(engine.scratch.0, gpu.as_mut_ptr()) })?;
+                assert!(gpu.iter().all(|v| v.is_finite()));
+                let bytes: Vec<_> = gpu.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if record {
+                    file.write_all(&bytes)?;
+                } else {
+                    file.read_exact(&mut expected)?;
+                    assert!(bytes == expected, "logits differ at position {i}");
+                }
+                let best = gpu.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!(
+                    Some(engine.token.words()?[0] as usize),
+                    gpu.iter().position(|&v| v == best)
+                );
             }
-            let best = gpu.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            assert_eq!(
-                Some(engine.token.words()?[0] as usize),
-                gpu.iter().position(|&v| v == best)
-            );
         }
         Ok(())
     }
