@@ -1,13 +1,15 @@
 """Print six synthetic tasks for NC_TASKS in the GB10 nc_session_speed test."""
+import argparse
 import json
 import random
 
 from session_bench import SYSTEM, TASKS
 
 
-def tasks():
-    # Reserve 480 generated tokens and template overhead within the 2048-token context.
-    for turn, rows in enumerate([85, 4, 10, 10, 4, 2]):
+def tasks(ds=False):
+    # In DS mode nc_session_speed sizes these records with the NC tokenizer.
+    # The short mode leaves room for 480 outputs within 2048 tokens.
+    for turn, rows in enumerate([1000] * 6 if ds else [85, 4, 10, 10, 4, 2]):
         rng = random.Random(1214 + turn)
         text = (SYSTEM + "\n" if not turn else "") + "Shipment import records (CSV)\nid,site,quantity\n"
         for i in range(rows):
@@ -21,4 +23,9 @@ def tasks():
 
 
 if __name__ == "__main__":
-    print(json.dumps(list(tasks())))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--ds", action="store_true",
+        help="Use with NC_DS_BENCH=1 for DS-length tasks (greedy, no HTTP).",
+    )
+    print(json.dumps(list(tasks(parser.parse_args().ds))))

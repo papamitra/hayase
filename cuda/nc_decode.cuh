@@ -9,6 +9,8 @@ struct alignas(128) Scratch {
     float logits[262144];
     unsigned partial[256];
     unsigned position;
+    float idx_q[512],idx_k[128],idx_input[3072],idx_w[4];
+    unsigned idx_rank[9216],selected[2048];
 };
 
 __device__ float sigmoid(float v) { return 1.f/(1.f+expf(-v)); }
@@ -136,15 +138,102 @@ __global__ void save_kv(float* cache,const float* k,const float* v,unsigned pos,
     int i=threadIdx.x;
     cache[pos*512+i]=k[i];cache[pos*512+256+i]=v[i];
 }
-__global__ void attend(const float* cache,const float* q,float* y,unsigned count,const unsigned* current) {
+// NoPE indexer. Store keys even before the first sparse query.
+__global__ void index_norm(Scratch* s,const B* weight,const B* bias,float* keys,unsigned pos) {
+    s+=blockIdx.x;
+    unsigned i=threadIdx.x;
+    unsigned n=keys?128:3072;
+    float* x=keys?s->idx_k:s->x;
+    if(pos==~0u) pos=s->position; else pos+=blockIdx.x;
+    float sum=0;
+    for(unsigned j=i;j<n;j+=256)sum+=x[j];
+    float mean=block_sum(sum)/n;
+    __syncthreads();
+    float ss=0;
+    for(unsigned j=i;j<n;j+=256){float d=x[j]-mean;ss+=d*d;}
+    float inv=rsqrtf(block_sum(ss)/n+1e-6f);
+    float* out=keys?keys+pos*128:s->idx_input;
+    for(unsigned j=i;j<n;j+=256)out[j]=(x[j]-mean)*inv*__bfloat162float(weight[j])+__bfloat162float(bias[j]);
+}
+__global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
+    s+=blockIdx.y;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1;
+    if(count<=2048)return;
+    unsigned lane=threadIdx.x%32;
+    for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<count;j+=gridDim.x*8){
+        float total=0;
+        for(int h=0;h<4;h++){
+            float dot=0;
+            for(int d=lane;d<128;d+=32)dot+=s->idx_q[128*h+d]*keys[j*128+d];
+            total+=s->idx_w[h]*fmaxf(0.f,warp_sum(dot));
+        }
+        if(!lane){
+            unsigned bits=__float_as_uint(total==0?0.f:total);
+            s->idx_rank[j]=bits^(bits>>31?~0u:0x80000000u);
+        }
+    }
+}
+// Stable top 2048, score descending with earlier positions winning ties.
+// Emit in sequence order so that dense and sparse reductions have the same ordering.
+__global__ void index_select(Scratch* s,unsigned pos) {
+    s+=blockIdx.x;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.x)+1;
+    if(count<=2048)return;
+    unsigned t=threadIdx.x;
+    __shared__ unsigned hist[256],pivot,remaining;
+    if(!t){pivot=0;remaining=2048;}
+    __syncthreads();
+    unsigned mask=0;
+    for(int shift=24;shift>=0;shift-=8){
+        hist[t]=0;
+        __syncthreads();
+        for(unsigned j=t;j<count;j+=256){
+            unsigned k=s->idx_rank[j];
+            if((k&mask)==pivot)atomicAdd(hist+((k>>shift)&255),1u);
+        }
+        __syncthreads();
+        if(!t){
+            unsigned left=remaining;
+            for(int i=255;i>=0;i--){
+                if(hist[i]>=left){pivot|=unsigned(i)<<shift;remaining=left;break;}
+                left-=hist[i];
+            }
+        }
+        mask|=255u<<shift;
+        __syncthreads();
+    }
+    unsigned used=0,ties=0;
+    for(unsigned j=t;j-t<count;j+=256){
+        unsigned k=j<count?s->idx_rank[j]:0;
+        unsigned eq=__ballot_sync(~0u,j<count && k==pivot);
+        unsigned gt=__ballot_sync(~0u,j<count && k>pivot);
+        unsigned lane=t%32,warp=t/32;
+        if(!lane)hist[warp]=__popc(eq)+(__popc(gt)<<16);
+        __syncthreads();
+        unsigned prev=0,all=0;
+        for(unsigned w=0;w<8;w++){
+            if(w==warp)prev=all;
+            all+=hist[w];
+        }
+        unsigned before=(1u<<lane)-1;
+        unsigned tied=ties+(prev&65535)+__popc(eq&before);
+        unsigned idx=used+(prev>>16)+__popc(gt&before)+min(tied,remaining);
+        if(j<count && (k>pivot || (k==pivot && tied<remaining)))s->selected[idx]=j;
+        used+=all>>16;ties+=all&65535;
+        __syncthreads();
+    }
+}
+__global__ void attend(const float* cache,const float* q,float* y,unsigned count,const unsigned* current,const unsigned* selected) {
     if(current) count=*current+1;
+    if(count<=2048)selected=nullptr;
+    count=min(count,2048u);
     __shared__ float scores[2048];
     __shared__ float partial[8];
     unsigned i=threadIdx.x, head=blockIdx.x;
     float maxval=-CUDART_INF_F;
     for(unsigned j=i/32;j<count;j+=8){
         float dot=0;
-        for(int d=i%32;d<256;d+=32) dot+=q[head*256+d]*cache[j*512+d];
+        for(int d=i%32;d<256;d+=32) dot+=q[head*256+d]*cache[(selected?selected[j]:j)*512+d];
         float s=warp_all(dot)/16.f;
         if(i%32==0) scores[j]=s;
         maxval=fmaxf(s,maxval);
@@ -160,7 +249,7 @@ __global__ void attend(const float* cache,const float* q,float* y,unsigned count
     float denom=block_sum(sum);
     float out=0;
     #pragma unroll 8
-    for(unsigned j=0;j<count;++j) out+=scores[j]*cache[j*512+256+i];
+    for(unsigned j=0;j<count;++j) out+=scores[j]*cache[(selected?selected[j]:j)*512+256+i];
     y[head*256+i]=out/denom;
 }
 
@@ -224,6 +313,8 @@ struct Mixer {
     Connection residual;
     const B *q,*k,*v,*o;
     const B *cq,*ck,*cv,*gate,*beta,*decay,*a,*bias,*norm;
+    const B *iq,*ik,*iw,*iqw,*iqb,*ikw,*ikb;
+    float* keys;
 };
 struct Feed {
     Connection residual;
@@ -430,6 +521,13 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
     packed_dense<1,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
+extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,unsigned* result) {
+    if(count<=2048 || count>9216)return cudaErrorInvalidValue;
+    if(auto e=cudaMemcpy(s->idx_rank,keys,count*4,cudaMemcpyHostToDevice))return e;
+    nc::index_select<<<1,256>>>(s,count-1);
+    if(auto e=cudaGetLastError())return e;
+    return cudaMemcpy(result,s->selected,2048*4,cudaMemcpyDeviceToHost);
+}
 extern "C" size_t nc_temp_bytes() { return sizeof(nc::Scratch); }
 extern "C" size_t nc_history_bytes() { return sizeof(nc::History); }
 extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams) {
@@ -441,6 +539,21 @@ namespace nc {
 // the identical FP32 FMA chain and warp reduction as the single-token kernel.
 template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y) {
     packed_dense<Batch,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+}
+}
+namespace nc {
+template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
+    batch_mv<Batch,128,3072>(m->ik,s->x,s->idx_k);
+    index_norm<<<Batch,256>>>(s,m->ikw,m->ikb,m->keys,pos);
+}
+template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos) {
+    index_keys<Batch>(m,s,pos);
+    if(pos!=~0u && pos+Batch<=2048)return;
+    index_norm<<<Batch,256>>>(s,m->iqw,m->iqb,nullptr,pos);
+    batch_mv<Batch,512,3072>(m->iq,s->idx_input,s->idx_q);
+    batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
+    index_rank<<<dim3(128,Batch),256>>>(s,m->keys,pos);
+    index_select<<<Batch,256>>>(s,pos);
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
@@ -462,13 +575,14 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
         const unsigned* current = pos==~0u ? &s->position : nullptr;
-        if(!current && pos>=2048) return cudaErrorInvalidValue;
+        if(!current && pos>=(m->keys?9216:2048)) return cudaErrorInvalidValue;
+        if(m->keys) index_attention<Batch>(m,s,pos);
         batch_mv<Batch,4096,3072>(m->q,s->x,s->q);
         batch_mv<Batch,256,3072>(m->k,s->x,s->k);
         batch_mv<Batch,256,3072>(m->v,s->x,s->v);
         for(int j=0;j<Batch;j++) {
             save_kv<<<1,256>>>(memory,s[j].k,s[j].v,pos+j,current?&s[j].position:nullptr);
-            attend<<<16,256>>>(memory,s[j].q,s[j].attention,pos+j+1,current?&s[j].position:nullptr);
+            attend<<<16,256>>>(memory,s[j].q,s[j].attention,pos+j+1,current?&s[j].position:nullptr,s[j].selected);
         }
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
@@ -504,7 +618,15 @@ extern "C" int nc_transpose_down(const unsigned char* src,unsigned char* dst,uns
     else transpose_down<false><<<dim3(Payload/256,512),256>>>(src,dst);
     return cudaGetLastError();
 }
-template<int Stride,bool Compact>
+// Optional isolated benchmark only. Select the instrumented kernel before
+// graph capture. Count each skipped pair once for all 768 output rows.
+static thread_local bool trace_down=false;
+__device__ unsigned long long skipped_down;
+extern "C" int nc_down_counter(unsigned long long* value,int enabled) {
+    trace_down=enabled!=0;
+    return cudaMemcpyFromSymbol(value,skipped_down,sizeof(*value));
+}
+template<int Stride,bool Compact,bool Trace=false>
 __global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
     int t=blockIdx.y/10,slot=blockIdx.y%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
@@ -525,6 +647,10 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
     float2 lo=a[lane*32+col],hi=a[(lane+32)*32+col];
     unsigned masks[]={__ballot_sync(~0u,lo.x!=0 || lo.y!=0),
                       __ballot_sync(~0u,hi.x!=0 || hi.y!=0)};
+    if constexpr(Trace){
+        if(!blockIdx.x && !lane)
+            atomicAdd(&skipped_down,768ull*(64-__popc(masks[0])-__popc(masks[1])));
+    }
     #pragma unroll
     for(int half=0;half<2;half++){
       float2 source=half?hi:lo;
@@ -558,7 +684,10 @@ template<int Rows,int Cols,int Stride>
 void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool compact,
                     const int* ids,const float* input,float* output) {
     if constexpr(Cols==4096) {
-        if(compact) sparse_down<Stride,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        if(trace_down) {
+            if(compact) sparse_down<Stride,true,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+            else sparse_down<Stride,false,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        } else if(compact) sparse_down<Stride,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
         else sparse_down<Stride,false><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
         return;
     }
@@ -649,7 +778,7 @@ extern "C" int nc_feed(const nc::Feed* f,const nc::Edit* e,nc::Scratch* s,float*
 }
 template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos) {
-    if(pos!=~0u && pos>2048-PromptWidth) return cudaErrorInvalidValue;
+    if(pos!=~0u && pos>9216-PromptWidth) return cudaErrorInvalidValue;
     if(f && f->router) {
         nc::read_streams<<<PromptWidth,256>>>(r,f->shortcut,f->scale,s->skip);
         if(int err=route_early<PromptWidth>(f,s))return err;
@@ -703,7 +832,7 @@ extern "C" int nc_end_graph(cudaGraphExec_t* result) {
     return err;
 }
 extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos,unsigned width) {
-    if(pos>=2048 || !width || width>3 || pos+width>2048) return cudaErrorInvalidValue;
+    if(pos>=9216 || !width || width>3 || pos+width>9216) return cudaErrorInvalidValue;
     nc::set_position<<<1,width>>>(work,pos);
     return cudaGraphLaunch(graph,cudaStreamPerThread);
 }
@@ -727,7 +856,7 @@ constexpr unsigned DraftRows=Context+Groups+Prefix;
 static_assert(DraftRows%1024==0 && DraftRows<=262144);
 extern "C" unsigned nc_draft_rows() { return DraftRows; }
 __global__ void recent(unsigned* list,unsigned pos,const unsigned* id) {
-    list[pos]=*id;
+    list[pos%Context]=*id;
 }
 __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
     unsigned t=blockIdx.x*256+threadIdx.x;
@@ -759,12 +888,13 @@ template<int N> void verify_logits(const B* head,Scratch* s) {
 extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
                              nc::Scratch* s,unsigned pos) {
     using namespace nc;
-    if(pos>=Context-1) return cudaErrorInvalidValue;
+    if(pos>=9216-1) return cudaErrorInvalidValue;
     recent<<<1,1>>>(m->list,pos+1,id);
     mtp_input(m,embed,id,m->last,s);
     plain_norm<<<1,256>>>(m->draft,m->mixer.residual.scale,s->x);
     mv<256,3072>(m->mixer.k,s->x,s->k);
     mv<256,3072>(m->mixer.v,s->x,s->v);
+    if(m->mixer.keys) index_keys<1>(&m->mixer,s,pos);
     save_kv<<<1,256>>>(m->cache,s->k,s->v,pos,nullptr);
     return cudaGetLastError();
 }
@@ -776,7 +906,7 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
                             unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth) {
     using namespace nc;
     constexpr unsigned rows=DraftRows;
-    if(depth<1 || depth>2 || pos>=Context-depth) return cudaErrorInvalidValue;
+    if(depth<1 || depth>2 || pos>=9216-depth) return cudaErrorInvalidValue;
     Edit no_edit{};
     recent<<<1,1>>>(m->list,pos+1,ids);
     shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);

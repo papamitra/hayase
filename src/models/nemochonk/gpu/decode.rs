@@ -29,6 +29,14 @@ struct Mixer {
     a: Ptr,
     bias: Ptr,
     norm: Ptr,
+    iq: Ptr,
+    ik: Ptr,
+    iw: Ptr,
+    iqw: Ptr,
+    iqb: Ptr,
+    ikw: Ptr,
+    ikb: Ptr,
+    keys: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -92,6 +100,7 @@ struct Stage {
     state: Ptr,
 }
 struct Model {
+    context: usize,
     depth: usize,
     mtp: Option<mtp::Mtp>,
     embedding: Ptr,
@@ -105,6 +114,7 @@ struct Model {
 // Bind the same typed plan twice. First validate every extent and compute
 // the allocation size, then upload directly into its final device layout.
 struct Loader {
+    context: usize,
     depth: usize,
     shards: Vec<Shard>,
     buffers: Vec<Buffer>,
@@ -120,6 +130,7 @@ impl Loader {
             shards,
             buffers: vec![],
             bytes: 0,
+            context: 2048,
             depth: 0,
             upload: false,
         })
@@ -225,7 +236,11 @@ impl Loader {
                 let raw = self.buffers.pop().unwrap();
                 self.bytes -= raw.1;
                 let compact = u32::from(invalid == 0);
-                let transposed = self.alloc(if compact == 1 { 512 * 4096 * 396 } else { raw.1 })?;
+                let transposed = self.alloc(if compact == 1 {
+                    512 * 4096 * 396
+                } else {
+                    raw.1
+                })?;
                 ok(unsafe { nc_transpose_down(raw.0, transposed, compact) })?;
                 return Ok((transposed, compact));
             }
@@ -289,6 +304,16 @@ impl Loader {
             m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
             m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
             m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
+        } else if self.context > 2048 {
+            let idx = format!("{p}.indexer");
+            m.iq = self.packed(&format!("{idx}.wq_b.weight"), &[512, 3072])?;
+            m.ik = self.packed(&format!("{idx}.wk.weight"), &[128, 3072])?;
+            m.iw = self.packed(&format!("{idx}.weights_proj.weight"), &[4, 3072])?;
+            m.iqw = self.bf(&format!("{idx}.q_input_norm.weight"), &[3072])?;
+            m.iqb = self.bf(&format!("{idx}.q_input_norm.bias"), &[3072])?;
+            m.ikw = self.bf(&format!("{idx}.k_norm.weight"), &[128])?;
+            m.ikb = self.bf(&format!("{idx}.k_norm.bias"), &[128])?;
+            m.keys = self.alloc(self.context * 128 * 4)?;
         }
         Ok(m)
     }
@@ -355,7 +380,7 @@ impl Loader {
                 let n = if op == b'M' {
                     unsafe { nc_history_bytes() * (1 + self.depth) }
                 } else {
-                    2048 * 512 * 4
+                    self.context * 512 * 4
                 };
                 stage.state = self.alloc(n)?;
                 if self.upload {
@@ -369,6 +394,7 @@ impl Loader {
             stages.push(stage);
         }
         Ok(Model {
+            context: self.context,
             depth: self.depth,
             mtp: self.bind_mtp()?,
             embedding,
@@ -432,6 +458,8 @@ struct Session {
     decode_calls: usize,
     #[cfg(test)]
     verified_batches: usize,
+    #[cfg(test)]
+    attention_rows: [usize; 2],
     pos: u32,
 }
 impl Session {
@@ -459,13 +487,15 @@ impl Session {
             decode_calls: 0,
             #[cfg(test)]
             verified_batches: 0,
+            #[cfg(test)]
+            attention_rows: [0; 2],
             pos: 0,
         })
     }
     fn prompt_batch(&mut self, ids: &[u32]) -> Result<()> {
         let width = ids.len();
         if !(matches!(width, 4 | 16 | 32) || (width >= 2 && width <= self.model.depth + 1))
-            || self.pos as usize + width > 2048
+            || self.pos as usize + width > self.model.context
             || ids.iter().any(|&v| v >= 262144)
         {
             return Err("invalid NC prompt batch".into());
@@ -478,7 +508,7 @@ impl Session {
     }
     fn run_batch(&mut self, width: usize, drafted: bool) -> Result<()> {
         if width < 2
-            || self.pos as usize + width > 2048
+            || self.pos as usize + width > self.model.context
             || (width <= 3 && width > self.model.depth + 1)
         {
             return Err("invalid NC verification width or position".into());
@@ -552,7 +582,7 @@ impl Session {
         Ok(())
     }
     fn step(&mut self, token: Option<u32>, predict: bool) -> Result<()> {
-        if self.pos >= 2048 {
+        if self.pos as usize >= self.model.context {
             return Err("NC context exhausted".into());
         }
         if let Some(id) = token {
@@ -759,6 +789,29 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "requires GB10"]
+    fn nc_index_selection() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_check_topk(s: Ptr, keys: *const u32, count: u32, result: *mut u32) -> i32;
+        }
+        let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
+        for count in [2049u32, 4091, 8192, 9216] {
+            for mask in [0, 15, u32::MAX] {
+                let keys: Vec<_> = (0..count)
+                    .map(|i| i.wrapping_mul(2654435761) & mask)
+                    .collect();
+                let mut expected: Vec<_> = (0..count).collect();
+                expected.sort_by_key(|&i| std::cmp::Reverse(keys[i as usize]));
+                expected.truncate(2048);
+                expected.sort_unstable();
+                let mut got = [0; 2048];
+                ok(unsafe { nc_check_topk(scratch.0, keys.as_ptr(), count, got.as_mut_ptr()) })?;
+                assert_eq!(got.as_slice(), expected);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires GB10"]
     fn nc_bf16_roundtrip() -> Result<()> {
         unsafe extern "C" {
             fn nc_unpack_test(data: Ptr, out: Ptr, count: i32) -> i32;
@@ -802,6 +855,23 @@ mod tests {
         )?)?;
         let t = Tekken::load(&root.join("tekken.json"))?;
         let mut loader = Loader::open(root)?;
+        unsafe extern "C" {
+            fn nc_down_counter(value: *mut u64, enabled: i32) -> i32;
+        }
+        let trace = std::env::var_os("NC_WEIGHT_TRAFFIC").is_some();
+        let snapshot = |enabled: bool| -> Result<u64> {
+            let mut value = 0;
+            if trace {
+                ok(unsafe { nc_down_counter(&mut value, i32::from(enabled)) })?;
+            }
+            Ok(value)
+        };
+        let mut skipped = 0;
+        snapshot(true)?;
+        let ds = std::env::var_os("NC_DS_BENCH").is_some();
+        if ds {
+            loader.context = 9216;
+        }
         loader.depth = std::env::var("NC_MTP_DEPTH")
             .unwrap_or_else(|_| "0".into())
             .parse()?;
@@ -819,17 +889,51 @@ mod tests {
         let mut turns = Vec::new();
         let mut total = 0;
         let mut duration = Duration::ZERO;
-        for (turn, limit) in [32, 64, 128, 64, 128, 64].into_iter().enumerate() {
-            let start = Instant::now();
-            let ids = if turn == 0 {
-                t.chat(&tasks[turn], "high")?
-            } else {
+        let limits = if ds {
+            [128, 256, 512, 256, 512, 256]
+        } else {
+            [32, 64, 128, 64, 128, 64]
+        };
+        for (turn, limit) in limits.into_iter().enumerate() {
+            let encode = |text: &str| -> Result<Vec<u32>> {
+                if turn == 0 {
+                    return t.chat(text, "high");
+                }
                 let mut ids = vec![2, 3];
-                ids.extend(t.encode(&tasks[turn])?);
+                ids.extend(t.encode(text)?);
                 ids.push(4);
-                ids
+                Ok(ids)
             };
+            let text = if ds {
+                // Match session_bench.py's length tolerance using NC's own tokenizer.
+                let (prefix, task) = tasks[turn].rsplit_once("\n\n").ok_or("missing task")?;
+                if !prefix.is_ascii() {
+                    return Err("expected synthetic ASCII records".into());
+                }
+                let target = [4096, 256, 512, 1024, 256, 128][turn];
+                let (mut lo, mut hi) = (0, prefix.len());
+                loop {
+                    if lo > hi {
+                        return Err("cannot size input".into());
+                    }
+                    let mid = (lo + hi) / 2;
+                    let text = format!("{}\n\n{task}", &prefix[..mid]);
+                    let n = encode(&text)?.len();
+                    if n > target {
+                        hi = mid.checked_sub(1).ok_or("too long")?;
+                    } else if n + 8 < target {
+                        lo = mid + 1;
+                    } else {
+                        break text;
+                    }
+                }
+            } else {
+                tasks[turn].clone()
+            };
+            let start = Instant::now();
+            let ids = encode(&text)?;
             engine.prompt(&ids)?;
+            let before = snapshot(true)?;
             let mut first = None;
             let mut output = Vec::with_capacity(limit);
             let emitted = engine.generate(limit, |id| {
@@ -843,6 +947,7 @@ mod tests {
                 Ok(())
             })?;
             let end = Instant::now();
+            skipped += snapshot(true)? - before;
             if compare {
                 turns.push((ids.clone(), limit, output));
             }
@@ -859,6 +964,13 @@ mod tests {
             if emitted == limit && turn < 5 {
                 engine.step(None, false)?;
             }
+        }
+        snapshot(false)?;
+        if trace {
+            eprintln!(
+                "instrumented run, skipped expert payload GB/token={:.5}",
+                skipped as f64 / 1e9 / (total - 6) as f64
+            );
         }
         engine.report_weight_reads(total - 6, duration.as_secs_f64());
         eprintln!("accepted={} proposed={}", engine.accepted, engine.proposed);
@@ -1043,6 +1155,7 @@ mod tests {
             buffers: vec![],
             upload: true,
             bytes: 0,
+            context: 2048,
             depth: 0,
         };
         let mixer = l.mixer("layers.12", false)?;
@@ -1100,6 +1213,7 @@ mod tests {
             buffers: vec![],
             upload: true,
             bytes: 0,
+            context: 2048,
             depth: 0,
         };
         let a = l.mixer("layers.0", true)?;

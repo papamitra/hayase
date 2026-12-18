@@ -44,7 +44,7 @@ impl Loader {
             norm: self.bf("mtp_norm.weight", &[3072])?,
             mixer: self.mixer("mtp_layers.0", false)?,
             feed: self.feed("mtp_layers.0", true)?,
-            cache: self.alloc(2048 * 512 * 4)?,
+            cache: self.alloc(self.context * 512 * 4)?,
             last: self.alloc(3072 * 4)?,
             draft: self.alloc(3072 * 4)?,
             list: self.alloc(4 * (2048 + unsafe { nc_draft_rows() } as usize))?,
@@ -142,10 +142,25 @@ impl Session {
                 .model
                 .depth
                 .min(limit - n - 1)
-                .min(2048usize.saturating_sub(self.pos as usize + 1));
+                .min(self.model.context.saturating_sub(self.pos as usize + 1));
             #[cfg(test)]
             {
                 self.decode_calls += 1;
+                // Each target attention layer and the single proposal layer
+                // share KV across heads, but issue independent loads per head.
+                let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
+                let mut count_rows = |length: usize, copies: usize| {
+                    self.attention_rows[0] += length.min(2048) * copies;
+                    if length > 2048 {
+                        self.attention_rows[1] += length * copies;
+                    }
+                };
+                for j in 0..=depth {
+                    count_rows(self.pos as usize + j + 1, layers);
+                    if j < depth {
+                        count_rows(self.pos as usize + j, 1);
+                    }
+                }
             }
             if depth == 0 {
                 self.step(None, true)?;
@@ -268,9 +283,12 @@ impl Session {
         let positions = calls + self.proposed;
         let mut fixed = 0;
         let mut experts = 0;
+        let mut index_weights = 0;
+        let index = |m: &Mixer| size(m.iq) + size(m.ik) + size(m.iw);
         for stage in &model.stages {
             if let Some(m) = &stage.mixer {
                 fixed += mixer(m) * calls;
+                index_weights += index(m) * calls;
             }
             if let Some(f) = &stage.feed {
                 fixed += feed(f) * calls;
@@ -279,6 +297,8 @@ impl Session {
         }
         let mut draft = 0;
         if let Some(m) = &model.mtp {
+            index_weights += index(&m.mixer) * self.proposed
+                + size(m.mixer.ik) * (positions - self.verified_batches);
             draft = (size(m.linear) + mixer(&m.mixer) + feed(&m.feed) + routed(&m.feed))
                 * self.proposed;
             draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v))
@@ -290,6 +310,14 @@ impl Session {
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
+            let kv = self.attention_rows[0] * 512 * 4;
+            eprintln!(
+                "attention logical GB/token KV_once_per_query={:.4} KV_all_heads={:.4} index_keys={:.4} index_matrices_upper_bound={:.4}",
+                per(kv),
+                per(kv * 16),
+                per(self.attention_rows[1] * 128 * 4),
+                per(index_weights)
+            );
             eprintln!(
                 "matrix payload (logical, before zero skipping) outputs={emitted} calls={calls} positions={positions} GB/token={:.4} fixed={:.4} experts={:.4} head={:.4} draft_excl_head={:.4} GB/s={:.2}",
                 per(bytes),

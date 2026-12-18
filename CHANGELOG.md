@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- The GB10 NC session benchmark can match the six DeepSeek prompt length targets and output limits using `tools/nc_session_tasks.py --ds` with `NC_DS_BENCH=1`. This experimental greedy test measures internal generation time. The CLI context limit is unchanged.
 - On GB10, NC skips reading expert output weights for pairs of zero activations while preserving the order of nonzero products.
 - On GB10, NC can draft one or two tokens with `--mtp 1` or `--mtp 2`. Only drafts use a context-based shortlist. The main model verifies them against the full vocabulary. Use `--graph` to overlap expert reads with the main computation. MTP stays off by default.
 - On GB10, NC now stores eligible BF16 tiles in 12 bits and packs groups of eight MXFP4 scales into 32 bits without rounding. It overlaps weight loads with decoding and uses TMA for the output head. The checkpoint is unchanged. `--inspect` estimates storage before compaction and `--stats` reports allocated model bytes.
