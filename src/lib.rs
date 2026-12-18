@@ -9,7 +9,7 @@ pub use models::deepseek41;
 #[cfg(all(feature = "packed-gguf", any(feature = "hip", feature = "cuda")))]
 mod profile;
 
-#[cfg(any(feature = "server", feature = "packed-gguf"))]
+#[cfg(any(feature = "server", feature = "packed-gguf", feature = "nc-server"))]
 pub mod sampling;
 
 #[cfg(any(

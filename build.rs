@@ -50,8 +50,9 @@ fn main() {
                     "--default-stream=per-thread",
                     "--lib",
                     "cuda/nemochonk.cu",
-                    "-o"
                 ])
+                .args(env::var_os("CARGO_FEATURE_NC_SERVER").map(|_| "-DNC_SERVER"))
+                .arg("-o")
                 .arg(out.join("libnc_gpu.a"))
                 .status()
                 .expect("nvcc")

@@ -252,3 +252,24 @@ extern "C" int nc_edit(float* x, const float* basis, const float* strength) {
     return cudaGetLastError();
 }
 #include "nc_decode.cuh"
+
+#ifdef NC_SERVER
+// Use the shared GPU sampler without exporting the packed backend's ABI.
+#define RUNTIME(name) cuda##name
+#define ds_gpu_sample_workspace nc_sample_workspace
+#define ds_gpu_sample nc_sample_logits
+#define ds_gpu_gumbel nc_gumbel
+#include "../gpu/sampling.h"
+#undef ds_gpu_sample_workspace
+#undef ds_gpu_sample
+#undef ds_gpu_gumbel
+#undef RUNTIME
+extern "C" int nc_draw(const nc::Scratch* s, unsigned* ids, unsigned row,
+                       unsigned* data, size_t bytes, const sampling::Options* opt) {
+    constexpr unsigned vocab=262144;
+    if(row>2)return cudaErrorInvalidValue;
+    if(int err=nc_sample_logits(s[row].logits,data,bytes,vocab,opt))return err;
+    return cudaMemcpyAsync(ids+row,sampling::Scratch(data,vocab).result,
+                           sizeof(unsigned),cudaMemcpyDeviceToDevice);
+}
+#endif

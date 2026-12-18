@@ -1,4 +1,5 @@
 //! One resident GPU session, owned by the launch thread. No request logging.
+mod sampling;
 use super::*;
 use axum::{
     Json, Router,
@@ -10,6 +11,7 @@ use axum::{
     },
     routing::{get, post},
 };
+use sampling::Sampler;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -33,6 +35,7 @@ struct Api {
 struct Job {
     ids: Vec<u32>,
     limit: usize,
+    settings: crate::sampling::Sampling,
     tools: bool,
     number: u64,
     tx: mpsc::Sender<Value>,
@@ -154,6 +157,10 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     let Ok(permit) = api.slot.clone().try_acquire_owned() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "NC busy");
     };
+    let settings = match sampling::parse(&req) {
+        Ok(value) => value,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let (ids, tools) = match prompt(&api.tokenizer, &req) {
         Ok(p) => p,
         Err(_) => {
@@ -179,6 +186,7 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         .unwrap_or_default()
         .as_secs();
     let job = Job {
+        settings,
         ids,
         limit,
         tools,
@@ -345,6 +353,7 @@ impl Session {
         job: &Job,
         history: &mut Vec<u32>,
         prefix: &mut Option<Prefix>,
+        sampler: &mut Sampler,
     ) -> Result<()> {
         let input = job.ids.len();
         let cache = if !history.is_empty()
@@ -383,17 +392,27 @@ impl Session {
         }
         history.extend_from_slice(&job.ids);
         let mut output = Output::default();
-        let n = self.generate_chat(job.limit, job.tools, |id| {
-            if job.tx.is_closed() {
-                return Err("cancelled".into());
-            }
-            history.push(id);
-            let bytes = if id >= 1000 { t.token_bytes(id)? } else { &[] };
-            if let Some(delta) = output.push(id, bytes)? {
-                job.tx.blocking_send(delta)?
-            }
-            Ok(())
-        })?;
+        let greedy = job.settings.is_greedy();
+        if !greedy {
+            sampler.start(job.settings, &job.ids)?;
+        }
+        let mut draw = |s: &Session, row, pos| sampler.draw(s, row, pos);
+        let n = self.generate_chat(
+            job.limit,
+            job.tools,
+            if greedy { None } else { Some(&mut draw) },
+            |id| {
+                if job.tx.is_closed() {
+                    return Err("cancelled".into());
+                }
+                history.push(id);
+                let bytes = if id >= 1000 { t.token_bytes(id)? } else { &[] };
+                if let Some(delta) = output.push(id, bytes)? {
+                    job.tx.blocking_send(delta)?
+                }
+                Ok(())
+            },
+        )?;
         // Only the positions consumed by the target have valid state.
         history.truncate(self.pos as usize);
         let finish = if n == job.limit {
@@ -432,6 +451,7 @@ pub(super) fn serve(
         .enable_all()
         .build()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind(bind))?;
+    let mut sampler = Sampler::new()?;
     let mut session = Session::new(loader, edits.as_deref())?;
     if graph {
         session.graphs = Some([None, None]);
@@ -459,7 +479,13 @@ pub(super) fn serve(
     let mut prefix = Prefix::new(&session).ok();
     while let Some(job) = jobs.blocking_recv() {
         if session
-            .respond(&api.tokenizer, &job, &mut history, &mut prefix)
+            .respond(
+                &api.tokenizer,
+                &job,
+                &mut history,
+                &mut prefix,
+                &mut sampler,
+            )
             .is_err()
         {
             history.clear();

@@ -37,7 +37,9 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase --nc /path/to/NC --serve --graph --mtp 2
 ```
 
-NCは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、greedy、同時1件、入力と出力の合計は最大32,768トークンです。温度とtop_pは生成に反映されません。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
+NCは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
+
+NCのチャットAPIは、指定なしではgreedyです。サンプリングの例は `{"temperature":0.8,"top_p":0.95,"seed":42}` です。`temperature: 0` は最大スコアの候補を選びます。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使います。ほかに`top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`を指定できます。
 
 ## R9700でDeepSeekのOpenAI互換サーバーを起動
 

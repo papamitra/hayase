@@ -165,18 +165,22 @@ impl Session {
         limit: usize,
         emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<usize> {
-        self.generate_chat(limit, false, emit)
+        self.generate_chat(limit, false, None, emit)
     }
     pub(super) fn generate_chat(
         &mut self,
         limit: usize,
         tools: bool,
+        mut sample: Option<&mut dyn FnMut(&Session, usize, usize) -> Result<()>>,
         mut emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<usize> {
         let mut n = 0;
         // A one-logit gap controls only proposal layout. Verification always
-        // uses the full target vocabulary and its original greedy decision.
+        // uses the full target vocabulary and the requested sampling policy.
         const SIBLING_GAP: f32 = 1.0;
+        if let Some(draw) = sample.as_mut() {
+            draw(self, 0, 0)?;
+        }
         let mut actual = self.token.words()?;
         let mut accepted = 0;
         loop {
@@ -199,6 +203,9 @@ impl Session {
                 #[cfg(test)]
                 self.count_batch(depth, false);
                 self.step(None, true)?;
+                if let Some(draw) = sample.as_mut() {
+                    draw(self, 0, n)?;
+                }
                 actual = self.token.words()?;
                 accepted = 0;
                 continue;
@@ -222,8 +229,34 @@ impl Session {
             {
                 self.verified_batches += 1;
             }
+            if let Some(draw) = sample.as_mut() {
+                draw(self, 0, n)?;
+            }
             actual = self.token.words()?;
             let fork = depth == 2 && actual[7] == 1;
+            // Sample only reachable target rows. Siblings are alternatives at
+            // one position, so both use the same next RNG counter. Rejected
+            // guesses must not consume randomness or update penalty counts.
+            if let Some(draw) = sample.as_mut() {
+                for offset in 1..=depth {
+                    let last = actual[offset - 1];
+                    if stop(last) {
+                        break;
+                    }
+                    let row = if fork && last == actual[5] {
+                        2
+                    } else if last == actual[3 + offset] {
+                        offset
+                    } else {
+                        break;
+                    };
+                    draw(self, row, n + offset)?;
+                    actual = self.token.words()?;
+                    if fork {
+                        break;
+                    }
+                }
+            }
             accepted = prefix(&actual[4..4 + if fork { 1 } else { depth }], &actual);
             let second = fork && actual[0] == actual[5] && !stop(actual[0]);
             self.pos -= (depth + 1) as u32;

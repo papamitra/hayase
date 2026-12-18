@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- NC chat now respects temperature, top_p, top_k, min_p, repetition, frequency and presence penalties, and seed. With MTP, only committed target positions advance the random sequence and penalty history. The default remains greedy.
 - The GB10 `nc-server` feature serves authenticated NC text chat on loopback with streaming, tool calls and up to 32,768 combined input and output tokens.
 - On GB10, NC groups projections that share an input and reuses attention keys across eight heads during decoding. It stages value indices in shared memory and expands the draft shortlist while keeping full-vocabulary verification.
 - NC on GB10 can verify two alternatives at the same position with `--mtp 2` when draft scores are close. Only accepted predictions update the draft history. The target still selects each token by full-vocabulary greedy decoding.
