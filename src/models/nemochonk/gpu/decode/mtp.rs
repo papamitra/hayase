@@ -142,7 +142,7 @@ impl Session {
         self.branches += usize::from(fork);
         self.decode_calls += 1;
         // Each target attention layer and the single proposal layer
-        // share KV across heads, but issue independent loads per head.
+        // reuse keys across eight heads and load values per head.
         let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
         let mut count_rows = |length: usize, copies: usize| {
             self.attention_rows[0] += length.min(2048) * copies;
@@ -363,11 +363,13 @@ impl Session {
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
+            // attention_dot<8> reads each key twice for sixteen heads.
+            // attend reads the corresponding value once per head.
             let kv = self.attention_rows[0] * 512 * 4;
             eprintln!(
-                "attention logical GB/token KV_once_per_query={:.4} KV_all_heads={:.4} index_keys={:.4} index_matrices_upper_bound={:.4}",
+                "attention logical GB/token KV_once_per_query={:.4} KV_grouped_reads={:.4} index_keys={:.4} index_matrices_upper_bound={:.4}",
                 per(kv),
-                per(kv * 16),
+                per(kv / 2 * (2 + 16)),
                 per(self.attention_rows[1] * 128 * 4),
                 per(index_weights)
             );

@@ -178,6 +178,22 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
 }
 // Stable top 2048, score descending with earlier positions winning ties.
 // Emit in sequence order so that dense and sparse reductions have the same ordering.
+// Exclusive scan in thread order. For selection the low and high halves
+// independently count ties and larger keys (at most 9216 of either).
+__device__ unsigned index_prefix(unsigned value,unsigned* totals) {
+    unsigned lane=threadIdx.x%32,warp=threadIdx.x/32;
+    unsigned sum=value;
+    #pragma unroll
+    for(int d=1;d<32;d*=2) {
+        unsigned prev=__shfl_up_sync(~0u,sum,d);
+        if(lane>=d)sum+=prev;
+    }
+    if(lane==31)totals[warp]=sum;
+    __syncthreads();
+    #pragma unroll
+    for(unsigned w=0;w<8;w++)if(w<warp)sum+=totals[w];
+    return sum-value;
+}
 __global__ void index_select(Scratch* s,unsigned pos) {
     s+=blockIdx.x;
     unsigned sibling=gridDim.x==3 && blockIdx.x==2 && s->sibling;
@@ -196,35 +212,33 @@ __global__ void index_select(Scratch* s,unsigned pos) {
             if((k&mask)==pivot)atomicAdd(hist+((k>>shift)&255),1u);
         }
         __syncthreads();
-        if(!t){
-            unsigned left=remaining;
-            for(int i=255;i>=0;i--){
-                if(hist[i]>=left){pivot|=unsigned(i)<<shift;remaining=left;break;}
-                left-=hist[i];
-            }
+        __shared__ unsigned totals[8];
+        unsigned bin=hist[255-t], left=remaining;
+        unsigned before=index_prefix(bin,totals);
+        if(before<left && left<=before+bin) {
+            pivot|=(255-t)<<shift;
+            remaining=left-before;
         }
         mask|=255u<<shift;
         __syncthreads();
     }
-    unsigned used=0,ties=0;
-    for(unsigned j=t;j-t<count;j+=256){
-        unsigned k=j<count?s->idx_rank[j]:0;
-        unsigned eq=__ballot_sync(~0u,j<count && k==pivot);
-        unsigned gt=__ballot_sync(~0u,j<count && k>pivot);
-        unsigned lane=t%32,warp=t/32;
-        if(!lane)hist[warp]=__popc(eq)+(__popc(gt)<<16);
-        __syncthreads();
-        unsigned prev=0,all=0;
-        for(unsigned w=0;w<8;w++){
-            if(w==warp)prev=all;
-            all+=hist[w];
-        }
-        unsigned before=(1u<<lane)-1;
-        unsigned tied=ties+(prev&65535)+__popc(eq&before);
-        unsigned idx=used+(prev>>16)+__popc(gt&before)+min(tied,remaining);
-        if(j<count && (k>pivot || (k==pivot && tied<remaining)))s->selected[idx]=j+(sibling && j+1==count);
-        used+=all>>16;ties+=all&65535;
-        __syncthreads();
+    // A contiguous group per thread removes the cross-warp barriers
+    // between successive 256-key windows. Stage coalesced reads first.
+    __shared__ unsigned ordered[9216+288];
+    for(unsigned j=t;j<count;j+=256)ordered[j+j/32]=s->idx_rank[j];
+    __syncthreads();
+    unsigned span=(count+255)/256,start=span*t,end=min(count,start+span);
+    unsigned counts=0;
+    for(unsigned j=start;j<end;j++) {
+        unsigned k=ordered[j+j/32];
+        counts+=(k==pivot)+((k>pivot)<<16);
+    }
+    unsigned before=index_prefix(counts,hist);
+    unsigned ties=before&65535,idx=(before>>16)+min(ties,remaining);
+    for(unsigned j=start;j<end;j++) {
+        unsigned k=ordered[j+j/32];
+        if(k>pivot || (k==pivot && ties++<remaining))
+            s->selected[idx++]=j+(sibling && j+1==count);
     }
 }
 // First stage the whole batch. Causal indices keep later tokens invisible.
@@ -236,6 +250,9 @@ __global__ void save_batch(float* cache,const Scratch* s,unsigned pos) {
     cache[row*512+256+i]=s->v[i];
 }
 // The vocabulary scratch is idle until the output projection.
+// Reuse one key across several queries. Each head retains its own
+// accumulation chain and the same warp reduction as the single-head path.
+template<int Heads>
 __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
     s+=blockIdx.z;
     unsigned sibling=gridDim.z==3 && blockIdx.z==2 && s->sibling;
@@ -243,12 +260,19 @@ __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
     unsigned j=blockIdx.x*8+threadIdx.x/32;
     if(j>=count)return;
     unsigned key=(count>2048 || sibling)?s->selected[j]:j;
-    unsigned lane=threadIdx.x%32,head=blockIdx.y;
-    float dot=0;
+    unsigned lane=threadIdx.x%32,head=blockIdx.y*Heads;
+    float dot[Heads]={};
     #pragma unroll
-    for(unsigned d=lane;d<256;d+=32)dot+=s->q[head*256+d]*cache[key*512+d];
-    float val=warp_sum(dot);
-    if(!lane)s->logits[head*2048+j]=val/16.f;
+    for(unsigned d=lane;d<256;d+=32) {
+        float k=cache[key*512+d];
+        #pragma unroll
+        for(int h=0;h<Heads;h++)dot[h]+=s->q[(head+h)*256+d]*k;
+    }
+    #pragma unroll
+    for(int h=0;h<Heads;h++) {
+        float val=warp_sum(dot[h]);
+        if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
+    }
 }
 __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     s+=blockIdx.y;
@@ -259,6 +283,9 @@ __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
 
     float* y=s->attention;
     const float* raw=s->logits+blockIdx.x*2048;
+    // Stage the selected rows alongside their scores. This removes a
+    // dependent global index load from every value accumulation.
+    __shared__ unsigned keys[2048];
     __shared__ float scores[2048];
     __shared__ float partial[8];
     unsigned i=threadIdx.x, head=blockIdx.x;
@@ -270,13 +297,14 @@ __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
     float sum=0;
     for(unsigned j=i;j<count;j+=256) {
+        keys[j]=selected?selected[j]:j;
         float p=expf(raw[j]-maxval);
         scores[j]=p;sum+=p;
     }
     float denom=block_sum(sum);
     float out=0;
     #pragma unroll 16
-    for(unsigned j=0;j<count;++j) out+=scores[j]*cache[(selected?selected[j]:j)*512+256+i];
+    for(unsigned j=0;j<count;++j) out+=scores[j]*cache[keys[j]*512+256+i];
     y[head*256+i]=out/denom;
 }
 
@@ -498,18 +526,49 @@ extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count,const
     unpack_test<<<count/256,32>>>(data,out,count,offsets,width);
     return cudaGetLastError();
 }
-template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false>
-__global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr) {
+// All projections in the group read the same 3072-element input. Each
+// output row belongs to one warp and keeps its original FMA order.
+enum class ProjectionGroup { Single, GDP, Attention };
+struct Projections {
+    const B *k,*v,*gate,*beta,*decay;
+    Scratch* state;
+};
+template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single>
+__global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr,Projections group={}) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
-    const unsigned* flags=w+N*K/8*3;
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    int count=N;
+    if constexpr(Fuse!=ProjectionGroup::Single) {
+        static_assert(K==3072 && !Selected && !Centered);
+        auto* r=group.state;
+        auto project=[&](int start,int n,const B* weights,float* dst) {
+            count=n; row-=start; w=reinterpret_cast<const unsigned*>(weights); y=dst;
+        };
+        if constexpr(Fuse==ProjectionGroup::GDP) {
+            if(row>=18504)project(18504,24,group.decay,r->decay);
+            else if(row>=18432)project(18432,72,group.beta,r->beta);
+            else if(row>=16896)project(16896,1536,group.gate,r->gate);
+            else if(row>=12288)project(12288,4608,group.v,r->v);
+            else if(row>=3072)project(3072,9216,group.k,r->k);
+        } else {
+            if(row>=4352)project(4352,256,group.v,r->v);
+            else if(row>=4096)project(4096,256,group.k,r->k);
+        }
+    }
+    const unsigned* flags=w+count*K/8*3;
     int dest=row;
     if constexpr(Selected) row=ids[row];
     constexpr bool bulk=N==262144 && Batch<=3;
     __shared__ __align__(128) unsigned rows[4][bulk ? K/256*96 : 1];
     __shared__ unsigned long long barriers[4];
     int warp=threadIdx.x/32;
+    // Fetch all twelve tile descriptors before waiting on the TMA row.
+    unsigned metadata=0;
+    if constexpr(bulk && Batch==3) {
+        static_assert(K==3072);
+        if(l<12)metadata=flags[row*12+l];
+    }
     if constexpr(bulk) {
         unsigned bar=__cvta_generic_to_shared(barriers+warp);
         constexpr unsigned bytes=K/256*384;
@@ -567,7 +626,9 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
         for(int j=0;j<K/256;j++) {
             int b=row*(K/256)+j;
             float v[8];
-            if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
+            if constexpr(bulk && Batch==3)
+                decode_tile(rows[warp]+j*96+l,w,__shfl_sync(~0u,metadata,j),l,v);
+            else if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
             else unpack_tile(w,flags,b,l,v);
             auto off=bias(j);
             #pragma unroll
@@ -629,12 +690,17 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
     else read_streams<<<Batch,256>>>(streams,m->residual.read,m->residual.scale,s->x);
     if (m->cq) {
         auto* h=reinterpret_cast<History*>(memory);
-        batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
-        batch_mv<Batch,9216,3072>(m->k,s->x,s->k);
-        batch_mv<Batch,4608,3072>(m->v,s->x,s->v);
-        batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
-        batch_mv<Batch,72,3072>(m->beta,s->x,s->beta);
-        batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
+        if constexpr(Batch<=3) {
+            packed_dense<Batch,3072,3072,false,false,false,ProjectionGroup::GDP><<<18528/4,128>>>(
+                (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
+        } else {
+            batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
+            batch_mv<Batch,9216,3072>(m->k,s->x,s->k);
+            batch_mv<Batch,4608,3072>(m->v,s->x,s->v);
+            batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
+            batch_mv<Batch,72,3072>(m->beta,s->x,s->beta);
+            batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
+        }
         conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
         delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
@@ -643,12 +709,18 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         const unsigned* current = pos==~0u ? &s->position : nullptr;
         if(!current && pos>=(m->keys?9216:2048)) return cudaErrorInvalidValue;
         if(m->keys) index_attention<Batch>(m,s,pos);
-        batch_mv<Batch,4096,3072>(m->q,s->x,s->q);
-        batch_mv<Batch,256,3072>(m->k,s->x,s->k);
-        batch_mv<Batch,256,3072>(m->v,s->x,s->v);
+        if constexpr(Batch<=3) {
+            packed_dense<Batch,4096,3072,false,false,false,ProjectionGroup::Attention><<<4608/4,128>>>(
+                (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
+        } else {
+            batch_mv<Batch,4096,3072>(m->q,s->x,s->q);
+            batch_mv<Batch,256,3072>(m->k,s->x,s->k);
+            batch_mv<Batch,256,3072>(m->v,s->x,s->v);
+        }
         save_batch<<<Batch,256>>>(memory,s,pos);
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
-        attention_dot<<<dim3(tiles,16,Batch),256>>>(memory,s,pos);
+        constexpr int heads=Batch<=3?8:1;
+        attention_dot<heads><<<dim3(tiles,16/heads,Batch),256>>>(memory,s,pos);
         attend<<<dim3(16,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
@@ -918,7 +990,7 @@ struct Mtp {
 // Drafts only. Combine recent context, one local winner per vocabulary
 // group from the prior target pass, and a prefix of the tokenizer vocabulary.
 // The target always checks every vocabulary row and resolves ties normally.
-constexpr unsigned Context=2048, Groups=4096, Prefix=4096;
+constexpr unsigned Context=2048, Groups=4096, Prefix=8192;
 constexpr unsigned DraftRows=Context+Groups+Prefix;
 static_assert(DraftRows%1024==0 && DraftRows<=262144);
 extern "C" unsigned nc_draft_rows() { return DraftRows; }
@@ -930,10 +1002,12 @@ __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
     if(t<Context) list[Context+t]=(t<=pos && t>0)?list[t]:0;
     if(t<Prefix) list[2*Context+Groups+t]=t;
     if(t<Groups) {
-        unsigned best=t;
-        for(unsigned i=1;i<64;i++) {
+        // Prefix rows are already guaranteed a slot.
+        unsigned best=t+Prefix;
+        float score=logits[best];
+        for(unsigned i=Prefix/Groups+1;i<262144/Groups;i++) {
             unsigned j=t+i*Groups;
-            if(logits[j]>logits[best]) best=j;
+            if(logits[j]>score) {best=j;score=logits[j];}
         }
         list[2*Context+t]=best;
     }
