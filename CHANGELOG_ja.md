@@ -5,6 +5,8 @@
 ## 未リリース
 
 - 任意の `model-nemochonk` feature で `--nc-probe MODEL_DIR` による第12層ルーターの確認を追加。GB10では `cuda` と `--experts` で選択されたexpertの計算経路も検証可能。文章生成は未対応。
+- CUDAのNC expert検証では、任意の `--uncensor FILE` で経路出力に3方向の補正を適用可能。未編集の重みを使用してください。
+
 ## 0.3.3 (2026-12-18)
 
 - **R9700**　無印は同梱のStrata-DS順位表を使い、ホストのexpertキャッシュ上限を101 GiB、VRAMの重み予算を22,592 MiBに拡大しました。精度向上のため、RAM上のexpertを上位5位まで残し、SSDからの読み出しを増やします。SSDの読み出しを省く被覆率は通常75%、DSparkの足切り表を指定すると85%です。従来の省略条件には `--host-tail-keep 4 --ssd-skip-coverage-pct 60` で戻せます。

@@ -125,3 +125,35 @@ extern "C" int nc_latent_out(const __nv_bfloat16* w, const __nv_bfloat16* scale,
     dense<768,false><<<768,128>>>(w,x,y);
     return cudaGetLastError();
 }
+
+// Apply the optional rank-three edit before a dense writer enters the residual.
+// Keep checkpoint weights immutable, including block-scaled tensors.
+namespace {
+__global__ void edit_writer(float* x, const float* basis, const float* strength) {
+    __shared__ float partial[3][8];
+    unsigned lane = threadIdx.x;
+    float sums[3] = {};
+    for (int i=lane; i<3072; i+=256)
+        for (int j=0; j<3; ++j) sums[j] = fmaf(x[i],basis[3*i+j],sums[j]);
+    for (int j=0; j<3; ++j) {
+        float v = warp_sum(sums[j]);
+        if (lane%32 == 0) partial[j][lane/32] = v;
+    }
+    __syncthreads();
+    if (lane < 96) {
+        unsigned j = lane/32;
+        float total = warp_sum(lane%32 < 8 ? partial[j][lane%32] : 0.f);
+        if (lane%32 == 0) partial[j][0] = total*strength[j];
+    }
+    __syncthreads();
+    for (int i=lane; i<3072; i+=256) {
+        float v = x[i];
+        for (int j=0; j<3; ++j) v -= basis[3*i+j]*partial[j][0];
+        x[i] = v;
+    }
+}
+}
+extern "C" int nc_edit(float* x, const float* basis, const float* strength) {
+    edit_writer<<<1,256>>>(x,basis,strength);
+    return cudaGetLastError();
+}

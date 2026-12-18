@@ -9,6 +9,8 @@ use std::{
     path::Path,
 };
 #[cfg(feature = "cuda")]
+mod edit;
+#[cfg(feature = "cuda")]
 mod gpu;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -69,13 +71,19 @@ impl Shard {
 pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Write) -> Result<()> {
     let dir = args.next().ok_or("--nc-probe MODEL_DIR [--experts]")?;
     let dir = Path::new(&dir);
-    let experts = match args.next().as_deref().and_then(|s| s.to_str()) {
-        None => false,
-        Some("--experts") => true,
-        _ => return Err("expected --experts".into()),
-    };
-    if args.next().is_some() {
-        return Err("unexpected NC arguments".into());
+    let mut experts = false;
+    let mut edit_path = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--experts") if !experts => experts = true,
+            Some("--uncensor") if edit_path.is_none() => {
+                edit_path = Some(args.next().ok_or("missing NC edit file")?)
+            }
+            _ => return Err("unexpected NC arguments".into()),
+        }
+    }
+    if edit_path.is_some() && !experts {
+        return Err("NC edit requires --experts".into());
     }
     let p: serde_json::Value = serde_json::from_reader(File::open(dir.join("params.json"))?)?;
     let m = &p["moe"];
@@ -98,7 +106,21 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
     shard.read("layers.12.router_biases", "F32", &[512], &mut bias)?;
     writeln!(out, "NC layer 12 gate and bias validated")?;
     #[cfg(feature = "cuda")]
-    gpu::check(&shard, &gate, &bias, experts, out)?;
+    {
+        let edits = edit_path
+            .as_deref()
+            .map(Path::new)
+            .map(edit::Edit::load)
+            .transpose()?;
+        gpu::check(
+            &shard,
+            &gate,
+            &bias,
+            experts,
+            edits.as_ref().map(|v| &v[12 - 8]),
+            out,
+        )?;
+    }
     #[cfg(not(feature = "cuda"))]
     if experts {
         return Err("--experts requires cuda".into());

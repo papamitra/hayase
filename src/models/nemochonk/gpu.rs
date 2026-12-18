@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn nc_down(bank: Ptr, ids: Ptr, weights: Ptr, hidden: Ptr, parts: Ptr, out: Ptr) -> i32;
     fn nc_latent_in(w: Ptr, x: Ptr, y: Ptr) -> i32;
     fn nc_latent_out(w: Ptr, scale: Ptr, x: Ptr, y: Ptr) -> i32;
+    fn nc_edit(x: Ptr, basis: Ptr, strength: Ptr) -> i32;
     fn nc_w1(bank: Ptr, ids: Ptr, x: Ptr, y: Ptr) -> i32;
 }
 fn ok(status: i32) -> Result<()> {
@@ -166,6 +167,7 @@ fn dense(w: &[u8], x: &[f64]) -> Vec<f64> {
 }
 fn check_projection(
     latent: &Latent,
+    edit: Option<&super::edit::Edit>,
     shard: &Shard,
     expected: &[(usize, f64)],
     x: &[f32],
@@ -187,7 +189,11 @@ fn check_projection(
     for (v, w) in sums.iter_mut().zip(latent.norm.chunks_exact(2)) {
         *v = *v / rms * bf16(w);
     }
-    for (sum, bits) in dense(&latent.up, &sums).into_iter().zip(y.words()?) {
+    let mut projected = dense(&latent.up, &sums);
+    if let Some(e) = edit {
+        e.apply(&mut projected);
+    }
+    for (sum, bits) in projected.into_iter().zip(y.words()?) {
         let actual = f64::from(f32::from_bits(bits));
         if !sum.is_finite() || !actual.is_finite() || (sum - actual).abs() > 2e-5 * (1. + sum.abs())
         {
@@ -201,6 +207,7 @@ pub(super) fn check(
     gate: &[u8],
     bias: &[u8],
     project: bool,
+    edit: Option<&super::edit::Edit>,
     out: &mut impl Write,
 ) -> Result<()> {
     let x: Vec<_> = (0..3072)
@@ -225,6 +232,9 @@ pub(super) fn check(
     let parts = Buffer::new(768 * 10 * 4)?;
     let result = Buffer::new(768 * 4)?;
     let y = Buffer::new(4096 * 10 * 4)?;
+    let device_edit = edit
+        .map(|e| -> Result<_> { Ok((Buffer::floats(&e.basis)?, Buffer::floats(&e.strength)?)) })
+        .transpose()?;
     // GPU-only handoff. The host reads results only for this diagnostic.
     ok(unsafe { nc_route(w.0, input.0, b.0, scores.0, ids.0, weights.0) })?;
     if let Some((bank, down)) = banks.as_ref() {
@@ -232,6 +242,9 @@ pub(super) fn check(
         ok(unsafe { nc_w1(bank.0, ids.0, narrow.0, y.0) })?;
         ok(unsafe { nc_down(down.0, ids.0, weights.0, y.0, parts.0, result.0) })?;
         ok(unsafe { nc_latent_out(up_proj.0, norm.0, result.0, wide.0) })?;
+    }
+    if let Some((basis, strength)) = &device_edit {
+        ok(unsafe { nc_edit(wide.0, basis.0, strength.0) })?;
     }
     for ((id, weight), &(i, v)) in ids
         .words()?
@@ -246,7 +259,7 @@ pub(super) fn check(
     }
     writeln!(out, "GPU top-10 IDs and weights match CPU reference")?;
     if project {
-        check_projection(&latent, shard, &expected, &x, &wide)?;
+        check_projection(&latent, edit, shard, &expected, &x, &wide)?;
         writeln!(
             out,
             "GPU routed experts match CPU reference (3072 elements)"
