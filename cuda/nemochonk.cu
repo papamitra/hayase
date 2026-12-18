@@ -14,6 +14,7 @@ template<int Cols, bool Sigmoid>
 __global__ void dense(const __nv_bfloat16* w, const float* x, float* scores) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     float sum = 0;
+    #pragma unroll 8
     for (int i = threadIdx.x % 32; i < Cols; i += 32)
         sum = fmaf(__bfloat162float(w[row*Cols+i]), x[i], sum);
     sum = warp_sum(sum);
@@ -56,7 +57,8 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
         unsigned pair = matrix[row*(Cols/2)+i];
         // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
         float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
-        float dot = fmaf(v.y,x[2*i+1],__fmul_rn(v.x,x[2*i]));
+        float2 a = reinterpret_cast<const float2*>(x)[i];
+        float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
         unsigned e = scale[i/16];
         float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
         sum = fmaf(dot, factor, sum);

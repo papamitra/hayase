@@ -3,6 +3,7 @@
 [日本語](CHANGELOG_ja.md)
 
 ## Unreleased
+- NC shares fixed weights across groups of 16 or 4 prompt tokens while preserving recurrent update order.
 - NC on GB10 uses native FP4 unpacking and parallel vocabulary selection for faster greedy generation.
 
 - The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 14 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Experimental GPU-resident greedy text generation uses `--nc MODEL_DIR --prompt TEXT` with at most 2048 total tokens.

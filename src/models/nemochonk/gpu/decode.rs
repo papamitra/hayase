@@ -56,6 +56,17 @@ unsafe extern "C" {
     fn nc_end_graph(graph: *mut Ptr) -> i32;
     fn nc_replay(graph: Ptr, work: Ptr, pos: u32) -> i32;
     fn nc_destroy_graph(graph: Ptr);
+
+    fn nc_prompt_stage(
+        m: *const Mixer,
+        f: *const Feed,
+        e: &Adjustment,
+        s: Ptr,
+        r: Ptr,
+        state: Ptr,
+        pos: u32,
+        width: u32,
+    ) -> i32;
     fn nc_temp_bytes() -> usize;
     fn nc_history_bytes() -> usize;
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
@@ -353,7 +364,8 @@ impl Session {
     fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
         let (mut free, mut total) = (0, 0);
         ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
-        let scratch = unsafe { nc_temp_bytes() };
+        let width = 16usize;
+        let scratch = unsafe { nc_temp_bytes() } * width;
         // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
         if l.bytes + scratch + (4usize << 30) > total.min(crate::memory::host_available()) {
             return Err("not enough free GPU memory for NC".into());
@@ -364,10 +376,64 @@ impl Session {
             graphs: None,
             model: l.bind(edits)?,
             scratch: Buffer::new(scratch)?,
-            streams: Buffer::new(3072 * 3 * 4)?,
-            token: Buffer::new(4)?,
+            streams: Buffer::new(3072 * 3 * 4 * width)?,
+            token: Buffer::new(4 * width)?,
             pos: 0,
         })
+    }
+    fn prompt_batch(&mut self, ids: &[u32]) -> Result<()> {
+        let width = ids.len();
+        if !matches!(width, 4 | 16)
+            || self.pos as usize + width > 2048
+            || ids.iter().any(|&v| v >= 262144)
+        {
+            return Err("invalid NC prompt batch".into());
+        }
+        self.token.put(
+            0,
+            &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )?;
+        unsafe {
+            for j in 0..width {
+                ok(nc_start(
+                    self.model.embedding,
+                    self.token.0.byte_add(j * 4),
+                    self.streams.0.byte_add(j * 9216 * 4),
+                ))?;
+            }
+            for stage in &self.model.stages {
+                ok(nc_prompt_stage(
+                    stage
+                        .mixer
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    stage
+                        .feed
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    &stage.adjust,
+                    self.scratch.0,
+                    self.streams.0,
+                    stage.state,
+                    self.pos,
+                    width as u32,
+                ))?;
+            }
+        }
+        self.pos += width as u32;
+        Ok(())
+    }
+    fn prompt(&mut self, mut ids: &[u32]) -> Result<()> {
+        for width in [16, 4] {
+            while ids.len() > width {
+                self.prompt_batch(&ids[..width])?;
+                ids = &ids[width..];
+            }
+        }
+        for (i, id) in ids.iter().enumerate() {
+            self.step(Some(*id), i + 1 == ids.len())?;
+        }
+        Ok(())
     }
     fn step(&mut self, token: Option<u32>, predict: bool) -> Result<()> {
         if self.pos >= 2048 {
@@ -519,9 +585,7 @@ pub(in crate::models) fn run(
         session.graphs = Some([None, None]);
     }
     let start = std::time::Instant::now();
-    for (i, id) in ids.iter().enumerate() {
-        session.step(Some(*id), i + 1 == ids.len())?;
-    }
+    session.prompt(&ids)?;
     let mut first = None;
     let mut emitted = 0usize;
     for i in 0..count {
@@ -586,9 +650,7 @@ mod tests {
                 ids.push(4);
                 ids
             };
-            for (i, id) in ids.iter().enumerate() {
-                engine.step(Some(*id), i + 1 == ids.len())?;
-            }
+            engine.prompt(&ids)?;
             let mut first = None;
             let mut emitted = 0;
             for i in 0..limit {
@@ -649,8 +711,29 @@ mod tests {
         engine.graphs = Some([None, None]);
         let mut gpu = vec![0f32; 262144];
         let mut expected = vec![0u8; 262144 * 4];
+        let ids: Vec<u32> = (0..32)
+            .map(|i| if i == 0 { 1 } else { 1000 + i * 7919 })
+            .collect();
         for i in 0..32 {
-            engine.step(Some(if i == 0 { 1 } else { 1000 + i * 7919 }), true)?;
+            let width = if i < 16 { 16 } else { 4 };
+            if !record && i < 24 {
+                if i % width == 0 {
+                    engine.prompt_batch(&ids[i..i + width])?;
+                }
+                let m = &engine.model;
+                ok(unsafe {
+                    nc_finish(
+                        m.read,
+                        m.norm,
+                        m.head,
+                        engine.scratch.0,
+                        engine.streams.0.byte_add(i % width * 9216 * 4),
+                        engine.token.0,
+                    )
+                })?;
+            } else {
+                engine.step(Some(ids[i]), true)?;
+            }
             ok(unsafe { nc_copy_logits(engine.scratch.0, gpu.as_mut_ptr()) })?;
             assert!(gpu.iter().all(|v| v.is_finite()));
             let bytes: Vec<_> = gpu.iter().flat_map(|v| v.to_le_bytes()).collect();
