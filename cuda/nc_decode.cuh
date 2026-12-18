@@ -94,11 +94,13 @@ __global__ void group_norm(float* y,const B* w){
     y[i+32]=b*inv*__bfloat162float(w[i+32]);
 }
 
-__global__ void save_kv(float* cache,const float* k,const float* v,unsigned pos) {
+__global__ void save_kv(float* cache,const float* k,const float* v,unsigned pos,const unsigned* current) {
+    if(current) pos=*current;
     int i=threadIdx.x;
     cache[pos*512+i]=k[i];cache[pos*512+256+i]=v[i];
 }
-__global__ void attend(const float* cache,const float* q,float* y,unsigned count) {
+__global__ void attend(const float* cache,const float* q,float* y,unsigned count,const unsigned* current) {
+    if(current) count=*current+1;
     __shared__ float scores[2048];
     __shared__ float partial[8];
     unsigned i=threadIdx.x, head=blockIdx.x;
@@ -175,6 +177,7 @@ struct Scratch {
     float ffn[12288], narrow[768], scores[512], weights[10], hidden[40960], parts[7680];
     int ids[10];
     float logits[262144];
+    unsigned position;
 };
 struct History {
     float q[3072*3], k[9216*3], v[4608*3], state[24*64*128];
@@ -208,12 +211,13 @@ extern "C" int nc_mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s
         group_norm<<<24,32>>>(s->attention,m->norm);
         mv<3072,1536>(m->o,s->attention,s->update);
     } else {
-        if(pos>=2048) return cudaErrorInvalidValue;
+        const unsigned* current = pos==~0u ? &s->position : nullptr;
+        if(!current && pos>=2048) return cudaErrorInvalidValue;
         mv<4096,3072>(m->q,s->x,s->q);
         mv<256,3072>(m->k,s->x,s->k);
         mv<256,3072>(m->v,s->x,s->v);
-        save_kv<<<1,256>>>(memory,s->k,s->v,pos);
-        attend<<<16,256>>>(memory,s->q,s->attention,pos+1);
+        save_kv<<<1,256>>>(memory,s->k,s->v,pos,current);
+        attend<<<16,256>>>(memory,s->q,s->attention,pos+1,current);
         mv<3072,4096>(m->o,s->attention,s->update);
     }
     edit->apply(s->update);
@@ -256,4 +260,29 @@ extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,
 }
 extern "C" int nc_copy_logits(const nc::Scratch* s, float* host) {
     return cudaMemcpy(host, s->logits, sizeof(s->logits), cudaMemcpyDeviceToHost);
+}
+
+// Captures use the per-thread stream. Keep the position in device storage so
+// the same graph may execute at any point within the bounded KV allocation.
+namespace nc {
+__global__ void set_position(unsigned* position,unsigned pos) { *position=pos; }
+}
+extern "C" int nc_begin_graph() {
+    return cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal);
+}
+extern "C" int nc_end_graph(cudaGraphExec_t* result) {
+    cudaGraph_t graph=nullptr;
+    auto err=cudaStreamEndCapture(cudaStreamPerThread,&graph);
+    if(err!=cudaSuccess) return err;
+    if(result) err=cudaGraphInstantiate(result,graph,0);
+    cudaGraphDestroy(graph);
+    return err;
+}
+extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos) {
+    if(pos>=2048) return cudaErrorInvalidValue;
+    nc::set_position<<<1,1>>>(&work->position,pos);
+    return cudaGraphLaunch(graph,cudaStreamPerThread);
+}
+extern "C" void nc_destroy_graph(cudaGraphExec_t graph) {
+    cudaGraphExecDestroy(graph);
 }

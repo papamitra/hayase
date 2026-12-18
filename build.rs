@@ -47,6 +47,7 @@ fn main() {
                     "-O3",
                     "-arch=sm_121",
                     "-Xcompiler=-fPIC",
+                    "--default-stream=per-thread",
                     "--lib",
                     "cuda/nemochonk.cu",
                     "-o"

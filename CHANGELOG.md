@@ -8,6 +8,7 @@
 - With CUDA, NC generation and the expert probe accept an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
 - Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
 - NC accepts a single `--chat TEXT` message and `--reasoning-effort low|high|max` (default high).
+- Add `--graph` to replay separate CUDA graphs for NC input and generation.
 
 ## 0.3.3 (2026-12-18)
 

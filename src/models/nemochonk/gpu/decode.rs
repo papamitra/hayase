@@ -52,6 +52,10 @@ struct Adjustment {
     strength: Ptr,
 }
 unsafe extern "C" {
+    fn nc_begin_graph() -> i32;
+    fn nc_end_graph(graph: *mut Ptr) -> i32;
+    fn nc_replay(graph: Ptr, work: Ptr, pos: u32) -> i32;
+    fn nc_destroy_graph(graph: Ptr);
     fn nc_temp_bytes() -> usize;
     fn nc_history_bytes() -> usize;
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
@@ -309,7 +313,36 @@ fn edit_index(layer: usize) -> Option<usize> {
         .count();
     count.checked_sub(9).filter(|&index| index < 28)
 }
+struct Graph(Ptr);
+impl Graph {
+    fn capture(enqueue: impl FnOnce() -> Result<()>) -> Result<Self> {
+        let mut exec = null_mut();
+        ok(unsafe { nc_begin_graph() })?;
+        let captured = enqueue();
+        // End even an invalidated capture, so future calls can use the stream.
+        let status = unsafe {
+            nc_end_graph(if captured.is_ok() {
+                &mut exec
+            } else {
+                null_mut()
+            })
+        };
+        captured?;
+        ok(status)?;
+        Ok(Self(exec))
+    }
+    fn replay(&self, work: &Buffer, pos: u32) -> Result<()> {
+        ok(unsafe { nc_replay(self.0, work.0, pos) })
+    }
+}
+impl Drop for Graph {
+    fn drop(&mut self) {
+        unsafe { nc_destroy_graph(self.0) }
+    }
+}
 struct Session {
+    // Drop graphs before freeing any allocation they reference.
+    graphs: Option<[Option<Graph>; 2]>,
     model: Model,
     scratch: Buffer,
     streams: Buffer,
@@ -328,6 +361,7 @@ impl Session {
         l.upload = true;
         l.bytes = 0;
         Ok(Self {
+            graphs: None,
             model: l.bind(edits)?,
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4)?,
@@ -345,6 +379,22 @@ impl Session {
             }
             self.token.put(0, &id.to_le_bytes())?;
         }
+        let index = usize::from(predict);
+        match &self.graphs {
+            Some(graphs) => match &graphs[index] {
+                Some(exec) => exec.replay(&self.scratch, self.pos)?,
+                None => {
+                    let exec = Graph::capture(|| self.enqueue(predict, u32::MAX))?;
+                    exec.replay(&self.scratch, self.pos)?;
+                    self.graphs.as_mut().unwrap()[index] = Some(exec);
+                }
+            },
+            None => self.enqueue(predict, self.pos)?,
+        }
+        self.pos += 1;
+        Ok(())
+    }
+    fn enqueue(&self, predict: bool, pos: u32) -> Result<()> {
         let m = &self.model;
         let (s, r) = (self.scratch.0, self.streams.0);
         // Descriptors live on the host. All tensor addresses point to retained
@@ -358,7 +408,7 @@ impl Session {
                     ok(nc_shortcut(f, s, r))?;
                 }
                 if let Some(mix) = &stage.mixer {
-                    ok(nc_mixer(mix, &stage.adjust, s, r, stage.state, self.pos))?;
+                    ok(nc_mixer(mix, &stage.adjust, s, r, stage.state, pos))?;
                 }
                 if let Some(f) = &stage.feed {
                     ok(nc_feed(f, &stage.adjust, s, r))?;
@@ -368,7 +418,6 @@ impl Session {
                 ok(nc_finish(m.read, m.norm, m.head, s, r, self.token.0))?;
             }
         }
-        self.pos += 1;
         Ok(())
     }
 }
@@ -381,6 +430,7 @@ pub(in crate::models) fn run(
         .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
     let mut inspect = false;
+    let mut graph = false;
     let mut prompt = None;
     let mut chat = false;
     let mut effort = None;
@@ -389,6 +439,7 @@ pub(in crate::models) fn run(
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--inspect") => inspect = true,
+            Some("--graph") => graph = true,
             Some("--reasoning-effort") if effort.is_none() => {
                 effort = Some(
                     args.next()
@@ -462,6 +513,9 @@ pub(in crate::models) fn run(
         return Err("NC requires 1+ output tokens and at most 2048 total".into());
     }
     let mut session = Session::new(l, edits.as_deref())?;
+    if graph {
+        session.graphs = Some([None, None]);
+    }
     for (i, id) in ids.iter().enumerate() {
         session.step(Some(*id), i + 1 == ids.len())?;
     }
@@ -553,6 +607,12 @@ mod tests {
         let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
         let cache = Buffer::new(2048 * 512 * 4)?;
         ok(unsafe { cudaMemset(cache.0, 0, cache.1) })?;
+        let alternate = Buffer::new(cache.1)?;
+        ok(unsafe { cudaMemset(alternate.0, 0, alternate.1) })?;
+        let replay = Buffer::new(9216 * 4)?;
+        let graph = Graph::capture(|| {
+            ok(unsafe { nc_mixer(&mixer, &edit, scratch.0, replay.0, alternate.0, u32::MAX) })
+        })?;
         for (pos, expected) in steps.into_iter().zip(reference.chunks_exact(9216 * 4)) {
             let input: Vec<_> = (0..9216)
                 .map(|i| ((i * 29 + pos * 17) % 251) as f32 / 128. - 125. / 128.)
@@ -560,6 +620,15 @@ mod tests {
             let streams = Buffer::floats(&input)?;
             ok(unsafe { nc_mixer(&mixer, &edit, scratch.0, streams.0, cache.0, pos) })?;
             compare(&streams, expected)?;
+            replay.put(
+                0,
+                &input
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            graph.replay(&scratch, pos)?;
+            assert!(replay.words()? == streams.words()?);
         }
         Ok(())
     }
