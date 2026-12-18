@@ -45,6 +45,8 @@ struct Feed {
     up: Ptr,
     first: Ptr,
     second: Ptr,
+    compact_in: u32,
+    compact_out: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -68,7 +70,10 @@ unsafe extern "C" {
         pos: u32,
         width: u32,
     ) -> i32;
-    fn nc_pack_bf16(p: Ptr, count: i32) -> i32;
+    fn nc_check_scales(bank: Ptr, flag: Ptr, host: *mut u32) -> i32;
+    fn nc_shrink_scales(bank: Ptr, dst: Ptr) -> i32;
+    fn nc_compact(src: Ptr, dst: Ptr, count: i32) -> i32;
+    fn nc_pack_bf16(p: Ptr, count: i32, words: *mut u32) -> i32;
     fn nc_temp_bytes() -> usize;
     fn nc_history_bytes() -> usize;
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
@@ -176,14 +181,29 @@ impl Loader {
     }
     fn packed(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
         let count = shape.iter().product::<usize>();
-        let dst = self.alloc(2 * count + 4 * count.div_ceil(8192))?;
+        let size = 2 * count + 4 * (count / 256 + 1);
+        let dst = self.alloc(size)?;
         self.copy(key, "BF16", shape, dst, 0)?;
-        if self.upload {
-            ok(unsafe { nc_pack_bf16(dst, count.try_into()?) })?;
+        if !self.upload {
+            return Ok(dst);
         }
-        Ok(dst)
+        let staging = self.buffers.pop().unwrap();
+        self.bytes -= size;
+        let result = Self::compact(&staging, count)?;
+        self.bytes += result.1;
+        let ptr = result.0;
+        self.buffers.push(result);
+        Ok(ptr)
     }
-    fn bank(&mut self, p: &str, name: &str, rows: usize, cols: usize) -> Result<Ptr> {
+    fn compact(staging: &Buffer, count: usize) -> Result<Buffer> {
+        let n = count.try_into()?;
+        let mut words = 0;
+        ok(unsafe { nc_pack_bf16(staging.0, n, &mut words) })?;
+        let result = Buffer::new(words as usize * 4)?;
+        ok(unsafe { nc_compact(staging.0, result.0, n) })?;
+        Ok(result)
+    }
+    fn bank(&mut self, p: &str, name: &str, rows: usize, cols: usize) -> Result<(Ptr, u32)> {
         let dst = self.alloc(512 * MATRIX)?;
         for id in 0..512 {
             let key = format!("{p}.experts.{id}.{name}.weight");
@@ -198,8 +218,18 @@ impl Loader {
         }
         if self.upload {
             ok(unsafe { super::nc_interleave(dst) })?;
+            let flag = Buffer::new(4)?;
+            let mut invalid = 0;
+            ok(unsafe { nc_check_scales(dst, flag.0, &mut invalid) })?;
+            if invalid == 0 {
+                let raw = self.buffers.pop().unwrap();
+                self.bytes -= raw.1;
+                let packed = self.alloc(512 * 4096 * 396)?;
+                ok(unsafe { nc_shrink_scales(raw.0, packed) })?;
+                return Ok((packed, 1));
+            }
         }
-        Ok(dst)
+        Ok((dst, 0))
     }
     fn connection(&mut self, p: &str) -> Result<Connection> {
         if p.starts_with("mtp_layers.") {
@@ -276,8 +306,8 @@ impl Loader {
             f.down = self.packed(&format!("{p}.routed_expert_down_proj.weight"), &[768, 3072])?;
             f.norm = self.bf(&format!("{p}.routed_expert_norm.weight"), &[768])?;
             f.up = self.packed(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
-            f.first = self.bank(p, "w1", 4096, 768)?;
-            f.second = self.bank(p, "w2", 768, 4096)?;
+            (f.first, f.compact_in) = self.bank(p, "w1", 4096, 768)?;
+            (f.second, f.compact_out) = self.bank(p, "w2", 768, 4096)?;
         }
         Ok(f)
     }
@@ -292,7 +322,7 @@ impl Loader {
         Ok(p)
     }
     fn bind(&mut self, edits: Option<&[Edit]>) -> Result<Model> {
-        let embedding = self.bf("tok_embeddings.weight", &[262144, 3072])?;
+        let embedding = self.packed("tok_embeddings.weight", &[262144, 3072])?;
         let mut stages = Vec::new();
         for (i, &op) in PATTERN.iter().enumerate() {
             if op == b'E' {
@@ -388,6 +418,8 @@ struct Session {
     token: Buffer,
     accepted: usize,
     proposed: usize,
+    #[cfg(test)]
+    decode_calls: usize,
     pos: u32,
 }
 impl Session {
@@ -410,6 +442,8 @@ impl Session {
             token: Buffer::new(4 * width)?,
             accepted: 0,
             proposed: 0,
+            #[cfg(test)]
+            decode_calls: 0,
             pos: 0,
         })
     }
@@ -611,7 +645,7 @@ pub(in crate::models) fn run(
     if inspect {
         writeln!(
             out,
-            "NC stages={} device_bytes={} context=2048",
+            "NC stages={} device_bytes={} context=2048 estimate=before_compaction",
             plan.stages.len(),
             l.bytes
         )?;
@@ -658,6 +692,10 @@ pub(in crate::models) fn run(
                 session.accepted, session.proposed
             );
         }
+        eprintln!(
+            "NC model_bytes={}",
+            session.model._buffers.iter().map(|b| b.1).sum::<usize>()
+        );
         eprintln!("NC input={} emitted={emitted}", ids.len());
         if let Some(first) = first {
             let elapsed = end - first;
@@ -699,10 +737,10 @@ mod tests {
         }
         let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let count = values.len();
-        let data = Buffer::new(bytes.len() + 4 * count.div_ceil(8192))?;
+        let data = Buffer::new(bytes.len() + 4 * (count / 256 + 1))?;
         let out = Buffer::new(4 * count)?;
         data.put(0, &bytes)?;
-        ok(unsafe { nc_pack_bf16(data.0, count as i32) })?;
+        let data = Loader::compact(&data, count)?;
         ok(unsafe { nc_unpack_test(data.0, out.0, count as i32) })?;
         for (a, b) in values.iter().zip(out.words()?) {
             assert_eq!(u32::from(*a) << 16, b);
@@ -728,6 +766,10 @@ mod tests {
         }
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
+        eprintln!(
+            "device bytes {}",
+            engine.model._buffers.iter().map(|b| b.1).sum::<usize>()
+        );
         engine.graphs = Some([None, None]);
         let mut total = 0;
         let mut duration = Duration::ZERO;
@@ -765,6 +807,7 @@ mod tests {
                 engine.step(None, false)?;
             }
         }
+        engine.report_weight_reads(total - 6, duration.as_secs_f64());
         eprintln!("accepted={} proposed={}", engine.accepted, engine.proposed);
         eprintln!(
             "total={total} decode_s={:.6} tps={:.3}",

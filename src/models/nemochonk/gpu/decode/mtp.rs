@@ -141,6 +141,10 @@ impl Session {
                 .depth
                 .min(limit - n - 1)
                 .min(2048usize.saturating_sub(self.pos as usize + 1));
+            #[cfg(test)]
+            {
+                self.decode_calls += 1;
+            }
             if depth == 0 {
                 self.step(None, true)?;
                 actual = self.token.words()?;
@@ -222,4 +226,68 @@ fn nc_mtp_rollback() -> Result<()> {
         session.rollback(depth, accepted)?;
     }
     Ok(())
+}
+
+// Matrix payload requested after the first token of each turn. Count one
+// read per batched projection, but one set of routed experts per position.
+// This is not a DRAM counter: it excludes vector weights, embeddings, KV,
+// recurrent state, activations, cache effects and transaction granularity.
+#[cfg(test)]
+impl Session {
+    pub(super) fn report_weight_reads(&self, emitted: usize, seconds: f64) {
+        let model = &self.model;
+        let size = |p: Ptr| {
+            if p.is_null() {
+                0
+            } else {
+                model._buffers.iter().find(|b| b.0 == p).unwrap().1
+            }
+        };
+        let mixer = |m: &Mixer| {
+            [m.q, m.k, m.v, m.o, m.gate, m.beta, m.decay]
+                .map(size)
+                .iter()
+                .sum::<usize>()
+        };
+        let feed = |f: &Feed| {
+            [f.input, f.output, f.router, f.down, f.up]
+                .map(size)
+                .iter()
+                .sum::<usize>()
+        };
+        let routed = |f: &Feed| (size(f.first) + size(f.second)) / 512 * 10;
+        let calls = self.decode_calls;
+        let positions = calls + self.proposed;
+        let mut fixed = 0;
+        let mut experts = 0;
+        for stage in &model.stages {
+            if let Some(m) = &stage.mixer {
+                fixed += mixer(m) * calls;
+            }
+            if let Some(f) = &stage.feed {
+                fixed += feed(f) * calls;
+                experts += routed(f) * positions;
+            }
+        }
+        let mut draft = 0;
+        if let Some(m) = &model.mtp {
+            draft = (size(m.linear) + mixer(&m.mixer) + feed(&m.feed) + routed(&m.feed))
+                * self.proposed;
+            draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v)) * positions;
+        }
+        let head = size(model.head) * (calls + self.proposed);
+        let bytes = fixed + experts + head + draft;
+        let per = |n: usize| n as f64 / 1e9 / emitted as f64;
+        if emitted > 0 && seconds > 0.0 {
+            eprintln!(
+                "matrix payload (logical) outputs={emitted} calls={calls} positions={positions} GB/token={:.4} fixed={:.4} experts={:.4} head={:.4} draft_excl_head={:.4} GB/s={:.2}",
+                per(bytes),
+                per(fixed),
+                per(experts),
+                per(head),
+                per(draft),
+                bytes as f64 / 1e9 / seconds
+            );
+        }
+    }
 }

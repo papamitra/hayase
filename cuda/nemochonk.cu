@@ -53,8 +53,41 @@ __global__ void interleave(unsigned char* bank) {
     __syncwarp();
     reinterpret_cast<unsigned*>(p)[lane]=word;
 }
+// Eight E8M0 scales fit in a word if their range spans at most seven.
+// Keep an entire bank in its source layout if any group cannot round-trip.
+constexpr int RawBytes=4096*408, CompactBytes=4096*396, Payload=4096*384;
+__global__ void check_scales(const unsigned char* bank,unsigned* invalid) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    const auto p=bank+blockIdx.y*RawBytes+Payload+i*8;
+    unsigned lo=255,hi=0;
+    for(int k=0;k<8;k++){lo=min(lo,unsigned(p[k]));hi=max(hi,unsigned(p[k]));}
+    if(__any_sync(~0u,hi-lo>7) && threadIdx.x%32==0) atomicExch(invalid,1u);
+}
+__global__ void shrink_scales(const unsigned char* bank,unsigned char* dst) {
+    auto src=bank+blockIdx.y*RawBytes;
+    auto out=dst+blockIdx.y*CompactBytes;
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    if(i<Payload/16) reinterpret_cast<uint4*>(out)[i]=reinterpret_cast<const uint4*>(src)[i];
+    if(i<(RawBytes-Payload)/8){
+        unsigned lo=255,v[8];
+        for(int k=0;k<8;k++){v[k]=src[Payload+i*8+k];lo=min(lo,v[k]);}
+        unsigned word=lo<<24;
+        for(int k=0;k<8;k++) word|=(v[k]-lo)<<(3*k);
+        reinterpret_cast<unsigned*>(out+Payload)[i]=word;
+    }
+}
+extern "C" int nc_check_scales(const unsigned char* bank,unsigned* flag,unsigned* host) {
+    if(auto e=cudaMemsetAsync(flag,0,4))return e;
+    check_scales<<<dim3(48,512),256>>>(bank,flag);
+    if(auto e=cudaGetLastError())return e;
+    return cudaMemcpy(host,flag,4,cudaMemcpyDeviceToHost);
+}
+extern "C" int nc_shrink_scales(const unsigned char* bank,unsigned char* dst) {
+    shrink_scales<<<dim3(384,512),256>>>(bank,dst);
+    return cudaGetLastError();
+}
 // Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
-template<int Rows, int Cols, int Stride=0>
+template<int Rows, int Cols, int Stride=0,bool Compact=false>
 __global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int slot = blockIdx.y;
@@ -66,24 +99,47 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
         x+=t*Stride;
         y+=t*Stride;
     }
-    const unsigned char* matrix = bank + size_t(ids[slot]) * (4096*408);
-    const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/32);
+    const unsigned char* matrix = bank + size_t(ids[slot]) * (Compact?CompactBytes:RawBytes);
+    const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/(Compact?64:32));
     if constexpr (Cols == 4096) x += slot*Cols;
     float sum = 0;
-    for(int base=threadIdx.x%32;base<Cols/2;base+=128) {
-        unsigned word=reinterpret_cast<const unsigned*>(matrix+row*(Cols/2))[base/128*32+threadIdx.x%32];
+    // Issue the next weight and scale loads before decoding the current
+    // group. Keep the working set small enough to retain SM occupancy.
+    constexpr int P=Cols==768?3:4;
+    unsigned w[P],q[P]={};
+    unsigned lane=threadIdx.x%32;
+    auto load=[&](int block,int t){
+        w[t]=reinterpret_cast<const unsigned*>(matrix+row*(Cols/2))[block*32+lane];
+        if constexpr(Compact) q[t]=reinterpret_cast<const unsigned*>(scale)[block];
+    };
+    #pragma unroll
+    for(int t=0;t<P;t++)load(t,t);
+    #pragma unroll 1
+    for(int step=0;step<Cols/256;step+=P){
         #pragma unroll
-        for(int j=0;j<4;j++) {
-            int i=base+j*32;
-            unsigned pair=(word>>(8*j))&255;
-            // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
-            float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
-            float2 a = reinterpret_cast<const float2*>(x)[i];
-            float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
-            unsigned e = scale[i/16];
-            float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
-            sum = fmaf(dot, factor, sum);
+        for(int t=0;t<P;t++){
+            int base=lane+(step+t)*128;
+            unsigned word=w[t],scales=q[t],lo=0;
+            if(step+P<Cols/256) load(step+t+P,t);
+
+            if constexpr(Compact) {
+                lo=scales>>24;
+                scales>>=((base%32)/16*3);
+            }
+            #pragma unroll
+            for(int j=0;j<4;j++) {
+                int i=base+j*32;
+                unsigned pair=(word>>(8*j))&255;
+                // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
+                float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
+                float2 a = reinterpret_cast<const float2*>(x)[i];
+                float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
+                unsigned e = Compact ? lo+((scales>>(j*6))&7) : scale[i/16];
+                float factor = __uint_as_float(e ? e << 23 : 0x00400000u);
+                sum = fmaf(dot, factor, sum);
+            }
         }
+
     }
     sum = warp_sum(sum);
     if (threadIdx.x%32 == 0) y[slot*Rows+row] = sum;

@@ -16,12 +16,6 @@ __device__ float block_sum(float v) {
     return parts[0];
 }
 
-__global__ void embed(const B* table, const unsigned* token, float* streams) {
-    unsigned i = blockIdx.x*256+threadIdx.x;
-    float v = __bfloat162float(table[size_t(*token)*3072+i]);
-    for (int j=0; j<3; ++j) streams[j*3072+i]=v;
-}
-
 __global__ void read_streams(const float* s, const B* logits, const B* weight, float* x) {
     float a=sigmoid(logits[0]), b=sigmoid(logits[1]), c=sigmoid(logits[2]);
     float ss=0, values[12];
@@ -201,6 +195,7 @@ struct Feed {
     const float* bias;
     const B *down,*norm,*up;
     const unsigned char *first,*second;
+    unsigned compact_in,compact_out;
 };
 struct alignas(128) Scratch {
     float x[3072], skip[3072], update[3072], extra[3072];
@@ -214,24 +209,29 @@ struct alignas(128) Scratch {
 struct History {
     float q[3072*3], k[9216*3], v[4608*3], state[24*64*128];
 };
-// A warp rewrites one 256-element tile in place. Use three 128-byte
-// transactions for the common exponent range. A flag keeps exceptional tiles
-// verbatim in four transactions. The unused fourth sector remains allocated.
-__global__ void pack(const unsigned short* w,unsigned* dst,unsigned* flags,int count) {
+// Stage the 384-byte core in place. An exceptional tile preserves its
+// fourth 128-byte plane in a separate pool. Indices below 256 encode the exponent base.
+__global__ void pack(const unsigned short* w,unsigned* dst,unsigned* index,int count) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count/8) return;
     int lane=i%32,b=i/32;
     unsigned v[8],original[8];
-    bool bad=false;
+    unsigned hi=0;
     for(int j=0;j<8;j++) {
         unsigned a=original[j]=w[b*256+j*32+lane];
-        v[j]=(a&32767)-(108<<7);
+        hi=max(hi,(a>>7)&255u);
+    }
+    unsigned base=max(15u,__reduce_max_sync(~0u,hi))-15;
+    bool bad=false;
+    for(int j=0;j<8;j++) {
+        unsigned a=original[j];
+        v[j]=(a&32767)-(base<<7);
         bad|=v[j]>=2048;
         v[j]|=(a>>15)<<11;
     }
-    bool raw=__any_sync(0xffffffff,bad);
+    bool raw=__any_sync(~0u,bad);
     __syncwarp();
-    if(!lane && raw) atomicOr(flags+b/32,1u<<(b%32));
+    if(!lane) index[b]=raw?256:base;
     if(raw) {
         for(int k=0;k<4;k++) dst[b*128+lane+k*32]=original[k*2]|original[k*2+1]<<16;
     } else {
@@ -240,41 +240,84 @@ __global__ void pack(const unsigned short* w,unsigned* dst,unsigned* flags,int c
         dst[b*128+lane+64]=v[6]|v[7]<<12|(v[5]>>4)<<24;
     }
 }
-__device__ float unpack(unsigned a) {
-    return __uint_as_float((((a&2047)+(108<<7))<<16)|((a&2048)<<20));
+__device__ float unpack(unsigned a,unsigned base) {
+    return __uint_as_float((((a&2047)+(base<<7))<<16)|((a&2048)<<20));
 }
 
-extern "C" int nc_pack_bf16(unsigned* data,int count) {
+// One warp scans 32 flags at a time in address order. Only the final
+// allocation size crosses to the host, never the table or the weights.
+__global__ void tail_offsets(unsigned* tags,int tiles) {
+    unsigned lane=threadIdx.x;
+    unsigned next=max(256u,96u*tiles+((tiles+31u)&~31u));
+    for(int i=0;i<tiles;i+=32) {
+        bool raw=i+lane<tiles && tags[i+lane]==256;
+        unsigned mask=__ballot_sync(~0u,raw);
+        if(raw) tags[i+lane]=next+32*__popc(mask&((1u<<lane)-1));
+        next+=32*__popc(mask);
+    }
+    if(!lane) tags[tiles]=next;
+}
+extern "C" int nc_pack_bf16(unsigned* data,int count,unsigned* words) {
     if(count<=0 || count%256) return cudaErrorInvalidValue;
-    unsigned* flags=data+count/2;
-    auto err=cudaMemsetAsync(flags,0,((count/256+31)/32)*sizeof(unsigned));
-    if(err!=cudaSuccess) return err;
-    pack<<<(count+2047)/2048,256>>>(reinterpret_cast<unsigned short*>(data),data,flags,count);
+    unsigned* tags=data+count/2;
+    pack<<<(count+2047)/2048,256>>>(reinterpret_cast<unsigned short*>(data),data,tags,count);
+    tail_offsets<<<1,32>>>(tags,count/256);
+    if(auto err=cudaGetLastError()) return err;
+    return cudaMemcpy(words,tags+count/256,sizeof(unsigned),cudaMemcpyDeviceToHost);
+}
+__global__ void compact(const unsigned* src,unsigned* dst,int count) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count/8) return;
+    int lane=i%32,b=i/32;
+    unsigned tail=src[count/2+b];
+    if(!lane) dst[count/8*3+b]=tail;
+    for(int j=0;j<3;j++) dst[b*96+j*32+lane]=src[b*128+j*32+lane];
+    if(tail>=256) dst[tail+lane]=src[b*128+96+lane];
+}
+extern "C" int nc_compact(const unsigned* src,unsigned* dst,int count) {
+    compact<<<(count+2047)/2048,256>>>(src,dst,count);
     return cudaGetLastError();
 }
-__device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* flags,
-                                             int b,int l,float (&v)[8]) {
-    const unsigned* p=w+b*128+l;
-    unsigned a=p[0],c=p[32],d=p[64];
-
-    if((flags[b/32]>>(b%32))&1) {
-        unsigned r[]={a,c,d,p[96]};
+__device__ __forceinline__ void restore(unsigned a,unsigned c,unsigned d,unsigned tail,
+                                        unsigned extra,float (&v)[8]) {
+    if(tail>=256) {
+        unsigned r[]={a,c,d,extra};
         for(int k=0;k<4;k++) {
             v[k*2]=__uint_as_float(r[k]<<16);
             v[k*2+1]=__uint_as_float(r[k]&0xffff0000);
         }
     } else {
-        v[0]=unpack(a);v[1]=unpack(a>>12);v[2]=unpack((a>>24)|(c>>16&3840));
-        v[3]=unpack(c);v[4]=unpack(c>>12);v[5]=unpack(c>>28|(d>>20&4080));
-        v[6]=unpack(d);v[7]=unpack(d>>12);
+        v[0]=unpack(a,tail);v[1]=unpack(a>>12,tail);v[2]=unpack((a>>24)|(c>>16&3840),tail);
+        v[3]=unpack(c,tail);v[4]=unpack(c>>12,tail);v[5]=unpack(c>>28|(d>>20&4080),tail);
+        v[6]=unpack(d,tail);v[7]=unpack(d>>12,tail);
     }
+}
+
+__device__ __forceinline__ void decode_tile(const unsigned* p,const unsigned* w,
+                                             unsigned tail,int l,float (&v)[8]) {
+    restore(p[0],p[32],p[64],tail,tail>=256?w[tail+l]:0,v);
+}
+
+__device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* flags,
+                                             int b,int l,float (&v)[8]) {
+    decode_tile(w+b*96+l,w,flags[b],l,v);
+}
+
+template<int Streams>
+__global__ void embed(const B* table,const unsigned* token,float* streams) {
+    const unsigned* w=reinterpret_cast<const unsigned*>(table);
+    int tile=blockIdx.x,l=threadIdx.x;
+    float values[8];
+    unpack_tile(w,w+262144*3072/8*3,*token*12+tile,l,values);
+    for(int j=0;j<Streams;j++) for(int k=0;k<8;k++)
+        streams[j*3072+tile*256+k*32+l]=values[k];
 }
 
 // Exercise the same warp layout as packed_dense without rounding through a dot product.
 __global__ void unpack_test(const unsigned* data,unsigned* out,int count) {
     int tile=blockIdx.x,lane=threadIdx.x;
     float v[8];
-    unpack_tile(data,data+count/2,tile,lane,v);
+    unpack_tile(data,data+count/8*3,tile,lane,v);
     for(int j=0;j<8;j++) out[tile*256+j*32+lane]=__float_as_uint(v[j]);
 }
 extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count) {
@@ -285,18 +328,70 @@ template<int Batch,int N,int K,bool Sigmoid=false>
 __global__ void packed_dense(const unsigned* w,const float* x,float* y) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
-    const unsigned* flags=w+N*K/2;
+    const unsigned* flags=w+N*K/8*3;
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    constexpr bool bulk=N==262144 && Batch<=2;
+    __shared__ __align__(128) unsigned rows[4][bulk ? K/256*96 : 1];
+    __shared__ unsigned long long barriers[4];
+    int warp=threadIdx.x/32;
+    if constexpr(bulk) {
+        unsigned bar=__cvta_generic_to_shared(barriers+warp);
+        constexpr unsigned bytes=K/256*384;
+        if(!l) {
+            unsigned addr=__cvta_generic_to_shared(rows[warp]);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1; fence.proxy.async.shared::cta;"
+                         :: "r"(bar) : "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                         :: "r"(bar),"r"(bytes) : "memory");
+            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                         :: "r"(addr),"l"(w+row*(K/256*96)),"r"(bytes),"r"(bar) : "memory");
+        }
+        __syncwarp();
+        asm volatile("{ .reg .pred p; wait_row: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0; @!p bra wait_row; }"
+                     :: "r"(bar) : "memory");
+    }
     float sums[Batch]={};
-    #pragma unroll 4
-    for(int j=0;j<K/256;j++) {
-        int b=row*(K/256)+j;
-        float v[8];
-        unpack_tile(w,flags,b,l,v);
+    // Issue loads for the next group before unpacking this one. Resolve
+    // exception addresses early, without changing the FP32 accumulation order.
+    if constexpr(Batch<=2 && K%1024==0 && !bulk) {
+        constexpr int P=4,T=K/256;
+        unsigned a[P],c[P],d[P],tag[P],extra[P];
+        auto fetch=[&](int i,int j){
+            int b=row*T+j;
+            auto p=w+b*96+l;
+            a[i]=p[0];c[i]=p[32];d[i]=p[64];tag[i]=flags[b];
+        };
         #pragma unroll
-        for(int k=0;k<8;k++) {
+        for(int i=0;i<P;i++)fetch(i,i);
+        #pragma unroll 1
+        for(int j=0;j<T;j+=P){
             #pragma unroll
-            for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+j*256+k*32+l],sums[t]);
+            for(int i=0;i<P;i++)extra[i]=tag[i]>=256?w[tag[i]+l]:0;
+            #pragma unroll
+            for(int i=0;i<P;i++){
+                unsigned A=a[i],C=c[i],D=d[i],base=tag[i];
+                if(j+P<T)fetch(i,j+P+i);
+                float v[8];
+                restore(A,C,D,base,extra[i],v);
+                #pragma unroll
+                for(int k=0;k<8;k++) {
+                    #pragma unroll
+                    for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+(j+i)*256+k*32+l],sums[t]);
+                }
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for(int j=0;j<K/256;j++) {
+            int b=row*(K/256)+j;
+            float v[8];
+            if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
+            else unpack_tile(w,flags,b,l,v);
+            #pragma unroll
+            for(int k=0;k<8;k++) {
+                #pragma unroll
+                for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+j*256+k*32+l],sums[t]);
+            }
         }
     }
     for(int t=0;t<Batch;t++) {
@@ -311,7 +406,7 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
 extern "C" size_t nc_temp_bytes() { return sizeof(nc::Scratch); }
 extern "C" size_t nc_history_bytes() { return sizeof(nc::History); }
 extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams) {
-    nc::embed<<<12,256>>>(table,token,streams);
+    nc::embed<3><<<12,32>>>(table,token,streams);
     return cudaGetLastError();
 }
 namespace nc {
@@ -371,6 +466,13 @@ extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
     nc::read_streams<<<1,256>>>(streams,f->shortcut,f->scale,s->skip);
     return cudaGetLastError();
 }
+// Single-token and batched paths use the same bank layout and dot order.
+template<int Rows,int Cols,int Stride>
+void expert_project(dim3 grid,const unsigned char* bank,bool compact,
+                    const int* ids,const float* input,float* output) {
+    if(compact) project<Rows,Cols,Stride,true><<<grid,128>>>(bank,ids,input,output);
+    else project<Rows,Cols,Stride><<<grid,128>>>(bank,ids,input,output);
+}
 template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch* s,float* streams) {
     using namespace nc;
     for(int j=0;j<Batch;j++) f->residual.input(streams+j*9216,s[j].x);
@@ -384,18 +486,14 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         for(int j=0;j<Batch;j++) {
             select_routes<<<1,32>>>(s[j].scores,f->bias,s[j].ids,s[j].weights);
         }
-        if constexpr(Batch==1) {
-            if(int err=nc_w1(f->first,s->ids,s->narrow,s->hidden)) return err;
-            if(int err=nc_down(f->second,s->ids,s->weights,s->hidden,s->parts,s->narrow)) return err;
-        } else {
-            // Keep the same strip of rows hot across all prompt routes.
-            // Every projection still writes its original slot for ordered reduction.
-            constexpr int stride=sizeof(Scratch)/4;
-            project<4096,768,stride><<<dim3(16,10*Batch,64),128>>>(f->first,s->ids,s->narrow,s->hidden);
-            for(int j=0;j<Batch;j++) activate<<<160,256>>>(s[j].hidden);
-            project<768,4096,stride><<<dim3(4,10*Batch,48),128>>>(f->second,s->ids,s->hidden,s->parts);
-            for(int j=0;j<Batch;j++) reduce<<<3,256>>>(s[j].parts,s[j].weights,s[j].narrow);
-        }
+        // Keep the same strip of rows hot across all prompt routes.
+        constexpr int stride=Batch==1?0:sizeof(Scratch)/4;
+        dim3 first=Batch==1?dim3(1024,10):dim3(16,10*Batch,64);
+        dim3 second=Batch==1?dim3(192,10):dim3(4,10*Batch,48);
+        expert_project<4096,768,stride>(first,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
+        for(int j=0;j<Batch;j++) activate<<<160,256>>>(s[j].hidden);
+        expert_project<768,4096,stride>(second,f->second,f->compact_out,s->ids,s->hidden,s->parts);
+        for(int j=0;j<Batch;j++) reduce<<<3,256>>>(s[j].parts,s[j].weights,s[j].narrow);
         for(int j=0;j<Batch;j++) {
             norm<<<1,256>>>(s[j].narrow,f->norm);
         }
@@ -484,12 +582,8 @@ struct Mtp {
     Feed feed;
     float *cache,*last,*draft;
 };
-__global__ void embed_one(const B* w,const unsigned* id,float* out) {
-    int i=blockIdx.x*256+threadIdx.x;
-    out[i]=__bfloat162float(w[size_t(*id)*3072+i]);
-}
 void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s) {
-    embed_one<<<12,256>>>(embed,id,s->x);
+    nc::embed<1><<<12,32>>>(embed,id,s->x);
     plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
     plain_norm<<<1,256>>>(h,m->norm_h,s->ffn+3072);
     mv<3072,6144>(m->linear,s->ffn,m->draft);
