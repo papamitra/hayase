@@ -14,10 +14,20 @@ pub(super) struct Mtp {
     list: Ptr,
 }
 unsafe extern "C" {
+    fn nc_keep_second(kv: Ptr, keys: Ptr, dest: u32) -> i32;
     fn nc_draft_rows() -> u32;
     fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32) -> i32;
     fn nc_mtp_remember(m: &Mtp, read: Ptr, norm: Ptr, streams: Ptr) -> i32;
-    fn nc_mtp_draft(m: &Mtp, embed: Ptr, head: Ptr, ids: Ptr, s: Ptr, pos: u32, depth: u32) -> i32;
+    fn nc_mtp_draft(
+        m: &Mtp,
+        embed: Ptr,
+        head: Ptr,
+        ids: Ptr,
+        s: Ptr,
+        pos: u32,
+        depth: u32,
+        gap: f32,
+    ) -> i32;
     fn nc_verify_head(
         read: Ptr,
         norm: Ptr,
@@ -64,6 +74,9 @@ fn prefix(proposed: &[u32], actual: &[u32]) -> usize {
 impl Session {
     // MTP slot t pairs the target hidden state at t with the embedding at t+1.
     pub(super) fn prime(&self, j: usize) -> Result<()> {
+        self.prime_from(j, j)
+    }
+    fn prime_from(&self, j: usize, id: usize) -> Result<()> {
         if let Some(m) = &self.model.mtp {
             let pos = self.pos + j as u32;
             if pos > 0 {
@@ -71,7 +84,7 @@ impl Session {
                     nc_mtp_prime(
                         m,
                         self.model.embedding,
-                        self.token.0.byte_add(j * 4),
+                        self.token.0.byte_add(id * 4),
                         self.scratch.0,
                         pos - 1,
                     )
@@ -107,17 +120,45 @@ impl Session {
         })
     }
     // KV tails are overwritten at the next step. GDP state needs a real checkpoint.
+    #[cfg(test)]
     pub(super) fn rollback(&mut self, depth: usize, accepted: usize) -> Result<()> {
         if accepted < depth {
-            for stage in &self.model.stages {
-                if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
-                    ok(unsafe { nc_restore_gdp(stage.state, accepted as u32) })?;
-                }
-            }
+            self.restore(accepted)?;
             self.pos -= (depth - accepted) as u32;
             self.remember(accepted)?;
         }
         Ok(())
+    }
+    fn restore(&self, accepted: usize) -> Result<()> {
+        for stage in &self.model.stages {
+            if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
+                ok(unsafe { nc_restore_gdp(stage.state, accepted as u32) })?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn count_batch(&mut self, depth: usize, fork: bool) {
+        self.branches += usize::from(fork);
+        self.decode_calls += 1;
+        // Each target attention layer and the single proposal layer
+        // share KV across heads, but issue independent loads per head.
+        let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
+        let mut count_rows = |length: usize, copies: usize| {
+            self.attention_rows[0] += length.min(2048) * copies;
+            if length > 2048 {
+                self.attention_rows[1] += length * copies;
+            }
+        };
+        for j in 0..=depth {
+            count_rows(
+                self.pos as usize + j + 1 - usize::from(fork && j == 2),
+                layers,
+            );
+            if j < depth - usize::from(fork) {
+                count_rows(self.pos as usize + j, 1);
+            }
+        }
     }
     pub(super) fn generate(
         &mut self,
@@ -125,6 +166,9 @@ impl Session {
         mut emit: impl FnMut(u32) -> Result<()>,
     ) -> Result<usize> {
         let mut n = 0;
+        // A one-logit gap controls only proposal layout. Verification always
+        // uses the full target vocabulary and its original greedy decision.
+        const SIBLING_GAP: f32 = 1.0;
         let mut actual = self.token.words()?;
         let mut accepted = 0;
         loop {
@@ -143,26 +187,9 @@ impl Session {
                 .depth
                 .min(limit - n - 1)
                 .min(self.model.context.saturating_sub(self.pos as usize + 1));
-            #[cfg(test)]
-            {
-                self.decode_calls += 1;
-                // Each target attention layer and the single proposal layer
-                // share KV across heads, but issue independent loads per head.
-                let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
-                let mut count_rows = |length: usize, copies: usize| {
-                    self.attention_rows[0] += length.min(2048) * copies;
-                    if length > 2048 {
-                        self.attention_rows[1] += length * copies;
-                    }
-                };
-                for j in 0..=depth {
-                    count_rows(self.pos as usize + j + 1, layers);
-                    if j < depth {
-                        count_rows(self.pos as usize + j, 1);
-                    }
-                }
-            }
             if depth == 0 {
+                #[cfg(test)]
+                self.count_batch(depth, false);
                 self.step(None, true)?;
                 actual = self.token.words()?;
                 accepted = 0;
@@ -178,6 +205,7 @@ impl Session {
                     self.scratch.0,
                     self.pos - 1,
                     depth as u32,
+                    SIBLING_GAP,
                 )
             })?;
             self.run_batch(depth + 1, true)?;
@@ -187,10 +215,35 @@ impl Session {
                 self.verified_batches += 1;
             }
             actual = self.token.words()?;
-            accepted = prefix(&actual[4..4 + depth], &actual);
+            let fork = depth == 2 && actual[7] == 1;
+            accepted = prefix(&actual[4..4 + if fork { 1 } else { depth }], &actual);
+            let second = fork && actual[0] == actual[5] && !stop(actual[0]);
+            self.pos -= (depth + 1) as u32;
+            #[cfg(test)]
+            self.count_batch(depth, fork);
+            // The sibling is already live in GDP. Move its KV into the
+            // committed position and use its prediction as the bonus token.
+            if second {
+                for stage in &self.model.stages {
+                    if let Some(mix) = stage.mixer.as_ref().filter(|m| m.cq.is_null()) {
+                        ok(unsafe { nc_keep_second(stage.state, mix.keys, self.pos + 1) })?;
+                    }
+                }
+                accepted = 1;
+                actual[1] = actual[2];
+            } else if accepted < depth {
+                self.restore(accepted)?;
+            }
+            // Draft step zero already populated the preceding MTP cache slot.
+            // Verification replaced proposal IDs with target predictions.
+            self.remember(0)?;
+            for j in 1..=accepted {
+                self.prime_from(j, j - 1)?;
+                self.remember(if second { 2 } else { j })?;
+            }
+            self.pos += (accepted + 1) as u32;
             self.proposed += depth;
             self.accepted += accepted;
-            self.rollback(depth, accepted)?;
             if accepted > 0 {
                 self.token.put(0, &actual[accepted].to_le_bytes())?;
             }
@@ -295,18 +348,18 @@ impl Session {
                 experts += routed(f) * positions;
             }
         }
+        let draft_steps = self.proposed - self.branches;
+        let primes = self.accepted + calls - self.verified_batches;
         let mut draft = 0;
         if let Some(m) = &model.mtp {
-            index_weights += index(&m.mixer) * self.proposed
-                + size(m.mixer.ik) * (positions - self.verified_batches);
-            draft = (size(m.linear) + mixer(&m.mixer) + feed(&m.feed) + routed(&m.feed))
-                * self.proposed;
-            draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v))
-                * (positions - self.verified_batches);
+            index_weights += index(&m.mixer) * draft_steps + size(m.mixer.ik) * primes;
+            draft =
+                (size(m.linear) + mixer(&m.mixer) + feed(&m.feed) + routed(&m.feed)) * draft_steps;
+            draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v)) * primes;
         }
         // The selected subset uses the mean encoded row size as an estimate.
         let head = size(model.head) * calls
-            + size(model.head) * unsafe { nc_draft_rows() } as usize / 262144 * self.proposed;
+            + size(model.head) * unsafe { nc_draft_rows() } as usize / 262144 * draft_steps;
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {

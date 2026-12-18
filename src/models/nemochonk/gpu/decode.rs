@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn nc_history_bytes() -> usize;
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    fn nc_clear_branch(s: Ptr) -> i32;
     fn nc_start(table: Ptr, token: Ptr, streams: Ptr) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
@@ -476,6 +477,8 @@ struct Session {
     #[cfg(test)]
     verified_batches: usize,
     #[cfg(test)]
+    branches: usize,
+    #[cfg(test)]
     attention_rows: [usize; 2],
     pos: u32,
 }
@@ -505,6 +508,8 @@ impl Session {
             #[cfg(test)]
             verified_batches: 0,
             #[cfg(test)]
+            branches: 0,
+            #[cfg(test)]
             attention_rows: [0; 2],
             pos: 0,
         })
@@ -530,6 +535,9 @@ impl Session {
         {
             return Err("invalid NC verification width or position".into());
         }
+        if width == 3 && !drafted {
+            ok(unsafe { nc_clear_branch(self.scratch.0) })?;
+        }
         if width <= 3 && self.graphs.is_some() {
             let index = width - 2;
             if self.batch_graphs[index].is_none() {
@@ -544,12 +552,9 @@ impl Session {
         } else {
             self.enqueue_batch(width, self.pos)?;
         }
-        if self.model.mtp.is_some() {
+        if !drafted && self.model.mtp.is_some() {
             for j in 0..width {
-                // The first slot already contains the exact KV from draft step 0.
-                if j != 0 || !drafted {
-                    self.prime(j)?;
-                }
+                self.prime(j)?;
                 self.remember(j)?;
             }
         }

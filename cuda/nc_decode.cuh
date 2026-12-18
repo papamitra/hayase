@@ -8,7 +8,7 @@ struct alignas(128) Scratch {
     int ids[10];
     float logits[262144];
     unsigned partial[256];
-    unsigned position;
+    unsigned position, sibling; // Last verification row may share the previous row's parent.
     float idx_q[512],idx_k[128],idx_input[3072],idx_w[4];
     unsigned idx_rank[9216],selected[2048];
 };
@@ -109,6 +109,7 @@ template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc
     const History* prev=h;
     #pragma unroll 1
     for(int j=0;j<Batch;j++) {
+        if constexpr(Batch==3) if(j==2 && s[2].sibling)prev=h+1;
         History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
         if(i<3072)conv(s[j].q,q,prev->q,next->q,i);
         else if(i<12288)conv(s[j].k,k,prev->k,next->k,i-3072);
@@ -120,6 +121,7 @@ template<int Batch> __global__ void delta_scan(Scratch* s,const B* a,const B* bi
     const History* prev=h;
     #pragma unroll 1
     for(int j=0;j<Batch;j++) {
+        if constexpr(Batch==3) if(j==2 && s[2].sibling)prev=h+1;
         History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
         delta(prev->state,next->state,s[j].q,s[j].k,s[j].v,s[j].beta,s[j].decay,a,bias,s[j].gate,s[j].attention);
         prev=next;
@@ -157,14 +159,15 @@ __global__ void index_norm(Scratch* s,const B* weight,const B* bias,float* keys,
 }
 __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
     s+=blockIdx.y;
-    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1;
+    unsigned sibling=gridDim.y==3 && blockIdx.y==2 && s->sibling;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1-sibling;
     if(count<=2048)return;
     unsigned lane=threadIdx.x%32;
     for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<count;j+=gridDim.x*8){
         float total=0;
         for(int h=0;h<4;h++){
             float dot=0;
-            for(int d=lane;d<128;d+=32)dot+=s->idx_q[128*h+d]*keys[j*128+d];
+            for(int d=lane;d<128;d+=32)dot+=s->idx_q[128*h+d]*keys[(j+(sibling && j+1==count))*128+d];
             total+=s->idx_w[h]*fmaxf(0.f,warp_sum(dot));
         }
         if(!lane){
@@ -177,7 +180,8 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
 // Emit in sequence order so that dense and sparse reductions have the same ordering.
 __global__ void index_select(Scratch* s,unsigned pos) {
     s+=blockIdx.x;
-    unsigned count=(pos==~0u?s->position:pos+blockIdx.x)+1;
+    unsigned sibling=gridDim.x==3 && blockIdx.x==2 && s->sibling;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.x)+1-sibling;
     if(count<=2048)return;
     unsigned t=threadIdx.x;
     __shared__ unsigned hist[256],pivot,remaining;
@@ -218,7 +222,7 @@ __global__ void index_select(Scratch* s,unsigned pos) {
         unsigned before=(1u<<lane)-1;
         unsigned tied=ties+(prev&65535)+__popc(eq&before);
         unsigned idx=used+(prev>>16)+__popc(gt&before)+min(tied,remaining);
-        if(j<count && (k>pivot || (k==pivot && tied<remaining)))s->selected[idx]=j;
+        if(j<count && (k>pivot || (k==pivot && tied<remaining)))s->selected[idx]=j+(sibling && j+1==count);
         used+=all>>16;ties+=all&65535;
         __syncthreads();
     }
@@ -234,10 +238,11 @@ __global__ void save_batch(float* cache,const Scratch* s,unsigned pos) {
 // The vocabulary scratch is idle until the output projection.
 __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
     s+=blockIdx.z;
-    unsigned count=(pos==~0u?s->position:pos+blockIdx.z)+1;
+    unsigned sibling=gridDim.z==3 && blockIdx.z==2 && s->sibling;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.z)+1-sibling;
     unsigned j=blockIdx.x*8+threadIdx.x/32;
     if(j>=count)return;
-    unsigned key=count>2048?s->selected[j]:j;
+    unsigned key=(count>2048 || sibling)?s->selected[j]:j;
     unsigned lane=threadIdx.x%32,head=blockIdx.y;
     float dot=0;
     #pragma unroll
@@ -247,8 +252,9 @@ __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
 }
 __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     s+=blockIdx.y;
-    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1;
-    const unsigned* selected=count>2048?s->selected:nullptr;
+    unsigned sibling=gridDim.y==3 && blockIdx.y==2 && s->sibling;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1-sibling;
+    const unsigned* selected=(count>2048 || sibling)?s->selected:nullptr;
     count=min(count,2048u);
 
     float* y=s->attention;
@@ -932,6 +938,50 @@ __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
         list[2*Context+t]=best;
     }
 }
+// The shortlist can contain the same token more than once. Compare distinct
+// predictions and spend the second slot on a sibling for close decisions.
+__global__ void fork_candidate(const unsigned* list,const float* logits,unsigned* ids,
+                               Scratch* s,unsigned pos,float gap) {
+    __shared__ float score[256];
+    __shared__ unsigned tok[256];
+    int t=threadIdx.x;
+    unsigned winner=list[ids[1]];
+    float best=-CUDART_INF_F;
+    unsigned alt=~0u;
+    for(unsigned j=t;j<DraftRows;j+=256) {
+        if(list[j]!=winner && logits[j]>best) {
+            best=logits[j];
+            alt=list[j];
+        }
+    }
+    score[t]=best;
+    tok[t]=alt;
+    for(int d=128;d;d>>=1) {
+        __syncthreads();
+        if(t<d && score[t+d]>score[t]) {
+            score[t]=score[t+d];
+            tok[t]=tok[t+d];
+        }
+    }
+    __syncthreads();
+    bool pair=logits[ids[1]]-score[0]<gap && tok[0]!=~0u;
+    if(!t) {
+        ids[7]=s[2].sibling=pair;
+        if(pair)ids[2]=ids[5]=tok[0];
+    }
+    // Dense attention has no index pass. Skip the first candidate's KV.
+    unsigned count=pos+3;
+    if(pair && count<=2048)
+        for(unsigned j=t;j<count;j+=256)s[2].selected[j]=j+(j+1==count);
+}
+extern "C" int nc_clear_branch(Scratch* s) {
+    return cudaMemsetAsync(&s[2].sibling,0,sizeof(unsigned));
+}
+extern "C" int nc_keep_second(float* kv,float* keys,unsigned dest){
+    if(auto e=cudaMemcpyAsync(kv+dest*512,kv+(dest+1)*512,512*4,cudaMemcpyDeviceToDevice))return e;
+    if(keys)return cudaMemcpyAsync(keys+dest*128,keys+(dest+1)*128,128*4,cudaMemcpyDeviceToDevice);
+    return cudaSuccess;
+}
 __global__ void map_token(unsigned* ids,unsigned i,const unsigned* list) {
     // Preserve the proposal when verification overwrites ids[0..depth].
     ids[i]=ids[3+i]=list[ids[i]];
@@ -964,7 +1014,7 @@ extern "C" int nc_mtp_remember(const nc::Mtp* m,const nc::B* read,const nc::B* n
     return cudaGetLastError();
 }
 extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,
-                            unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth) {
+                            unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth,float gap) {
     using namespace nc;
     constexpr unsigned rows=DraftRows;
     if(depth<1 || depth>2 || pos>=9216-depth) return cudaErrorInvalidValue;
@@ -981,7 +1031,13 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
         if(auto err=cudaMemsetAsync(s->partial+rows/1024,0,4*(256-rows/1024))) return err;
         nc::argmax<false><<<rows/1024,256>>>(s->logits,s->partial,nullptr);
         nc::argmax<true><<<1,256>>>(s->logits,ids+i+1,s->partial);
+        if(depth==2 && !i)fork_candidate<<<1,256>>>(m->list+Context,s->logits,ids,s,pos,gap);
         map_token<<<1,1>>>(ids,i+1,m->list+Context);
+        if(depth==2 && !i){
+            unsigned pair;
+            if(auto e=cudaMemcpy(&pair,ids+7,4,cudaMemcpyDeviceToHost))return e;
+            if(pair)break;
+        }
     }
     return cudaGetLastError();
 }

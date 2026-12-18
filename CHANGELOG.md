@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- NC on GB10 can verify two alternatives at the same position with `--mtp 2` when draft scores are close. Only accepted predictions update the draft history. The target still selects each token by full-vocabulary greedy decoding.
 - NC on GB10 now stores a per-column exponent offset for BF16 feed-forward output matrices. This reduces the number of tiles requiring full-width storage and restores the original weight bits before use.
 - GB10 NC computes attention for multiple positions in parallel and reads expert output weights in contiguous groups of 128 rows. Neither change modifies checkpoint precision.
 - The GB10 NC session benchmark can match the six DeepSeek prompt length targets and output limits using `tools/nc_session_tasks.py --ds` with `NC_DS_BENCH=1`. This experimental greedy test measures internal generation time. The CLI context limit is unchanged.
