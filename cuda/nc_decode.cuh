@@ -223,32 +223,53 @@ __global__ void index_select(Scratch* s,unsigned pos) {
         __syncthreads();
     }
 }
-__global__ void attend(const float* cache,const float* q,float* y,unsigned count,const unsigned* current,const unsigned* selected) {
-    if(current) count=*current+1;
-    if(count<=2048)selected=nullptr;
+// First stage the whole batch. Causal indices keep later tokens invisible.
+__global__ void save_batch(float* cache,const Scratch* s,unsigned pos) {
+    s+=blockIdx.x;
+    unsigned row=pos==~0u?s->position:pos+blockIdx.x;
+    unsigned i=threadIdx.x;
+    cache[row*512+i]=s->k[i];
+    cache[row*512+256+i]=s->v[i];
+}
+// The vocabulary scratch is idle until the output projection.
+__global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
+    s+=blockIdx.z;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.z)+1;
+    unsigned j=blockIdx.x*8+threadIdx.x/32;
+    if(j>=count)return;
+    unsigned key=count>2048?s->selected[j]:j;
+    unsigned lane=threadIdx.x%32,head=blockIdx.y;
+    float dot=0;
+    #pragma unroll
+    for(unsigned d=lane;d<256;d+=32)dot+=s->q[head*256+d]*cache[key*512+d];
+    float val=warp_sum(dot);
+    if(!lane)s->logits[head*2048+j]=val/16.f;
+}
+__global__ void attend(const float* cache,Scratch* s,unsigned pos) {
+    s+=blockIdx.y;
+    unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1;
+    const unsigned* selected=count>2048?s->selected:nullptr;
     count=min(count,2048u);
+
+    float* y=s->attention;
+    const float* raw=s->logits+blockIdx.x*2048;
     __shared__ float scores[2048];
     __shared__ float partial[8];
     unsigned i=threadIdx.x, head=blockIdx.x;
     float maxval=-CUDART_INF_F;
-    for(unsigned j=i/32;j<count;j+=8){
-        float dot=0;
-        for(int d=i%32;d<256;d+=32) dot+=q[head*256+d]*cache[(selected?selected[j]:j)*512+d];
-        float s=warp_all(dot)/16.f;
-        if(i%32==0) scores[j]=s;
-        maxval=fmaxf(s,maxval);
-    }
+    for(unsigned j=i;j<count;j+=256)maxval=fmaxf(maxval,raw[j]);
+    for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(~0u,maxval,d));
     if(i%32==0) partial[i/32]=maxval;
     __syncthreads();
     for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
     float sum=0;
     for(unsigned j=i;j<count;j+=256) {
-        float p=expf(scores[j]-maxval);
+        float p=expf(raw[j]-maxval);
         scores[j]=p;sum+=p;
     }
     float denom=block_sum(sum);
     float out=0;
-    #pragma unroll 8
+    #pragma unroll 16
     for(unsigned j=0;j<count;++j) out+=scores[j]*cache[(selected?selected[j]:j)*512+256+i];
     y[head*256+i]=out/denom;
 }
@@ -580,10 +601,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         batch_mv<Batch,4096,3072>(m->q,s->x,s->q);
         batch_mv<Batch,256,3072>(m->k,s->x,s->k);
         batch_mv<Batch,256,3072>(m->v,s->x,s->v);
-        for(int j=0;j<Batch;j++) {
-            save_kv<<<1,256>>>(memory,s[j].k,s[j].v,pos+j,current?&s[j].position:nullptr);
-            attend<<<16,256>>>(memory,s[j].q,s[j].attention,pos+j+1,current?&s[j].position:nullptr,s[j].selected);
-        }
+        save_batch<<<Batch,256>>>(memory,s,pos);
+        unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
+        attention_dot<<<dim3(tiles,16,Batch),256>>>(memory,s,pos);
+        attend<<<dim3(16,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
@@ -595,7 +616,7 @@ extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
     nc::read_streams<<<1,256>>>(streams,f->shortcut,f->scale,s->skip);
     return cudaGetLastError();
 }
-// Transpose both planes so one warp can skip a zero input pair for 64 rows.
+// Transpose both planes so one warp can skip a zero input pair for 128 rows.
 template<bool Compact>
 __global__ void transpose_down(const unsigned char* src,unsigned char* dst) {
     src+=size_t(blockIdx.y)*RawBytes;
@@ -630,18 +651,19 @@ template<int Stride,bool Compact,bool Trace=false>
 __global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
     int t=blockIdx.y/10,slot=blockIdx.y%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
-    unsigned row=blockIdx.x*64+lane*2;
+    unsigned row=blockIdx.x*128+lane*4;
     auto base=bank+size_t(ids[t*Stride+slot])*(Compact?CompactBytes:RawBytes);
-    auto w=(const unsigned short*)(base+row);
-    __shared__ unsigned scales[Compact?1024:1];
+    auto w=(const unsigned*)(base+row);
+    __shared__ unsigned scales[Compact?2048:1];
     if constexpr(Compact){
-        unsigned r=threadIdx.x%64, tile=threadIdx.x/64;
-        scales[tile*64+r/2+(r%2)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*64+r];
+        unsigned r=threadIdx.x%128;
+        for(unsigned tile=threadIdx.x/128;tile<16;tile+=8)
+            scales[tile*128+r/4+(r%4)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*128+r];
         __syncthreads();
     }
-    auto s=w+Payload/2;
+    auto s=w+Payload/4;
     auto a=(const float2*)(x+t*Stride+slot*4096);
-    float acc[2]={};
+    float acc[4]={};
     // All lanes in the warp need the same activation pair. Fetch all
     // 64 pairs before the loop, then visit only set bits, in dot order.
     float2 lo=a[lane*32+col],hi=a[(lane+32)*32+col];
@@ -658,25 +680,25 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
         unsigned j=__ffs(mask)-1;
         unsigned i=(half*32+j)*32+col;
         float2 v={__shfl_sync(~0u,source.x,j),__shfl_sync(~0u,source.y,j)};
-        unsigned pair=w[i*384],sc=Compact?0:s[i/16*384];
+        unsigned pair=w[i*192],sc=Compact?0:s[i/16*192];
         #pragma unroll
-        for(int k=0;k<2;k++){
+        for(int k=0;k<4;k++){
             auto p=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
             unsigned e=(sc>>(8*k))&255;
             if constexpr(Compact){
-                unsigned code=scales[i/128*64+k*32+lane];
+                unsigned code=scales[i/128*128+k*32+lane];
                 e=(code>>24)+((code>>(i/16%8*3))&7);
             }
             acc[k]=fmaf(fmaf(p.y,v.y,__fmul_rn(p.x,v.x)),__uint_as_float(e?e<<23:0x00400000u),acc[k]);
         }
       }
     }
-    __shared__ float tmp[64][33];
-    for(int k=0;k<2;k++)tmp[lane*2+k][col]=acc[k];
+    __shared__ float tmp[128][33];
+    for(int k=0;k<4;k++)tmp[lane*4+k][col]=acc[k];
     __syncthreads();
-    for(int k=0;k<2;k++){
-        float sum=warp_sum(tmp[col*2+k][lane]);
-        if(!lane)y[t*Stride+slot*768+blockIdx.x*64+col*2+k]=sum;
+    for(int k=0;k<4;k++){
+        float sum=warp_sum(tmp[col*4+k][lane]);
+        if(!lane)y[t*Stride+slot*768+blockIdx.x*128+col*4+k]=sum;
     }
 }
 // Single-token and batched paths use the same bank layout and dot order.
@@ -685,10 +707,10 @@ void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool
                     const int* ids,const float* input,float* output) {
     if constexpr(Cols==4096) {
         if(trace_down) {
-            if(compact) sparse_down<Stride,true,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
-            else sparse_down<Stride,false,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
-        } else if(compact) sparse_down<Stride,true><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
-        else sparse_down<Stride,false><<<dim3(12,grid.y),1024,0,stream>>>(bank,ids,input,output);
+            if(compact) sparse_down<Stride,true,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
+            else sparse_down<Stride,false,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        } else if(compact) sparse_down<Stride,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        else sparse_down<Stride,false><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
         return;
     }
     if(compact) project<Rows,Cols,Stride,true><<<grid,128,0,stream>>>(bank,ids,input,output);
