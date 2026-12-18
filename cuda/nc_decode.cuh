@@ -200,8 +200,98 @@ struct alignas(128) Scratch {
 struct History {
     float q[3072*3], k[9216*3], v[4608*3], state[24*64*128];
 };
+// A warp rewrites one 256-element tile in place. Use three 128-byte
+// transactions for the common exponent range. A flag keeps exceptional tiles
+// verbatim in four transactions. The unused fourth sector remains allocated.
+__global__ void pack(const unsigned short* w,unsigned* dst,unsigned* flags,int count) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count/8) return;
+    int lane=i%32,b=i/32;
+    unsigned v[8],original[8];
+    bool bad=false;
+    for(int j=0;j<8;j++) {
+        unsigned a=original[j]=w[b*256+j*32+lane];
+        v[j]=(a&32767)-(108<<7);
+        bad|=v[j]>=2048;
+        v[j]|=(a>>15)<<11;
+    }
+    bool raw=__any_sync(0xffffffff,bad);
+    __syncwarp();
+    if(!lane && raw) atomicOr(flags+b/32,1u<<(b%32));
+    if(raw) {
+        for(int k=0;k<4;k++) dst[b*128+lane+k*32]=original[k*2]|original[k*2+1]<<16;
+    } else {
+        dst[b*128+lane]=v[0]|v[1]<<12|v[2]<<24;
+        dst[b*128+lane+32]=v[3]|v[4]<<12|(v[2]>>8)<<24|v[5]<<28;
+        dst[b*128+lane+64]=v[6]|v[7]<<12|(v[5]>>4)<<24;
+    }
+}
+__device__ float unpack(unsigned a) {
+    return __uint_as_float((((a&2047)+(108<<7))<<16)|((a&2048)<<20));
+}
+
+extern "C" int nc_pack_bf16(unsigned* data,int count) {
+    if(count<=0 || count%256) return cudaErrorInvalidValue;
+    unsigned* flags=data+count/2;
+    auto err=cudaMemsetAsync(flags,0,((count/256+31)/32)*sizeof(unsigned));
+    if(err!=cudaSuccess) return err;
+    pack<<<(count+2047)/2048,256>>>(reinterpret_cast<unsigned short*>(data),data,flags,count);
+    return cudaGetLastError();
+}
+__device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* flags,
+                                             int b,int l,float (&v)[8]) {
+    const unsigned* p=w+b*128+l;
+    unsigned a=p[0],c=p[32],d=p[64];
+
+    if((flags[b/32]>>(b%32))&1) {
+        unsigned r[]={a,c,d,p[96]};
+        for(int k=0;k<4;k++) {
+            v[k*2]=__uint_as_float(r[k]<<16);
+            v[k*2+1]=__uint_as_float(r[k]&0xffff0000);
+        }
+    } else {
+        v[0]=unpack(a);v[1]=unpack(a>>12);v[2]=unpack((a>>24)|(c>>16&3840));
+        v[3]=unpack(c);v[4]=unpack(c>>12);v[5]=unpack(c>>28|(d>>20&4080));
+        v[6]=unpack(d);v[7]=unpack(d>>12);
+    }
+}
+
+// Exercise the same warp layout as packed_dense without rounding through a dot product.
+__global__ void unpack_test(const unsigned* data,unsigned* out,int count) {
+    int tile=blockIdx.x,lane=threadIdx.x;
+    float v[8];
+    unpack_tile(data,data+count/2,tile,lane,v);
+    for(int j=0;j<8;j++) out[tile*256+j*32+lane]=__float_as_uint(v[j]);
+}
+extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count) {
+    unpack_test<<<count/256,32>>>(data,out,count);
+    return cudaGetLastError();
+}
+template<int Batch,int N,int K>
+__global__ void packed_dense(const unsigned* w,const float* x,float* y) {
+    static_assert(K%256==0 && N%4==0);
+    constexpr int stride=sizeof(Scratch)/sizeof(float);
+    const unsigned* flags=w+N*K/2;
+    int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    float sums[Batch]={};
+    #pragma unroll 4
+    for(int j=0;j<K/256;j++) {
+        int b=row*(K/256)+j;
+        float v[8];
+        unpack_tile(w,flags,b,l,v);
+        #pragma unroll
+        for(int k=0;k<8;k++) {
+            #pragma unroll
+            for(int t=0;t<Batch;t++) sums[t]=fmaf(v[k],x[t*stride+j*256+k*32+l],sums[t]);
+        }
+    }
+    for(int t=0;t<Batch;t++) {
+        float result=warp_sum(sums[t]);
+        if(!l)y[t*stride+row]=result;
+    }
+}
 template<int N,int K> void mv(const B* w,const float* x,float* y) {
-    dense<K,false><<<N/4,128>>>(w,x,y);
+    packed_dense<1,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
 extern "C" size_t nc_temp_bytes() { return sizeof(nc::Scratch); }
@@ -213,26 +303,8 @@ extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams
 namespace nc {
 // Share each BF16 weight across consecutive prompt tokens. Each lane accumulates
 // the identical FP32 FMA chain and warp reduction as the single-token kernel.
-template<int Batch,int K>
-__global__ void prompt_dense(const B* w,const float* x,float* y) {
-    constexpr int stride=sizeof(Scratch)/sizeof(float);
-    int row=blockIdx.x*4+threadIdx.x/32;
-    float acc[Batch]={};
-    #pragma unroll 4
-    for(int i=threadIdx.x%32;i<K;i+=32) {
-        float v=__bfloat162float(w[row*K+i]);
-        #pragma unroll
-        for(int j=0;j<Batch;j++) acc[j]=fmaf(v,x[j*stride+i],acc[j]);
-    }
-    #pragma unroll
-    for(int j=0;j<Batch;j++) {
-        float value=warp_sum(acc[j]);
-        if(threadIdx.x%32==0) y[j*stride+row]=value;
-    }
-}
 template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y) {
-    if constexpr(Batch==1) mv<N,K>(w,x,y);
-    else prompt_dense<Batch,K><<<N/4,128>>>(w,x,y);
+    packed_dense<Batch,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,

@@ -67,6 +67,7 @@ unsafe extern "C" {
         pos: u32,
         width: u32,
     ) -> i32;
+    fn nc_pack_bf16(p: Ptr, count: i32) -> i32;
     fn nc_temp_bytes() -> usize;
     fn nc_history_bytes() -> usize;
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
@@ -168,6 +169,15 @@ impl Loader {
         self.copy(key, "BF16", shape, dst, 0)?;
         Ok(dst)
     }
+    fn packed(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
+        let count = shape.iter().product::<usize>();
+        let dst = self.alloc(2 * count + 4 * count.div_ceil(8192))?;
+        self.copy(key, "BF16", shape, dst, 0)?;
+        if self.upload {
+            ok(unsafe { nc_pack_bf16(dst, count.try_into()?) })?;
+        }
+        Ok(dst)
+    }
     fn bank(&mut self, p: &str, name: &str, rows: usize, cols: usize) -> Result<Ptr> {
         let dst = self.alloc(512 * MATRIX)?;
         for id in 0..512 {
@@ -198,19 +208,19 @@ impl Loader {
         let p = format!("{p}.attention");
         let mut m = Mixer {
             residual: self.connection(&p)?,
-            q: self.bf(
+            q: self.packed(
                 &format!("{p}.wq.weight"),
                 &[if gdp { 3072 } else { 4096 }, 3072],
             )?,
-            k: self.bf(
+            k: self.packed(
                 &format!("{p}.wk.weight"),
                 &[if gdp { 9216 } else { 256 }, 3072],
             )?,
-            v: self.bf(
+            v: self.packed(
                 &format!("{p}.wv.weight"),
                 &[if gdp { 4608 } else { 256 }, 3072],
             )?,
-            o: self.bf(
+            o: self.packed(
                 &format!("{p}.wo.weight"),
                 &[3072, if gdp { 1536 } else { 4096 }],
             )?,
@@ -220,9 +230,9 @@ impl Loader {
             m.cq = self.bf(&format!("{p}.q_conv1d.weight"), &[3072, 4])?;
             m.ck = self.bf(&format!("{p}.k_conv1d.weight"), &[9216, 4])?;
             m.cv = self.bf(&format!("{p}.v_conv1d.weight"), &[4608, 4])?;
-            m.gate = self.bf(&format!("{p}.wo_gate.weight"), &[1536, 3072])?;
-            m.beta = self.bf(&format!("{p}.w_beta.weight"), &[72, 3072])?;
-            m.decay = self.bf(&format!("{p}.w_decay.weight"), &[24, 3072])?;
+            m.gate = self.packed(&format!("{p}.wo_gate.weight"), &[1536, 3072])?;
+            m.beta = self.packed(&format!("{p}.w_beta.weight"), &[72, 3072])?;
+            m.decay = self.packed(&format!("{p}.w_decay.weight"), &[24, 3072])?;
             m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
             m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
             m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
@@ -237,8 +247,8 @@ impl Loader {
         };
         let mut f = Feed {
             residual: self.connection(&format!("{p}.ffn"))?,
-            input: self.bf(&format!("{p}.{name}.w1.weight"), &[width, 3072])?,
-            output: self.bf(&format!("{p}.{name}.w2.weight"), &[3072, width])?,
+            input: self.packed(&format!("{p}.{name}.w1.weight"), &[width, 3072])?,
+            output: self.packed(&format!("{p}.{name}.w2.weight"), &[3072, width])?,
             ..Feed::default()
         };
         if moe {
@@ -308,7 +318,7 @@ impl Loader {
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
             norm: self.bf("norm.weight", &[3072])?,
-            head: self.bf("output.weight", &[262144, 3072])?,
+            head: self.packed("output.weight", &[262144, 3072])?,
             _buffers: std::mem::take(&mut self.buffers),
         })
     }
@@ -624,6 +634,40 @@ pub(in crate::models) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GB10"]
+    fn nc_bf16_roundtrip() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_unpack_test(data: Ptr, out: Ptr, count: i32) -> i32;
+        }
+        // All bit patterns, mixed fallback tiles and all 4096 compact codes
+        // at each of the eight positions within a lane.
+        let mut values: Vec<_> = (0..=u16::MAX).collect();
+        for i in 0..4096u16 {
+            // group 32 lanes in each plane
+            for j in 0..8 {
+                let index = i * 8 + j;
+                let code = ((index / 256) * 32 + index % 32 + 37 * ((index / 32) % 8)) % 4096;
+                values.push(((code & 2048) << 4) | ((108 << 7) + (code & 2047)));
+            }
+        }
+        for lane in 0..256 {
+            let mut tile = [0x3c00u16; 256];
+            tile[lane] = 0x8000;
+            values.extend(tile);
+        }
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let count = values.len();
+        let data = Buffer::new(bytes.len() + 4 * count.div_ceil(8192))?;
+        let out = Buffer::new(4 * count)?;
+        data.put(0, &bytes)?;
+        ok(unsafe { nc_pack_bf16(data.0, count as i32) })?;
+        ok(unsafe { nc_unpack_test(data.0, out.0, count as i32) })?;
+        for (a, b) in values.iter().zip(out.words()?) {
+            assert_eq!(u32::from(*a) << 16, b);
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires NC_MODEL and NC_TASKS synthetic JSON array"]
     fn nc_session_speed() -> Result<()> {

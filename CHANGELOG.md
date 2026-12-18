@@ -3,6 +3,7 @@
 [日本語](CHANGELOG_ja.md)
 
 ## Unreleased
+- NC reads eligible BF16 tiles in a lossless 12-bit layout on GB10. The checkpoint and allocated weight capacity stay unchanged.
 - NC shares fixed weights across groups of 16 or 4 prompt tokens while preserving recurrent update order.
 - NC on GB10 uses native FP4 unpacking and parallel vocabulary selection for faster greedy generation.
 
