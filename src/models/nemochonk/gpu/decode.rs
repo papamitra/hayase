@@ -86,6 +86,18 @@ struct Loader {
     bytes: usize,
 }
 impl Loader {
+    fn open(dir: &Path) -> Result<Self> {
+        let shards = (1..=4)
+            .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            shards,
+            buffers: vec![],
+            bytes: 0,
+            upload: false,
+        })
+    }
+
     fn alloc(&mut self, n: usize) -> Result<Ptr> {
         self.bytes += n;
         if !self.upload {
@@ -411,15 +423,7 @@ pub(in crate::models) fn run(
     {
         return Err("unsupported NC architecture".into());
     }
-    let shards = (1..=4)
-        .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
-        .collect::<Result<_>>()?;
-    let mut l = Loader {
-        shards,
-        buffers: vec![],
-        bytes: 0,
-        upload: false,
-    };
+    let mut l = Loader::open(dir)?;
     let plan = l.bind(edits.as_deref())?;
     if inspect {
         writeln!(
@@ -464,6 +468,50 @@ mod tests {
         assert_eq!(edit_index(63), Some(27));
         assert_eq!(edit_index(64), None);
     }
+    #[test]
+    #[ignore = "requires complete NC weights and check_logits.py reference"]
+    fn nc_bos_logits() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let data = std::fs::read(std::env::var_os("NC_LOGITS").ok_or("NC_LOGITS")?)?;
+        assert_eq!(data.len(), 262144 * 4);
+        let cpu: Vec<f32> = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        let mut loader = Loader::open(Path::new(&path))?;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.step(Some(1), true)?;
+        let mut gpu = vec![0f32; 262144];
+        ok(unsafe { nc_copy_logits(engine.scratch.0, gpu.as_mut_ptr()) })?;
+        let top = |values: &[f32]| {
+            (0..values.len())
+                .max_by(|&i, &j| values[i].total_cmp(&values[j]).then_with(|| j.cmp(&i)))
+                .unwrap()
+        };
+        let mut diff = 0.;
+        let mut base = 0.;
+        for (&x, &y) in cpu.iter().zip(&gpu) {
+            assert!(x.is_finite() && y.is_finite());
+            diff += (f64::from(x) - f64::from(y)).powi(2);
+            base += f64::from(x).powi(2);
+        }
+        let rel = (diff / base).sqrt();
+        let greedy = engine.token.words()?[0] as usize;
+        eprintln!(
+            "BOS logit relative L2 {rel:e}, greedy match {}",
+            greedy == top(&cpu)
+        );
+        assert!(rel < 0.001 && greedy == top(&cpu) && greedy == top(&gpu));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires NC shard 1, GB10 and the NumPy attention reference"]
     fn nc_attention() -> Result<()> {

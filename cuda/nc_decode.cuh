@@ -254,3 +254,6 @@ extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,
     nc::argmax<<<1,256>>>(s->logits,token);
     return cudaGetLastError();
 }
+extern "C" int nc_copy_logits(const nc::Scratch* s, float* host) {
+    return cudaMemcpy(host, s->logits, sizeof(s->logits), cudaMemcpyDeviceToHost);
+}
