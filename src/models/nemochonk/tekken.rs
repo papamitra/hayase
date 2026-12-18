@@ -25,14 +25,20 @@ struct File {
     config: Config,
     vocab: Vec<Entry>,
 }
-struct Tekken {
+pub(super) struct Tekken {
     pattern: Regex,
     ranks: HashMap<Vec<u8>, u32>,
     bytes: Vec<Vec<u8>>,
     offset: u32,
 }
 impl Tekken {
-    fn load(path: &Path) -> Result<Self> {
+    pub(super) fn token_bytes(&self, id: u32) -> Result<&[u8]> {
+        self.bytes
+            .get(id.checked_sub(self.offset).ok_or("control token")? as usize)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "invalid token".into())
+    }
+    pub(super) fn load(path: &Path) -> Result<Self> {
         let file: File = serde_json::from_slice(&std::fs::read(path)?)?;
         let cfg = file.config;
         if cfg.default_num_special_tokens != 1000
@@ -65,7 +71,7 @@ impl Tekken {
             offset: cfg.default_num_special_tokens as u32,
         })
     }
-    fn encode(&self, text: &str) -> Result<Vec<u32>> {
+    pub(super) fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let mut ids = vec![];
         let mut pos = 0;
         for m in self.pattern.find_iter(text) {

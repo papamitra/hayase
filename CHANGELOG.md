@@ -4,8 +4,8 @@
 
 ## Unreleased
 
-- The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 12 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Full text generation is not available yet.
-- With CUDA, the NC expert probe accepts an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
+- The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 14 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Experimental GPU-resident greedy text generation uses `--nc MODEL_DIR --prompt TEXT` with at most 2048 total tokens.
+- With CUDA, NC generation and the expert probe accept an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
 - Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
 
 ## 0.3.3 (2026-12-18)

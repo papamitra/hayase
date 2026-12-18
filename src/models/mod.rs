@@ -19,6 +19,16 @@ pub fn dispatch(
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "model-nemochonk")]
+    if command == Some(OsStr::new("--nc")) {
+        #[cfg(feature = "cuda")]
+        {
+            nemochonk::gpu::decode::run(args, output)?;
+            return Ok(true);
+        }
+        #[cfg(not(feature = "cuda"))]
+        return Err("NC requires CUDA".into());
+    }
+    #[cfg(feature = "model-nemochonk")]
     if command == Some(OsStr::new("--nc-probe")) {
         nemochonk::probe(args, output)?;
         return Ok(true);

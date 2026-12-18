@@ -157,3 +157,4 @@ extern "C" int nc_edit(float* x, const float* basis, const float* strength) {
     edit_writer<<<1,256>>>(x,basis,strength);
     return cudaGetLastError();
 }
+#include "nc_decode.cuh"

@@ -6,14 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn group() -> Option<PathBuf> {
-    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
-    if path.split('/').any(|p| p == "..") {
-        return None;
-    }
-    Some(Path::new("/sys/fs/cgroup").join(path))
-}
+use crate::memory::group;
 
 #[derive(Default)]
 struct Sample {

@@ -12,7 +12,7 @@ use std::{
 #[cfg(feature = "cuda")]
 mod edit;
 #[cfg(feature = "cuda")]
-mod gpu;
+pub(super) mod gpu;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Deserialize)]
@@ -106,9 +106,9 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
     let shard = Shard::open(&dir.join("consolidated-00001-of-00004.safetensors"))?;
     let mut gate = vec![0; 512 * 3072 * 2];
     let mut bias = vec![0; 512 * 4];
-    shard.read("layers.12.gate.weight", "BF16", &[512, 3072], &mut gate)?;
-    shard.read("layers.12.router_biases", "F32", &[512], &mut bias)?;
-    writeln!(out, "NC layer 12 gate and bias validated")?;
+    shard.read("layers.14.gate.weight", "BF16", &[512, 3072], &mut gate)?;
+    shard.read("layers.14.router_biases", "F32", &[512], &mut bias)?;
+    writeln!(out, "NC layer 14 gate and bias validated")?;
     #[cfg(feature = "cuda")]
     {
         let edits = edit_path
@@ -121,7 +121,7 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
             &gate,
             &bias,
             experts,
-            edits.as_ref().map(|v| &v[12 - 8]),
+            edits.as_ref().map(|v| &v[0]),
             out,
         )?;
     }

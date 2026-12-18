@@ -69,7 +69,7 @@ fn load_bank(shard: &Shard, down: bool) -> Result<Buffer> {
     let bank = Buffer::new(512 * MATRIX)?;
     let mut temp = vec![0; MATRIX];
     for id in 0..512 {
-        let key = format!("layers.12.experts.{id}.{key}.weight");
+        let key = format!("layers.14.experts.{id}.{key}.weight");
         let (w, s) = temp.split_at_mut(4096 * 384);
         shard.read(&key, "U8", &[rows, cols / 2], w)?;
         shard.read(&format!("{key}_scale"), "U8", &[rows, cols / 32], s)?;
@@ -107,7 +107,7 @@ fn projection(shard: &Shard, id: usize, key: &str, x: &[f64]) -> Result<Vec<f64>
     let cols = x.len();
     let rows = 4096 * 768 / cols;
     let mut dst = Vec::with_capacity(rows);
-    let name = format!("layers.12.experts.{id}.{key}.weight");
+    let name = format!("layers.14.experts.{id}.{key}.weight");
     let mut w = vec![0; 4096 * 384];
     let mut scales = vec![0; 4096 * 24];
     shard.read(&name, "U8", &[rows, cols / 2], &mut w)?;
@@ -143,7 +143,7 @@ impl Latent {
         let read = |name: &str, shape: &[usize]| -> Result<Vec<u8>> {
             let mut data = vec![0; 2 * shape.iter().product::<usize>()];
             shard.read(
-                &format!("layers.12.routed_expert_{name}.weight"),
+                &format!("layers.14.routed_expert_{name}.weight"),
                 "BF16",
                 shape,
                 &mut data,
@@ -267,3 +267,5 @@ pub(super) fn check(
     }
     Ok(())
 }
+
+pub(in crate::models) mod decode;

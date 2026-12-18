@@ -11,3 +11,9 @@ mod profile;
 
 #[cfg(any(feature = "server", feature = "packed-gguf"))]
 pub mod sampling;
+
+#[cfg(any(
+    all(feature = "packed-gguf", any(feature = "cuda", feature = "hip")),
+    all(feature = "cuda", feature = "model-nemochonk")
+))]
+mod memory;

@@ -1,0 +1,523 @@
+//! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
+use super::super::{edit::Edit, tekken::Tekken};
+use super::{Buffer, MATRIX, Ptr, Result, Shard, ok};
+use std::{io::Write, os::unix::fs::FileExt, path::Path, ptr::null_mut};
+
+#[repr(C)]
+#[derive(Default)]
+struct Connection {
+    read: Ptr,
+    scale: Ptr,
+    keep: Ptr,
+    write: Ptr,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Mixer {
+    residual: Connection,
+    q: Ptr,
+    k: Ptr,
+    v: Ptr,
+    o: Ptr,
+    cq: Ptr,
+    ck: Ptr,
+    cv: Ptr,
+    gate: Ptr,
+    beta: Ptr,
+    decay: Ptr,
+    a: Ptr,
+    bias: Ptr,
+    norm: Ptr,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Feed {
+    residual: Connection,
+    input: Ptr,
+    output: Ptr,
+    shortcut: Ptr,
+    scale: Ptr,
+    router: Ptr,
+    bias: Ptr,
+    down: Ptr,
+    norm: Ptr,
+    up: Ptr,
+    first: Ptr,
+    second: Ptr,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Adjustment {
+    basis: Ptr,
+    strength: Ptr,
+}
+unsafe extern "C" {
+    fn nc_temp_bytes() -> usize;
+    fn nc_history_bytes() -> usize;
+    fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    fn nc_start(table: Ptr, token: Ptr, streams: Ptr) -> i32;
+    fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
+    fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
+    fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
+    fn nc_finish(read: Ptr, norm: Ptr, head: Ptr, s: Ptr, streams: Ptr, token: Ptr) -> i32;
+}
+struct Stage {
+    mixer: Option<Mixer>,
+    feed: Option<Feed>,
+    adjust: Adjustment,
+    state: Ptr,
+}
+struct Model {
+    embedding: Ptr,
+    stages: Vec<Stage>,
+    read: Ptr,
+    norm: Ptr,
+    head: Ptr,
+    _buffers: Vec<Buffer>,
+}
+
+// Bind the same typed plan twice. First validate every extent and compute
+// the allocation size, then upload directly into its final device layout.
+struct Loader {
+    shards: Vec<Shard>,
+    buffers: Vec<Buffer>,
+    upload: bool,
+    bytes: usize,
+}
+impl Loader {
+    fn alloc(&mut self, n: usize) -> Result<Ptr> {
+        self.bytes += n;
+        if !self.upload {
+            return Ok(null_mut());
+        }
+        let b = Buffer::new(n)?;
+        let p = b.0;
+        self.buffers.push(b);
+        Ok(p)
+    }
+    fn copy(&self, key: &str, kind: &str, shape: &[usize], dst: Ptr, offset: usize) -> Result<()> {
+        let (file, t) = self
+            .shards
+            .iter()
+            .find_map(|s| s.tensors.get(key).map(|t| (s, t)))
+            .ok_or_else(|| format!("missing {key}"))?;
+        let size = shape.iter().product::<usize>()
+            * match kind {
+                "BF16" => 2,
+                "F32" => 4,
+                "U8" => 1,
+                _ => unreachable!(),
+            };
+        let [a, b] = t.data_offsets;
+        if t.dtype != kind
+            || t.shape != shape
+            || b.checked_sub(a) != Some(size as u64)
+            || file
+                .start
+                .checked_add(b)
+                .is_none_or(|end| end > file.file.metadata().map_or(0, |m| m.len()))
+        {
+            return Err(format!("invalid NC tensor {key}").into());
+        }
+        if self.upload {
+            let buffer = self
+                .buffers
+                .last()
+                .filter(|v| v.0 == dst)
+                .ok_or("invalid upload target")?;
+            let mut chunk = vec![0u8; size.min(16 << 20)];
+            for at in (0..size).step_by(chunk.len()) {
+                let n = chunk.len().min(size - at);
+                file.file
+                    .read_exact_at(&mut chunk[..n], file.start + a + at as u64)?;
+                buffer.put(offset + at, &chunk[..n])?;
+            }
+        }
+        Ok(())
+    }
+    fn bf(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
+        let dst = self.alloc(2 * shape.iter().product::<usize>())?;
+        self.copy(key, "BF16", shape, dst, 0)?;
+        Ok(dst)
+    }
+    fn bank(&mut self, p: &str, name: &str, rows: usize, cols: usize) -> Result<Ptr> {
+        let dst = self.alloc(512 * MATRIX)?;
+        for id in 0..512 {
+            let key = format!("{p}.experts.{id}.{name}.weight");
+            self.copy(&key, "U8", &[rows, cols / 2], dst, id * MATRIX)?;
+            self.copy(
+                &format!("{key}_scale"),
+                "U8",
+                &[rows, cols / 32],
+                dst,
+                id * MATRIX + rows * cols / 2,
+            )?;
+        }
+        Ok(dst)
+    }
+    fn connection(&mut self, p: &str) -> Result<Connection> {
+        Ok(Connection {
+            read: self.bf(&format!("{p}_connection.reader.read_logit"), &[3])?,
+            scale: self.bf(&format!("{p}_norm.weight"), &[3072])?,
+            keep: self.bf(
+                &format!("{p}_connection.writer.discount.retention_logit"),
+                &[3],
+            )?,
+            write: self.bf(&format!("{p}_connection.writer.write_logit"), &[3])?,
+        })
+    }
+    fn mixer(&mut self, p: &str, gdp: bool) -> Result<Mixer> {
+        let p = format!("{p}.attention");
+        let mut m = Mixer {
+            residual: self.connection(&p)?,
+            q: self.bf(
+                &format!("{p}.wq.weight"),
+                &[if gdp { 3072 } else { 4096 }, 3072],
+            )?,
+            k: self.bf(
+                &format!("{p}.wk.weight"),
+                &[if gdp { 9216 } else { 256 }, 3072],
+            )?,
+            v: self.bf(
+                &format!("{p}.wv.weight"),
+                &[if gdp { 4608 } else { 256 }, 3072],
+            )?,
+            o: self.bf(
+                &format!("{p}.wo.weight"),
+                &[3072, if gdp { 1536 } else { 4096 }],
+            )?,
+            ..Mixer::default()
+        };
+        if gdp {
+            m.cq = self.bf(&format!("{p}.q_conv1d.weight"), &[3072, 4])?;
+            m.ck = self.bf(&format!("{p}.k_conv1d.weight"), &[9216, 4])?;
+            m.cv = self.bf(&format!("{p}.v_conv1d.weight"), &[4608, 4])?;
+            m.gate = self.bf(&format!("{p}.wo_gate.weight"), &[1536, 3072])?;
+            m.beta = self.bf(&format!("{p}.w_beta.weight"), &[72, 3072])?;
+            m.decay = self.bf(&format!("{p}.w_decay.weight"), &[24, 3072])?;
+            m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
+            m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
+            m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
+        }
+        Ok(m)
+    }
+    fn feed(&mut self, p: &str, moe: bool) -> Result<Feed> {
+        let (name, width) = if moe {
+            ("shared_experts", 4096)
+        } else {
+            ("ffn.ffn", 12288)
+        };
+        let mut f = Feed {
+            residual: self.connection(&format!("{p}.ffn"))?,
+            input: self.bf(&format!("{p}.{name}.w1.weight"), &[width, 3072])?,
+            output: self.bf(&format!("{p}.{name}.w2.weight"), &[3072, width])?,
+            ..Feed::default()
+        };
+        if moe {
+            f.shortcut = self.bf(&format!("{p}.shortcut_moe_reader.read_logit"), &[3])?;
+            f.scale = self.bf(&format!("{p}.shortcut_moe_pre_norm.weight"), &[3072])?;
+            f.router = self.bf(&format!("{p}.gate.weight"), &[512, 3072])?;
+            f.bias = self.alloc(512 * 4)?;
+            self.copy(&format!("{p}.router_biases"), "F32", &[512], f.bias, 0)?;
+            f.down = self.bf(&format!("{p}.routed_expert_down_proj.weight"), &[768, 3072])?;
+            f.norm = self.bf(&format!("{p}.routed_expert_norm.weight"), &[768])?;
+            f.up = self.bf(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
+            f.first = self.bank(p, "w1", 4096, 768)?;
+            f.second = self.bank(p, "w2", 768, 4096)?;
+        }
+        Ok(f)
+    }
+    fn floats(&mut self, v: &[f32]) -> Result<Ptr> {
+        let p = self.alloc(4 * v.len())?;
+        if self.upload {
+            self.buffers.last().unwrap().put(
+                0,
+                &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+            )?;
+        }
+        Ok(p)
+    }
+    fn bind(&mut self, edits: Option<&[Edit]>) -> Result<Model> {
+        let embedding = self.bf("tok_embeddings.weight", &[262144, 3072])?;
+        let mut stages = Vec::new();
+        for (i, &op) in PATTERN.iter().enumerate() {
+            if op == b'E' {
+                continue;
+            }
+            let p = format!("layers.{i}");
+            let mut stage = Stage {
+                mixer: None,
+                feed: None,
+                adjust: Adjustment::default(),
+                state: null_mut(),
+            };
+            if let Some(e) = edit_index(i).and_then(|j| edits?.get(j)) {
+                stage.adjust = Adjustment {
+                    basis: self.floats(&e.basis)?,
+                    strength: self.floats(&e.strength)?,
+                };
+            }
+            if op != b'-' {
+                stage.mixer = Some(self.mixer(&p, op == b'M')?);
+                let n = if op == b'M' {
+                    unsafe { nc_history_bytes() }
+                } else {
+                    2048 * 512 * 4
+                };
+                stage.state = self.alloc(n)?;
+                if self.upload {
+                    ok(unsafe { cudaMemset(stage.state, 0, n) })?;
+                }
+            }
+            let moe = PATTERN.get(i + 1) == Some(&b'E');
+            if moe || op == b'-' {
+                stage.feed = Some(self.feed(&p, moe)?);
+            }
+            stages.push(stage);
+        }
+        Ok(Model {
+            embedding,
+            stages,
+            read: self.bf("wide_residual_readout.read_logit", &[3])?,
+            norm: self.bf("norm.weight", &[3072])?,
+            head: self.bf("output.weight", &[262144, 3072])?,
+            _buffers: std::mem::take(&mut self.buffers),
+        })
+    }
+}
+const PATTERN: &[u8] = b"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+
+// Blocks are numbered by mixer, not the sublayer IDs in Safetensors.
+// A standalone dense FFN belongs to the preceding mixer.
+fn edit_index(layer: usize) -> Option<usize> {
+    let count = PATTERN[..=layer]
+        .iter()
+        .filter(|&&op| matches!(op, b'M' | b'*'))
+        .count();
+    count.checked_sub(9).filter(|&index| index < 28)
+}
+struct Session {
+    model: Model,
+    scratch: Buffer,
+    streams: Buffer,
+    token: Buffer,
+    pos: u32,
+}
+impl Session {
+    fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
+        let (mut free, mut total) = (0, 0);
+        ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
+        let scratch = unsafe { nc_temp_bytes() };
+        // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
+        if l.bytes + scratch + (4usize << 30) > total.min(crate::memory::host_available()) {
+            return Err("not enough free GPU memory for NC".into());
+        }
+        l.upload = true;
+        l.bytes = 0;
+        Ok(Self {
+            model: l.bind(edits)?,
+            scratch: Buffer::new(scratch)?,
+            streams: Buffer::new(3072 * 3 * 4)?,
+            token: Buffer::new(4)?,
+            pos: 0,
+        })
+    }
+    fn step(&mut self, token: Option<u32>, predict: bool) -> Result<()> {
+        if self.pos >= 2048 {
+            return Err("NC context exhausted".into());
+        }
+        if let Some(id) = token {
+            if id >= 262144 {
+                return Err("invalid token".into());
+            }
+            self.token.put(0, &id.to_le_bytes())?;
+        }
+        let m = &self.model;
+        let (s, r) = (self.scratch.0, self.streams.0);
+        // Descriptors live on the host. All tensor addresses point to retained
+        // device allocations; the next input ID stays on the same stream.
+        unsafe {
+            ok(nc_start(m.embedding, self.token.0, r))?;
+            for stage in &m.stages {
+                if let Some(f) = &stage.feed
+                    && !f.router.is_null()
+                {
+                    ok(nc_shortcut(f, s, r))?;
+                }
+                if let Some(mix) = &stage.mixer {
+                    ok(nc_mixer(mix, &stage.adjust, s, r, stage.state, self.pos))?;
+                }
+                if let Some(f) = &stage.feed {
+                    ok(nc_feed(f, &stage.adjust, s, r))?;
+                }
+            }
+            if predict {
+                ok(nc_finish(m.read, m.norm, m.head, s, r, self.token.0))?;
+            }
+        }
+        self.pos += 1;
+        Ok(())
+    }
+}
+pub(in crate::models) fn run(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let dir = args
+        .next()
+        .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT [--max-tokens N] [--uncensor FILE]")?;
+    let dir = Path::new(&dir);
+    let mut inspect = false;
+    let mut prompt = None;
+    let mut count = 32usize;
+    let mut edits = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--inspect") => inspect = true,
+            Some("--prompt") if prompt.is_none() => {
+                prompt = Some(
+                    args.next()
+                        .ok_or("missing prompt")?
+                        .into_string()
+                        .map_err(|_| "invalid UTF-8")?,
+                )
+            }
+            Some("--max-tokens") => {
+                count = args
+                    .next()
+                    .ok_or("missing token limit")?
+                    .to_str()
+                    .ok_or("invalid token limit")?
+                    .parse()?
+            }
+            Some("--uncensor") if edits.is_none() => {
+                edits = Some(Edit::load(Path::new(
+                    &args.next().ok_or("missing NC edit")?,
+                ))?)
+            }
+            _ => return Err("invalid NC argument".into()),
+        }
+    }
+    if inspect == prompt.is_some() {
+        return Err("choose either --inspect or --prompt".into());
+    }
+    let params: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(dir.join("params.json"))?)?;
+    if params["hybrid_layer_pattern"].as_str().map(str::as_bytes) != Some(PATTERN)
+        || params["moe"]["num_experts_per_tok"] != 10
+        || params["moe"]["routed_scale"] != 3.16
+        || params["norm_eps"] != 1e-5
+    {
+        return Err("unsupported NC architecture".into());
+    }
+    let shards = (1..=4)
+        .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
+        .collect::<Result<_>>()?;
+    let mut l = Loader {
+        shards,
+        buffers: vec![],
+        bytes: 0,
+        upload: false,
+    };
+    let plan = l.bind(edits.as_deref())?;
+    if inspect {
+        writeln!(
+            out,
+            "NC stages={} device_bytes={} context=2048",
+            plan.stages.len(),
+            l.bytes
+        )?;
+        return Ok(());
+    }
+    drop(plan);
+    let t = Tekken::load(&dir.join("tekken.json"))?;
+    let mut ids = vec![1];
+    ids.extend(t.encode(&prompt.unwrap())?);
+    if count == 0 || count > 2048 || ids.len() + count > 2048 {
+        return Err("NC requires 1+ output tokens and at most 2048 total".into());
+    }
+    let mut session = Session::new(l, edits.as_deref())?;
+    for (i, id) in ids.iter().enumerate() {
+        session.step(Some(*id), i + 1 == ids.len())?;
+    }
+    for i in 0..count {
+        if i > 0 {
+            session.step(None, true)?;
+        }
+        let id = session.token.words()?[0];
+        if id < 1000 {
+            break;
+        }
+        out.write_all(t.token_bytes(id)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edit_mapping() {
+        assert_eq!(edit_index(12), None);
+        assert_eq!(edit_index(14), Some(0));
+        assert_eq!(edit_index(63), Some(27));
+        assert_eq!(edit_index(64), None);
+    }
+    #[test]
+    #[ignore = "requires the NC first shard, GB10 and CPU reference"]
+    fn nc_recurrent_prefix() -> Result<()> {
+        let file = std::env::var_os("NC_SHARD").ok_or("NC_SHARD")?;
+        let reference = std::fs::read(std::env::var_os("NC_REFERENCE").ok_or("NC_REFERENCE")?)?;
+        assert_eq!(reference.len(), 6 * 3 * 9216 * 4);
+        let mut l = Loader {
+            shards: vec![Shard::open(Path::new(&file))?],
+            buffers: vec![],
+            upload: true,
+            bytes: 0,
+        };
+        let a = l.mixer("layers.0", true)?;
+        let f = l.feed("layers.1", false)?;
+        let b = l.mixer("layers.2", true)?;
+        let edit = Adjustment::default();
+        let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
+        let states = [
+            Buffer::new(unsafe { nc_history_bytes() })?,
+            Buffer::new(unsafe { nc_history_bytes() })?,
+        ];
+        for h in &states {
+            ok(unsafe { cudaMemset(h.0, 0, h.1) })?;
+        }
+        for step in 0..6 {
+            let input: Vec<_> = (0..9216)
+                .map(|i| (((i % 3072) * 29 + step * 17) % 251) as f32 / 128. - 125. / 128.)
+                .collect();
+            let streams = Buffer::floats(&input)?;
+            for op in 0..3 {
+                ok(unsafe {
+                    match op {
+                        0 => nc_mixer(&a, &edit, scratch.0, streams.0, states[0].0, step as u32),
+                        1 => nc_feed(&f, &edit, scratch.0, streams.0),
+                        _ => nc_mixer(&b, &edit, scratch.0, streams.0, states[1].0, step as u32),
+                    }
+                })?;
+                let start = (step * 3 + op) * 9216 * 4;
+                let mut err = 0.;
+                let mut energy = 0.;
+                for (bits, r) in streams
+                    .words()?
+                    .into_iter()
+                    .zip(reference[start..].chunks_exact(4))
+                {
+                    let value = f64::from(f32::from_le_bytes(r.try_into()?));
+                    err += (f64::from(f32::from_bits(bits)) - value).powi(2);
+                    energy += value * value;
+                }
+                let rel = (err / energy).sqrt();
+                eprintln!("{step} {op} {rel:e}");
+                assert!(rel < 1e-4);
+            }
+        }
+        Ok(())
+    }
+}

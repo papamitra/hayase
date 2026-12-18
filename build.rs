@@ -39,6 +39,7 @@ fn main() {
         let cuda =
             PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
         println!("cargo:rerun-if-changed=cuda/nemochonk.cu");
+        println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");
         assert!(
             Command::new(cuda.join("bin/nvcc"))
                 .args([
