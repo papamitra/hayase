@@ -681,6 +681,7 @@ dependencies = [
  "base64 0.22.1",
  "deepseek-recipe",
  "deepseek-recipe-encoding",
+ "fancy-regex 0.17.0",
  "io-uring",
  "libc",
  "minijinja",

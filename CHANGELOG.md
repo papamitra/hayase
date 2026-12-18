@@ -6,6 +6,7 @@
 
 - The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 12 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Full text generation is not available yet.
 - With CUDA, the NC expert probe accepts an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
+- Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
 
 ## 0.3.3 (2026-12-18)
 

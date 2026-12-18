@@ -1,4 +1,5 @@
 //! NemoChonk Nano 95B checkpoint and isolated CUDA checks.
+mod tekken;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -75,6 +76,9 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
     let mut edit_path = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--tokenizer") if !experts && edit_path.is_none() && args.next().is_none() => {
+                return tekken::check(dir, out);
+            }
             Some("--experts") if !experts => experts = true,
             Some("--uncensor") if edit_path.is_none() => {
                 edit_path = Some(args.next().ok_or("missing NC edit file")?)
