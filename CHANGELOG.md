@@ -9,6 +9,7 @@
 - Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
 - NC accepts a single `--chat TEXT` message and `--reasoning-effort low|high|max` (default high).
 - Add `--graph` to replay separate CUDA graphs for NC input and generation.
+- NC `--stats` reports token counts, time to first token after loading and tokenization, and decode speed after the first token on stderr.
 
 ## 0.3.3 (2026-12-18)
 

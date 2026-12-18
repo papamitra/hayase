@@ -431,6 +431,7 @@ pub(in crate::models) fn run(
     let dir = Path::new(&dir);
     let mut inspect = false;
     let mut graph = false;
+    let mut stats = false;
     let mut prompt = None;
     let mut chat = false;
     let mut effort = None;
@@ -440,6 +441,7 @@ pub(in crate::models) fn run(
         match flag.to_str() {
             Some("--inspect") => inspect = true,
             Some("--graph") => graph = true,
+            Some("--stats") => stats = true,
             Some("--reasoning-effort") if effort.is_none() => {
                 effort = Some(
                     args.next()
@@ -516,9 +518,13 @@ pub(in crate::models) fn run(
     if graph {
         session.graphs = Some([None, None]);
     }
+    let start = std::time::Instant::now();
     for (i, id) in ids.iter().enumerate() {
         session.step(Some(*id), i + 1 == ids.len())?;
     }
+    let mut first = None;
+    let mut last = start;
+    let mut emitted = 0usize;
     for i in 0..count {
         if i > 0 {
             session.step(None, true)?;
@@ -531,6 +537,21 @@ pub(in crate::models) fn run(
             _ => out.write_all(t.token_bytes(id)?)?,
         }
         out.flush()?;
+        if stats {
+            last = std::time::Instant::now();
+            first.get_or_insert(last);
+            emitted += 1;
+        }
+    }
+    if stats {
+        eprintln!("NC input={} emitted={emitted}", ids.len());
+        if let Some(first) = first {
+            eprintln!("TTFT {:.3} s", (first - start).as_secs_f64());
+            if last > first {
+                let rate = (emitted - 1) as f64 / (last - first).as_secs_f64();
+                eprintln!("decode {rate:.2} tok/s");
+            }
+        }
     }
     Ok(())
 }
