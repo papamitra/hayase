@@ -4,10 +4,10 @@
 
 HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジンです。
 
-| GPU | 動作確認済みモデル | メモリ | ビルド |
+| GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview (NC)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 
 ## R9700のベンチマーク
 
@@ -21,11 +21,18 @@ Ryzen 5 7500F、NVMe SSD 1台、UD-IQ2_XXS、[無印](configs/r9700.toml)で測�
 - **生成速度**は会話とコード作成を含む合成6ターンを2回測定した値です。KVを再利用し、各回1,920トークンを生成しました。各ターンの初動待ちを含めると20.12 tok/sです。
 - **KL**は[Anemoneの参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden)と全語彙の確率を比較した値です。18問、計2,080地点で参照モデルのトークン列を入力しました。
 
-## GB10の簡易ベンチマーク
+## GB10の簡易ベンチマーク（NC）
 
-**生成速度 45.21〜45.66 tok/s**。公式NC重みで合成6ターンを2回測定しました。各回1,920トークン、最初の入力は4,091トークンです。各ターンの初動待ちとHTTP通信は含みません。最初の入力から初回予測まではモデル読み込み後に約26秒でした。
+| 32K入力処理 | 32Kの初回予測まで | 6ターンの生成速度 |
+|---:|---:|---:|
+| 283.0 tok/s | 115.78秒 | 45.43 tok/s |
 
-重みの圧縮は**ロスレス**です。公式のBF16重みとMXFP4の倍率を元のビット列に復元します。greedy、推論強度high、MTP 2、CUDA Graph、拒否抑制なしで測定し、投機なしのHayaseと全1,920トークンが一致しました。
+公式BF16/MXFP4重み、greedy、MTP深さ2、CUDA Graph有効、拒否抑制なし。モデル読み込みとHTTP通信を除いたエンジン内部の測定値です。
+
+- **入力処理**は[合成10問](tools/nc_pp32.py)を各32,768トークン、推論強度lowで測定。KVを再利用せず、全層を計算しました。
+- **生成速度**は[会話とコード作成の6ターン](tools/nc_session_tasks.py)を推論強度highで2回測定。各回1,920トークンを生成し、各ターンの初動待ちを除きました。最初の4,091トークンの入力から初回予測までは約14.8秒です。
+
+NCの最適化では、最適化前のHayaseとの**ビット完全一致**を目標にしています。重みは可逆圧縮し、固定入力32位置で全語彙のlogitsが参照値とビット単位で一致することを確認しました。別の6ターン試験ではMTPの有無で全1,920個の生成トークンIDが一致しました。
 
 ## GB10でNCを起動
 

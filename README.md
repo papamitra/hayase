@@ -4,10 +4,10 @@
 
 Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
-| GPU | Tested model | Memory | Build |
+| GPU | Primary model | Memory | Build |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview (NC)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 
 ## R9700 benchmark
 
@@ -21,11 +21,18 @@ Ryzen 5 7500F, one NVMe SSD, UD-IQ2_XXS, [Default](configs/r9700.toml), DSpark a
 - **Streaming** excludes the wait for each first token and covers two runs of a six-turn synthetic chat and coding session with prefix reuse and 1,920 output tokens per run. Including the initial wait on each turn gives 20.12 tok/s.
 - **KL** compares full-vocabulary probabilities against [Anemone](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) at 2,080 teacher-forced positions across 18 prompts.
 
-## GB10 quick benchmark
+## GB10 quick benchmark (NC)
 
-**45.21–45.66 tok/s** across two synthetic six-turn sessions with the official NC weights. Each run generated 1,920 tokens, starting with a 4,091-token prompt. This engine benchmark excludes HTTP and the wait for each turn’s first token. The first turn took about 26 seconds to first prediction after model loading.
+| 32K prefill | First prediction at 32K | Six-turn decode |
+|---:|---:|---:|
+| 283.0 tok/s | 115.78 s | 45.43 tok/s |
 
-Weight compression is **lossless**. Hayase restores the original BF16 weight and MXFP4 scale bits. With greedy decoding, high reasoning effort, MTP depth 2, CUDA Graphs and refusal suppression disabled, all 1,920 output tokens matched Hayase without speculation.
+Official BF16/MXFP4 weights, greedy decoding, MTP depth 2, CUDA Graphs enabled, refusal suppression disabled. These engine timings exclude model loading and HTTP.
+
+- **Prefill** covers [ten synthetic prompts](tools/nc_pp32.py) of 32,768 tokens each at low reasoning effort. Hayase runs all layers without KV reuse.
+- **Decode** covers two runs of a [six-turn chat and coding session](tools/nc_session_tasks.py) at high reasoning effort, with 1,920 output tokens per run. It excludes the wait for each turn’s first token. The initial 4,091-token prompt took about 14.8 seconds to first prediction.
+
+NC optimizations target **bit-exact results** against the original Hayase implementation. Weight compression is lossless. Full-vocabulary logits matched the reference bit for bit at 32 fixed input positions. In a separate six-turn test, all 1,920 generated token IDs matched with and without MTP.
 
 ## Run NC on GB10
 

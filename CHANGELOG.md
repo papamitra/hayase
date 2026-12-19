@@ -4,26 +4,9 @@
 
 ## Unreleased
 
-- On GB10, NC groups prompt tokens by expert in batches of up to 2,048. It reuses unpacked weights without dropping routes or changing the accumulation order. The largest batch needs about 3 GiB of additional workspace. Smaller batches are selected when memory is tight.
-- NC chat now respects temperature, top_p, top_k, min_p, repetition, frequency and presence penalties, and seed. With MTP, only committed target positions advance the random sequence and penalty history. The default remains greedy.
-- The GB10 `nc-server` feature serves authenticated NC text chat on loopback with streaming, tool calls and up to 32,768 combined input and output tokens.
-- On GB10, NC groups projections that share an input and reuses attention keys across eight heads during decoding. It stages value indices in shared memory and expands the draft shortlist while keeping full-vocabulary verification.
-- NC on GB10 can verify two alternatives at the same position with `--mtp 2` when draft scores are close. Only accepted predictions update the draft history. The target still selects each token by full-vocabulary greedy decoding.
-- NC on GB10 now stores a per-column exponent offset for BF16 feed-forward output matrices. This reduces the number of tiles requiring full-width storage and restores the original weight bits before use.
-- GB10 NC computes attention for multiple positions in parallel and reads expert output weights in contiguous groups of 128 rows. Neither change modifies checkpoint precision.
-- The GB10 NC session benchmark can match the six DeepSeek prompt length targets and output limits using `tools/nc_session_tasks.py --ds` with `NC_DS_BENCH=1`. This experimental greedy test measures internal generation time. The CLI context limit is unchanged.
-- On GB10, NC skips reading expert output weights for pairs of zero activations while preserving the order of nonzero products.
-- On GB10, NC can draft one or two tokens with `--mtp 1` or `--mtp 2`. Only drafts use a context-based shortlist. The main model verifies them against the full vocabulary. Use `--graph` to overlap expert reads with the main computation. MTP stays off by default.
-- On GB10, NC now stores eligible BF16 tiles in 12 bits and packs groups of eight MXFP4 scales into 32 bits without rounding. It overlaps weight loads with decoding and uses TMA for the output head. The checkpoint is unchanged. `--inspect` estimates storage before compaction and `--stats` reports allocated model bytes.
-- NC shares fixed weights across groups of 32, 16 or 4 prompt tokens while preserving recurrent update order.
-- NC on GB10 uses interleaved expert weights, native FP4 unpacking and parallel vocabulary selection for faster greedy generation.
-
-- The optional `model-nemochonk` feature adds `--nc-probe MODEL_DIR` to check the layer 14 router. Add `cuda` and pass `--experts` to check the routed branch on GB10. Experimental GPU-resident greedy text generation uses `--nc MODEL_DIR --prompt TEXT` with at most 2048 total tokens.
-- With CUDA, NC generation and the expert probe accept an optional `--uncensor FILE` for a rank-three edit of the routed output. Use an unmodified checkpoint.
-- Run `--nc-probe MODEL_DIR --tokenizer` to check ordinary Tekken token IDs and byte decoding.
-- NC accepts a single `--chat TEXT` message and `--reasoning-effort low|high|max` (default high).
-- Add `--graph` to replay separate CUDA graphs for NC input and generation.
-- NC `--stats` reports token counts, time to first token after loading and tokenization, and total emitted tokens divided by elapsed time from first output to completion on stderr.
+- **NemoChonk Nano 95B A7B Preview (NC) on GB10.** Hayase keeps the official BF16/MXFP4 weights on the GPU, compresses them losslessly and groups up to 2,048 input tokens by expert. The largest batch adds about 3 GiB of workspace. Hayase selects smaller batches when memory is tight.
+- **NC chat API.** The `nc-server` feature supports authenticated text chat, streaming and tool calls with up to 32,768 input and output tokens combined. Greedy decoding is the default. Requests can set temperature, candidate filters, penalties and seed. The single-request CLI supports 2,048 total tokens.
+- **NC speculative decoding.** With `--graph --mtp 2`, Hayase drafts up to two tokens and verifies them against the full vocabulary. MTP is off by default. Optional refusal suppression requires a separate edit file.
 
 ## 0.3.3 (2026-12-18)
 
