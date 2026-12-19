@@ -55,6 +55,41 @@ struct Layer {
 struct alignas(16) Temp {
     float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F], kv[512];
 };
+// Eight adjacent output rows share an input tile. Keep each warp's 32
+// FP4 blocks contiguous within the tile, without changing their lane order.
+__device__ unsigned tile_index(unsigned row, unsigned i, unsigned blocks) {
+    return (row & ~7u) * blocks + (i / 32) * 256 + (row % 8) * 32 + i % 32;
+}
+
+// Each CTA owns eight of the 32 lanes in every tile of its row group.
+// Both layouts preserve lane ID, so disjoint CTAs can permute in place.
+__global__ void tile_rows(unsigned long long *w, __nv_fp8_e4m3 *scales, unsigned blocks) {
+    extern __shared__ unsigned long long data[];
+    unsigned size = 2 * blocks;
+    auto scale = reinterpret_cast<unsigned char *>(data + size);
+    unsigned base = blockIdx.x * 8 * blocks + blockIdx.y * 8;
+    auto bytes = reinterpret_cast<unsigned char *>(scales);
+    for (unsigned j = threadIdx.x; j < size; j += blockDim.x) {
+        unsigned src = base + (j / 8) * 32 + j % 8;
+        data[j] = w[src];
+        scale[j] = bytes[src];
+    }
+    __syncthreads();
+    for (unsigned j = threadIdx.x; j < size; j += blockDim.x) {
+        unsigned i = (j / 8) * 32;
+        unsigned dst = base + tile_index(i / blocks, i % blocks + j % 8, blocks);
+        w[dst] = data[j];
+        bytes[dst] = scale[j];
+    }
+}
+extern "C" int muse_tile(void *w, void *scale, unsigned rows, unsigned cols) {
+    if (rows % 8 || !rows || cols % 512 || !cols || cols > 5 * D)
+        return cudaErrorInvalidValue;
+    const unsigned blocks = cols / 16;
+    tile_rows<<<dim3(rows / 8, 4), 256, 18 * blocks>>>(
+        static_cast<unsigned long long *>(w), static_cast<__nv_fp8_e4m3 *>(scale), blocks);
+    return cudaGetLastError();
+}
 __device__ float fp4(unsigned code) {
     constexpr float values[]={0,.5f,1,1.5f,2,3,4,6};
     return (code&8?-1.f:1.f)*values[code&7];
@@ -67,7 +102,7 @@ __global__ void embed(Matrix m,unsigned id,float* x,const unsigned* source=nullp
     if(source)id=source[0];
     unsigned i=blockIdx.x*256+threadIdx.x;
     if(i>=D)return;
-    unsigned b=(id*D+i)/16;
+    unsigned b=tile_index(id, i/16, D/16);
     x[i]=fp4(m.w[b]>>(4*(i%16)))*float(m.scales[b])*m.global[0];
 }
 // Put adjacent lanes' float4 loads next to each other for each FP4 quartet.
@@ -108,7 +143,7 @@ __global__ void project(Matrix m, const float *x, float *y) {
         float scale[R], part[R][B] = {};
 #pragma unroll
         for (int k = 0; k < R; k++) {
-            const unsigned b = (row + k) * (N / 16) + i;
+            const unsigned b = tile_index(row + k, i, N / 16);
             weights[k] = m.w[b];
             scale[k] = float(m.scales[b]);
         }

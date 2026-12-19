@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn cudaMalloc(p: *mut Ptr, bytes: usize) -> i32;
     fn cudaFree(p: Ptr) -> i32;
     fn cudaMemcpy(dst: Ptr, src: *const c_void, size: usize, kind: i32) -> i32;
+    fn muse_tile(w: Ptr, scale: Ptr, rows: u32, cols: u32) -> i32;
     fn muse_workspace() -> usize;
     fn muse_local_rows() -> usize;
     fn muse_run(
@@ -189,7 +190,7 @@ impl Loader {
         Ok(p)
     }
     fn matrix(&mut self, key: &str, rows: usize, cols: usize) -> Result<Matrix> {
-        Ok(Matrix {
+        let m = Matrix {
             w: self.tensor(&format!("{key}.weight"), "U8", &[rows, cols / 2])?,
             scale: self.tensor(
                 &format!("{key}.weight_scale"),
@@ -197,7 +198,9 @@ impl Loader {
                 &[rows, cols / 16],
             )?,
             global: self.tensor(&format!("{key}.weight_scale_2"), "F32", &[])?,
-        })
+        };
+        ok(unsafe { muse_tile(m.w, m.scale, rows.try_into()?, cols.try_into()?) })?;
+        Ok(m)
     }
     fn layer(&mut self, i: usize, ctx: usize) -> Result<Layer> {
         let p = format!("model.language_model.layers.{i}");
@@ -503,6 +506,42 @@ fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GB10"]
+    fn muse_tile_preserves_blocks() -> Result<()> {
+        // Recover the original block number from each packed weight and
+        // independently check the corresponding scale, including NaN bytes.
+        let mut l = Loader::from_files([])?;
+        for cols in [A, D, F, 5 * D] {
+            let n = 16 * (cols / 16);
+            let mut weights: Vec<u64> = (0..n as u64).map(|i| i | (!i << 32)).collect();
+            let mut scales: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let w = l.alloc(n * 8)?;
+            let s = l.alloc(n)?;
+            unsafe {
+                ok(cudaMemcpy(w, weights.as_ptr().cast(), n * 8, 1))?;
+                ok(cudaMemcpy(s, scales.as_ptr().cast(), n, 1))?;
+                ok(muse_tile(w, s, 16, cols as u32))?;
+                ok(cudaMemcpy(weights.as_mut_ptr().cast(), w, n * 8, 2))?;
+                ok(cudaMemcpy(scales.as_mut_ptr().cast(), s, n, 2))?;
+            }
+            let mut at = 0;
+            for group in [0, 8] {
+                for tile in (0..cols / 16).step_by(32) {
+                    for row in group..group + 8 {
+                        for lane in 0..32 {
+                            let id = (row * (cols / 16) + tile + lane) as u64;
+                            assert_eq!(weights[at], id | (!id << 32));
+                            assert_eq!(scales[at], id as u8);
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires GB10, MUSE_MODEL and MUSE_REFERENCE from reference.py"]
     fn muse_reference() -> Result<()> {
