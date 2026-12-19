@@ -16,13 +16,13 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | R9700 · DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | GB10 · NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
 
+**Hayase runs NemoChonk faster and uses less memory while aiming to preserve the original model’s accuracy.**
+
 Prefill measures 32,768-token prompts without prefix reuse. Decode excludes the wait for the first token of each response.
 
 Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
 ## Run NemoChonk on GB10
-
-Hayase runs NemoChonk faster and uses less memory while aiming to preserve the original model’s accuracy.
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
 

@@ -16,13 +16,13 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | R9700・DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | GB10・NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
 
+**NemoChonkでは、公式モデルの精度を保つことを目標に、メモリ使用量を抑えて高速化しています。**
+
 入力処理は32,768トークンを初めて読み込むときの速度です。生成速度には応答が始まるまでの待ち時間を含みません。
 
 両機とも拒否抑制は無効です。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成しました。
 
 ## GB10でNemoChonkを起動
-
-NemoChonkでは、公式モデルの精度を保つことを目標に、メモリ使用量を抑えて高速化しています。
 
 公式の重みと `tekken.json` を同じディレクトリに置きます。
 
