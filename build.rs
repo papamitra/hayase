@@ -45,6 +45,9 @@ fn main() {
         let cuda =
             PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
         println!("cargo:rerun-if-changed=cuda/{source}.cu");
+        if source == "muse" {
+            println!("cargo:rerun-if-changed=cuda/muse_draft.cuh");
+        }
         if source == "nemochonk" {
             println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");
         }

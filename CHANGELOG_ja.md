@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **GB10のMuse-Glimmer。** DFlash-2の補助モデルで投機デコードを使える。CLIでは `--assistant DIR`、補完サーバーでは `HAYASE_MUSE_ASSISTANT=DIR` で補助モデルを指定する。出力する各トークンは本体のgreedy生成で検証する。検証幅は自動で調整し、CLIでは `--draft-width 2|4|8` で固定できる。
+
 - **GB10のMuse-Glimmer。** 入力処理でAttentionと正規化を複数トークン分まとめて実行する。CLIと補完APIではGPUで生成トークンを選び、そのIDだけをCPUに返す。
 
 ## 0.4.1 (2026-12-19)

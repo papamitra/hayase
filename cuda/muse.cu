@@ -63,7 +63,8 @@ __device__ float sum(float v) {
     for(int s=16;s;s>>=1)v+=__shfl_down_sync(0xffffffff,v,s);
     return __shfl_sync(0xffffffff,v,0);
 }
-__global__ void embed(Matrix m,unsigned id,float* x) {
+__global__ void embed(Matrix m,unsigned id,float* x,const unsigned* source=nullptr) {
+    if(source)id=source[0];
     unsigned i=blockIdx.x*256+threadIdx.x;
     if(i>=D)return;
     unsigned b=(id*D+i)/16;
@@ -231,17 +232,24 @@ struct Workspace {
     Temp rows[Batch];
     float scratch[Scratch];
     Best partial[Batch*Groups];
-    unsigned ids[Batch];
+    unsigned ids[Batch], draft[Batch];
 };
 extern "C" size_t muse_workspace(){return sizeof(Workspace);}
+
+// DFlash-2 pools target residuals after layers 1, 13, 25, 37 and 49.
+// https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/blob/main/config.json
+__global__ void capture(const Temp* t,float* dst,int tap){
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    dst[(blockIdx.y*5+tap)*D+i]=t[blockIdx.y].x[i];
+}
 
 // Share weights across prompt positions. Attention reads only the causal prefix.
 template<int B>
 static void forward(Workspace* work,const Matrix& embedding,const Layer* layers,
-                    const unsigned* ids,unsigned pos){
+                    const unsigned* ids,unsigned pos,float* features){
     Temp* t=work->rows;
     auto packed=work->scratch;
-    for(int r=0;r<B;r++)embed<<<D/256,256>>>(embedding,ids[r],t[r].x);
+    for(int r=0;r<B;r++)embed<<<D/256,256>>>(embedding,ids?ids[r]:0,t[r].x,ids?nullptr:work->draft+r);
     norm<<<B,256>>>(t->x,nullptr,t->x,false,false);
     for(int l=0;l<52;l++){
         auto& m=layers[l];
@@ -267,6 +275,8 @@ static void forward(Workspace* work,const Matrix& embedding,const Layer* layers,
         pack_inputs<B><<<dim3(F/512,B),128>>>(t->up,packed);
         project_rows<F,D,B>(m.down,packed,t->tmp);
         norm<<<B,256>>>(t->tmp,m.end,t->x,true,true);
+        if(features && l%12==1)
+            capture<<<dim3(D/256,B),256>>>(t,features+pos*5*D,l/12);
     }
 }
 
@@ -286,7 +296,7 @@ static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
 }
 extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers,
                         const __nv_bfloat16* final_norm,const Matrix* head,
-                        const unsigned* ids,unsigned pos,unsigned n,unsigned* next,float* logits){
+                        const unsigned* ids,unsigned pos,unsigned n,unsigned* next,float* logits,float* features){
     if(!n || pos>8192 || n>8192-pos)return cudaErrorInvalidValue;
     for(unsigned i=0;i<n;i++)if(ids[i]>=V)return cudaErrorInvalidValue;
     unsigned last=0;
@@ -294,17 +304,19 @@ extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers
         unsigned count=1;
         if(n>=Batch){
             count=Batch;
-            forward<Batch>(w,*embedding,layers,ids,pos);
+            forward<Batch>(w,*embedding,layers,ids,pos,features);
         }else if(n>=4){
             count=4;
-            forward<4>(w,*embedding,layers,ids,pos);
+            forward<4>(w,*embedding,layers,ids,pos,features);
         }else if(n>=2){
             count=2;
-            forward<2>(w,*embedding,layers,ids,pos);
-        }else forward<1>(w,*embedding,layers,ids,pos);
+            forward<2>(w,*embedding,layers,ids,pos,features);
+        }else forward<1>(w,*embedding,layers,ids,pos,features);
         last=count-1;
         ids+=count;pos+=count;n-=count;
     }
     if(auto e=cudaGetLastError())return e;
     return next||logits?predict(w,final_norm,*head,last,next,logits):cudaSuccess;
 }
+
+#include "muse_draft.cuh"

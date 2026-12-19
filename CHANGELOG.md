@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Muse-Glimmer on GB10.** Enable speculative decoding with the optional DFlash-2 assistant. Pass `--assistant DIR` to the CLI or set `HAYASE_MUSE_ASSISTANT=DIR` for the completion server. The main model verifies every token using greedy decoding. The CLI also accepts `--draft-width 2|4|8` to override automatic block sizing.
+
 - **Muse-Glimmer on GB10.** Batch attention and normalization across prompt tokens and select the greedy token on the GPU. The CLI and local completion API now transfer just the selected token ID to the CPU.
 
 ## 0.4.1 (2026-12-19)

@@ -1,4 +1,5 @@
 //! Single-sequence text completion for Meta Muse-Glimmer-1.5-30B-NVFP4.
+mod draft;
 #[cfg(feature = "muse-server")]
 pub(super) mod server;
 use serde_json::Value;
@@ -59,6 +60,7 @@ unsafe extern "C" {
         n: u32,
         next: *mut u32,
         logits: *mut f32,
+        features: Ptr,
     ) -> i32;
 }
 fn ok(code: i32) -> Result<()> {
@@ -111,10 +113,13 @@ impl Loader {
         {
             return Err("expected Muse-Glimmer-1.5-30B-NVFP4".into());
         }
+        Self::from_files((1..=5).map(|i| dir.join(format!("model-{i:05}-of-00005.safetensors"))))
+    }
+    fn from_files(files: impl IntoIterator<Item = std::path::PathBuf>) -> Result<Self> {
         let mut shards = vec![];
         let mut tensors = HashMap::new();
-        for i in 0..5 {
-            let mut f = File::open(dir.join(format!("model-{:05}-of-00005.safetensors", i + 1)))?;
+        for (i, path) in files.into_iter().enumerate() {
+            let mut f = File::open(path)?;
             let mut bytes = [0; 8];
             f.read_exact(&mut bytes)?;
             let n = u64::from_le_bytes(bytes);
@@ -236,6 +241,7 @@ struct Session {
     head: Matrix,
     embedding: Matrix,
     work: Ptr,
+    draft: Option<draft::Assistant>,
     pos: usize,
     ctx: usize,
 }
@@ -257,6 +263,7 @@ impl Session {
             head,
             embedding,
             work,
+            draft: None,
             pos: 0,
             ctx,
         })
@@ -285,6 +292,7 @@ impl Session {
                 ids.len() as u32,
                 next.map_or(null_mut(), |x| x),
                 logits.map_or(null_mut(), |l| l.as_mut_ptr()),
+                self.draft.as_ref().map_or(null_mut(), |d| d.features),
             )
         })?;
         self.pos += ids.len();
@@ -321,6 +329,8 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     let mut text = None;
     let mut n: usize = 32;
     let mut timing = false;
+    let mut assistant = None;
+    let mut width = None;
     while let Some(s) = args.next() {
         if s == "--timing" {
             timing = true;
@@ -332,9 +342,16 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
             .into_string()
             .map_err(|_| "invalid UTF-8")?;
         match s.to_str() {
+            Some("--draft-width") => width = Some(value.parse()?),
+            Some("--assistant") => assistant = Some(value),
             Some("--prompt") => text = Some(value),
             Some("--max-tokens") => n = value.parse()?,
-            _ => return Err("expected --prompt, --timing or --max-tokens".into()),
+            _ => {
+                return Err(
+                    "expected --prompt, --assistant, --draft-width, --timing or --max-tokens"
+                        .into(),
+                );
+            }
         }
     }
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
@@ -343,41 +360,76 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
         return Err("Muse requires positive output within 8192 total tokens".into());
     }
     let mut session = Session::load(dir, ids.len() + n)?;
+    session.configure_draft(assistant.as_deref().map(Path::new), width)?;
     let result = generate(&mut session, &ids, n, timing)?;
     writeln!(out, "{}", t.decode(&result, true)?)?;
     Ok(())
 }
 
+impl Session {
+    fn configure_draft(&mut self, path: Option<&Path>, width: Option<usize>) -> Result<()> {
+        if let Some(path) = path {
+            self.draft = Some(draft::Assistant::load(path, self.ctx, width)?);
+        } else if width.is_some() {
+            return Err("--draft-width requires --assistant".into());
+        }
+        Ok(())
+    }
+}
+
+fn eos(id: u32) -> bool {
+    matches!(id, 200001 | 200008)
+}
 fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Result<Vec<u32>> {
     // Every request overwrites its own causal prefix before reading it.
     session.pos = 0;
     let mut generated = vec![];
     let start = std::time::Instant::now();
-    let mut first = None;
-    let mut steps = 0;
-    let mut id = 0;
-    for i in 0..n {
-        id = session.next(if i == 0 {
-            ids
-        } else {
-            std::slice::from_ref(&id)
-        })?;
-        steps += 1;
-        first.get_or_insert_with(|| start.elapsed());
-        if matches!(id, 200001 | 200008) {
-            break;
-        }
+    let mut id = session.next(ids)?;
+    let ttft = start.elapsed();
+    let mut steps = 1;
+    let mut proposed = 0;
+    let mut accepted = 0;
+    let mut cached = 0;
+    // Widen only after two consecutive full blocks. Reset on every request.
+    let mut streak: usize = 0;
+    if !eos(id) {
         generated.push(id);
     }
+    while steps < n && !eos(id) {
+        let remaining = n - steps;
+        let mut tokens = [0u32; 8];
+        let count = if let Some(draft) = session.draft.as_ref().filter(|_| remaining >= 2) {
+            let limit = draft.width.unwrap_or(if streak >= 2 { 8 } else { 4 });
+            let width = 1usize << remaining.min(limit).ilog2();
+            let base = session.pos;
+            let count = session.speculate(id, cached, width, &mut tokens)?;
+            streak = if count == width { streak + 1 } else { 0 };
+            cached = base;
+            proposed += width - 1;
+            accepted += count - 1;
+            count
+        } else {
+            tokens[0] = session.next(&[id])?;
+            1
+        };
+        for &token in &tokens[..count] {
+            steps += 1;
+            id = token;
+            if eos(id) {
+                break;
+            }
+            generated.push(id);
+        }
+    }
     if timing {
-        let ttft = first.unwrap();
         let decode = start.elapsed() - ttft;
         eprintln!(
             "{}",
             serde_json::json!({
                 "prompt_tokens": ids.len(), "generated_tokens": generated.len(),
                 "first_token_ns": ttft.as_nanos(), "decode_ns": decode.as_nanos(),
-                "decode_steps": steps - 1,
+                "decode_steps": steps - 1, "accepted":accepted,"proposed":proposed,
             })
         );
     }
@@ -442,6 +494,97 @@ mod tests {
                 .zip(&logits)
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT; synthetic greedy verification"]
+    fn muse_speculative() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let draft = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let dir = Path::new(&root);
+        let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let mut m = Session::load(dir, 1024)?;
+        let mut assistant = draft::Assistant::load(Path::new(&draft), 1024, None)?;
+        let prompts = [
+            "A small program processes one file at a time. ".repeat(8) + "Write the Python implementation with tests and comments.",
+            "駅のホームに置き忘れられた青い傘を題材に、日本語で短い物語を書いてください。".to_string(),
+            "Explain how a database transaction works using an example with two concurrent writers.".to_string(),
+            "ID,price\n1,23\n2,34\n3,45\n4,56\n5,67\n6,".to_string(),
+        ];
+        for (case, prompt) in prompts.iter().enumerate() {
+            let ids = encode(&t, prompt)?;
+            eprintln!("case={case} serial");
+            let expected = generate(&mut m, &ids, 96, true)?;
+            assert!(!expected.is_empty());
+            for width in [2, 4, 8, 0] {
+                assistant.width = (width != 0).then_some(width);
+                m.draft = Some(assistant);
+                eprintln!("case={case} width={width}");
+                let result = generate(&mut m, &ids, 96, true)?;
+                assert!(result == expected, "greedy mismatch at width {width}");
+                assistant = m.draft.take().unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_window_wrap() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let draft = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let ids: Vec<_> = [200000, 954, 7963, 323, 11197, 373]
+            .into_iter()
+            .cycle()
+            .take(2046)
+            .collect();
+        let mut m = Session::load(Path::new(&root), ids.len() + 25)?;
+        let expected = generate(&mut m, &ids, 25, true)?;
+        assert_eq!(expected.len(), 25);
+        m.configure_draft(Some(Path::new(&draft)), Some(8))?;
+        assert!(generate(&mut m, &ids, 25, true)? == expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_verified_logits() -> Result<()> {
+        unsafe extern "C" {
+            fn muse_copy_verified(work: Ptr, width: u32, row: u32, out: *mut f32) -> i32;
+        }
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let mut m = Session::load(Path::new(&root), 128)?;
+        m.configure_draft(Some(Path::new(&path)), None)?;
+        let prompt = [200000, 954, 7963, 323, 11197, 373];
+        let mut anchor = m.next(&prompt)?;
+        let mut prev = 0;
+        let mut verified = vec![vec![0.0f32; V]; 8];
+        let mut serial = vec![0.0f32; V];
+        for width in [8, 4, 2, 4, 8, 8] {
+            let mut ids = [0; 8];
+            let base = m.pos;
+            let count = m.speculate(anchor, prev, width, &mut ids)?;
+            for (row, values) in verified[..count].iter_mut().enumerate() {
+                ok(unsafe {
+                    muse_copy_verified(m.work, width as u32, row as u32, values.as_mut_ptr())
+                })?;
+            }
+            m.pos = base;
+            for (values, &id) in verified.iter().zip(&ids[..count]) {
+                m.step(anchor, Some(&mut serial))?;
+                assert!(
+                    values
+                        .iter()
+                        .zip(&serial)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert_eq!(greedy(&serial)?, id);
+                anchor = id;
+            }
+            prev = base;
+        }
         Ok(())
     }
 }

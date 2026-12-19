@@ -94,6 +94,9 @@ pub fn serve(dir: &OsStr) -> Result<()> {
     }
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let mut model = Session::load(dir, LIMIT)?;
+    if let Some(path) = std::env::var_os("HAYASE_MUSE_ASSISTANT") {
+        model.configure_draft(Some(Path::new(&path)), None)?;
+    }
     let (tx, mut rx) = mpsc::channel(1);
     let api = Api {
         bearer: format!("Bearer {key}").into(),
