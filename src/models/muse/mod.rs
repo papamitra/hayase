@@ -63,6 +63,7 @@ unsafe extern "C" {
         next: *mut u32,
         logits: *mut f32,
         features: Ptr,
+        tensor: u32,
     ) -> i32;
 }
 fn ok(code: i32) -> Result<()> {
@@ -249,6 +250,7 @@ struct Session {
     embedding: Matrix,
     work: Ptr,
     draft: Option<draft::Assistant>,
+    tensor_prefill: bool,
     pos: usize,
     ctx: usize,
 }
@@ -257,6 +259,11 @@ impl Session {
         if !(1..=LIMIT).contains(&ctx) {
             return Err("Muse supports 8192 total tokens".into());
         }
+        let tensor_prefill = match std::env::var("HAYASE_MUSE_PREFILL").as_deref() {
+            Ok("fp32") | Err(std::env::VarError::NotPresent) => false,
+            Ok("tensor") => true,
+            _ => return Err("HAYASE_MUSE_PREFILL must be fp32 or tensor".into()),
+        };
         let mut l = Loader::open(dir)?;
         let embedding = l.matrix("model.language_model.embed_tokens", V, D)?;
         let layers = (0..52).map(|i| l.layer(i, ctx)).collect::<Result<_>>()?;
@@ -271,6 +278,7 @@ impl Session {
             embedding,
             work,
             draft: None,
+            tensor_prefill,
             pos: 0,
             ctx,
         })
@@ -300,6 +308,7 @@ impl Session {
                 next.map_or(null_mut(), |x| x),
                 logits.map_or(null_mut(), |l| l.as_mut_ptr()),
                 self.draft.as_ref().map_or(null_mut(), |d| d.features),
+                u32::from(self.tensor_prefill),
             )
         })?;
         self.pos += ids.len();
@@ -580,6 +589,7 @@ mod tests {
         // Distinct rows catch an incorrect stride between adjacent packed tiles.
         let prompt: Vec<u32> = (0..160).map(|i| (i * 3751 + 783) * 29 % 199998).collect();
         let mut model = Session::load(dir, prompt.len())?;
+        model.tensor_prefill = false;
         let mut serial = vec![0.; V];
         let mut prior = 0;
         for n in [1, 2, 4, 8, 12, 15, 18, 32, 64, 96, 128, 160] {
@@ -600,6 +610,28 @@ mod tests {
             model.pos = 0;
             assert_eq!(model.next(&prompt[..n])?, greedy(&logits)?);
             prior = n;
+        }
+
+        // Exercise both tensor tile sizes and an FP32 tail on the same IDs.
+        for n in [64, 128, 159] {
+            model.pos = 0;
+            model.tensor_prefill = false;
+            model.run(&prompt[..n], None, Some(&mut serial))?;
+            model.pos = 0;
+            model.tensor_prefill = true;
+            model.run(&prompt[..n], None, Some(&mut logits))?;
+            let (mut z, mut w, mut diff) = (0.0, 0.0, 0.0);
+            for (&a, &b) in serial.iter().zip(&logits) {
+                let (a, b) = (f64::from(a), f64::from(b));
+                z += a.exp();
+                w += b.exp();
+                diff += a.exp() * (a - b);
+            }
+            let kl = diff / z + (w / z).ln();
+            assert!(
+                kl.is_finite() && kl < 0.001,
+                "prefill KL at {n} positions: {kl}"
+            );
         }
         Ok(())
     }

@@ -430,10 +430,99 @@ __global__ void capture(const Temp *t, float *dst, int tap) {
     dst[(blockIdx.y * 5 + tap) * D + i] = t[blockIdx.y].x[i];
 }
 
+// A group of four lanes owns four adjacent NVFP4 blocks. Interleave
+// matching activation pairs so each lane can load both halves of its
+// m16n8k16 B fragment together.
+template <int N, int B> __global__ void half_rows(const float *x, float *scratch) {
+    unsigned i = blockIdx.x * 128 + threadIdx.x, r = blockIdx.y;
+    float4 f = reinterpret_cast<const float4 *>(x)[r * (sizeof(Temp) / 16) + i];
+    reinterpret_cast<__half2 *>(scratch)[((i / 16 * 4 + (i % 4)) * B + r) * 8 + i / 4 % 4 * 2] =
+        __floats2half2_rn(f.x, f.y);
+    reinterpret_cast<__half2 *>(scratch)[((i / 16 * 4 + (i % 4)) * B + r) * 8 + i / 4 % 4 * 2 + 1] =
+        __floats2half2_rn(f.z, f.w);
+}
+__device__ __forceinline__ unsigned scaled_pair(unsigned word, __half2 scale) {
+    __half2_raw h = __hmul2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1), scale);
+    return h.x | (unsigned(h.y) << 16);
+}
+template <int N, int B, int Rows, int Cols, int Threads>
+__global__ void tensor_project(Matrix m, const float *x, float *y) {
+    static_assert(Rows % 16 == 0 && Cols % 8 == 0 && B % Cols == 0 && N % 64 == 0);
+    constexpr int S = sizeof(Temp) / 4;
+    unsigned lane = threadIdx.x % 32,
+             row = (blockIdx.x * (Threads / 32) + threadIdx.x / 32) * Rows + lane / 4;
+    unsigned c = blockIdx.y * Cols + lane / 4;
+    float acc[Rows / 16][Cols / 8][4] = {};
+    // E2M1 times an E4M3 scale fits exactly in FP16. Only the activations
+    // are rounded to FP16; MMA uses FP32 accumulators in a different order.
+    for (int i = 0; i < N / 64; i++) {
+        unsigned long long w[Rows / 8];
+        __half2 scale[Rows / 8];
+#pragma unroll
+        for (int a = 0; a < Rows / 8; a++) {
+            unsigned b = tile_index(row + a * 8, i * 4 + lane % 4, N / 16);
+            w[a] = m.w[b];
+            scale[a] = __float2half2_rn(float(m.scales[b]));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            unsigned lo[Rows / 8], hi[Rows / 8];
+#pragma unroll
+            for (int a = 0; a < Rows / 8; a++) {
+                unsigned word = w[a] >> (16 * j);
+                lo[a] = scaled_pair(word, scale[a]);
+                hi[a] = scaled_pair(word >> 8, scale[a]);
+            }
+#pragma unroll
+            for (int b = 0; b < Cols / 8; b++) {
+                uint2 v = reinterpret_cast<const uint2 *>(x)[((i * 4 + j) * B + c + b * 8) * 4 + lane % 4];
+#pragma unroll
+                for (int a = 0; a < Rows / 16; a++) {
+                    float *o = acc[a][b];
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                        "{%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(o[0]), "+f"(o[1]), "+f"(o[2]), "+f"(o[3])
+                        : "r"(lo[2 * a]), "r"(lo[2 * a + 1]), "r"(hi[2 * a]), "r"(hi[2 * a + 1]), "r"(v.x),
+                          "r"(v.y));
+                }
+            }
+        }
+    }
+    float g = m.global[0];
+#pragma unroll
+    for (int a = 0; a < Rows / 16; a++)
+#pragma unroll
+        for (int b = 0; b < Cols / 8; b++)
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                y[(blockIdx.y * Cols + b * 8 + (lane % 4) * 2 + j % 2) * S + row + a * 16 + j / 2 * 8] =
+                    acc[a][b][j] * g;
+}
+
+template <int N, int B> void pack_prompt(bool tensor, const float *x, float *out) {
+    if constexpr (B >= 64) {
+        if (tensor) {
+            half_rows<N, B><<<dim3(N / 512, B), 128>>>(x, out);
+            return;
+        }
+    }
+    pack_inputs<B><<<dim3(N / 512, B), 128>>>(x, out);
+}
+template <int N, int M, int B> void prompt_matrix(bool tensor, Matrix m, float *x, float *y) {
+    if constexpr (B >= 64) {
+        if (tensor) {
+            static_assert(M % 128 == 0);
+            tensor_project<N, B, 32, 64, 128><<<dim3(M / 128, B / 64), 128>>>(m, x, y);
+            return;
+        }
+    }
+    project_rows<N, M, B>(m, x, y);
+}
+
 // Share weights across prompt positions. Attention reads only the causal prefix.
 template <int B, bool Branched = false>
 static void forward(Workspace *work, const Matrix &embedding, const Layer *layers, const unsigned *ids,
-                    unsigned pos, float *features) {
+                    unsigned pos, float *features, bool tensor = false) {
     Temp *t = work->rows;
     auto packed = work->scratch;
     for (int r = 0; r < B; r++)
@@ -443,11 +532,11 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         auto &m = layers[l];
         bool local = (l % 4) != 3;
         norm<<<B, 256>>>(t->x, m.in, t->norm, true, false);
-        pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->norm, packed);
-        project_rows<D, A, B>(m.q, packed, t->q);
-        project_rows<D, A, B>(m.gate, packed, t->gate);
-        project_rows<D, 256, B>(m.k, packed, t->kv);
-        project_rows<D, 256, B>(m.v, packed, t->kv + 256);
+        pack_prompt<D, B>(tensor, t->norm, packed);
+        prompt_matrix<D, A, B>(tensor, m.q, packed, t->q);
+        prompt_matrix<D, A, B>(tensor, m.gate, packed, t->gate);
+        prompt_matrix<D, 256, B>(tensor, m.k, packed, t->kv);
+        prompt_matrix<D, 256, B>(tensor, m.v, packed, t->kv + 256);
         qk<Branched><<<dim3(38, B), 64>>>(t, m.kv, pos, local, &work->tree);
         // Keep the score scratch bounded even for a large prompt tile.
         constexpr int chunk = B > Batch ? 8 : B;
@@ -461,16 +550,16 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
                                                                              local, packed, &work->tree);
         }
-        pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
-        project_rows<A,D,B>(m.out,packed,t->tmp);
+        pack_prompt<A, B>(tensor, t->mix, packed);
+        prompt_matrix<A, D, B>(tensor, m.out, packed, t->tmp);
         norm<<<B,256>>>(t->tmp,m.post,t->x,true,true);
         norm<<<B,256>>>(t->x,m.pre,t->norm,true,false);
-        pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
-        project_rows<D,F,B>(m.up,packed,t->up);
-        project_rows<D,F,B>(m.mul,packed,t->mul);
+        pack_prompt<D, B>(tensor, t->norm, packed);
+        prompt_matrix<D, F, B>(tensor, m.up, packed, t->up);
+        prompt_matrix<D, F, B>(tensor, m.mul, packed, t->mul);
         swiglu<<<dim3(F/256,B),256>>>(t);
-        pack_inputs<B><<<dim3(F/512,B),128>>>(t->up,packed);
-        project_rows<F,D,B>(m.down,packed,t->tmp);
+        pack_prompt<F, B>(tensor, t->up, packed);
+        prompt_matrix<F, D, B>(tensor, m.down, packed, t->tmp);
         norm<<<B,256>>>(t->tmp,m.end,t->x,true,true);
         if(features && l%12==1)
             capture<<<dim3(D/256,B),256>>>(t,features+pos*5*D,l/12);
@@ -493,7 +582,7 @@ static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
 }
 extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *layers,
                         const __nv_bfloat16 *final_norm, const Matrix *head, const unsigned *ids,
-                        unsigned pos, unsigned n, unsigned *next, float *logits, float *features) {
+                        unsigned pos, unsigned n, unsigned *next, float *logits, float *features, unsigned tensor) {
     if (!n || pos > 8192 || n > 8192 - pos)
         return cudaErrorInvalidValue;
     for (unsigned i = 0; i < n; i++)
@@ -504,10 +593,10 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
         unsigned count = 1;
         if (n >= Prompt) {
             count = Prompt;
-            forward<Prompt>(w, *embedding, layers, ids, pos, features);
+            forward<Prompt>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 64) {
             count = 64;
-            forward<64>(w, *embedding, layers, ids, pos, features);
+            forward<64>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 32) {
             count = 32;
             forward<32>(w, *embedding, layers, ids, pos, features);
