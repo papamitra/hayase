@@ -22,7 +22,7 @@ Refusal suppression was off on both systems. R9700 used an external expert frequ
 
 ## Run NemoChonk on GB10
 
-Hayase compresses NemoChonk weights losslessly and targets bit-exact results against the original Hayase implementation.
+Hayase runs NemoChonk faster and uses less memory while aiming to preserve the original model’s accuracy.
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
 

@@ -22,7 +22,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 ## GB10でNemoChonkを起動
 
-NemoChonkの重みは可逆圧縮し、最適化前のHayaseとのビット完全一致を目指しています。
+NemoChonkでは、公式モデルの精度を保つことを目標に、メモリ使用量を抑えて高速化しています。
 
 公式の重みと `tekken.json` を同じディレクトリに置きます。
 
