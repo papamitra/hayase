@@ -79,6 +79,9 @@ fn main() {
             cuda.join("lib64").display()
         );
         println!("cargo:rustc-link-lib=static={archive}");
+        if source == "muse" {
+            println!("cargo:rustc-link-lib=cublas");
+        }
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=stdc++");
     }

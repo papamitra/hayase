@@ -51,6 +51,9 @@ unsafe extern "C" {
     fn muse_tile(w: Ptr, scale: Ptr, rows: u32, cols: u32) -> i32;
     fn muse_workspace() -> usize;
     fn muse_local_rows() -> usize;
+    fn muse_wide_size() -> usize;
+    fn muse_expand(layers: *const Layer, buffer: Ptr, handle: *mut Ptr) -> i32;
+    fn muse_end(handle: Ptr);
     fn muse_run(
         t: Ptr,
         embed: &Matrix,
@@ -64,6 +67,8 @@ unsafe extern "C" {
         logits: *mut f32,
         features: Ptr,
         tensor: u32,
+        handle: Ptr,
+        wide: Ptr,
     ) -> i32;
 }
 fn ok(code: i32) -> Result<()> {
@@ -242,7 +247,17 @@ impl Loader {
         })
     }
 }
+struct Wide {
+    handle: Ptr,
+    buffer: Ptr,
+}
+impl Drop for Wide {
+    fn drop(&mut self) {
+        unsafe { muse_end(self.handle) }
+    }
+}
 struct Session {
+    wide: Option<Wide>,
     _loader: Loader,
     layers: Vec<Layer>,
     norm: Ptr,
@@ -259,17 +274,28 @@ impl Session {
         if !(1..=LIMIT).contains(&ctx) {
             return Err("Muse supports 8192 total tokens".into());
         }
-        let tensor_prefill = match std::env::var("HAYASE_MUSE_PREFILL").as_deref() {
-            Ok("fp32") | Err(std::env::VarError::NotPresent) => false,
-            Ok("tensor") => true,
-            _ => return Err("HAYASE_MUSE_PREFILL must be fp32 or tensor".into()),
+        let (tensor_prefill, wide) = match std::env::var("HAYASE_MUSE_PREFILL").as_deref() {
+            Ok("fp32") | Err(std::env::VarError::NotPresent) => (false, false),
+            Ok("tensor") => (true, false),
+            Ok("wide") => (true, true),
+            _ => return Err("HAYASE_MUSE_PREFILL must be fp32, tensor or wide".into()),
         };
         let mut l = Loader::open(dir)?;
         let embedding = l.matrix("model.language_model.embed_tokens", V, D)?;
-        let layers = (0..52).map(|i| l.layer(i, ctx)).collect::<Result<_>>()?;
+        let layers: Vec<Layer> = (0..52).map(|i| l.layer(i, ctx)).collect::<Result<_>>()?;
         let norm = l.tensor("model.language_model.norm.weight", "BF16", &[D])?;
         let head = l.matrix("lm_head", V, D)?;
         let work = l.alloc(unsafe { muse_workspace() })?;
+        let wide = if wide && ctx >= 256 {
+            let buffer = l.alloc(unsafe { muse_wide_size() }).map_err(|e| {
+                format!("Muse wide prefill allocation failed ({e}). Try HAYASE_MUSE_PREFILL=tensor")
+            })?;
+            let mut handle = null_mut();
+            ok(unsafe { muse_expand(layers.as_ptr(), buffer, &mut handle) })?;
+            Some(Wide { handle, buffer })
+        } else {
+            None
+        };
         Ok(Self {
             _loader: l,
             layers,
@@ -279,6 +305,7 @@ impl Session {
             work,
             draft: None,
             tensor_prefill,
+            wide,
             pos: 0,
             ctx,
         })
@@ -309,6 +336,8 @@ impl Session {
                 logits.map_or(null_mut(), |l| l.as_mut_ptr()),
                 self.draft.as_ref().map_or(null_mut(), |d| d.features),
                 u32::from(self.tensor_prefill),
+                self.wide.as_ref().map_or(null_mut(), |w| w.handle),
+                self.wide.as_ref().map_or(null_mut(), |w| w.buffer),
             )
         })?;
         self.pos += ids.len();
@@ -587,7 +616,7 @@ mod tests {
         // Reuse the allocation; causal attention only sees the rewritten prefix.
         drop(session);
         // Distinct rows catch an incorrect stride between adjacent packed tiles.
-        let prompt: Vec<u32> = (0..160).map(|i| (i * 3751 + 783) * 29 % 199998).collect();
+        let prompt: Vec<u32> = (0..1281).map(|i| (i * 3751 + 783) * 29 % 199998).collect();
         let mut model = Session::load(dir, prompt.len())?;
         model.tensor_prefill = false;
         let mut serial = vec![0.; V];
@@ -613,7 +642,12 @@ mod tests {
         }
 
         // Exercise both tensor tile sizes and an FP32 tail on the same IDs.
-        for n in [64, 128, 159] {
+        let mut sizes = vec![64, 128, 159];
+        if model.wide.is_some() {
+            // Exercise an unaligned cuBLAS tile and both types of remainder.
+            sizes.extend([257, 1025, 1281]);
+        }
+        for n in sizes {
             model.pos = 0;
             model.tensor_prefill = false;
             model.run(&prompt[..n], None, Some(&mut serial))?;
@@ -760,7 +794,9 @@ mod tests {
         let mut prefix = Prefix::default();
         let mut prompt = [200000, 954, 7963, 323, 11197, 373].repeat(30);
         m.configure_draft(Some(Path::new(&path)), None)?;
-        let mut reference = Session::load(Path::new(&root), 512)?;
+        // This serial comparison needs at most 196 slots. Keep it below
+        // the wide threshold so only the session under test expands weights.
+        let mut reference = Session::load(Path::new(&root), 224)?;
         for i in 0..4 {
             if i == 2 {
                 prompt.truncate(137);

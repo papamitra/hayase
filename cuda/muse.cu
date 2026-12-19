@@ -1,3 +1,4 @@
+#include <cublas_v2.h>
 // Meta Muse-Glimmer 1.5 30B NVFP4 text decoder. Layout and operation order:
 // https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py
 #include <cuda_bf16.h>
@@ -45,7 +46,7 @@ __global__ void best_token(const Best* partial,unsigned* ids){
     if(threadIdx.x==0)ids[blockIdx.x]=v.id;
 }
 
-constexpr int Batch = 16, Prompt = 128, Window = 2048, Ring = Window + Prompt - 1;
+constexpr int Batch = 16, Prompt = 128, Window = 2048, Wide = 1024, Ring = Window + Wide - 1;
 struct Matrix {const unsigned long long* w; const __nv_fp8_e4m3* scales; const float* global;};
 struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
@@ -241,10 +242,11 @@ __device__ float reduce(float v) {
     __syncthreads();
     return r[0];
 }
+template <bool Packed = false>
 __global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool centered, bool residual) {
     const int offset = blockIdx.x * (sizeof(Temp) / sizeof(float));
     x += offset;
-    y += offset;
+    if constexpr (!Packed) y += offset;
     float ss = 0;
     float values[D / 256];
 #pragma unroll
@@ -258,7 +260,10 @@ __global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool cent
     for (int j = 0; j < D / 256; j++) {
         int i = threadIdx.x + j * 256;
         float v = values[j] * inv * (w ? float(w[i]) + float(centered) : 1.f);
-        y[i] = residual ? y[i] + v : v;
+        if constexpr (Packed)
+            reinterpret_cast<half *>(y)[blockIdx.x * D + i] = __float2half_rn(v);
+        else
+            y[i] = residual ? y[i] + v : v;
     }
 }
 // Physical slots follow allocation order. Positions and the visible
@@ -450,7 +455,7 @@ __device__ __forceinline__ void mma16(float *o, unsigned a, unsigned b, unsigned
 // the score matrix. Ring indexing and the warp split are specific to Muse.
 // One warp shares a KV tile across 16 query heads. Split long histories
 // among warps and combine their online softmax states in FP32.
-template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsigned pos, bool local) {
+template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out) {
     static_assert(W > 0 && W <= 4);
     unsigned lane = threadIdx.x % 32, w = threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
     t += blockIdx.y;
@@ -546,7 +551,11 @@ template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsi
             s += f * partial[b][h][129];
         }
         unsigned idx = blockIdx.x * 2048 + i;
-        t->mix[idx] = v / s / (1 + expf(-t->gate[idx]));
+        float value = v / s / (1 + expf(-t->gate[idx]));
+        if (out)
+            out[blockIdx.y * A + idx] = __float2half_rn(value);
+        else
+            t->mix[idx] = value;
     }
 }
 
@@ -615,6 +624,79 @@ __global__ void tensor_project(Matrix m, const float *x, float *y) {
                     acc[a][b][j] * g;
 }
 
+// Retain the original NVFP4 matrices for decode. Only wide prompt batches
+// amortize reading the expanded weights. The global multiplier stays FP32.
+struct alignas(256) WideBuffers {
+    Temp rows[Wide];
+    half inputs[Wide * F];
+    float zero;
+};
+constexpr size_t per_layer = size_t(D) * (A * 3 + 512 + 3 * F);
+extern "C" size_t muse_wide_size() { return sizeof(WideBuffers) + 52 * per_layer * sizeof(half); }
+__global__ void expand_blocks(Matrix m, half *dst, int blocks) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    unsigned b = tile_index(i / blocks, i % blocks, blocks);
+    auto x = m.w[b];
+    half2 scale = __float2half2_rn(float(m.scales[b]));
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        reinterpret_cast<unsigned *>(dst)[8 * i + j] = scaled_pair(x >> (8 * j), scale);
+}
+extern "C" int muse_expand(const Layer *layers, WideBuffers *wide, cublasHandle_t *handle) {
+    auto dst = reinterpret_cast<half *>(wide + 1);
+    if (auto err = cudaMemsetAsync(&wide->zero, 0, sizeof(float)))
+        return err;
+    // Keep the matrix order in sync with forward().
+    for (int i = 0; i < 52; i++) {
+        auto &m = layers[i];
+        auto expand = [&](Matrix a, int k, int n) {
+            expand_blocks<<<k * n / 4096, 256>>>(a, dst, k / 16);
+            dst += k * n;
+        };
+        expand(m.q, D, A);
+        expand(m.gate, D, A);
+        expand(m.k, D, 256);
+        expand(m.v, D, 256);
+        expand(m.out, A, D);
+        expand(m.up, D, F);
+        expand(m.mul, D, F);
+        expand(m.down, F, D);
+    }
+    if (auto err = cudaDeviceSynchronize())
+        return err;
+    if (cublasCreate(handle) != CUBLAS_STATUS_SUCCESS)
+        return cudaErrorInitializationError;
+    if (cublasSetPointerMode(*handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(*handle);
+        return cudaErrorInitializationError;
+    }
+    return 0;
+}
+extern "C" void muse_end(cublasHandle_t h) { cublasDestroy(h); }
+// The wide projection reads contiguous FP16 inputs. Write them directly
+// from the activation instead of round-tripping through the FP32 rows.
+__global__ void wide_swiglu(const Temp *t, half *out) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    t += blockIdx.y;
+    float g = t->mul[i];
+    out[blockIdx.y * F + i] = __float2half_rn(t->up[i] * (g / (1 + expf(-g))));
+}
+struct WideProduct {
+    cublasHandle_t h;
+    const half *w;
+    const float *zero;
+    int batch;
+    bool failed = false;
+    void mul(int k, int n, Matrix m, float *x, float *y) {
+        if (failed)
+            return;
+        if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, batch, k, m.global, w, CUDA_R_16F, k, x,
+                         CUDA_R_16F, k, zero, y, CUDA_R_32F, sizeof(Temp) / 4, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            failed = true;
+        w += k * n;
+    }
+};
 template <int N, int B> void pack_prompt(bool tensor, const float *x, float *out) {
     if constexpr (B >= 64) {
         if (tensor) {
@@ -624,7 +706,12 @@ template <int N, int B> void pack_prompt(bool tensor, const float *x, float *out
     }
     pack_inputs<B><<<dim3(N / 512, B), 128>>>(x, out);
 }
-template <int N, int M, int B> void prompt_matrix(bool tensor, Matrix m, float *x, float *y) {
+template <int N, int M, int B>
+void prompt_matrix(bool tensor, WideProduct *wide, Matrix m, float *x, float *y) {
+    if constexpr (B == Wide) {
+        wide->mul(N, M, m, x, y);
+        return;
+    }
     if constexpr (B >= 64) {
         if (tensor) {
             static_assert(M % 128 == 0);
@@ -638,24 +725,30 @@ template <int N, int M, int B> void prompt_matrix(bool tensor, Matrix m, float *
 // Share weights across prompt positions. Attention reads only the causal prefix.
 template <int B, bool Branched = false>
 static void forward(Workspace *work, const Matrix &embedding, const Layer *layers, const unsigned *ids,
-                    unsigned pos, float *features, bool tensor = false) {
-    Temp *t = work->rows;
-    auto packed = work->scratch;
-    for (int r = 0; r < B; r++)
+                    unsigned pos, float *features, bool tensor = false,
+                    WideProduct *product = nullptr, WideBuffers *wide = nullptr) {
+    const int active = B == Wide ? product->batch : B;
+    Temp *t = B == Wide ? wide->rows : work->rows;
+    auto packed = B == Wide ? reinterpret_cast<float *>(wide->inputs) : work->scratch;
+    for (int r = 0; r < active; r++)
         embed<<<D / 256, 256>>>(embedding, ids ? ids[r] : 0, t[r].x, ids ? nullptr : work->draft + r);
-    norm<<<B, 256>>>(t->x, nullptr, t->x, false, false);
+    norm<<<active, 256>>>(t->x, nullptr, t->x, false, false);
     for (int l = 0; l < 52; l++) {
         auto &m = layers[l];
         bool local = (l % 4) != 3;
-        norm<<<B, 256>>>(t->x, m.in, t->norm, true, false);
-        pack_prompt<D, B>(tensor, t->norm, packed);
-        prompt_matrix<D, A, B>(tensor, m.q, packed, t->q);
-        prompt_matrix<D, A, B>(tensor, m.gate, packed, t->gate);
-        prompt_matrix<D, 256, B>(tensor, m.k, packed, t->kv);
-        prompt_matrix<D, 256, B>(tensor, m.v, packed, t->kv + 256);
-        qk<Branched><<<dim3(38, B), 64>>>(t, m.kv, pos, local, &work->tree);
+        if constexpr (B == Wide) {
+            norm<true><<<active, 256>>>(t->x, m.in, packed, true, false);
+        } else {
+            norm<<<active, 256>>>(t->x, m.in, t->norm, true, false);
+            pack_prompt<D, B>(tensor, t->norm, packed);
+        }
+        prompt_matrix<D, A, B>(tensor, product, m.q, packed, t->q);
+        prompt_matrix<D, A, B>(tensor, product, m.gate, packed, t->gate);
+        prompt_matrix<D, 256, B>(tensor, product, m.k, packed, t->kv);
+        prompt_matrix<D, 256, B>(tensor, product, m.v, packed, t->kv + 256);
+        qk<Branched><<<dim3(38, active), 64>>>(t, m.kv, pos, local, &work->tree);
         if (B >= 64 && tensor) {
-            prompt_attention<4><<<dim3(2, B), 128>>>(t, m.kv, pos, local);
+            prompt_attention<4><<<dim3(2, active), 128>>>(t, m.kv, pos, local, B == Wide ? wide->inputs : nullptr);
         } else {
             // Keep the score scratch bounded even for a large prompt tile.
             constexpr int chunk = B > Batch ? 8 : B;
@@ -670,25 +763,33 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
                                                                                  local, packed, &work->tree);
             }
         }
-        pack_prompt<A, B>(tensor, t->mix, packed);
-        prompt_matrix<A, D, B>(tensor, m.out, packed, t->tmp);
-        norm<<<B,256>>>(t->tmp,m.post,t->x,true,true);
-        norm<<<B,256>>>(t->x,m.pre,t->norm,true,false);
-        pack_prompt<D, B>(tensor, t->norm, packed);
-        prompt_matrix<D, F, B>(tensor, m.up, packed, t->up);
-        prompt_matrix<D, F, B>(tensor, m.mul, packed, t->mul);
-        swiglu<<<dim3(F/256,B),256>>>(t);
-        pack_prompt<F, B>(tensor, t->up, packed);
-        prompt_matrix<F, D, B>(tensor, m.down, packed, t->tmp);
-        norm<<<B,256>>>(t->tmp,m.end,t->x,true,true);
+        if constexpr (B != Wide)
+            pack_prompt<A, B>(tensor, t->mix, packed);
+        prompt_matrix<A, D, B>(tensor, product, m.out, packed, t->tmp);
+        norm<<<active,256>>>(t->tmp,m.post,t->x,true,true);
+        if constexpr (B == Wide) {
+            norm<true><<<active, 256>>>(t->x, m.pre, packed, true, false);
+        } else {
+            norm<<<active, 256>>>(t->x, m.pre, t->norm, true, false);
+            pack_prompt<D, B>(tensor, t->norm, packed);
+        }
+        prompt_matrix<D, F, B>(tensor, product, m.up, packed, t->up);
+        prompt_matrix<D, F, B>(tensor, product, m.mul, packed, t->mul);
+        if constexpr (B == Wide) {
+            wide_swiglu<<<dim3(F / 256, active), 256>>>(t, wide->inputs);
+        } else {
+            swiglu<<<dim3(F / 256, active), 256>>>(t);
+            pack_prompt<F, B>(tensor, t->up, packed);
+        }
+        prompt_matrix<F, D, B>(tensor, product, m.down, packed, t->tmp);
+        norm<<<active,256>>>(t->tmp,m.end,t->x,true,true);
         if(features && l%12==1)
-            capture<<<dim3(D/256,B),256>>>(t,features+pos*5*D,l/12);
+            capture<<<dim3(D/256,active),256>>>(t,features+pos*5*D,l/12);
     }
 }
 
 static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
-                   int row,unsigned* id,float* logits){
-    auto t=work->rows+row;
+                   Temp* t,unsigned* id,float* logits){
     auto output=work->scratch;
     norm<<<1,256>>>(t->x,final_norm,t->norm,false,false);
     project<D,1,1,V,false><<<V/8,256>>>(head,t->norm,output);
@@ -702,16 +803,23 @@ static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
 }
 extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *layers,
                         const __nv_bfloat16 *final_norm, const Matrix *head, const unsigned *ids,
-                        unsigned pos, unsigned n, unsigned *next, float *logits, float *features, unsigned tensor) {
+                        unsigned pos, unsigned n, unsigned *next, float *logits, float *features, unsigned tensor,
+                        cublasHandle_t handle, WideBuffers *wide) {
     if (!n || pos > 8192 || n > 8192 - pos)
         return cudaErrorInvalidValue;
     for (unsigned i = 0; i < n; i++)
         if (ids[i] >= V)
             return cudaErrorInvalidValue;
-    unsigned last = 0;
+    Temp *last = nullptr;
     while (n) {
         unsigned count = 1;
-        if (n >= Prompt) {
+        if (wide && tensor && n >= 256) {
+            count = min(n, unsigned(Wide));
+            WideProduct product{handle, reinterpret_cast<const half *>(wide + 1), &wide->zero, int(count)};
+            forward<Wide>(w, *embedding, layers, ids, pos, features, true, &product, wide);
+            if (product.failed)
+                return cudaErrorUnknown;
+        } else if (n >= Prompt) {
             count = Prompt;
             forward<Prompt>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 64) {
@@ -737,7 +845,7 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
             forward<2>(w, *embedding, layers, ids, pos, features);
         } else
             forward<1>(w, *embedding, layers, ids, pos, features);
-        last = count - 1;
+        last = (count > Prompt ? wide->rows : w->rows) + count - 1;
         ids += count;
         pos += count;
         n -= count;
