@@ -1585,8 +1585,11 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
 #if defined(__HIP__)
     // Share the decoded weights across a short verification window while
     // keeping the single-position reduction order.
-    if (kind == 13 && columns % 256 == 0 && tokens >= 2 && tokens <= 4) {
-        shared_q5k<4, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+    if (kind == 13 && columns % 256 == 0 && tokens >= 2 && tokens <= 6) {
+        if (tokens <= 4)
+            shared_q5k<4, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+        else
+            shared_q5k<6, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         return RUNTIME(GetLastError)();
     }
 #endif

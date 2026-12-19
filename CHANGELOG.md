@@ -5,7 +5,7 @@
 ## Unreleased
 
 - **DeepSeek on R9700.** Short expert batches can start computing as soon as the gate and up weights arrive from the SSD staging buffer. The final projection still waits for its own weights.
-  Shared experts reuse Q5_K weights across two to four positions during speculative verification, reducing repeated reads.
+  Shared experts reuse Q5_K weights across two to six positions during speculative verification, reducing repeated reads.
   Hayase combines contiguous expert transfers from RAM and starts computing the first group while the last two experts transfer in larger batches.
   Hayase decodes four IQ1_S expert weights at a time to reduce unpacking work.
 
