@@ -44,7 +44,9 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
 ```
 
-NemoChonk serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens. For optional refusal suppression, add `--uncensor /path/to/abliteration_edit.safetensors` with a separately supplied edit file.
+NemoChonk serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens.
+
+For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.
 
 NemoChonk chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
 
@@ -63,6 +65,8 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
+
+For optional refusal suppression with DeepSeek Flash 1214, use the bundled vector by adding `--uncensor assets/abl/v41-1214-mrfakename.abl` at startup.
 
 Check `GET /health` at `http://127.0.0.1:8091`. Use `HAYASE_API_KEY` as the bearer token for `/v1/models` and `/v1/chat/completions`. Thinking is on by default.
 

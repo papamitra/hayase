@@ -44,7 +44,9 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
 ```
 
-NemoChonkは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
+NemoChonkは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。
+
+拒否抑制を使う場合は、[編集ファイル（約1 MB）](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors)をダウンロードし、起動時に `--uncensor /path/to/abliteration_edit.safetensors` を追加します。
 
 NemoChonkのチャットAPIは、指定なしではgreedyです。サンプリングの例は `{"temperature":0.8,"top_p":0.95,"seed":42}` です。`temperature: 0` は最大スコアの候補を選びます。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使います。ほかに`top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`を指定できます。
 
@@ -63,6 +65,8 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
+
+DeepSeek Flash 1214で拒否抑制を使う場合は、起動時に同梱のベクトルを `--uncensor assets/abl/v41-1214-mrfakename.abl` で指定します。
 
 `http://127.0.0.1:8091/health` で起動を確認できます。`/v1/models` と `/v1/chat/completions` には `HAYASE_API_KEY` をBearerトークンとして指定してください。思考モードは既定で有効です。
 
