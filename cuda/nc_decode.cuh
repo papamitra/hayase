@@ -1050,48 +1050,61 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
     for(int u=0;u<4;u++)out[u*32]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
 }
 __global__ void stage_input(const float* x,Scratch* pages){
-    int t=blockIdx.x,j=blockIdx.y;
-    pages[j/4].logits[(j%4)*65536+t*256+threadIdx.x]=x[t*(sizeof(Scratch)/4)+j*256+threadIdx.x];
+    // Interleave four tokens so each lane can load their inputs as one float4.
+    int t=blockIdx.x*4,j=blockIdx.y,k=threadIdx.x;
+    auto dst=reinterpret_cast<float4*>(pages[j/4].logits)+(j%4)*16384+t*64+k;
+    constexpr int stride=sizeof(Scratch)/4;
+    auto src=x+t*stride+j*256+k;
+    *dst=make_float4(*src,src[stride],src[2*stride],src[3*stride]);
 }
 template<int N,int K=3072>
 __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
     constexpr int stride=sizeof(Scratch)/4;
-    constexpr int chunk=32;
-    static_assert(N%(8*chunk)==0 && K%256==0);
+    constexpr int chunk=16;
+    static_assert(N%(16*chunk)==0 && K%1024==0);
     int lane=threadIdx.x%32,warp=blockIdx.x*4+threadIdx.x/32;
-    int local=warp%(chunk*16),base=(warp/(chunk*16)*chunk+local/2%chunk)*8;
-    int start=local/(chunk*2)*32+local%2*16;
+    int local=warp%(chunk*32),base=(warp/(chunk*32)*chunk+local/4%chunk)*16;
+    int start=local/(chunk*4)*32+local%4*8;
     auto w=reinterpret_cast<const unsigned*>(pages[base/page_rows<K>].logits)+(base%page_rows<K>)*(K/2)+lane;
-    float sums[8][16]={};
+    float sums[16][8]={};
+    // Each input page holds four consecutive 256-column tiles.
     #pragma unroll 1
-    for(int j=0;j<K/256;j++){
-        float v[8][8];
+    for(int page=0;page<K/1024;page++){
         #pragma unroll
-        for(int r=0;r<8;r++){
+        for(int part=0;part<4;part++){
+            int j=page*4+part;
+            float v[16][8];
             #pragma unroll
-            for(int u=0;u<4;u++){
-                unsigned pair=w[r*(K/2)+j*128+u*32];
-                v[r][u*2]=__uint_as_float(pair<<16);
-                v[r][u*2+1]=__uint_as_float(pair&0xffff0000);
-            }
-        }
-        auto x=inputs[j/4].logits+(j%4)*65536+start*256+lane;
-        #pragma unroll
-        for(int k=0;k<8;k++){
-            #pragma unroll
-            for(int t=0;t<16;t++){
-                float a=x[t*256+k*32];
+            for(int r=0;r<16;r++){
                 #pragma unroll
-                for(int r=0;r<8;r++)sums[r][t]=fmaf(v[r][k],a,sums[r][t]);
+                for(int u=0;u<4;u++){
+                    unsigned pair=w[r*(K/2)+j*128+u*32];
+                    v[r][u*2]=__uint_as_float(pair<<16);
+                    v[r][u*2+1]=__uint_as_float(pair&0xffff0000);
+                }
+            }
+            auto x=reinterpret_cast<const float4*>(inputs[page].logits)+part*16384+start*64+lane;
+            #pragma unroll
+            for(int k=0;k<8;k++){
+                #pragma unroll
+                for(int t=0;t<8;t+=4){
+                    float4 vec=x[t*64+k*32];
+                    #pragma unroll
+                    for(int q=0;q<4;q++){
+                        float value=reinterpret_cast<float*>(&vec)[q];
+                        #pragma unroll
+                        for(int r=0;r<16;r++)sums[r][t+q]=fmaf(v[r][k],value,sums[r][t+q]);
+                    }
+                }
             }
         }
     }
     #pragma unroll
-    for(int b=0;b<16;b+=4){
+    for(int b=0;b<8;b+=2){
         float tmp[32];
         #pragma unroll
-        for(int k=0;k<32;k++)tmp[k]=sums[k%8][b+k/8];
-        y[(start+b+lane/8)*stride+base+lane%8]=fold(tmp);
+        for(int k=0;k<32;k++)tmp[k]=sums[k%16][b+k/16];
+        y[(start+b+lane/16)*stride+base+lane%16]=fold(tmp);
     }
 }
 template<int Hidden>
@@ -1105,10 +1118,10 @@ void wide_feed(Scratch* s,Scratch* pages){
     constexpr int weights=Hidden/128+3072/page_rows<Hidden>;
     static_assert(weights+Hidden/1024<=512);
     auto input=pages+weights;
-    stage_input<<<dim3(256,12),256>>>(s->x,input);
+    stage_input<<<dim3(64,12),256>>>(s->x,input);
     wide_projection<Hidden><<<Hidden/2,128>>>(pages,input,s->ffn);
     activate<sizeof(Scratch)/4><<<dim3(Hidden/256,256),256>>>(s->ffn);
-    stage_input<<<dim3(256,Hidden/256),256>>>(s->ffn,input);
+    stage_input<<<dim3(64,Hidden/256),256>>>(s->ffn,input);
     wide_projection<3072,Hidden><<<1536,128>>>(pages+Hidden/128,input,s->update);
 }
 template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
@@ -1143,7 +1156,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
         } else {
             if constexpr(Batch==256){
-                stage_input<<<dim3(256,12),256>>>(s->x,pages+recurrent_pages::input);
+                stage_input<<<dim3(64,12),256>>>(s->x,pages+recurrent_pages::input);
                 wide_projection<9216><<<4608,128>>>(pages+recurrent_pages::key,pages+recurrent_pages::input,s->k);
                 wide_projection<4608><<<2304,128>>>(pages+recurrent_pages::value,pages+recurrent_pages::input,s->v);
                 wide_projection<3072><<<1536,128>>>(pages+recurrent_pages::query,pages+recurrent_pages::input,s->q);
