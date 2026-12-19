@@ -488,12 +488,17 @@ impl Session {
     fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
         let (mut free, mut total) = (0, 0);
         ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
-        let width = 32usize;
-        let scratch = unsafe { nc_temp_bytes() } * width;
         // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
-        if l.bytes + scratch + (4usize << 30) > total.min(crate::memory::host_available()) {
-            return Err("not enough free GPU memory for NC".into());
-        }
+        let available = total.min(crate::memory::host_available());
+        let row = unsafe { nc_temp_bytes() };
+        let width = [2048, 1024, 512, 32]
+            .into_iter()
+            .find(|&width| {
+                width <= l.context
+                    && l.bytes + (row + 9216 * 4 + 4) * width + (4usize << 30) <= available
+            })
+            .ok_or("not enough free GPU memory for NC")?;
+        let scratch = row * width;
         l.upload = true;
         l.bytes = 0;
         Ok(Self {
@@ -516,9 +521,11 @@ impl Session {
             pos: 0,
         })
     }
-    fn prompt_batch(&mut self, ids: &[u32]) -> Result<()> {
+    fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
-        if !(matches!(width, 4 | 16 | 32) || (width >= 2 && width <= self.model.depth + 1))
+        if !(matches!(width, 4 | 16 | 32 | 512 | 1024 | 2048)
+            || (width >= 2 && width <= self.model.depth + 1))
+            || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
             || ids.iter().any(|&v| v >= 262144)
         {
@@ -528,10 +535,16 @@ impl Session {
             0,
             &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
         )?;
-        self.run_batch(width, false)
+        self.run_batch(width, false, cancelled)
     }
-    fn run_batch(&mut self, width: usize, drafted: bool) -> Result<()> {
+    fn run_batch(
+        &mut self,
+        width: usize,
+        drafted: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if width < 2
+            || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
             || (width <= 3 && width > self.model.depth + 1)
         {
@@ -543,8 +556,9 @@ impl Session {
         if width <= 3 && self.graphs.is_some() {
             let index = width - 2;
             if self.batch_graphs[index].is_none() {
-                self.batch_graphs[index] =
-                    Some(Graph::capture(|| self.enqueue_batch(width, u32::MAX))?);
+                self.batch_graphs[index] = Some(Graph::capture(|| {
+                    self.enqueue_batch(width, u32::MAX, cancelled)
+                })?);
             }
             self.batch_graphs[index].as_ref().unwrap().replay(
                 &self.scratch,
@@ -552,18 +566,36 @@ impl Session {
                 width as u32,
             )?;
         } else {
-            self.enqueue_batch(width, self.pos)?;
+            self.enqueue_batch(width, self.pos, cancelled)?;
         }
-        if !drafted && self.model.mtp.is_some() {
-            for j in 0..width {
-                self.prime(j)?;
-                self.remember(j)?;
+        if !drafted && let Some(m) = &self.model.mtp {
+            let mut j = 0;
+            while j < width {
+                if j + 32 <= width && self.pos + j as u32 > 0 {
+                    ok(unsafe {
+                        mtp::nc_mtp_prompt32(
+                            m,
+                            self.model.embedding,
+                            self.token.0.byte_add(j * 4),
+                            self.scratch.0.byte_add(j * nc_temp_bytes()),
+                            self.pos + j as u32,
+                            self.model.read,
+                            self.model.norm,
+                            self.streams.0.byte_add(j * 9216 * 4),
+                        )
+                    })?;
+                    j += 32;
+                } else {
+                    self.prime(j)?;
+                    self.remember(j)?;
+                    j += 1;
+                }
             }
         }
         self.pos += width as u32;
         Ok(())
     }
-    fn enqueue_batch(&self, width: usize, pos: u32) -> Result<()> {
+    fn enqueue_batch(&self, width: usize, pos: u32, cancelled: &dyn Fn() -> bool) -> Result<()> {
         unsafe {
             for j in 0..width {
                 ok(nc_start(
@@ -573,6 +605,10 @@ impl Session {
                 ))?;
             }
             for stage in &self.model.stages {
+                // A wide tile lasts several seconds. Stop queuing layers on disconnect.
+                if width >= 512 && cancelled() {
+                    return Err("cancelled".into());
+                }
                 ok(nc_prompt_stage(
                     stage
                         .mixer
@@ -593,10 +629,19 @@ impl Session {
         }
         Ok(())
     }
-    fn prompt(&mut self, mut ids: &[u32]) -> Result<()> {
-        for width in [32, 16, 4] {
+    fn prompt(&mut self, ids: &[u32]) -> Result<()> {
+        self.prompt_until(ids, || false)
+    }
+    fn prompt_until(&mut self, mut ids: &[u32], cancelled: impl Fn() -> bool) -> Result<()> {
+        for width in [2048, 1024, 512, 32, 16, 4] {
+            if width > self.token.1 / 4 {
+                continue;
+            }
             while ids.len() > width {
-                self.prompt_batch(&ids[..width])?;
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                self.prompt_batch(&ids[..width], &cancelled)?;
                 ids = &ids[width..];
             }
         }
@@ -905,6 +950,59 @@ mod tests {
         Ok(())
     }
     #[test]
+    #[ignore = "requires NC_MODEL and NC_PP_TASKS from tools/nc_pp32.py DIR"]
+    fn nc_prompt_speed() -> Result<()> {
+        use std::time::Instant;
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let tasks: [(String, String); 11] = serde_json::from_reader(std::fs::File::open(
+            std::env::var_os("NC_PP_TASKS").ok_or("NC_PP_TASKS")?,
+        )?)?;
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let mut loader = Loader::open(root)?;
+        loader.context = 32768;
+        loader.depth = 2;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        for (turn, (body, task)) in tasks.iter().enumerate() {
+            let n = if turn == 0 { 508 } else { 32768 };
+            let mut ids = t.chat("", "low")?;
+            assert_eq!(ids.pop(), Some(4));
+            let suffix = t.encode(&format!("\n\n{task}"))?;
+            let body = t.encode(body)?;
+            ids.extend_from_slice(&body[..n - ids.len() - suffix.len() - 1]);
+            ids.extend(suffix);
+            ids.push(4);
+            assert_eq!(ids.len(), n);
+            engine.pos = 0;
+            for stage in &engine.model.stages {
+                if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
+                    ok(unsafe { cudaMemset(stage.state, 0, nc_history_bytes()) })?;
+                }
+            }
+            engine.token.words()?;
+            let start = Instant::now();
+            engine.prompt(&ids)?;
+            engine.token.words()?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let mut logits = vec![0f32; 262144];
+            ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;
+            assert!(logits.iter().all(|v| v.is_finite()));
+            let hash = logits.iter().fold(0xcbf29ce484222325u64, |h, x| {
+                (h ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3)
+            });
+            eprintln!(
+                "turn={turn} pp={n} ttft={elapsed:.4} tps={:.2} logits={hash:x}",
+                n as f64 / elapsed
+            );
+        }
+        Ok(())
+    }
+    #[test]
     #[ignore = "requires NC_MODEL and NC_TASKS synthetic JSON array"]
     fn nc_session_speed() -> Result<()> {
         use std::time::{Duration, Instant};
@@ -1118,7 +1216,7 @@ mod tests {
                 };
                 if !record && (pass == 0 || i < 24) {
                     if i % width == 0 {
-                        engine.prompt_batch(&ids[i..i + width])?;
+                        engine.prompt_batch(&ids[i..i + width], &|| false)?;
                     }
                     let m = &engine.model;
                     ok(unsafe {

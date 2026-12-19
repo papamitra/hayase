@@ -16,6 +16,16 @@ pub(super) struct Mtp {
 unsafe extern "C" {
     fn nc_keep_second(kv: Ptr, keys: Ptr, dest: u32) -> i32;
     fn nc_draft_rows() -> u32;
+    pub(super) fn nc_mtp_prompt32(
+        m: &Mtp,
+        embed: Ptr,
+        ids: Ptr,
+        s: Ptr,
+        pos: u32,
+        read: Ptr,
+        norm: Ptr,
+        streams: Ptr,
+    ) -> i32;
     fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32) -> i32;
     fn nc_mtp_remember(m: &Mtp, read: Ptr, norm: Ptr, streams: Ptr) -> i32;
     fn nc_mtp_draft(
@@ -160,6 +170,15 @@ impl Session {
             }
         }
     }
+    // The wider prompt token buffer shares its first eight words with
+    // verification. Keep prompt capacity out of decode transfers.
+    fn verification_ids(&self) -> Result<[u32; 8]> {
+        let mut ids = [0u32; 8];
+        ok(unsafe {
+            super::super::cudaMemcpy(ids.as_mut_ptr().cast(), self.token.0, size_of_val(&ids), 2)
+        })?;
+        Ok(ids)
+    }
     pub(super) fn generate(
         &mut self,
         limit: usize,
@@ -181,7 +200,7 @@ impl Session {
         if let Some(draw) = sample.as_mut() {
             draw(self, 0, 0)?;
         }
-        let mut actual = self.token.words()?;
+        let mut actual = self.verification_ids()?;
         let mut accepted = 0;
         loop {
             for &id in &actual[..=accepted] {
@@ -206,7 +225,7 @@ impl Session {
                 if let Some(draw) = sample.as_mut() {
                     draw(self, 0, n)?;
                 }
-                actual = self.token.words()?;
+                actual = self.verification_ids()?;
                 accepted = 0;
                 continue;
             }
@@ -223,7 +242,7 @@ impl Session {
                     SIBLING_GAP,
                 )
             })?;
-            self.run_batch(depth + 1, true)?;
+            self.run_batch(depth + 1, true, &|| false)?;
             self.verify_head(depth + 1)?;
             #[cfg(test)]
             {
@@ -232,7 +251,7 @@ impl Session {
             if let Some(draw) = sample.as_mut() {
                 draw(self, 0, n)?;
             }
-            actual = self.token.words()?;
+            actual = self.verification_ids()?;
             let fork = depth == 2 && actual[7] == 1;
             // Sample only reachable target rows. Siblings are alternatives at
             // one position, so both use the same next RNG counter. Rejected
@@ -251,7 +270,7 @@ impl Session {
                         break;
                     };
                     draw(self, row, n + offset)?;
-                    actual = self.token.words()?;
+                    actual = self.verification_ids()?;
                     if fork {
                         break;
                     }
@@ -321,7 +340,7 @@ fn nc_mtp_rollback() -> Result<()> {
         if i + depth >= ids.len() {
             break;
         }
-        session.prompt_batch(&ids[i..=i + depth])?;
+        session.prompt_batch(&ids[i..=i + depth], &|| false)?;
         session.verify_head(depth + 1)?;
         for j in 0..=depth {
             ok(unsafe {

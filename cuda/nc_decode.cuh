@@ -539,6 +539,46 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    if constexpr(Batch==4 && N<256) { x+=blockIdx.y*4*stride; y+=blockIdx.y*4*stride; }
+    // Split a prompt warp across four output rows and 8 positions.
+    // Each activation feeds all four rows, keeping the original lane dot order.
+    if constexpr(Batch==32 && N>=256 && !Selected && Fuse==ProjectionGroup::Single) {
+        constexpr int T=8;
+        const unsigned* flags=w+N*K/8*3;
+        int base=(row&~3), start=(row&3)*T;
+        float sums[4][T]={};
+        #pragma unroll 1
+        for(int j=0;j<K/256;j++) {
+            float v[4][8];
+            #pragma unroll
+            for(int r=0;r<4;r++){
+                unpack_tile(w,flags,(base+r)*(K/256)+j,l,v[r]);
+                if constexpr(Centered){
+                    auto off=reinterpret_cast<const uint2*>(offsets)[j*32+l];
+                    #pragma unroll
+                    for(int k=0;k<8;k++)v[r][k]=uncenter(v[r][k],off,k);
+                }
+            }
+            #pragma unroll
+            for(int k=0;k<8;k++){
+                #pragma unroll
+                for(int t=0;t<T;t++){
+                    float a=x[(start+t)*stride+j*256+k*32+l];
+                    #pragma unroll
+                    for(int r=0;r<4;r++) sums[r][t]=fmaf(v[r][k],a,sums[r][t]);
+                }
+            }
+        }
+        #pragma unroll
+        for(int r=0;r<4;r++){
+            #pragma unroll
+            for(int t=0;t<T;t++){
+                float result=warp_sum(sums[r][t]);
+                if(!l)y[(start+t)*stride+base+r]=Sigmoid?sigmoid(result):result;
+            }
+        }
+        return;
+    }
     int count=N;
     if constexpr(Fuse!=ProjectionGroup::Single) {
         static_assert(K==3072 && !Selected && !Centered);
@@ -666,7 +706,10 @@ namespace nc {
 // Share each BF16 weight across consecutive prompt tokens. Each lane accumulates
 // the identical FP32 FMA chain and warp reduction as the single-token kernel.
 template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y) {
-    packed_dense<Batch,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+    if constexpr(Batch==32 && N<256) {
+        // Short projections need more than a handful of thread blocks.
+        packed_dense<4,N,K><<<dim3(N/4,8),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+    } else packed_dense<Batch,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
 namespace nc {
@@ -720,7 +763,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         }
         save_batch<<<Batch,256>>>(memory,s,pos);
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
-        constexpr int heads=Batch<=3?8:1;
+        constexpr int heads=8;
         attention_dot<heads><<<dim3(tiles,16/heads,Batch),256>>>(memory,s,pos);
         attend<<<dim3(16,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
@@ -765,9 +808,10 @@ extern "C" int nc_down_counter(unsigned long long* value,int enabled) {
     trace_down=enabled!=0;
     return cudaMemcpyFromSymbol(value,skipped_down,sizeof(*value));
 }
-template<int Stride,bool Compact,bool Trace=false>
-__global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
-    int t=blockIdx.y/10,slot=blockIdx.y%10;
+template<int Stride,bool Compact,bool Trace=false,bool Sorted=false>
+__global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y,const unsigned* order=nullptr) {
+    unsigned index=Sorted?order[blockIdx.y]:blockIdx.y;
+    int t=index/10,slot=index%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
     unsigned row=blockIdx.x*128+lane*4;
     auto base=bank+size_t(ids[t*Stride+slot])*(Compact?CompactBytes:RawBytes);
@@ -928,9 +972,125 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
     }
     return f ? feed<PromptWidth>(f,e,s,r) : cudaSuccess;
 }
+// Group routes without changing the slot that receives each result.
+// The indexer only needs idx_rank after the expert projections finish.
+__global__ void group_routes(nc::Scratch* s,int count) {
+    __shared__ unsigned offsets[512];
+    int t=threadIdx.x;
+    offsets[t]=0;
+    __syncthreads();
+    for(int i=t;i<count;i+=512)atomicAdd(offsets+s[i/10].ids[i%10],1u);
+    __syncthreads();
+    unsigned sum=offsets[t];
+    for(int d=1;d<512;d*=2) {
+        unsigned prev=t>=d?offsets[t-d]:0;
+        __syncthreads();
+        sum+=prev;
+        offsets[t]=sum;
+        __syncthreads();
+    }
+    __shared__ unsigned groups;
+    if(!t) groups=0;
+    unsigned start=t?offsets[t-1]:0;
+    __syncthreads();
+    // A descriptor packs the expert (9 bits), length minus one (3 bits)
+    // and starting route. At most ceil(count/8)+512 groups are needed.
+    unsigned* table=s->idx_rank+count;
+    if(sum>start) {
+        unsigned base=atomicAdd(&groups,(sum-start+7)/8);
+        for(unsigned j=start;j<sum;j+=8)
+            table[1+base++]=(j<<12)|((min(sum-j,8u)-1)<<9)|t;
+    }
+    for(int i=t;i<count;i+=512)
+        s->idx_rank[atomicSub(offsets+s[i/10].ids[i%10],1u)-1]=i;
+    __syncthreads();
+    if(!t)*table=groups;
+}
+// Each warp unpacks four rows once for up to eight tokens of the same expert.
+// Keep lane pairing, FMA order and warp reduction identical to project().
+template<bool Compact>
+__global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count) {
+    const unsigned* table=s->idx_rank+count;
+    if(blockIdx.y>=*table)return;
+    unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&7);
+    constexpr int R=4;
+    int lane=threadIdx.x%32,row=(blockIdx.x*4+threadIdx.x/32)*R;
+    auto matrix=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
+    unsigned routes[8];
+    float sums[R][8]={};
+    #pragma unroll
+    for(int k=0;k<8;k++) routes[k]=s->idx_rank[(desc>>12)+(k<len?k:0)];
+    #pragma unroll 1
+    for(int b=0;b<3;b++) {
+        unsigned word[R],q[R];
+        #pragma unroll
+        for(int r=0;r<R;r++){
+            word[r]=reinterpret_cast<const unsigned*>(matrix)[(row+r)*96+b*32+lane];
+            if constexpr(Compact)q[r]=reinterpret_cast<const unsigned*>(matrix+Payload)[(row+r)*3+b];
+        }
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            unsigned i=b*128+j*32+lane;
+            float2 v[R];
+            float factors[R];
+            #pragma unroll
+            for(int r=0;r<R;r++){
+                v[r]=__half22float2(__nv_cvt_fp4x2_to_halfraw2((word[r]>>(8*j))&255,__NV_E2M1));
+                unsigned e=Compact?(q[r]>>24)+((q[r]>>(j*6+lane/16*3))&7):matrix[Payload+(row+r)*24+i/16];
+                factors[r]=__uint_as_float(e?e<<23:0x00400000u);
+            }
+            #pragma unroll
+            for(int k=0;k<8;k++) {
+                float2 a=reinterpret_cast<const float2*>(s[routes[k]/10].narrow)[i];
+                #pragma unroll
+                for(int r=0;r<R;r++)
+                    sums[r][k]=fmaf(fmaf(v[r].y,a.y,__fmul_rn(v[r].x,a.x)),factors[r],sums[r][k]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int k=0;k<8;k++) {
+        #pragma unroll
+        for(int r=0;r<R;r++) {
+            float sum=warp_sum(sums[r][k]);
+            if(!lane && k<len) s[routes[k]/10].hidden[routes[k]%10*4096+row+r]=sum;
+        }
+    }
+}
+int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
+               nc::Scratch* s,float* r,float* memory,unsigned pos,int width) {
+    using namespace nc;
+    constexpr int step=sizeof(Scratch)/4;
+    if(f && f->router) {
+        read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
+        for(int i=0;i<width;i+=32) {
+            packed_dense<32,512,3072,true><<<128,128>>>((const unsigned*)f->router,s[i].skip,s[i].scores);
+            batch_mv<32,768,3072>(f->down,s[i].skip,s[i].narrow);
+        }
+        select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
+        group_routes<<<1,512>>>(s,width*10);
+        dim3 grid(256,512+10*width/8);
+        if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
+        else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
+        activate<step><<<dim3(160,width),256>>>(s->hidden);
+        grid=dim3(6,width*10);
+        if(f->compact_out) sparse_down<step,true,false,true><<<grid,1024>>>(f->second,s->ids,s->hidden,s->parts,s->idx_rank);
+        else sparse_down<step,false,false,true><<<grid,1024>>>(f->second,s->ids,s->hidden,s->parts,s->idx_rank);
+        reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
+        norm<step><<<dim3(1,width),256>>>(s->narrow,f->norm);
+        for(int i=0;i<width;i+=32)
+            batch_mv<32,3072,768>(f->up,s[i].narrow,s[i].extra);
+    }
+    for(int i=0;i<width;i+=32) {
+        if(m) if(int err=mixer<32>(m,e,s+i,r+i*9216,memory,pos+i))return err;
+        if(f) if(int err=feed<32>(f,e,s+i,r+i*9216))return err;
+    }
+    return cudaGetLastError();
+}
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
     switch(width) {
+    case 2048: case 1024: case 512: return wide_stage(m,f,e,s,r,memory,pos,width);
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);
     case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);
@@ -1070,6 +1230,30 @@ void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scr
 template<int N> void verify_logits(const B* head,Scratch* s) {
     batch_mv<N,262144,3072>(head,s->x,s->logits);
 }
+}
+// Prompt states are already known. Pair each embedding with the preceding
+// target state and read the MTP projection weights once per prompt tile.
+extern "C" int nc_mtp_prompt32(const nc::Mtp* m,const nc::B* embed,const unsigned* ids,
+                               nc::Scratch* s,unsigned pos,const nc::B* read,
+                               const nc::B* norm,const float* streams) {
+    using namespace nc;
+    if(!pos || pos>32768-32) return cudaErrorInvalidValue;
+    read_streams<<<32,256>>>(streams,read,norm,s->skip);
+    for(int j=0;j<32;j++) {
+        recent<<<1,1>>>(m->list,pos+j,ids+j);
+        nc::embed<1><<<12,32>>>(embed,ids+j,s[j].x);
+        plain_norm<<<1,256>>>(s[j].x,m->norm_e,s[j].ffn);
+        plain_norm<<<1,256>>>(j?s[j-1].skip:m->last,m->norm_h,s[j].ffn+3072);
+    }
+    batch_mv<32,3072,6144>(m->linear,s->ffn,s->update);
+    for(int j=0;j<32;j++)
+        plain_norm<<<1,256>>>(s[j].update,m->mixer.residual.scale,s[j].x);
+    batch_mv<32,256,3072>(m->mixer.k,s->x,s->k);
+    batch_mv<32,256,3072>(m->mixer.v,s->x,s->v);
+    if(m->mixer.keys) index_keys<32>(&m->mixer,s,pos-1);
+    save_batch<<<32,256>>>(m->cache,s,pos-1);
+    read_streams<<<1,256>>>(streams+31*9216,read,norm,m->last);
+    return cudaGetLastError();
 }
 extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
                              nc::Scratch* s,unsigned pos) {

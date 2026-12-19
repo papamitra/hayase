@@ -377,15 +377,7 @@ impl Session {
         if let Some(p) = prefix.as_mut() {
             p.ids.clear();
         }
-        let mut rest = &job.ids[cache..];
-        while rest.len() > 32 {
-            if job.tx.is_closed() {
-                return Err("cancelled".into());
-            }
-            self.prompt_batch(&rest[..32])?;
-            rest = &rest[32..];
-        }
-        self.prompt(rest)?;
+        self.prompt_until(&job.ids[cache..], || job.tx.is_closed())?;
         if let Some(saved) = prefix.as_mut() {
             saved.copy(false)?;
             saved.ids.clone_from(&job.ids);
