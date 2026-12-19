@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Long prompts on GB10.** NemoChonk now shares index reads across four prompt tokens and reuses restored BF16 weights across prompt batches. Each query now processes two selected keys at a time. After 65,536 tokens, it scans the index in segments to improve cache reuse.
+- **Long prompts on GB10.** NemoChonk now shares index reads across four prompt tokens and reuses restored BF16 weights across prompt batches. It processes selected keys in pairs and reuses decoded expert scales across columns. After 65,536 tokens, it scans the index in segments to improve cache reuse.
 - **Experimental Muse-Glimmer support on GB10.** Build with `--features model-muse,cuda` and use `--muse DIR --prompt TEXT` for greedy text completion with Muse-Glimmer-1.5-30B-NVFP4. Input and output share an 8,192-token limit. The CLI uses FP32 activations. Images, chat API requests and assistant weights are unsupported.
 - **GB10 performance.** NemoChonk processes longer prompt batches and shares weights across tokens routed to the same expert. It shares recurrent calculations across pairs of channels, combines results from two expert routes at a time, and reuses attention values during prompt processing. MTP verification shares index reads across candidates, including branches. Lossless packing reduces the bytes read for typical index keys while reserving space for full FP32 values.
 - **NemoChonk chat on GB10.** After an edit, Hayase can resume from checkpoints spaced 8,192 tokens apart within a cached prompt.

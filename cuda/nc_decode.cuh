@@ -1501,10 +1501,24 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
     unsigned lane=threadIdx.x%32,col=threadIdx.x/32;
     auto base=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
     auto w=(const unsigned*)(base+blockIdx.x*128+lane*4);
-    __shared__ unsigned scales[Compact?2048:1];
-    unsigned r=threadIdx.x%128;
-    if constexpr(Compact)for(unsigned tile=threadIdx.x/128;tile<16;tile+=8)
-        scales[tile*128+r/4+(r%4)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*128+r];
+    // Expand four compact exponents per word once for all 16 columns.
+    // Reuse the same shared storage for the final transpose.
+    __shared__ union { unsigned scales[4096]; float tmp[2][128][33]; } buf;
+    unsigned tile=col/2;
+    if constexpr(Compact){
+        uint4 code=reinterpret_cast<const uint4*>(base+Payload)[tile*192+blockIdx.x*32+lane];
+        #pragma unroll
+        for(int u=0;u<4;u++){
+            unsigned v=col%2*4+u;
+            unsigned packed=0;
+            #pragma unroll
+            for(int k=0;k<4;k++){
+                unsigned q=reinterpret_cast<const unsigned*>(&code)[k];
+                packed|=((q>>24)+((q>>(3*v))&7))<<(8*k);
+            }
+            buf.scales[(tile*8+v)*32+lane]=packed;
+        }
+    }
     unsigned ids[T];
     float acc[T][4]={};
     float2 v[T][2];
@@ -1523,17 +1537,13 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
         for(int t=0;t<T;t++) active|=masks[t]=__ballot_sync(~0u,v[t][h].x!=0||v[t][h].y!=0);
         for(unsigned m=active;m;m&=m-1){
             unsigned j=__ffs(m)-1,i=(h*32+j)*32+col;
-            unsigned pair=w[i*192],sc=Compact?0:w[Payload/4+i/16*192];
+            unsigned pair=w[i*192],sc=Compact?buf.scales[i/16*32+lane]:w[Payload/4+i/16*192];
             float2 p[4];
             float scale[4];
             #pragma unroll
             for(int k=0;k<4;k++){
                 p[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
                 unsigned e=(sc>>(8*k))&255;
-                if constexpr(Compact) {
-                    unsigned code=scales[i/128*128+k*32+lane];
-                    e=(code>>24)+((code>>(i/16%8*3))&7);
-                }
                 scale[k]=__uint_as_float(e?e<<23:0x00400000u);
             }
             #pragma unroll
@@ -1548,18 +1558,18 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
     }
     // Transpose two routes per barrier. Each warp reduces four outputs
     // of both routes in parallel, using the original order over columns.
-    __shared__ float tmp[2][128][33];
+    if constexpr(Compact)__syncthreads();
     #pragma unroll
     for(int t=0;t<T;t+=2){
         if(first+t>=len)return;
         if(t)__syncthreads();
         #pragma unroll
         for(int r=0;r<2;r++)
-            for(int k=0;k<4;k++)tmp[r][lane*4+k][col]=acc[t+r][k];
+            for(int k=0;k<4;k++)buf.tmp[r][lane*4+k][col]=acc[t+r][k];
         __syncthreads();
         float dot[8];
         #pragma unroll
-        for(int k=0;k<8;k++)dot[k]=tmp[k/4][col*4+k%4][lane];
+        for(int k=0;k<8;k++)dot[k]=buf.tmp[k/4][col*4+k%4][lane];
         float sum=nc::fold(dot);
         #pragma unroll
         for(int r=0;r<2;r++){
