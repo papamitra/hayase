@@ -327,7 +327,7 @@ impl Loader {
             m.iqb = self.bf(&format!("{idx}.q_input_norm.bias"), &[3072])?;
             m.ikw = self.bf(&format!("{idx}.k_norm.weight"), &[128])?;
             m.ikb = self.bf(&format!("{idx}.k_norm.bias"), &[128])?;
-            m.keys = self.alloc(self.context * 128 * 4)?;
+            m.keys = self.alloc(self.context.next_multiple_of(32) * KEY_ROW_BYTES)?;
         }
         Ok(m)
     }
@@ -426,6 +426,7 @@ impl Loader {
         })
     }
 }
+const KEY_ROW_BYTES: usize = 129 * 4;
 const SERVER_CONTEXT: usize = 262144;
 const PATTERN: &[u8] = b"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
@@ -875,6 +876,38 @@ pub(in crate::models) fn run(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "requires GB10"]
+    fn nc_index_roundtrip() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_key_roundtrip(src: Ptr, keys: Ptr) -> i32;
+        }
+        // Packed and fallback rows, including NaNs, subnormals and -0.
+        let mut words: Vec<u32> = (0u32..128 * 128)
+            .map(|i| {
+                let x = i.wrapping_mul(2654435761);
+                if i / 128 >= 64 {
+                    x
+                } else {
+                    (x & 0x807fffff) | ((115 + (i % 16)) << 23)
+                }
+            })
+            .collect();
+        words[96 * 128..96 * 128 + 4].copy_from_slice(&[0, 0x80000000, 1, 0x7fffffff]);
+        let src = Buffer::upload(
+            &words
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let keys = Buffer::new(128 * KEY_ROW_BYTES)?;
+        ok(unsafe { nc_key_roundtrip(src.0, keys.0) })?;
+        for j in [31, 63] {
+            words.copy_within((j + 1) * 128..(j + 2) * 128, j * 128);
+        }
+        assert!(src.words()? == words);
+        Ok(())
+    }
+    #[test]
     #[ignore = "GB10 synthetic long prompt, requires NC_MODEL"]
     fn nc_long_bench() -> Result<()> {
         use std::time::Instant;
@@ -946,6 +979,7 @@ mod tests {
                 grouped: bool,
                 rows: u32,
                 fork: bool,
+                packed: Ptr,
             ) -> i32;
         }
         let random = |i: u32| (i.wrapping_mul(2654435761) as i32) as f32 / 2147483648.;
@@ -954,13 +988,23 @@ mod tests {
             .flat_map(|i| random(i + 111).to_le_bytes())
             .collect();
         let device = Buffer::upload(&keys)?;
+        let packed = Buffer::new(262144 * KEY_ROW_BYTES)?;
         let scratch = Buffer::new(unsafe { nc_temp_bytes() * 4 })?;
-        for (rows, fork) in [(2, false), (3, false), (3, true), (4, false)] {
+        for (rows, fork) in [(1, false), (2, false), (3, false), (3, true), (4, false)] {
             for n in [32772, 131071, 262144] {
                 let rank = |grouped| -> Result<_> {
                     ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
                     ok(unsafe {
-                        nc_check_rank(scratch.0, device.0, q.as_ptr(), n, grouped, rows, fork)
+                        nc_check_rank(
+                            scratch.0,
+                            device.0,
+                            q.as_ptr(),
+                            n,
+                            grouped,
+                            rows,
+                            fork,
+                            packed.0,
+                        )
                     })?;
                     scratch.words()
                 };

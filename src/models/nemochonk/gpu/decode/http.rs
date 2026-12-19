@@ -325,7 +325,7 @@ impl Prefix {
         let mut states = Vec::new();
         let mut rows = Vec::new();
         let mut attention = |kv, keys| -> Result<()> {
-            for (ptr, stride) in [(kv, 512 * 4), (keys, 128 * 4)] {
+            for (ptr, stride) in [(kv, 512 * 4), (keys, KEY_ROW_BYTES)] {
                 rows.push((ptr, Buffer::new(capacity * stride)?, stride));
             }
             Ok(())
@@ -390,6 +390,13 @@ impl Prefix {
             transfer(*live, unsafe { backup.0.byte_add(size * slot) }, size)?;
         }
         for (live, backup, stride) in &self.rows {
+            // Page tails contain the exception flags. Copy the entire
+            // partial page so that a resumed prefix retains those flags.
+            let (start, len) = if *stride == KEY_ROW_BYTES {
+                (start / 32 * 32, len.next_multiple_of(32))
+            } else {
+                (start, len)
+            };
             let offset = start * stride;
             unsafe {
                 transfer(
@@ -440,7 +447,9 @@ impl Checkpoints {
         let allocate = |mut n: usize| {
             while n >= 2048 {
                 if crate::memory::host_available()
-                    > (5usize << 30) + n * 9 * 640 * 4 + (1 + n / INTERVAL) * (32 << 20)
+                    > (5usize << 30)
+                        + n * 9 * (512 * 4 + KEY_ROW_BYTES)
+                        + (1 + n / INTERVAL) * (32 << 20)
                     && let Ok(slot) = Prefix::new(session, n)
                 {
                     return Some(slot);
@@ -723,12 +732,12 @@ mod tests {
                 && !m.keys.is_null()
             {
                 ok(unsafe { cudaMemset(stage.state, 0, SERVER_CONTEXT * 512 * 4) })?;
-                ok(unsafe { cudaMemset(m.keys, 0, SERVER_CONTEXT * 128 * 4) })?;
+                ok(unsafe { cudaMemset(m.keys, 0, SERVER_CONTEXT * KEY_ROW_BYTES) })?;
             }
         }
         if let Some(m) = &engine.model.mtp {
             ok(unsafe { cudaMemset(m.cache, 0, SERVER_CONTEXT * 512 * 4) })?;
-            ok(unsafe { cudaMemset(m.mixer.keys, 0, SERVER_CONTEXT * 128 * 4) })?;
+            ok(unsafe { cudaMemset(m.mixer.keys, 0, SERVER_CONTEXT * KEY_ROW_BYTES) })?;
         }
         engine.pos = (SERVER_CONTEXT - 35) as u32;
         engine.prompt(&[1234; 35])?;

@@ -151,24 +151,9 @@ impl Session {
     fn count_batch(&mut self, depth: usize, fork: bool) {
         self.branches += usize::from(fork);
         self.decode_calls += 1;
-        // Each target attention layer and the single proposal layer
-        // reuse keys across eight heads and load values per head.
-        let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
-        let mut count_rows = |length: usize, copies: usize| {
-            self.attention_rows[0] += length.min(2048) * copies;
-            if length > 2048 {
-                self.attention_rows[1] += length * copies;
-            }
-        };
-        for j in 0..=depth {
-            count_rows(
-                self.pos as usize + j + 1 - usize::from(fork && j == 2),
-                layers,
-            );
-            if j < depth - usize::from(fork) {
-                count_rows(self.pos as usize + j, 1);
-            }
-        }
+        let rows = decode_rows(self.pos as usize, depth, fork);
+        self.attention_rows[0] += rows[0];
+        self.attention_rows[1] += rows[1];
     }
     // The wider prompt token buffer shares its first eight words with
     // verification. Keep prompt capacity out of decode transfers.
@@ -364,6 +349,33 @@ fn nc_mtp_rollback() -> Result<()> {
     Ok(())
 }
 
+// Count the union of target key rows scanned once for the entire
+// verification group. The draft model still scans one query at a time.
+#[cfg(test)]
+fn decode_rows(pos: usize, depth: usize, fork: bool) -> [usize; 2] {
+    let layers = PATTERN.iter().filter(|&&op| op == b'*').count();
+    let scanned = |n| if n > 2048 { n } else { 0 };
+    let mut index = scanned(pos + depth + 1) * layers;
+    let mut kv = 0;
+    for j in 0..=depth {
+        kv += (pos + j + 1 - usize::from(fork && j == 2)).min(2048) * layers;
+    }
+    for j in 0..depth - usize::from(fork) {
+        kv += (pos + j).min(2048);
+        index += scanned(pos + j);
+    }
+    [kv, index]
+}
+#[test]
+fn nc_shared_decode_rows() {
+    assert_eq!(decode_rows(2047, 0, false), [2048 * 8, 0]);
+    assert_eq!(
+        decode_rows(4096, 2, false),
+        [2048 * 26, 4099 * 8 + 4096 + 4097]
+    );
+    assert_eq!(decode_rows(4096, 2, true), [2048 * 25, 4099 * 8 + 4096]);
+}
+
 // Dense-equivalent matrix payload after the first token of each turn. Count one
 // read per batched projection, but one set of routed experts per position.
 // This is not a DRAM counter: it excludes vector weights, embeddings, KV,
@@ -427,10 +439,11 @@ impl Session {
             // attend reads the corresponding value once per head.
             let kv = self.attention_rows[0] * 512 * 4;
             eprintln!(
-                "attention logical GB/token KV_once_per_query={:.4} KV_grouped_reads={:.4} index_keys={:.4} index_matrices_upper_bound={:.4}",
+                "attention logical GB/token KV_once_per_query={:.4} KV_grouped_reads={:.4} index_keys_min={:.4} index_keys_max={:.4} index_matrices_upper_bound={:.4}",
                 per(kv),
                 per(kv / 2 * (2 + 16)),
-                per(self.attention_rows[1] * 128 * 4),
+                per(self.attention_rows[1] * 113 * 4),
+                per(self.attention_rows[1] * KEY_ROW_BYTES),
                 per(index_weights)
             );
             eprintln!(

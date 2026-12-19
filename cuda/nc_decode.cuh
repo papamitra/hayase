@@ -140,6 +140,83 @@ __global__ void save_kv(float* cache,const float* k,const float* v,unsigned pos,
     int i=threadIdx.x;
     cache[pos*512+i]=k[i];cache[pos*512+256+i]=v[i];
 }
+// Keep a fixed upper bound even when every key is exceptional. The hot
+// stream skips the last 64 bytes of each key with exponents in 115..130.
+// Each warp handles four FP32 values per lane, retaining every mantissa bit.
+struct IndexPage {
+    unsigned data[32][112],tail[32][16],raw[32];
+};
+static_assert(sizeof(IndexPage)==32*129*4);
+__device__ void pack_key(const float* src,float* keys,unsigned row) {
+    auto& page=reinterpret_cast<IndexPage*>(keys)[row/32];
+    unsigned lane=threadIdx.x%32;
+    unsigned* dst=page.data[row%32];
+    unsigned a[4],exp=0;
+    bool raw=false;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        unsigned u=__float_as_uint(src[i*32+lane]);
+        unsigned e=((u>>23)&255)-115;
+        raw|=e>=16;
+        a[i]=(u&0x7fffff)|((u>>8)&0x800000);
+        exp|=(e&15)<<(4*i);
+    }
+    raw=__any_sync(~0u,raw);
+    if(!lane)page.raw[row%32]=raw;
+    if(raw) {
+        for(int i=0;i<3;i++)dst[i*32+lane]=__float_as_uint(src[i*32+lane]);
+        if(lane<16)dst[96+lane]=__float_as_uint(src[96+lane]);
+        else page.tail[row%32][lane-16]=__float_as_uint(src[96+lane]);
+        return;
+    }
+    dst[lane]=a[0]|(a[3]<<24);
+    dst[32+lane]=a[1]|((a[3]<<16)&0xff000000);
+    dst[64+lane]=a[2]|((a[3]<<8)&0xff000000);
+    unsigned other=__shfl_xor_sync(~0u,exp,16);
+    if(lane<16)dst[96+lane]=exp|(other<<16);
+}
+__device__ void unpack_key(const float* keys,unsigned row,float (&key)[4]) {
+    unsigned lane=threadIdx.x%32;
+    const auto& page=reinterpret_cast<const IndexPage*>(keys)[row/32];
+    const auto* in=page.data[row%32];
+    unsigned a[4]={in[lane],in[lane+32],in[lane+64],0};
+    unsigned exp=in[96+lane%16];
+    if(page.raw[row%32]){
+        for(int i=0;i<3;i++)key[i]=__uint_as_float(a[i]);
+        key[3]=__uint_as_float(lane<16?exp:page.tail[row%32][lane-16]);
+        return;
+    }
+    a[3]=(a[0]>>24)|((a[1]>>16)&0xff00)|((a[2]>>8)&0xff0000);
+    exp>>=(lane/16*16);
+    #pragma unroll
+    for(int i=0;i<4;i++)
+        key[i]=__uint_as_float((a[i]&0x7fffff)|((a[i]&0x800000)<<8)|((((exp>>(4*i))&15)+115)<<23));
+}
+__global__ void keep_key(IndexPage* pages,unsigned dest) {
+    auto& out=pages[dest/32];
+    const auto& in=pages[(dest+1)/32];
+    unsigned i=threadIdx.x,a=dest%32,b=(dest+1)%32;
+    if(i<112)out.data[a][i]=in.data[b][i];
+    if(i<16 && in.raw[b])out.tail[a][i]=in.tail[b][i];
+    if(!i)out.raw[a]=in.raw[b];
+}
+__global__ void test_pack(const float* src,float* keys,unsigned count) {
+    unsigned j=blockIdx.x*8+threadIdx.x/32;
+    if(j<count)pack_key(src+j*128,keys,j);
+}
+__global__ void test_unpack(const float* keys,unsigned* dst) {
+    unsigned j=blockIdx.x*8+threadIdx.x/32;
+    float v[4];
+    unpack_key(keys,j,v);
+    for(int i=0;i<4;i++)dst[j*128+i*32+threadIdx.x%32]=__float_as_uint(v[i]);
+}
+extern "C" int nc_key_roundtrip(float* src,float* keys) {
+    test_pack<<<16,256>>>(src,keys,128);
+    keep_key<<<1,128>>>(reinterpret_cast<IndexPage*>(keys),31);
+    keep_key<<<1,128>>>(reinterpret_cast<IndexPage*>(keys),63);
+    test_unpack<<<16,256>>>(keys,reinterpret_cast<unsigned*>(src));
+    return cudaGetLastError();
+}
 // NoPE indexer. Store keys even before the first sparse query.
 __global__ void index_norm(Scratch* s,const B* weight,const B* bias,float* keys,unsigned pos) {
     s+=blockIdx.x;
@@ -154,8 +231,10 @@ __global__ void index_norm(Scratch* s,const B* weight,const B* bias,float* keys,
     float ss=0;
     for(unsigned j=i;j<n;j+=256){float d=x[j]-mean;ss+=d*d;}
     float inv=rsqrtf(block_sum(ss)/n+1e-6f);
-    float* out=keys?keys+pos*128:s->idx_input;
+    __shared__ float row[128];
+    float* out=keys?row:s->idx_input;
     for(unsigned j=i;j<n;j+=256)out[j]=(x[j]-mean)*inv*__bfloat162float(weight[j])+__bfloat162float(bias[j]);
+    if(keys){__syncthreads();if(i<32)pack_key(row,keys,pos);}
 }
 __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
     s+=blockIdx.y;
@@ -183,11 +262,21 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
     unsigned first=pos==~0u?s->position:pos+Rows*blockIdx.y;
     if(first+Rows<=2048)return;
     bool sibling=Rows==3 && s[2].sibling;
+    float q[Rows][4][4];
+    if constexpr(Rows<=3){
+        #pragma unroll
+        for(int r=0;r<Rows;r++){
+            #pragma unroll
+            for(int h=0;h<4;h++){
+                #pragma unroll
+                for(int i=0;i<4;i++)q[r][h][i]=s[r].idx_q[128*h+i*32+threadIdx.x%32];
+            }
+        }
+    }
     unsigned lane=threadIdx.x%32;
     for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+Rows;j+=gridDim.x*8){
         float key[4];
-        #pragma unroll
-        for(int i=0;i<4;i++)key[i]=keys[j*128+i*32+lane];
+        unpack_key(keys,j,key);
         #pragma unroll
         for(int r=0;r<Rows;r++){
             // In a fork row 2 skips row 1 and occupies its logical slot.
@@ -195,7 +284,7 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
             float total=0;
             for(int h=0;h<4;h++){
                 float dot=0;
-                for(int i=0;i<4;i++)dot+=s[r].idx_q[128*h+i*32+lane]*key[i];
+                for(int i=0;i<4;i++)dot+=(Rows<=3?q[r][h][i]:s[r].idx_q[128*h+i*32+lane])*key[i];
                 total+=s[r].idx_w[h]*fmaxf(0.f,warp_sum(dot));
             }
             if(!lane){
@@ -728,16 +817,18 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
 }
 // Compare the scalar and four-query kernels using the same synthetic inputs.
 extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queries,
-                              unsigned count,bool grouped,unsigned rows,bool fork) {
+                              unsigned count,bool grouped,unsigned rows,bool fork,float* packed) {
     if(count<32768 || count>262144)return cudaErrorInvalidValue;
     for(int r=0;r<4;r++) {
         if(auto e=cudaMemcpy(s[r].idx_q,queries+r*516,512*4,cudaMemcpyHostToDevice))return e;
         if(auto e=cudaMemcpy(s[r].idx_w,queries+r*516+512,4*4,cudaMemcpyHostToDevice))return e;
     }
     if(fork)if(auto e=cudaMemset(&s[2].sibling,1,4))return e;
+    if(grouped){nc::test_pack<<<(count+7)/8,256>>>(keys,packed,count);keys=packed;}
     if(!grouped)nc::index_rank<<<dim3(128,rows),256>>>(s,keys,count-rows);
-    else if(rows==2)nc::index_rank_shared<2><<<256,256>>>(s,keys,count-2);
-    else if(rows==3)nc::index_rank_shared<3><<<256,256>>>(s,keys,count-3);
+    else if(rows==1)nc::index_rank_shared<1><<<128,256>>>(s,keys,count-1);
+    else if(rows==2)nc::index_rank_shared<2><<<512,256>>>(s,keys,count-2);
+    else if(rows==3)nc::index_rank_shared<3><<<512,256>>>(s,keys,count-3);
     else nc::index_rank_shared<4><<<128,256>>>(s,keys,count-4);
     return cudaGetLastError();
 }
@@ -781,10 +872,10 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     batch_mv<Batch,512,3072>(m->iq,s->idx_input,s->idx_q);
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
     if constexpr(Batch==2 || Batch==3)
-        index_rank_shared<Batch><<<256,256>>>(s,m->keys,pos);
+        index_rank_shared<Batch><<<512,256>>>(s,m->keys,pos);
     else if(Batch>=32 && pos!=~0u && pos>=32768)
         index_rank_shared<4><<<dim3(128,Batch/4),256>>>(s,m->keys,pos);
-    else index_rank<<<dim3(128,Batch),256>>>(s,m->keys,pos);
+    else index_rank_shared<1><<<dim3(128,Batch),256>>>(s,m->keys,pos);
     index_select<<<Batch,256>>>(s,pos);
 }
 }
@@ -1276,7 +1367,7 @@ extern "C" int nc_clear_branch(Scratch* s) {
 }
 extern "C" int nc_keep_second(float* kv,float* keys,unsigned dest){
     if(auto e=cudaMemcpyAsync(kv+dest*512,kv+(dest+1)*512,512*4,cudaMemcpyDeviceToDevice))return e;
-    if(keys)return cudaMemcpyAsync(keys+dest*128,keys+(dest+1)*128,128*4,cudaMemcpyDeviceToDevice);
+    if(keys){nc::keep_key<<<1,128>>>(reinterpret_cast<nc::IndexPage*>(keys),dest);return cudaGetLastError();}
     return cudaSuccess;
 }
 __global__ void map_token(unsigned* ids,unsigned i,const unsigned* list) {
