@@ -7,36 +7,36 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | GPU | Primary model | Memory | Build |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
+| NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 
 ## Benchmarks
 
 | GPU and model | 32K prefill | Decode | Mean KL |
 |---|---:|---:|---:|
 | R9700 · DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
-| GB10 · NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
+| GB10 · Mistral 5 Nano | 608.3 tok/s | 45.26 tok/s | — |
 
-**Hayase preserves the original precision of NemoChonk’s weights without further quantization.**
+**Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
 
 Prefill measures 32,768-token prompts without prefix reuse. Decode excludes the wait for the first token of each response.
 
 Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
-## Run NemoChonk on GB10
+## Run Mistral 5 Nano on GB10
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
 
 ```sh
 cargo build --locked --release --features nc-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
+./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
 
-NemoChonk serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
+Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
 For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.
 
-NemoChonk chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
+Mistral 5 Nano chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
 
 ## Start the DeepSeek OpenAI-compatible server on R9700
 

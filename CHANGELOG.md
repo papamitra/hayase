@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.4.1 (2026-12-19)
+
 - **NemoChonk prompt batches on GB10.** Hayase now groups up to 4,096 tokens by expert when memory allows. Reusing index storage for attention scores limits the extra workspace to about 0.9 GiB compared with the previous 2,048-token maximum.
 - **Long prompts on GB10.** NemoChonk now shares index reads across four prompt tokens and reuses restored BF16 weights across prompt batches. It reads four tokens together during matrix projections, including routing and recurrent output, processes selected keys in pairs, and reuses decoded expert scales across columns. After 65,536 tokens, it scans the index in segments to improve cache reuse.
 - **Experimental Muse-Glimmer support on GB10.** Build with `--features model-muse,cuda` and use `--muse DIR --prompt TEXT` for greedy text completion with Muse-Glimmer-1.5-30B-NVFP4. Input and output share an 8,192-token limit. The CLI uses FP32 activations, native FP4 conversion and up to eight prompt tokens per weight read. Pass `--timing` to report first-token and decode times on stderr. Build with `--features muse-server` and run `hayase-server --muse DIR` with `HAYASE_API_KEY` set for local, non-streaming `/v1/completions` on port 8092. Images, chat API requests and assistant weights are unsupported.

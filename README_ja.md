@@ -7,36 +7,36 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
+| NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 
 ## ベンチマーク
 
 | GPU・モデル | 入力処理（32K） | 生成速度 | 平均KL |
 |---|---:|---:|---:|
 | R9700・DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
-| GB10・NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
+| GB10・Mistral 5 Nano | 608.3 tok/s | 45.26 tok/s | — |
 
-**NemoChonkでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
+**Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
 入力処理は32,768トークンを初めて読み込むときの速度を示す。生成速度には応答が始まるまでの待ち時間を含まない。
 
 両機とも拒否抑制を無効にした。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成した。
 
-## GB10でNemoChonkを起動
+## GB10でMistral 5 Nanoを起動
 
 公式の重みと `tekken.json` を同じディレクトリに置く。
 
 ```sh
 cargo build --locked --release --features nc-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
+./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
 
-NemoChonkは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
+Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
 
 拒否抑制を使う場合は、[編集ファイル（約1 MB）](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors)をダウンロードし、起動時に `--uncensor /path/to/abliteration_edit.safetensors` を追加する。
 
-NemoChonkのチャットAPIは、既定でgreedyを使う。サンプリングを使うには、例えば `{"temperature":0.8,"top_p":0.95,"seed":42}` を指定する。`temperature: 0` は最大スコアの候補を選ぶ。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使う。ほかに `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty` も指定できる。
+Mistral 5 NanoのチャットAPIは、既定でgreedyを使う。サンプリングを使うには、例えば `{"temperature":0.8,"top_p":0.95,"seed":42}` を指定する。`temperature: 0` は最大スコアの候補を選ぶ。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使う。ほかに `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty` も指定できる。
 
 ## R9700でDeepSeekのOpenAI互換サーバーを起動
 
