@@ -2,7 +2,7 @@
 
 [README](README_ja.md) · [English](CONFIGURATION.md)
 
-GB10の主な対象は [NemoChonk Nano（NC）](README_ja.md#gb10でncを起動) です。以下はDeepSeekの設定です。
+GB10の主な対象は [NemoChonk Nano](README_ja.md#gb10でnemochonkを起動) です。以下はDeepSeekの設定です。
 
 ## 実機テスト環境
 

@@ -7,7 +7,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | GPU | Primary model | Memory | Build |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview (NC)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 
 ## R9700 benchmark
 
@@ -21,7 +21,7 @@ Ryzen 5 7500F, one NVMe SSD, UD-IQ2_XXS, [Default](configs/r9700.toml), DSpark a
 - **Streaming** excludes the wait for each first token and covers two runs of a six-turn synthetic chat and coding session with prefix reuse and 1,920 output tokens per run. Including the initial wait on each turn gives 20.12 tok/s.
 - **KL** compares full-vocabulary probabilities against [Anemone](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) at 2,080 teacher-forced positions across 18 prompts.
 
-## GB10 quick benchmark (NC)
+## GB10 quick benchmark (NemoChonk)
 
 | 32K prefill | First prediction at 32K | Six-turn decode |
 |---:|---:|---:|
@@ -32,21 +32,21 @@ Official BF16/MXFP4 weights, greedy decoding, MTP depth 2, CUDA Graphs enabled, 
 - **Prefill** covers [ten synthetic prompts](tools/nc_pp32.py) of 32,768 tokens each at low reasoning effort. Hayase runs all layers without KV reuse.
 - **Decode** covers two runs of a [six-turn chat and coding session](tools/nc_session_tasks.py) at high reasoning effort, with 1,920 output tokens per run. It excludes the wait for each turn’s first token. The initial 4,091-token prompt took about 14.8 seconds to first prediction.
 
-NC optimizations target **bit-exact results** against the original Hayase implementation. Weight compression is lossless. Full-vocabulary logits matched the reference bit for bit at 32 fixed input positions. In a separate six-turn test, all 1,920 generated token IDs matched with and without MTP.
+NemoChonk optimizations target **bit-exact results** against the original Hayase implementation. Weight compression is lossless. Full-vocabulary logits matched the reference bit for bit at 32 fixed input positions. In a separate six-turn test, all 1,920 generated token IDs matched with and without MTP.
 
-## Run NC on GB10
+## Run NemoChonk on GB10
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
 
 ```sh
 cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase --nc /path/to/NC --serve --graph --mtp 2
+./target/release/hayase --nc /path/to/NemoChonk --serve --graph --mtp 2
 ```
 
-NC serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens. For optional refusal suppression, add `--uncensor /path/to/abliteration_edit.safetensors` with a separately supplied edit file.
+NemoChonk serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens. For optional refusal suppression, add `--uncensor /path/to/abliteration_edit.safetensors` with a separately supplied edit file.
 
-NC chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
+NemoChonk chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
 
 ## Start the DeepSeek OpenAI-compatible server on R9700
 

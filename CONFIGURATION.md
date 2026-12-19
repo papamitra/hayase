@@ -2,7 +2,7 @@
 
 [README](README.md) · [日本語](CONFIGURATION_ja.md)
 
-The primary GB10 model is [NemoChonk Nano (NC)](README.md#run-nc-on-gb10). The settings below apply to DeepSeek.
+The primary GB10 model is [NemoChonk Nano](README.md#run-nemochonk-on-gb10). The settings below apply to DeepSeek.
 
 ## Test systems
 

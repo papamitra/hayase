@@ -7,7 +7,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
-| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview (NC)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
+| NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 
 ## R9700のベンチマーク
 
@@ -21,7 +21,7 @@ Ryzen 5 7500F、NVMe SSD 1台、UD-IQ2_XXS、[無印](configs/r9700.toml)で測�
 - **生成速度**は会話とコード作成を含む合成6ターンを2回測定した値です。KVを再利用し、各回1,920トークンを生成しました。各ターンの初動待ちを含めると20.12 tok/sです。
 - **KL**は[Anemoneの参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden)と全語彙の確率を比較した値です。18問、計2,080地点で参照モデルのトークン列を入力しました。
 
-## GB10の簡易ベンチマーク（NC）
+## GB10の簡易ベンチマーク（NemoChonk）
 
 | 32K入力処理 | 32Kの初回予測まで | 6ターンの生成速度 |
 |---:|---:|---:|
@@ -32,21 +32,21 @@ Ryzen 5 7500F、NVMe SSD 1台、UD-IQ2_XXS、[無印](configs/r9700.toml)で測�
 - **入力処理**は[合成10問](tools/nc_pp32.py)を各32,768トークン、推論強度lowで測定。KVを再利用せず、全層を計算しました。
 - **生成速度**は[会話とコード作成の6ターン](tools/nc_session_tasks.py)を推論強度highで2回測定。各回1,920トークンを生成し、各ターンの初動待ちを除きました。最初の4,091トークンの入力から初回予測までは約14.8秒です。
 
-NCの最適化では、最適化前のHayaseとの**ビット完全一致**を目標にしています。重みは可逆圧縮し、固定入力32位置で全語彙のlogitsが参照値とビット単位で一致することを確認しました。別の6ターン試験ではMTPの有無で全1,920個の生成トークンIDが一致しました。
+NemoChonkの最適化では、最適化前のHayaseとの**ビット完全一致**を目標にしています。重みは可逆圧縮し、固定入力32位置で全語彙のlogitsが参照値とビット単位で一致することを確認しました。別の6ターン試験ではMTPの有無で全1,920個の生成トークンIDが一致しました。
 
-## GB10でNCを起動
+## GB10でNemoChonkを起動
 
 公式の重みと `tekken.json` を同じディレクトリに置きます。
 
 ```sh
 cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase --nc /path/to/NC --serve --graph --mtp 2
+./target/release/hayase --nc /path/to/NemoChonk --serve --graph --mtp 2
 ```
 
-NCは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
+NemoChonkは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
 
-NCのチャットAPIは、指定なしではgreedyです。サンプリングの例は `{"temperature":0.8,"top_p":0.95,"seed":42}` です。`temperature: 0` は最大スコアの候補を選びます。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使います。ほかに`top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`を指定できます。
+NemoChonkのチャットAPIは、指定なしではgreedyです。サンプリングの例は `{"temperature":0.8,"top_p":0.95,"seed":42}` です。`temperature: 0` は最大スコアの候補を選びます。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使います。ほかに`top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`を指定できます。
 
 ## R9700でDeepSeekのOpenAI互換サーバーを起動
 
