@@ -34,12 +34,20 @@ fn main() {
         (false, false) => return,
         (true, true) => panic!("select one of the hip and cuda features"),
     };
-    if env::var_os("CARGO_FEATURE_MODEL_NEMOCHONK").is_some() && backend == "cuda" {
+    for (feature, source, archive) in [
+        ("CARGO_FEATURE_MODEL_NEMOCHONK", "nemochonk", "nc_gpu"),
+        ("CARGO_FEATURE_MODEL_MUSE", "muse", "muse_gpu"),
+    ] {
+        if backend != "cuda" || env::var_os(feature).is_none() {
+            continue;
+        }
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let cuda =
             PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
-        println!("cargo:rerun-if-changed=cuda/nemochonk.cu");
-        println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");
+        println!("cargo:rerun-if-changed=cuda/{source}.cu");
+        if source == "nemochonk" {
+            println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");
+        }
         assert!(
             Command::new(cuda.join("bin/nvcc"))
                 .args([
@@ -49,11 +57,11 @@ fn main() {
                     "-Xcompiler=-fPIC",
                     "--default-stream=per-thread",
                     "--lib",
-                    "cuda/nemochonk.cu",
+                    &format!("cuda/{source}.cu"),
                 ])
                 .args(env::var_os("CARGO_FEATURE_NC_SERVER").map(|_| "-DNC_SERVER"))
                 .arg("-o")
-                .arg(out.join("libnc_gpu.a"))
+                .arg(out.join(format!("lib{archive}.a")))
                 .status()
                 .expect("nvcc")
                 .success()
@@ -63,7 +71,7 @@ fn main() {
             "cargo:rustc-link-search=native={}",
             cuda.join("lib64").display()
         );
-        println!("cargo:rustc-link-lib=static=nc_gpu");
+        println!("cargo:rustc-link-lib=static={archive}");
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=stdc++");
     }

@@ -1,0 +1,362 @@
+//! Single-sequence text completion for Meta Muse-Glimmer-1.5-30B-NVFP4.
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    ffi::{OsString, c_void},
+    fs::File,
+    io::{Read, Write},
+    os::unix::fs::FileExt,
+    path::Path,
+    ptr::null_mut,
+};
+use tokenizers::Tokenizer;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Ptr = *mut c_void;
+const D: usize = 6656;
+const A: usize = 4096;
+const F: usize = 19968;
+const V: usize = 202048;
+const LIMIT: usize = 8192;
+
+#[repr(C)]
+struct Matrix {
+    w: Ptr,
+    scale: Ptr,
+    global: Ptr,
+}
+#[repr(C)]
+struct Layer {
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    gate: Matrix,
+    out: Matrix,
+    up: Matrix,
+    mul: Matrix,
+    down: Matrix,
+    input: Ptr,
+    post: Ptr,
+    pre: Ptr,
+    end: Ptr,
+    kv: Ptr,
+}
+unsafe extern "C" {
+    fn cudaMalloc(p: *mut Ptr, bytes: usize) -> i32;
+    fn cudaFree(p: Ptr) -> i32;
+    fn cudaMemcpy(dst: Ptr, src: *const c_void, size: usize, kind: i32) -> i32;
+    fn muse_workspace() -> usize;
+    fn muse_step(
+        t: Ptr,
+        embed: &Matrix,
+        layers: *const Layer,
+        norm: Ptr,
+        head: &Matrix,
+        id: u32,
+        pos: u32,
+        logits: *mut f32,
+    ) -> i32;
+}
+fn ok(code: i32) -> Result<()> {
+    if code != 0 {
+        return Err(format!("Muse CUDA error {code}").into());
+    }
+    Ok(())
+}
+struct Device(Ptr);
+impl Drop for Device {
+    fn drop(&mut self) {
+        unsafe {
+            cudaFree(self.0);
+        }
+    }
+}
+struct Loader {
+    shards: Vec<File>,
+    tensors: HashMap<String, (usize, u64, Value)>,
+    buffers: Vec<Device>,
+}
+impl Loader {
+    fn open(dir: &Path) -> Result<Self> {
+        let cfg: Value = serde_json::from_reader(File::open(dir.join("config.json"))?)?;
+        let c = &cfg["text_config"];
+        if cfg["model_type"] != "muse_glimmer"
+            || cfg["quantization_config"]["quant_method"] != "modelopt"
+            || c["num_hidden_layers"] != 52
+            || c["hidden_size"] != D
+            || c["head_dim"] != 128
+            || c["num_key_value_heads"] != 2
+            || c["num_attention_heads"] != 32
+            || c["vocab_size"] != V
+            || c["intermediate_size"] != F
+            || c["sliding_window"] != 2048
+            || c["qk_scale_factor"] != 3.87
+            || c["rms_norm_eps"] != 1e-5
+            || c["post_norm_eps"] != 1e-8
+            || c["final_logit_softcapping"] != 20.
+            || c["output_multiplier"] != 0.19611613513818404
+            || (0..52).any(|i| {
+                c["layer_rope_theta"][i].as_f64() != Some(if i % 4 == 3 { 0. } else { 500000. })
+                    || c["layer_types"][i]
+                        != if i % 4 == 3 {
+                            "full_attention"
+                        } else {
+                            "sliding_attention"
+                        }
+            })
+        {
+            return Err("expected Muse-Glimmer-1.5-30B-NVFP4".into());
+        }
+        let mut shards = vec![];
+        let mut tensors = HashMap::new();
+        for i in 0..5 {
+            let mut f = File::open(dir.join(format!("model-{:05}-of-00005.safetensors", i + 1)))?;
+            let mut bytes = [0; 8];
+            f.read_exact(&mut bytes)?;
+            let n = u64::from_le_bytes(bytes);
+            if n > 16 << 20 {
+                return Err("invalid Muse shard header".into());
+            }
+            let mut header = vec![0; n as usize];
+            f.read_exact(&mut header)?;
+            let map: HashMap<String, Value> = serde_json::from_slice(&header)?;
+            for (name, item) in map {
+                if name != "__metadata__" && tensors.insert(name, (i, 8 + n, item)).is_some() {
+                    return Err("duplicate Muse tensor".into());
+                }
+            }
+            shards.push(f);
+        }
+        Ok(Self {
+            shards,
+            tensors,
+            buffers: vec![],
+        })
+    }
+    fn alloc(&mut self, n: usize) -> Result<Ptr> {
+        let mut p = null_mut();
+        ok(unsafe { cudaMalloc(&mut p, n) })?;
+        self.buffers.push(Device(p));
+        Ok(p)
+    }
+    fn tensor(&mut self, key: &str, dtype: &str, shape: &[usize]) -> Result<Ptr> {
+        let (file, base, m) = self
+            .tensors
+            .remove(key)
+            .ok_or_else(|| format!("missing {key}"))?;
+        let size = shape.iter().product::<usize>()
+            * match dtype {
+                "BF16" => 2,
+                "F32" => 4,
+                _ => 1,
+            };
+        let offset = m["data_offsets"][0]
+            .as_u64()
+            .ok_or("missing tensor offset")?;
+        if m["dtype"] != dtype
+            || (m["shape"] != serde_json::json!(shape)
+                && !(shape.is_empty() && m["shape"] == serde_json::json!([1])))
+            || m["data_offsets"][1].as_u64()
+                != Some(offset.checked_add(size as u64).ok_or("bad tensor size")?)
+        {
+            return Err(format!("unsupported tensor layout {key}").into());
+        }
+        let p = self.alloc(size)?;
+        let mut scratch = vec![0; size.min(8 << 20)];
+        for start in (0..size).step_by(scratch.len()) {
+            let len = scratch.len().min(size - start);
+            self.shards[file].read_exact_at(
+                &mut scratch[..len],
+                offset
+                    .checked_add(base + start as u64)
+                    .ok_or("bad tensor offset")?,
+            )?;
+            ok(unsafe { cudaMemcpy(p.byte_add(start), scratch.as_ptr().cast(), len, 1) })?;
+        }
+        Ok(p)
+    }
+    fn matrix(&mut self, key: &str, rows: usize, cols: usize) -> Result<Matrix> {
+        Ok(Matrix {
+            w: self.tensor(&format!("{key}.weight"), "U8", &[rows, cols / 2])?,
+            scale: self.tensor(
+                &format!("{key}.weight_scale"),
+                "F8_E4M3",
+                &[rows, cols / 16],
+            )?,
+            global: self.tensor(&format!("{key}.weight_scale_2"), "F32", &[])?,
+        })
+    }
+    fn layer(&mut self, i: usize, ctx: usize) -> Result<Layer> {
+        let p = format!("model.language_model.layers.{i}");
+        let att = format!("{p}.self_attn");
+        Ok(Layer {
+            q: self.matrix(&format!("{att}.q_proj"), A, D)?,
+            k: self.matrix(&format!("{att}.k_proj"), 256, D)?,
+            v: self.matrix(&format!("{att}.v_proj"), 256, D)?,
+            gate: self.matrix(&format!("{att}.gate_proj"), A, D)?,
+            out: self.matrix(&format!("{att}.o_proj"), D, A)?,
+            up: self.matrix(&format!("{p}.mlp.up_proj"), F, D)?,
+            mul: self.matrix(&format!("{p}.mlp.gate_proj"), F, D)?,
+            down: self.matrix(&format!("{p}.mlp.down_proj"), D, F)?,
+            input: self.tensor(&format!("{p}.input_layernorm.weight"), "BF16", &[D])?,
+            post: self.tensor(
+                &format!("{p}.post_attention_layernorm.weight"),
+                "BF16",
+                &[D],
+            )?,
+            pre: self.tensor(
+                &format!("{p}.pre_feedforward_layernorm.weight"),
+                "BF16",
+                &[D],
+            )?,
+            end: self.tensor(
+                &format!("{p}.post_feedforward_layernorm.weight"),
+                "BF16",
+                &[D],
+            )?,
+            kv: self.alloc(512 * 4 * if i % 4 == 3 { ctx } else { ctx.min(2048) })?,
+        })
+    }
+}
+struct Session {
+    _loader: Loader,
+    layers: Vec<Layer>,
+    norm: Ptr,
+    head: Matrix,
+    embedding: Matrix,
+    work: Ptr,
+    pos: usize,
+    ctx: usize,
+}
+impl Session {
+    fn load(dir: &Path, ctx: usize) -> Result<Self> {
+        if !(1..=LIMIT).contains(&ctx) {
+            return Err("Muse supports 8192 total tokens".into());
+        }
+        let mut l = Loader::open(dir)?;
+        let embedding = l.matrix("model.language_model.embed_tokens", V, D)?;
+        let layers = (0..52).map(|i| l.layer(i, ctx)).collect::<Result<_>>()?;
+        let norm = l.tensor("model.language_model.norm.weight", "BF16", &[D])?;
+        let head = l.matrix("lm_head", V, D)?;
+        let work = l.alloc(unsafe { muse_workspace() })?;
+        Ok(Self {
+            _loader: l,
+            layers,
+            norm,
+            head,
+            embedding,
+            work,
+            pos: 0,
+            ctx,
+        })
+    }
+    fn step(&mut self, id: u32, logits: Option<&mut [f32]>) -> Result<()> {
+        if self.pos >= self.ctx || id as usize >= V || logits.as_ref().is_some_and(|v| v.len() != V)
+        {
+            return Err("invalid Muse step".into());
+        }
+        ok(unsafe {
+            muse_step(
+                self.work,
+                &self.embedding,
+                self.layers.as_ptr(),
+                self.norm,
+                &self.head,
+                id,
+                self.pos as u32,
+                logits.map_or(null_mut(), |l| l.as_mut_ptr()),
+            )
+        })?;
+        self.pos += 1;
+        Ok(())
+    }
+}
+fn encode(t: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
+    let mut ids = vec![200000];
+    ids.extend_from_slice(t.encode(prompt, false)?.get_ids());
+    Ok(ids)
+}
+fn greedy(logits: &[f32]) -> Result<u32> {
+    if !logits.iter().all(|v| v.is_finite()) {
+        return Err("non-finite Muse logits".into());
+    }
+    Ok((0..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best }) as u32)
+}
+pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Write) -> Result<()> {
+    let root = args.next().ok_or("--muse requires a model directory")?;
+    let dir = Path::new(&root);
+    let mut text = None;
+    let mut n: usize = 32;
+    while let Some(s) = args.next() {
+        let value = args
+            .next()
+            .ok_or("missing Muse argument")?
+            .into_string()
+            .map_err(|_| "invalid UTF-8")?;
+        match s.to_str() {
+            Some("--prompt") => text = Some(value),
+            Some("--max-tokens") => n = value.parse()?,
+            _ => return Err("expected --prompt or --max-tokens".into()),
+        }
+    }
+    let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+    let ids = encode(&t, &text.ok_or("missing --prompt")?)?;
+    if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
+        return Err("Muse requires positive output within 8192 total tokens".into());
+    }
+    let mut session = Session::load(dir, ids.len() + n)?;
+    let mut logits = vec![0.; V];
+    let mut generated = vec![];
+    for &id in &ids[..ids.len() - 1] {
+        session.step(id, None)?;
+    }
+    let mut id = *ids.last().unwrap();
+    for _ in 0..n {
+        session.step(id, Some(&mut logits))?;
+        id = greedy(&logits)?;
+        if matches!(id, 200001 | 200008) {
+            break;
+        }
+        generated.push(id);
+    }
+    writeln!(out, "{}", t.decode(&generated, true)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires GB10, MUSE_MODEL and MUSE_REFERENCE from reference.py"]
+    fn muse_reference() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let dir = Path::new(&root);
+        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        assert_eq!(
+            encode(&tokenizer, "日本語でテスト")?,
+            [200000, 21764, 16728, 2164, 107459]
+        );
+        let ids = encode(&tokenizer, "The capital of Japan is")?;
+        assert_eq!(ids, [200000, 954, 7963, 323, 11197, 373]);
+        let raw = std::fs::read(std::env::var_os("MUSE_REFERENCE").ok_or("MUSE_REFERENCE")?)?;
+        assert_eq!(raw.len(), V * 4);
+        let reference: Vec<_> = raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let mut session = Session::load(dir, ids.len())?;
+        let mut logits = vec![0.; V];
+        for &id in &ids[..ids.len() - 1] {
+            session.step(id, None)?;
+        }
+        session.step(*ids.last().unwrap(), Some(&mut logits))?;
+        let max = logits
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        eprintln!("max logit delta {max}");
+        assert!(greedy(&logits)? == greedy(&reference)?);
+        assert!(max < 0.01);
+        Ok(())
+    }
+}

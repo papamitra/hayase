@@ -1,3 +1,5 @@
+#[cfg(all(feature = "model-muse", feature = "cuda"))]
+mod muse;
 #[cfg(feature = "model-nemochonk")]
 mod nemochonk;
 use std::{
@@ -18,6 +20,16 @@ pub fn dispatch(
     args: &mut impl Iterator<Item = OsString>,
     output: &mut impl Write,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "model-muse")]
+    if command == Some(OsStr::new("--muse")) {
+        #[cfg(feature = "cuda")]
+        {
+            muse::run(args, output)?;
+            return Ok(true);
+        }
+        #[cfg(not(feature = "cuda"))]
+        return Err("Muse requires CUDA".into());
+    }
     #[cfg(feature = "model-nemochonk")]
     if command == Some(OsStr::new("--nc")) {
         #[cfg(feature = "cuda")]
