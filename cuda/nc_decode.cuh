@@ -263,17 +263,54 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
     if(first+Rows<=2048)return;
     bool sibling=Rows==3 && s[2].sibling;
     float q[Rows][4][4];
-    if constexpr(Rows<=3){
+    // Keep all four query heads in registers across the key scan.
+    static_assert(Rows<=4);
+    #pragma unroll
+    for(int r=0;r<Rows;r++){
         #pragma unroll
-        for(int r=0;r<Rows;r++){
+        for(int h=0;h<4;h++){
             #pragma unroll
-            for(int h=0;h<4;h++){
-                #pragma unroll
-                for(int i=0;i<4;i++)q[r][h][i]=s[r].idx_q[128*h+i*32+threadIdx.x%32];
-            }
+            for(int i=0;i<4;i++)q[r][h][i]=s[r].idx_q[128*h+i*32+threadIdx.x%32];
         }
     }
     unsigned lane=threadIdx.x%32;
+    if constexpr(Rows==4){
+        // Each group of four lanes owns one query per lane. Reduce all
+        // 4 queries x 4 heads together, then gather heads in original order.
+        float weight[4];
+        #pragma unroll
+        for(int h=0;h<4;h++)weight[h]=s[lane%4].idx_w[h];
+        for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+Rows;j+=gridDim.x*8){
+            float key[4],dot[16]={};
+            unpack_key(keys,j,key);
+            #pragma unroll
+            for(int r=0;r<4;r++){
+                #pragma unroll
+                for(int h=0;h<4;h++){
+                    #pragma unroll
+                    for(int i=0;i<4;i++)dot[4*h+r]+=q[r][h][i]*key[i];
+                }
+            }
+            #pragma unroll
+            for(int bit=8;bit;bit/=2){
+                #pragma unroll
+                for(int i=0;i<bit;i++){
+                    float x=dot[i], y=dot[i+bit];
+                    float z=__shfl_xor_sync(~0u,lane&(bit*2)?x:y,bit*2);
+                    dot[i]=(lane&(bit*2)?y:x)+z;
+                }
+            }
+            float d=dot[0]+__shfl_xor_sync(~0u,dot[0],1);
+            float total=0;
+            #pragma unroll
+            for(int h=0;h<4;h++)total+=weight[h]*fmaxf(0.f,__shfl_sync(~0u,d,8*h+2*(lane%4)));
+            if(lane<4 && j<=first+lane){
+                unsigned bits=__float_as_uint(total==0?0.f:total);
+                s[lane].idx_rank[j]=bits^(bits>>31?~0u:0x80000000u);
+            }
+        }
+        return;
+    }
     for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+Rows;j+=gridDim.x*8){
         float key[4];
         unpack_key(keys,j,key);
@@ -284,7 +321,7 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
             float total=0;
             for(int h=0;h<4;h++){
                 float dot=0;
-                for(int i=0;i<4;i++)dot+=(Rows<=3?q[r][h][i]:s[r].idx_q[128*h+i*32+lane])*key[i];
+                for(int i=0;i<4;i++)dot+=q[r][h][i]*key[i];
                 total+=s[r].idx_w[h]*fmaxf(0.f,warp_sum(dot));
             }
             if(!lane){
@@ -839,7 +876,7 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
 // Compare the scalar and four-query kernels using the same synthetic inputs.
 extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queries,
                               unsigned count,bool grouped,unsigned rows,bool fork,float* packed) {
-    if(count<32768 || count>262144)return cudaErrorInvalidValue;
+    if(count<2052 || count>262144)return cudaErrorInvalidValue;
     for(int r=0;r<4;r++) {
         if(auto e=cudaMemcpy(s[r].idx_q,queries+r*516,512*4,cudaMemcpyHostToDevice))return e;
         if(auto e=cudaMemcpy(s[r].idx_w,queries+r*516+512,4*4,cudaMemcpyHostToDevice))return e;
@@ -850,7 +887,7 @@ extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queri
     else if(rows==1)nc::index_rank_shared<1><<<128,256>>>(s,keys,count-1);
     else if(rows==2)nc::index_rank_shared<2><<<512,256>>>(s,keys,count-2);
     else if(rows==3)nc::index_rank_shared<3><<<512,256>>>(s,keys,count-3);
-    else nc::index_rank_shared<4><<<128,256>>>(s,keys,count-4);
+    else nc::index_rank_shared<4><<<16,256>>>(s,keys,count-4);
     return cudaGetLastError();
 }
 extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,unsigned* result) {
@@ -894,8 +931,8 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
     if constexpr(Batch==2 || Batch==3)
         index_rank_shared<Batch><<<512,256>>>(s,m->keys,pos);
-    else if(Batch>=32 && pos!=~0u && pos>=32768)
-        index_rank_shared<4><<<dim3(128,Batch/4),256>>>(s,m->keys,pos);
+    else if(Batch>=32 && pos!=~0u)
+        index_rank_shared<4><<<dim3(16,Batch/4),256>>>(s,m->keys,pos);
     else index_rank_shared<1><<<dim3(128,Batch),256>>>(s,m->keys,pos);
     index_select<<<Batch,256>>>(s,pos);
 }
@@ -1180,14 +1217,14 @@ __global__ void group_routes(nc::Scratch* s,int count) {
     __syncthreads();
     if(!t)*table=groups;
 }
-// Each warp unpacks four rows once for up to eight tokens of the same expert.
+// Each warp unpacks eight rows once for up to eight tokens of the same expert.
 // Keep lane pairing, FMA order and warp reduction identical to project().
 template<bool Compact>
 __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count) {
     const unsigned* table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
     unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&7);
-    constexpr int R=4;
+    constexpr int R=8;
     int lane=threadIdx.x%32,row=(blockIdx.x*4+threadIdx.x/32)*R;
     auto matrix=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
     unsigned routes[8];
@@ -1222,20 +1259,23 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
             }
         }
     }
-    float partial[32];
     #pragma unroll
-    for(int k=0;k<8;k++) {
+    for(int z=0;z<R;z+=4){
+        float partial[32];
         #pragma unroll
-        for(int r=0;r<R;r++)partial[k*R+r]=sums[r][k];
-    }
-    float sum=nc::fold<16>(partial);
-    if(lane/4<len){
-        unsigned route=s->idx_rank[(desc>>12)+lane/4];
-        float v=16.f*tanhf(fmaxf(0.f,sum)/16.f);
-        // Transpose pairs within each half for contiguous down-projection reads.
-        int pair=(row+lane%4)/2;
-        int dst=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
-        s[route/10].hidden[route%10*4096+dst*2+lane%2]=v*v;
+        for(int k=0;k<8;k++) {
+            #pragma unroll
+            for(int r=0;r<4;r++)partial[k*4+r]=sums[z+r][k];
+        }
+        float sum=nc::fold<16>(partial);
+        if(lane/4<len){
+            unsigned route=s->idx_rank[(desc>>12)+lane/4];
+            float v=16.f*tanhf(fmaxf(0.f,sum)/16.f);
+            // Transpose pairs within each half for contiguous down-projection reads.
+            int pair=(row+z+lane%4)/2;
+            int dst=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
+            s[route/10].hidden[route%10*4096+dst*2+lane%2]=v*v;
+        }
     }
 }
 // One expert, up to four routes. Decode each weight pair only once.
@@ -1313,7 +1353,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                nc::Scratch* s,float* r,float* memory,unsigned pos,int width) {
     using namespace nc;
     constexpr int step=sizeof(Scratch)/4;
-    constexpr int tile=128;
+    constexpr int tile=256;
     if(width%tile)return cudaErrorInvalidValue;
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
@@ -1323,7 +1363,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
         group_routes<<<1,512>>>(s,width*10);
-        dim3 grid(256,512+10*width/8);
+        dim3 grid(128,512+10*width/8);
         if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
         grid=dim3(6,2*grid.y);

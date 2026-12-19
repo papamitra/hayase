@@ -991,7 +991,7 @@ mod tests {
         let packed = Buffer::new(262144 * KEY_ROW_BYTES)?;
         let scratch = Buffer::new(unsafe { nc_temp_bytes() * 4 })?;
         for (rows, fork) in [(1, false), (2, false), (3, false), (3, true), (4, false)] {
-            for n in [32772, 131071, 262144] {
+            for n in [2052, 8191, 32772, 131071, 262144] {
                 let rank = |grouped| -> Result<_> {
                     ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
                     ok(unsafe {
