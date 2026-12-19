@@ -61,7 +61,7 @@ impl Assistant {
     }
 
     pub(super) fn load(path: &Path, ctx: usize, width: Option<usize>) -> Result<Self> {
-        if !matches!(width, None | Some(2 | 4 | 8 | MAX_BLOCK)) {
+        if !matches!(width, None | Some(2 | 4 | 8 | 12 | MAX_BLOCK)) {
             return Err("invalid Muse draft width".into());
         }
         let cfg: Value = serde_json::from_reader(File::open(path.join("config.json"))?)?;
@@ -150,7 +150,7 @@ impl Session {
     ) -> Result<usize> {
         let d = self.draft.as_ref().ok_or("missing Muse assistant")?;
         if prev > self.pos
-            || !matches!(width, 2 | 4 | 8 | MAX_BLOCK)
+            || !matches!(width, 2 | 4 | 8 | 12 | MAX_BLOCK)
             || self.ctx - self.pos < width
             || anchor as usize >= V
         {

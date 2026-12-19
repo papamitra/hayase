@@ -45,7 +45,7 @@ __global__ void best_token(const Best* partial,unsigned* ids){
     if(threadIdx.x==0)ids[blockIdx.x]=v.id;
 }
 
-constexpr int Batch=12, Prompt=64, Window=2048, Ring=Window+Prompt-1;
+constexpr int Batch = 16, Prompt = 128, Window = 2048, Ring = Window + Prompt - 1;
 struct Matrix {const unsigned long long* w; const __nv_fp8_e4m3* scales; const float* global;};
 struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
@@ -171,7 +171,7 @@ __global__ void project(Matrix m, const float *x, float *y) {
 template <int N, int M, int B> void project_rows(Matrix m, const float *x, float *y) {
     // Share input loads across rows. The longer down projection benefits
     // from more independent accumulators per warp on GB10.
-    if constexpr (B >= 32) {
+    if constexpr (B >= 16) {
         constexpr int tiles = B / 8;
         static_assert(B % 16 == 0 && M % 32 == 0);
         project<N, 8, 8, sizeof(Temp) / 4, true, tiles><<<M / 32 * tiles, 128>>>(m, x, y);
@@ -219,21 +219,28 @@ __global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool cent
         y[i] = residual ? y[i] + v : v;
     }
 }
+// Physical slots follow allocation order. Positions and the visible
+// attention history instead follow the path from the root to each node.
+struct Tree {
+    unsigned depth[Batch], parent[Batch], path[Batch][Batch], selected[Batch], count;
+};
 // The ring keeps the earliest window alive until the whole batch has read it.
-__global__ void qk(Temp* rows,float* cache,unsigned pos,bool rope) {
-    auto& row=rows[blockIdx.y];
-    pos+=blockIdx.y;
-    auto k=cache+512*(rope?pos%Ring:pos);
-    int h=blockIdx.x,t=threadIdx.x;
-    if(h>=34){
-        int i=256+(h-34)*64+t;
-        k[i]=row.kv[i];
+template <bool Branched>
+__global__ void qk(Temp *rows, float *cache, unsigned pos, bool rope, const Tree *tree) {
+    auto &row = rows[blockIdx.y];
+    unsigned slot = pos + blockIdx.y;
+    pos += Branched ? tree->depth[blockIdx.y] : blockIdx.y;
+    auto k = cache + 512 * (rope ? slot % Ring : slot);
+    int h = blockIdx.x, t = threadIdx.x;
+    if (h >= 34) {
+        int i = 256 + (h - 34) * 64 + t;
+        k[i] = row.kv[i];
         return;
     }
-    float* v=h<32?row.q+h*128:k+(h-32)*128;
-    const float* in=h<32?v:row.kv+(h-32)*128;
-    float a=in[t],b=in[64+t];
-    float inv=rsqrtf(reduce(a*a+b*b)/128+1.e-5f)*(h<32?3.87f:1.f);
+    float *v = h < 32 ? row.q + h * 128 : k + (h - 32) * 128;
+    const float *in = h < 32 ? v : row.kv + (h - 32) * 128;
+    float a = in[t], b = in[64 + t];
+    float inv = rsqrtf(reduce(a * a + b * b) / 128 + 1.e-5f) * (h < 32 ? 3.87f : 1.f);
     float c = 1, s = 0;
     if (rope)
         sincosf(pos * powf(500000.f, -t / 64.f), &s, &c);
@@ -243,10 +250,10 @@ __global__ void qk(Temp* rows,float* cache,unsigned pos,bool rope) {
 // The 32 partial sums cover two positions, four heads and the four
 // original 32-element slices. Fold over lanes, then combine the slices
 // in the original order (0 + 2) + (1 + 3).
-template <int K, int H>
+template <int K, int H, bool Branched>
 __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
-                     unsigned stride) {
-    unsigned p = pos + blockIdx.z;
+                     unsigned stride, const Tree *tree) {
+    unsigned p = pos + (Branched ? tree->depth[blockIdx.z] : blockIdx.z);
     unsigned n = local ? min(p + 1, unsigned(Window)) : p + 1;
     unsigned idx = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * K;
     if (idx >= n)
@@ -259,6 +266,9 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
 #pragma unroll
     for (int b = 0; b < K; b++) {
         unsigned key = j + min(unsigned(b), n - idx - 1);
+        if constexpr (Branched)
+            if (key >= pos)
+                key = pos + tree->path[blockIdx.z][key - pos];
         auto k = kv + 512 * (local ? key % Ring : key) + (h / 16) * 128;
 #pragma unroll
         for (int a = 0; a < 4; a++) {
@@ -276,12 +286,13 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
 }
 // Each warp handles a slice of a head. The prefix maximum can be computed in parallel;
 // the running normalizer and value updates retain their chronological order.
-template <int R>
+template <int R, bool Branched>
 __global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned stride, bool local,
-                            const float *dots) {
+                            const float *dots, const Tree *tree) {
     unsigned h = blockIdx.x, i = threadIdx.x;
     t += blockIdx.y;
-    pos += blockIdx.y;
+    unsigned base = pos;
+    pos += Branched ? tree->depth[blockIdx.y] : blockIdx.y;
     unsigned count = local ? min(pos + 1, unsigned(Window)) : pos + 1;
     unsigned start = pos + 1 - count;
     dots += (32 * blockIdx.y + h) * stride;
@@ -303,6 +314,9 @@ __global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned str
             if (n + r >= count)
                 break;
             unsigned j = start + n + r;
+            if constexpr (Branched)
+                if (j >= base)
+                    j = base + tree->path[blockIdx.y][j - base];
             auto k = kv + 512 * (local ? j % Ring : j) + (h / 16) * 128;
             float x = __shfl_sync(~0u, u, r), y = __shfl_sync(~0u, v, r);
 #pragma unroll
@@ -338,6 +352,7 @@ struct Workspace {
     float scratch[Scratch];
     Best partial[Batch*Groups];
     unsigned ids[Batch], draft[Batch];
+    Tree tree;
 };
 extern "C" size_t muse_workspace(){return sizeof(Workspace);}
 
@@ -349,7 +364,7 @@ __global__ void capture(const Temp *t, float *dst, int tap) {
 }
 
 // Share weights across prompt positions. Attention reads only the causal prefix.
-template <int B>
+template <int B, bool Branched = false>
 static void forward(Workspace *work, const Matrix &embedding, const Layer *layers, const unsigned *ids,
                     unsigned pos, float *features) {
     Temp *t = work->rows;
@@ -366,16 +381,18 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         project_rows<D, A, B>(m.gate, packed, t->gate);
         project_rows<D, 256, B>(m.k, packed, t->kv);
         project_rows<D, 256, B>(m.v, packed, t->kv + 256);
-        qk<<<dim3(38, B), 64>>>(t, m.kv, pos, local);
+        qk<Branched><<<dim3(38, B), 64>>>(t, m.kv, pos, local, &work->tree);
         // Keep the score scratch bounded even for a large prompt tile.
-        constexpr int chunk=B>Batch?8:B;
-        for(int offset=0;offset<B;offset+=chunk){
-            auto rows=t+offset;
-            unsigned start=pos+offset;
-            unsigned count=local?min(start+chunk,unsigned(Window)):start+chunk;
-            dot8<2,4><<<dim3((count+7)/8,8,chunk),128>>>(rows,m.kv,start,local,packed,count);
-            constexpr unsigned values=chunk>=8?2:1;
-            warp_attend<values><<<dim3(32,chunk),128/values>>>(rows,m.kv,start,count,local,packed);
+        constexpr int chunk = B > Batch ? 8 : B;
+        for (int offset = 0; offset < B; offset += chunk) {
+            auto rows = t + offset;
+            unsigned start = pos + offset;
+            unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
+            dot8<2, 4, Branched><<<dim3((count + 7) / 8, 8, chunk), 128>>>(rows, m.kv, start, local,
+                                                                           packed, count, &work->tree);
+            constexpr unsigned values = chunk >= 8 ? 2 : 1;
+            warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
+                                                                             local, packed, &work->tree);
         }
         pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
         project_rows<A,D,B>(m.out,packed,t->tmp);
@@ -407,37 +424,50 @@ static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
     best_token<<<1,256>>>(work->partial,work->ids);
     return cudaMemcpy(id,work->ids,sizeof(unsigned),cudaMemcpyDeviceToHost);
 }
-extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers,
-                        const __nv_bfloat16* final_norm,const Matrix* head,
-                        const unsigned* ids,unsigned pos,unsigned n,unsigned* next,float* logits,float* features){
-    if(!n || pos>8192 || n>8192-pos)return cudaErrorInvalidValue;
-    for(unsigned i=0;i<n;i++)if(ids[i]>=V)return cudaErrorInvalidValue;
-    unsigned last=0;
-    while(n){
-        unsigned count=1;
-        if(n>=Prompt){
-            count=Prompt;
-            forward<Prompt>(w,*embedding,layers,ids,pos,features);
-        }else if(n>=32){
-            count=32;
-            forward<32>(w,*embedding,layers,ids,pos,features);
-        }else if(n>=Batch){
-            count=Batch;
-            forward<Batch>(w,*embedding,layers,ids,pos,features);
-        }else if(n>=8){
-            count=8;
-            forward<8>(w,*embedding,layers,ids,pos,features);
-        }else if(n>=4){
-            count=4;
-            forward<4>(w,*embedding,layers,ids,pos,features);
-        }else if(n>=2){
-            count=2;
-            forward<2>(w,*embedding,layers,ids,pos,features);
-        }else forward<1>(w,*embedding,layers,ids,pos,features);
-        last=count-1;
-        ids+=count;pos+=count;n-=count;
+extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *layers,
+                        const __nv_bfloat16 *final_norm, const Matrix *head, const unsigned *ids,
+                        unsigned pos, unsigned n, unsigned *next, float *logits, float *features) {
+    if (!n || pos > 8192 || n > 8192 - pos)
+        return cudaErrorInvalidValue;
+    for (unsigned i = 0; i < n; i++)
+        if (ids[i] >= V)
+            return cudaErrorInvalidValue;
+    unsigned last = 0;
+    while (n) {
+        unsigned count = 1;
+        if (n >= Prompt) {
+            count = Prompt;
+            forward<Prompt>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 64) {
+            count = 64;
+            forward<64>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 32) {
+            count = 32;
+            forward<32>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= Batch) {
+            count = Batch;
+            forward<Batch>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 12) {
+            count = 12;
+            forward<12>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 8) {
+            count = 8;
+            forward<8>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 4) {
+            count = 4;
+            forward<4>(w, *embedding, layers, ids, pos, features);
+        } else if (n >= 2) {
+            count = 2;
+            forward<2>(w, *embedding, layers, ids, pos, features);
+        } else
+            forward<1>(w, *embedding, layers, ids, pos, features);
+        last = count - 1;
+        ids += count;
+        pos += count;
+        n -= count;
     }
-    if(auto e=cudaGetLastError())return e;
+    if (auto e = cudaGetLastError())
+        return e;
     return next||logits?predict(w,final_norm,*head,last,next,logits):cudaSuccess;
 }
 

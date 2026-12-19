@@ -20,7 +20,7 @@ const A: usize = 4096;
 const F: usize = 19968;
 const V: usize = 202048;
 const LIMIT: usize = 8192;
-const MAX_BLOCK: usize = 12;
+const MAX_BLOCK: usize = 16;
 
 #[repr(C)]
 struct Matrix {
@@ -438,8 +438,8 @@ fn complete(
     let mut proposed = 0;
     let mut accepted = 0;
 
-    // Widen only after two consecutive full blocks. Reset on every request.
-    let mut streak: usize = 0;
+    // A wider tree only pays when multiple levels tend to survive verification.
+    let mut adaptive_width = 8;
     if !eos(id) {
         generated.push(id);
     }
@@ -447,22 +447,20 @@ fn complete(
         let remaining = n - steps;
         let mut tokens = [0u32; MAX_BLOCK];
         let count = if let Some(draft) = session.draft.as_ref().filter(|_| remaining >= 2) {
-            let limit = draft.width.unwrap_or(if streak >= 3 {
-                MAX_BLOCK
-            } else if streak >= 2 {
-                8
+            let limit = remaining.min(draft.width.unwrap_or(adaptive_width));
+            let width = if (12..MAX_BLOCK).contains(&limit) {
+                12
             } else {
-                4
-            });
-            let width = if remaining.min(limit) == MAX_BLOCK {
-                MAX_BLOCK
-            } else {
-                1usize << remaining.min(limit).ilog2()
+                1usize << limit.ilog2()
             };
             let base = session.pos;
             written = written.max(base + width);
             let count = session.speculate(id, cached, width, &mut tokens)?;
-            streak = if count == width { streak + 1 } else { 0 };
+            if count >= 4 {
+                adaptive_width = MAX_BLOCK;
+            } else if count <= 2 {
+                adaptive_width = 8;
+            }
             cached = base;
             proposed += width - 1;
             accepted += count - 1;
@@ -540,26 +538,30 @@ mod tests {
 
         // Reuse the allocation; causal attention only sees the rewritten prefix.
         drop(session);
-        let prompt = ids.repeat(3);
+        // Distinct rows catch an incorrect stride between adjacent packed tiles.
+        let prompt: Vec<u32> = (0..160).map(|i| (i * 3751 + 783) * 29 % 199998).collect();
         let mut model = Session::load(dir, prompt.len())?;
         let mut serial = vec![0.; V];
-        for &id in &prompt[..17] {
-            model.step(id, None)?;
-        }
-        model.step(prompt[17], Some(&mut serial))?;
-        model.pos = 0;
-        for n in [1, 2, 4, 8, 12, 15, 18] {
+        let mut prior = 0;
+        for n in [1, 2, 4, 8, 12, 15, 18, 32, 64, 96, 128, 160] {
+            model.pos = prior;
+            for &id in &prompt[prior..n - 1] {
+                model.step(id, None)?;
+            }
+            model.step(prompt[n - 1], Some(&mut serial))?;
             model.pos = 0;
             model.run(&prompt[..n], None, Some(&mut logits))?;
+            assert!(
+                serial
+                    .iter()
+                    .zip(&logits)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                "mismatch at {n} positions"
+            );
             model.pos = 0;
             assert_eq!(model.next(&prompt[..n])?, greedy(&logits)?);
+            prior = n;
         }
-        assert!(
-            serial
-                .iter()
-                .zip(&logits)
-                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
-        );
         Ok(())
     }
 
@@ -583,7 +585,7 @@ mod tests {
             eprintln!("case={case} serial");
             let expected = generate(&mut m, &ids, 96, true)?;
             assert!(!expected.is_empty());
-            for width in [2, 4, 8, 12, 0] {
+            for width in [2, 4, 8, 12, 16, 0] {
                 assistant.width = (width != 0).then_some(width);
                 m.draft = Some(assistant);
                 eprintln!("case={case} width={width}");
@@ -633,10 +635,12 @@ mod tests {
         m.configure_draft(Some(Path::new(&path)), None)?;
         let prompt = [200000, 954, 7963, 323, 11197, 373];
         let mut anchor = m.next(&prompt)?;
+        let mut reference = Session::load(Path::new(&root), 128)?;
+        assert_eq!(reference.next(&prompt)?, anchor);
         let mut prev = 0;
         let mut verified = vec![vec![0.0f32; V]; MAX_BLOCK];
         let mut serial = vec![0.0f32; V];
-        for width in [12, 4, 2, 4, 8, 12] {
+        for width in [16, 4, 2, 12, 8, 16] {
             let mut ids = [0; MAX_BLOCK];
             let base = m.pos;
             let count = m.speculate(anchor, prev, width, &mut ids)?;
@@ -645,9 +649,8 @@ mod tests {
                     muse_copy_verified(m.work, width as u32, row as u32, values.as_mut_ptr())
                 })?;
             }
-            m.pos = base;
             for (values, &id) in verified.iter().zip(&ids[..count]) {
-                m.step(anchor, Some(&mut serial))?;
+                reference.step(anchor, Some(&mut serial))?;
                 assert!(
                     values
                         .iter()

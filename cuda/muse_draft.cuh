@@ -41,8 +41,14 @@ __global__ void rotate(Temp *t, float *kv, const BF *qn, const BF *kn, unsigned 
 }
 template <int B> void store_kv(Workspace *w, const Block &l, unsigned pos, int n, bool query) {
     float *k = l.kv + pos * 2048;
-    project<D, B, 1, 2048><<<KV / 8, 256>>>(l.k, w->scratch, k);
-    project<D, B, 1, 2048><<<KV / 8, 256>>>(l.v, w->scratch, k + KV);
+    if constexpr (B >= 16) {
+        constexpr int tiles = B / 8;
+        project<D, 8, 8, 2048, true, tiles><<<KV / 32 * tiles, 128>>>(l.k, w->scratch, k);
+        project<D, 8, 8, 2048, true, tiles><<<KV / 32 * tiles, 128>>>(l.v, w->scratch, k + KV);
+    } else {
+        project<D, B, 1, 2048><<<KV / 8, 256>>>(l.k, w->scratch, k);
+        project<D, B, 1, 2048><<<KV / 8, 256>>>(l.v, w->scratch, k + KV);
+    }
     rotate<<<dim3(query ? 40 : 8, n), 64>>>(w->rows, k, l.qn, l.kn, pos);
 }
 // Only new, verified target states are committed. Padded slots and rejected
@@ -51,7 +57,11 @@ template <int B>
 void context(Workspace *w, const Weights &weights, const Block *blocks, const float *features,
              unsigned start, unsigned n) {
     pack_context<B><<<dim3(Features / 512, B), 128>>>(features + start * Features, n, w->scratch);
-    if constexpr (B == 12)
+    static_assert(B * Features <= Scratch);
+    if constexpr (B >= 16)
+        project<Features, 8, 8, sizeof(Temp) / 4, true, B / 8>
+            <<<D / 32 * (B / 8), 128>>>(weights.fc, w->scratch, w->rows->tmp);
+    else if constexpr (B == 12)
         project<Features, B, 2><<<D / 8, 128>>>(weights.fc, w->scratch, w->rows->tmp);
     else
         project<Features, B><<<D / 8, 256>>>(weights.fc, w->scratch, w->rows->tmp);
@@ -168,42 +178,16 @@ __global__ void selector_hidden(const BF *weights, Temp *t) {
     if (!lane)
         t[r].gate[i] = a;
 }
-__global__ void choose(Temp *t, const Best *candidates, unsigned *ids, unsigned anchor, unsigned n,
-                       const BF *pred, const BF *succ) {
-    unsigned lane = threadIdx.x % 32, k = threadIdx.x / 32;
-    __shared__ unsigned previous;
-    __shared__ Best scores[K];
-    if (!threadIdx.x)
-        previous = ids[0] = anchor;
-    __syncthreads();
-    for (unsigned r = 1; r < n; r++) {
-        Best v = candidates[r * K + k];
-        float a = 0;
-        if (v.id < V) {
-#pragma unroll
-            for (int j = lane; j < 256; j += 32)
-                a += float(pred[previous * 256 + j]) * t[r].gate[j] * float(succ[v.id * 256 + j]);
-        }
-        float score = sum(a) + v.value;
-        if (!lane)
-            scores[k] = {score, v.id};
-        __syncthreads();
-        if (!threadIdx.x) {
-            Best best = scores[0];
-            for (int i = 1; i < K; i++)
-                best = better(best, scores[i]);
-            previous = ids[r] = best.id < V ? best.id : Mask;
-        }
-        __syncthreads();
-    }
-}
 template <int B> float *head_scores(Workspace *w, Matrix head, const BF *weight) {
     auto t = w->rows;
     norm<<<B, 256>>>(t->x, weight, t->norm, false, false);
     pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->norm, w->scratch);
     static_assert((V + D) * B <= Scratch);
     auto output = w->scratch + D * B;
-    project<D, B, 1, V><<<V / 8, 256>>>(head, w->scratch, output);
+    if constexpr (B == 16)
+        project<D, 8, 8, V, true, 2><<<V / 16, 128>>>(head, w->scratch, output);
+    else
+        project<D, B, 1, V><<<V / 8, 256>>>(head, w->scratch, output);
     return output;
 }
 template <int B> void head_ids(Workspace *w, Matrix head, const BF *weight, unsigned *dest) {
@@ -211,15 +195,104 @@ template <int B> void head_ids(Workspace *w, Matrix head, const BF *weight, unsi
     best_chunk<<<dim3(Groups, B), 256>>>(output, w->partial);
     best_token<<<B, 256>>>(w->partial, dest);
 }
-__global__ void verify(unsigned *ids, const unsigned *draft, int n) {
-    for (int i = 1; i < n; i++) {
-        if (ids[i - 1] != draft[i]) {
-            for (int j = i; j < n; j++)
-                ids[j] = ~0u;
-            break;
+// Expand one new node at a time. The frontier contains normalized log
+// probabilities of complete paths, not independent scores from each depth.
+__global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor, unsigned n,
+                       const BF *pred, const BF *succ, Tree *tree) {
+    const unsigned lane = threadIdx.x % 32, k = threadIdx.x / 32;
+    __shared__ float score[K], frontier[Batch * K], path_score[Batch];
+    if (!threadIdx.x) {
+        ids[0] = anchor;
+        tree->depth[0] = tree->path[0][0] = 0;
+        path_score[0] = 0;
+    }
+    __syncthreads();
+    for (unsigned node = 0; node + 1 < n; node++) {
+        unsigned r = tree->depth[node] + 1;
+        Best v = top[r * K + k];
+        float a = 0;
+        if (v.id < V) {
+#pragma unroll
+            for (int j = lane; j < 256; j += 32)
+                a += float(pred[ids[node] * 256 + j]) * t[r].gate[j] * float(succ[v.id * 256 + j]);
         }
+        // Flatten only the draft distribution to keep alternative paths
+        // in the beam. The target still uses a full greedy comparison.
+        float edge = (sum(a) + v.value) / 1.5f;
+        if (!lane)
+            score[k] = isfinite(edge) ? edge : -1.e20f;
+        __syncthreads();
+        if (!k) {
+            float x = lane < K ? score[lane] : -CUDART_INF_F;
+            float hi = x;
+            for (int s = 16; s; s /= 2)
+                hi = fmaxf(hi, __shfl_xor_sync(~0u, hi, s));
+            float z = logf(sum(expf(x - hi)));
+            if (lane < K)
+                frontier[node * K + lane] = path_score[node] + (x - hi) - z;
+            __syncwarp();
+            Best best = {-CUDART_INF_F, V};
+            for (unsigned i = lane; i < (node + 1) * K; i += 32)
+                best = better(best, {frontier[i], i});
+            for (int s = 16; s; s /= 2)
+                best = better(best,
+                              {__shfl_down_sync(~0u, best.value, s), __shfl_down_sync(~0u, best.id, s)});
+            if (!lane) {
+                unsigned parent = best.id / K, child = node + 1;
+                unsigned depth = tree->depth[parent] + 1;
+                auto choice = top[depth * K + best.id % K];
+                ids[child] = choice.id < V ? choice.id : Mask;
+                frontier[best.id] = -CUDART_INF_F;
+                path_score[child] = best.value;
+                tree->parent[child] = parent;
+                tree->depth[child] = depth;
+                for (unsigned i = 0; i < depth; i++)
+                    tree->path[child][i] = tree->path[parent][i];
+                tree->path[child][depth] = child;
+            }
+        }
+        __syncthreads();
     }
 }
+
+__global__ void follow(Tree *tree, unsigned *ids, const unsigned *draft, unsigned n) {
+    unsigned node = 0, count = 0;
+    for (;;) {
+        // Children are allocated after their parent, so writes cannot
+        // overwrite the prediction at a node we have yet to visit.
+        unsigned next = ids[node];
+        tree->selected[count] = node;
+        ids[count++] = next;
+        unsigned child = node + 1;
+        while (child < n && (tree->parent[child] != node || draft[child] != next))
+            child++;
+        if (child == n)
+            break;
+        node = child;
+    }
+    tree->count = count;
+    for (unsigned i = count; i < n; i++)
+        ids[i] = ~0u;
+}
+
+struct Caches {
+    float *layer[52];
+};
+// One thread owns a fixed feature/channel through the entire copy. The
+// source indices are strictly increasing, so this compaction is in-place.
+__global__ void compact(Caches kv, float *features, const Tree *tree, unsigned pos) {
+    const int layer = blockIdx.x;
+    const bool cache = layer < 52, local = cache && layer % 4 != 3;
+    auto data = reinterpret_cast<float4 *>(cache ? kv.layer[layer] : features + (layer - 52) * 512);
+    data += threadIdx.x;
+    const int stride = cache ? 128 : Features / 4;
+    for (unsigned i = 1; i < tree->count; i++) {
+        unsigned src = pos + tree->selected[i], dst = pos + i;
+        if (src != dst)
+            data[(local ? dst % Ring : dst) * stride] = data[(local ? src % Ring : src) * stride];
+    }
+}
+
 template <int B>
 void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights, const Block *blocks,
              unsigned pos, unsigned anchor) {
@@ -252,15 +325,19 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
     shortlist<false><<<dim3(Stripes, B), 256>>>(logits, nullptr, partial);
     shortlist<true><<<dim3(1, B), 256>>>(nullptr, partial, w->partial);
     selector_hidden<<<dim3(32, B), 256>>>(weights.projection, t);
-    choose<<<1, K * 32>>>(t, w->partial, w->draft, anchor, B, weights.pred, weights.succ);
+    branch<<<1, K * 32>>>(t, w->partial, w->draft, anchor, B, weights.pred, weights.succ, &w->tree);
 }
 template <int B>
 void run(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const BF *norm,
          const Weights &weights, const Block *blocks, float *features, unsigned pos, unsigned anchor) {
     propose<B>(w, embedding, head, weights, blocks, pos, anchor);
-    forward<B>(w, embedding, layers, nullptr, pos, features);
+    forward<B, true>(w, embedding, layers, nullptr, pos, features);
     head_ids<B>(w, head, norm, w->ids);
-    verify<<<1, 1>>>(w->ids, w->draft, B);
+    follow<<<1, 1>>>(&w->tree, w->ids, w->draft, B);
+    Caches kv;
+    for (int i = 0; i < 52; i++)
+        kv.layer[i] = layers[i].kv;
+    compact<<<52 + Features / 512, 128>>>(kv, features, &w->tree, pos);
 }
 } // namespace mgdraft
 extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *head, const Layer *layers,
@@ -270,13 +347,18 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
     using namespace mgdraft;
     unsigned start = std::max(prev, pos > Window ? pos - Window : 0u);
     while (start < pos) {
-        unsigned n = pos - start >= 12 ? 12 : std::min(8u, pos - start);
+        unsigned left = pos - start;
+        unsigned n = left >= 64 ? 64 : left >= 16 ? 16 : left >= 12 ? 12 : std::min(8u, left);
         if (n == 1)
             context<1>(w, *weights, blocks, features, start, n);
         else if (n == 2)
             context<2>(w, *weights, blocks, features, start, n);
         else if (n <= 4)
             context<4>(w, *weights, blocks, features, start, n);
+        else if (n == 64)
+            context<64>(w, *weights, blocks, features, start, n);
+        else if (n == 16)
+            context<16>(w, *weights, blocks, features, start, n);
         else if (n == 12)
             context<12>(w, *weights, blocks, features, start, n);
         else
@@ -284,7 +366,9 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
         start += n;
     }
 #define RUN(B) run<B>(w, *embedding, *head, layers, norm, *weights, blocks, features, pos, anchor)
-    if (width == 12)
+    if (width == 16)
+        RUN(16);
+    else if (width == 12)
         RUN(12);
     else if (width == 8)
         RUN(8);
@@ -304,6 +388,9 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
 extern "C" int muse_copy_verified(Workspace *w, unsigned width, unsigned row, float *out) {
     if (row >= width || width > Batch)
         return cudaErrorInvalidValue;
+    auto rc = cudaMemcpy(&row, w->tree.selected + row, sizeof(unsigned), cudaMemcpyDeviceToHost);
+    if (rc != cudaSuccess)
+        return rc;
     auto logits = w->scratch + width * D + row * V;
     cap<<<Groups, 256>>>(logits);
     return cudaMemcpy(out, logits, V * sizeof(float), cudaMemcpyDeviceToHost);
