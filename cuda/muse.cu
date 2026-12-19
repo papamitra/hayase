@@ -309,7 +309,23 @@ __global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned str
             prev = peak;
         float u = expf(prev - p), v = expf(score - p);
         peak = __shfl_sync(~0u, p, 31);
-#pragma unroll 8
+        // A full, contiguous history tile needs neither a tree lookup nor a ring
+        // wrap per value. Expose all loads while preserving the recurrence order.
+        unsigned first = local ? (start + n) % Ring : start + n;
+        if (n + 32 <= count && (!Branched || start + n + 32 <= base) &&
+            (!local || first + 32 <= Ring)) {
+            auto values = kv + 512 * first + (h / 16) * 128 + 256 + i;
+#pragma unroll
+            for (int r = 0; r < 32; r++) {
+                float x = __shfl_sync(~0u, u, r), y = __shfl_sync(~0u, v, r);
+#pragma unroll
+                for (int b = 0; b < R; b++)
+                    a[b] = a[b] * x + values[512 * r + b * 128 / R] * y;
+                z = z * x + y;
+            }
+            continue;
+        }
+#pragma unroll 1
         for (int r = 0; r < 32; r++) {
             if (n + r >= count)
                 break;
@@ -390,7 +406,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
             dot8<2, 4, Branched><<<dim3((count + 7) / 8, 8, chunk), 128>>>(rows, m.kv, start, local,
                                                                            packed, count, &work->tree);
-            constexpr unsigned values = chunk >= 8 ? 2 : 1;
+            constexpr unsigned values = chunk == 16 ? 4 : chunk >= 8 ? 2 : 1;
             warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
                                                                              local, packed, &work->tree);
         }
