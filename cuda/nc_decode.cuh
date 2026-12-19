@@ -106,6 +106,26 @@ __device__ void delta(const float* state,float* next,const float* q,const float*
 // Write it directly to the rollback slot, and the last one to the live state.
 template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc::B* k,const nc::B* v,History* h) {
     int i=blockIdx.x*256+threadIdx.x;
+    if constexpr(Batch>=32){
+        // Only the final three raw activations survive a prompt convolution.
+        int d=i<3072?i:i<12288?i-3072:i-12288;
+        float* x=(i<3072?s->q:i<12288?s->k:s->v)+d;
+        float* tail=(i<3072?h->q:i<12288?h->k:h->v)+3*d;
+        auto w=(i<3072?q:i<12288?k:v)+4*d;
+        float a=tail[0],b=tail[1],c=tail[2];
+        #pragma unroll 8
+        for(int j=0;j<Batch;j++){
+            float& z=x[j*(sizeof(Scratch)/4)];
+            float t=z*__bfloat162float(w[3]);
+            t+=a*__bfloat162float(w[0]);
+            t+=b*__bfloat162float(w[1]);
+            t+=c*__bfloat162float(w[2]);
+            a=b;b=c;c=z;
+            z=t*sigmoid(t);
+        }
+        tail[0]=a;tail[1]=b;tail[2]=c;
+        return;
+    }
     const History* prev=h;
     #pragma unroll 1
     for(int j=0;j<Batch;j++) {
@@ -116,6 +136,53 @@ template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc
         else conv(s[j].v,v,prev->v,next->v,i-12288);
         prev=next;
     }
+}
+// Adjacent value channels share the same keys, query and decay.
+// Keep each channel's recurrence and dot products in their original order.
+template<int Batch,int Channels>
+__global__ void prompt_delta(Scratch* s,const B* a,const B* bias,History* h){
+    int base=(blockIdx.x*4+threadIdx.x/32)*Channels,head=base/64,lane=threadIdx.x%32;
+    float state[Channels][4];
+    for(int c=0;c<Channels;c++)
+        for(int i=0;i<4;i++)state[c][i]=h->state[(base+c)*128+i*32+lane];
+    #pragma unroll 1
+    for(int j=0;j<Batch;j++){
+        float z=s[j].decay[head]+__bfloat162float(bias[head]);
+        float dt=fmaxf(z,0.f)+log1pf(expf(-fabsf(z)));
+        float forget=expf(-expf(__bfloat162float(a[head]))*dt);
+        for(int c=0;c<Channels;c++)
+            for(int i=0;i<4;i++)state[c][i]*=forget;
+        #pragma unroll
+        for(int step=0;step<3;step++){
+            int b=head*3+step;
+            float key[4],ss=0,dot[Channels]={};
+            for(int i=0;i<4;i++){
+                key[i]=s[j].k[b*128+lane+32*i];
+                ss+=key[i]*key[i];
+                for(int c=0;c<Channels;c++)dot[c]+=state[c][i]*key[i];
+            }
+            float inv=rsqrtf(warp_all(ss)+1e-6f);
+            float beta=sigmoid(s[j].beta[b]);
+            for(int c=0;c<Channels;c++){
+                float change=(s[j].v[b*64+base%64+c]-warp_all(dot[c])*inv)*beta*inv;
+                for(int i=0;i<4;i++)state[c][i]+=change*key[i];
+            }
+        }
+        float ss=0,dot[Channels]={};
+        for(int i=0;i<4;i++){
+            float u=s[j].q[head*128+lane+32*i];
+            ss+=u*u;
+            for(int c=0;c<Channels;c++)dot[c]+=u*state[c][i];
+        }
+        float inv=rsqrtf(128.f*(warp_all(ss)+1e-6f));
+        for(int c=0;c<Channels;c++){
+            float result=warp_all(dot[c])*inv;
+            float gate=s[j].gate[base+c];
+            if(!lane)s[j].attention[base+c]=result*gate*sigmoid(gate);
+        }
+    }
+    for(int c=0;c<Channels;c++)
+        for(int i=0;i<4;i++)h->state[(base+c)*128+i*32+lane]=state[c][i];
 }
 template<int Batch> __global__ void delta_scan(Scratch* s,const B* a,const B* bias,History* h) {
     const History* prev=h;
@@ -1069,7 +1136,8 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
         }
         conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
-        delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
+        if constexpr(Batch>=32)prompt_delta<Batch,2><<<192,128>>>(s,m->a,m->bias,h);
+        else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
         batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
