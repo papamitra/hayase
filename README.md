@@ -1,6 +1,6 @@
 # Hayase
 
-[日本語](README_ja.md) · [Configuration](CONFIGURATION.md) · [Changelog](CHANGELOG.md)
+[日本語](README_ja.md) · [Changelog](CHANGELOG.md)
 
 Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
@@ -57,8 +57,6 @@ export HAYASE_CHAT_BACKEND=recipe
 For optional refusal suppression with DeepSeek Flash 1214, use the bundled vector by adding `--uncensor assets/abl/v41-1214-mrfakename.abl` at startup.
 
 Check `GET /health` at `http://127.0.0.1:8091`. Use `HAYASE_API_KEY` as the bearer token for `/v1/models` and `/v1/chat/completions`. Thinking is on by default.
-
-See the [configuration guide](CONFIGURATION.md) for Quality presets, sampling, tools, images and refusal suppression.
 
 ## License
 

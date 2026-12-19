@@ -1,6 +1,6 @@
 # Hayase
 
-[English](README.md) · [設定ガイド](CONFIGURATION_ja.md) · [変更履歴](CHANGELOG_ja.md)
+[English](README.md) · [変更履歴](CHANGELOG_ja.md)
 
 HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジンである。
 
@@ -57,8 +57,6 @@ export HAYASE_CHAT_BACKEND=recipe
 DeepSeek Flash 1214で拒否抑制を使う場合は、起動時に同梱のベクトルを `--uncensor assets/abl/v41-1214-mrfakename.abl` で指定する。
 
 `http://127.0.0.1:8091/health` で起動を確認できる。`/v1/models` と `/v1/chat/completions` には `HAYASE_API_KEY` をBearerトークンとして指定する。思考モードは既定で有効。
-
-Qualityプリセット、サンプリング、ツール、画像入力、拒否抑制については[設定ガイド](CONFIGURATION_ja.md)を参照。
 
 ## ライセンス
 

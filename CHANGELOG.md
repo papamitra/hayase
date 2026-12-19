@@ -17,7 +17,7 @@
 
 ### Upgrading from 0.3.2
 
-Update the binary and presets together. Older binaries require an integer for `ssd_skip_coverage_pct`. Existing integer overrides still work. Replace removed preset paths in `--config` and `extends` with `r9700.toml` or `gb10.toml` for Default, or the corresponding `-quality.toml` file for full routing without a DSpark requirement. Check the effective settings with `--print-config`. See the [configuration guide](CONFIGURATION.md) for migration options.
+Update the binary and presets together. Older binaries require an integer for `ssd_skip_coverage_pct`. Existing integer overrides still work. Replace removed preset paths in `--config` and `extends` with `r9700.toml` or `gb10.toml` for Default, or the corresponding `-quality.toml` file for full routing without a DSpark requirement. Check the effective settings with `--print-config`.
 
 ## 0.3.2 (2026-12-15)
 
