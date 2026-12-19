@@ -259,7 +259,7 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
 // warp_sum. Each result is broadcast to 32/Count consecutive lanes.
 template<int Span=16,int Count>
 __device__ __forceinline__ float fold(float (&v)[Count]){
-    static_assert(Count==16 || Count==32);
+    static_assert(Count==8 || Count==16 || Count==32);
     constexpr int gap=32/Count;
     unsigned lane=threadIdx.x&31;
     if constexpr(Span>=gap) {
@@ -270,7 +270,10 @@ __device__ __forceinline__ float fold(float (&v)[Count]){
             v[i]=(lane&Span?y:x)+z;
         }
         return fold<Span/2>(v);
-    } else if constexpr(Span==1) return v[0]+__shfl_xor_sync(~0u,v[0],1);
+    } else if constexpr(Span>0) {
+        v[0]+=__shfl_xor_sync(~0u,v[0],Span);
+        return fold<Span/2>(v);
+    }
     else return v[0];
 }
 // Share the key across a prompt tile or an MTP verification group.
@@ -1439,16 +1442,25 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
             }
         }
     }
-    __shared__ float tmp[128][33];
+    // Transpose two routes per barrier. Each warp reduces four outputs
+    // of both routes in parallel, using the original order over columns.
+    __shared__ float tmp[2][128][33];
     #pragma unroll
-    for(int t=0;t<T;t++){
+    for(int t=0;t<T;t+=2){
         if(first+t>=len)return;
         if(t)__syncthreads();
-        for(int k=0;k<4;k++)tmp[lane*4+k][col]=acc[t][k];
+        #pragma unroll
+        for(int r=0;r<2;r++)
+            for(int k=0;k<4;k++)tmp[r][lane*4+k][col]=acc[t+r][k];
         __syncthreads();
-        for(int k=0;k<4;k++){
-            float sum=warp_sum(tmp[col*4+k][lane]);
-            if(!lane)s[ids[t]/10].parts[ids[t]%10*768+blockIdx.x*128+col*4+k]=sum;
+        float dot[8];
+        #pragma unroll
+        for(int k=0;k<8;k++)dot[k]=tmp[k/4][col*4+k%4][lane];
+        float sum=nc::fold(dot);
+        #pragma unroll
+        for(int r=0;r<2;r++){
+            if(lane/16==r && lane%4==0 && first+t+r<len)
+                s[ids[t+r]/10].parts[ids[t+r]%10*768+blockIdx.x*128+col*4+(lane/4)%4]=sum;
         }
     }
 }
