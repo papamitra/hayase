@@ -23,7 +23,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const MODEL: &str = "hayase-nemochonk-nano-95b-a7b";
-const CONTEXT: usize = 32768;
+
 struct Api {
     key: String,
     tokenizer: Tekken,
@@ -34,6 +34,7 @@ struct Api {
 }
 struct Job {
     ids: Vec<u32>,
+    boundary: usize,
     limit: usize,
     settings: crate::sampling::Sampling,
     tools: bool,
@@ -58,7 +59,7 @@ fn content(v: &Value) -> Result<String> {
         _ => Err("invalid message content".into()),
     }
 }
-fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool)> {
+fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool, usize)> {
     let mut ids = vec![1];
     let effort = match req["reasoning_effort"].as_str() {
         Some("low" | "minimal" | "none") => "low",
@@ -67,6 +68,7 @@ fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool)> {
     };
     let tools =
         req["tool_choice"] != "none" && req["tools"].as_array().is_some_and(|v| !v.is_empty());
+    let mut boundary = 0;
     let mut first = true;
     for m in req["messages"].as_array().ok_or("missing messages")? {
         let text = content(&m["content"])?;
@@ -87,6 +89,7 @@ fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool)> {
                     ids.push(36);
                     ids.extend(t.encode(&format!(r#"{{"reasoning_effort": "{effort}"}}"#))?);
                     ids.push(37);
+                    boundary = ids.len();
                     first = false;
                 }
                 ids.push(3);
@@ -113,14 +116,14 @@ fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool)> {
             }
             _ => return Err("unsupported role".into()),
         }
-        if ids.len() >= CONTEXT {
+        if ids.len() >= SERVER_CONTEXT {
             return Err("context overflow".into());
         }
     }
     if first {
         return Err("missing user message".into());
     }
-    Ok((ids, tools))
+    Ok((ids, tools, boundary))
 }
 
 fn authorized(api: &Api, headers: &HeaderMap) -> bool {
@@ -137,7 +140,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 async fn health(State(api): State<Arc<Api>>) -> Json<Value> {
     Json(
-        json!({"status":"ok","model":MODEL,"busy":api.slot.available_permits()==0,"uncensor":api.edited,"context":CONTEXT}),
+        json!({"status":"ok","model":MODEL,"busy":api.slot.available_permits()==0,"uncensor":api.edited,"context":SERVER_CONTEXT}),
     )
 }
 async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Response {
@@ -161,12 +164,12 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         Ok(value) => value,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let (ids, tools) = match prompt(&api.tokenizer, &req) {
+    let (ids, tools, boundary) = match prompt(&api.tokenizer, &req) {
         Ok(p) => p,
         Err(_) => {
             return error(
                 StatusCode::BAD_REQUEST,
-                "Expected text messages with a user turn below 32768 tokens",
+                "Expected text messages with a user turn below 262144 tokens",
             );
         }
     };
@@ -174,7 +177,7 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         .as_u64()
         .or_else(|| req["max_tokens"].as_u64())
         .unwrap_or(4096) as usize;
-    let limit = limit.min(CONTEXT - ids.len());
+    let limit = limit.min(SERVER_CONTEXT - ids.len());
     if limit == 0 {
         return error(StatusCode::BAD_REQUEST, "No output space");
     }
@@ -188,6 +191,7 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     let job = Job {
         settings,
         ids,
+        boundary,
         limit,
         tools,
         number,
@@ -303,37 +307,162 @@ impl Output {
 }
 // DSH may omit reasoning from the next turn. Preserve the state just
 // before the answer as well as the live continuation. KV is append-only.
+// A restore after an unrelated request must also restore the attention rows.
+// The recurrent state alone is valid only while those rows are still live.
 struct Prefix {
     ids: Vec<u32>,
+    capacity: usize,
     states: Vec<(Ptr, Buffer)>,
+    rows: Vec<(Ptr, Buffer, usize)>,
 }
 impl Prefix {
-    fn new(session: &Session) -> Result<Self> {
+    fn new(session: &Session, capacity: usize) -> Result<Self> {
         let mut states = Vec::new();
+        let mut rows = Vec::new();
+        let mut attention = |kv, keys| -> Result<()> {
+            for (ptr, stride) in [(kv, 512 * 4), (keys, 128 * 4)] {
+                rows.push((ptr, Buffer::new(capacity * stride)?, stride));
+            }
+            Ok(())
+        };
         for stage in &session.model.stages {
-            if stage.mixer.as_ref().is_some_and(|m| !m.cq.is_null()) {
-                states.push((stage.state, Buffer::new(unsafe { nc_history_bytes() })?));
+            if let Some(m) = &stage.mixer {
+                if m.cq.is_null() {
+                    attention(stage.state, m.keys)?;
+                } else {
+                    states.push((stage.state, Buffer::new(unsafe { nc_history_bytes() })?));
+                }
             }
         }
         if let Some(m) = &session.model.mtp {
+            attention(m.cache, m.mixer.keys)?;
             states.push((m.last, Buffer::new(3072 * 4)?));
             states.push((m.list, Buffer::new(2048 * 4)?));
         }
         Ok(Self {
             ids: Vec::new(),
+            capacity,
             states,
+            rows,
         })
     }
-    fn copy(&self, restore: bool) -> Result<()> {
-        for (live, backup) in &self.states {
+    fn copy(&self, restore: bool, start: usize, len: usize) -> Result<()> {
+        let transfer = |live: Ptr, backup: &Buffer, offset: usize, bytes| {
             let (dst, src) = if restore {
-                (*live, backup.0)
+                (live, backup.0)
             } else {
-                (backup.0, *live)
+                (backup.0, live)
             };
-            ok(unsafe { super::super::cudaMemcpy(dst, src, backup.1, 3) })?;
+            ok(unsafe {
+                super::super::cudaMemcpy(dst.byte_add(offset), src.byte_add(offset), bytes, 3)
+            })
+        };
+        for (live, backup) in &self.states {
+            transfer(*live, backup, 0, backup.1)?;
+        }
+        for (live, backup, stride) in &self.rows {
+            transfer(*live, backup, start * stride, (len - start) * stride)?;
         }
         Ok(())
+    }
+    fn save(&mut self, ids: &[u32]) -> Result<()> {
+        // A continuing prompt only adds rows to its immutable prefix.
+        let offset = if ids.starts_with(&self.ids) {
+            self.ids.len()
+        } else {
+            0
+        };
+        self.ids.clear();
+        self.copy(false, offset, ids.len())?;
+        self.ids.extend_from_slice(ids);
+        Ok(())
+    }
+}
+
+struct Checkpoints {
+    system: Option<Prefix>,
+    recent: Vec<Prefix>,
+}
+impl Checkpoints {
+    fn new(session: &Session) -> Self {
+        // Bound optional storage on shared-memory GPUs. Keep room for the OS
+        // and graph creation. Retry smaller slots before disabling reuse.
+        let allocate = |mut n: usize| {
+            while n >= 2048 {
+                if crate::memory::host_available() > (5usize << 30) + n * 9 * 640 * 4
+                    && let Ok(slot) = Prefix::new(session, n)
+                {
+                    return Some(slot);
+                }
+                n /= 2;
+            }
+            None
+        };
+        let system = allocate(session.model.context.min(65536));
+        let recent = (0..2)
+            .map_while(|_| allocate(session.model.context))
+            .collect();
+        Self { system, recent }
+    }
+    fn prepare(
+        &mut self,
+        session: &mut Session,
+        ids: &[u32],
+        boundary: usize,
+        history: &[u32],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<usize> {
+        // Leave at least one token for computing the next distribution.
+        let matches = |prefix: &[u32]| {
+            !prefix.is_empty() && prefix.len() < ids.len() && ids.starts_with(prefix)
+        };
+        let live = if history.len() == session.pos as usize && matches(history) {
+            history.len()
+        } else {
+            0
+        };
+        let best = self
+            .system
+            .iter()
+            .chain(&self.recent)
+            .filter(|p| p.ids.len() > live && matches(&p.ids))
+            .max_by_key(|p| p.ids.len());
+        let cache = if let Some(p) = best {
+            p.copy(true, 0, p.ids.len())?;
+            session.pos = p.ids.len() as u32;
+            p.ids.len()
+        } else {
+            if live == 0 {
+                session.reset_chat()?;
+            }
+            live
+        };
+        let mut start = cache;
+        if let Some(slot) = &mut self.system {
+            let end = boundary.min(slot.capacity);
+            if start < end {
+                session.prompt_until(&ids[start..end], false, &cancelled)?;
+                slot.save(&ids[..end])?;
+                start = end;
+            }
+        }
+        // Refresh a continuing conversation in place. Otherwise evict LRU.
+        let index = self
+            .recent
+            .iter()
+            .rposition(|p| matches(&p.ids))
+            .unwrap_or(0);
+        if let Some(slot) = self.recent.get_mut(index) {
+            let end = (ids.len() - 1).min(slot.capacity);
+            if start < end {
+                session.prompt_until(&ids[start..end], false, &cancelled)?;
+                slot.save(&ids[..end])?;
+                start = end;
+            }
+            self.recent[index..].rotate_left(1);
+        }
+        session.prompt_until(&ids[start..], true, cancelled)?;
+        Ok(cache)
     }
 }
 impl Session {
@@ -352,36 +481,12 @@ impl Session {
         t: &Tekken,
         job: &Job,
         history: &mut Vec<u32>,
-        prefix: &mut Option<Prefix>,
+        prefix: &mut Checkpoints,
         sampler: &mut Sampler,
     ) -> Result<()> {
         let input = job.ids.len();
-        let cache = if !history.is_empty()
-            && history.len() == self.pos as usize
-            && input > history.len()
-            && job.ids.starts_with(history)
-        {
-            history.len()
-        } else if let Some(saved) = prefix
-            .as_ref()
-            .filter(|p| !p.ids.is_empty() && input > p.ids.len() && job.ids.starts_with(&p.ids))
-        {
-            saved.copy(true)?;
-            self.pos = saved.ids.len() as u32;
-            saved.ids.len()
-        } else {
-            self.reset_chat()?;
-            0
-        };
+        let cache = prefix.prepare(self, &job.ids, job.boundary, history, || job.tx.is_closed())?;
         history.clear();
-        if let Some(p) = prefix.as_mut() {
-            p.ids.clear();
-        }
-        self.prompt_until(&job.ids[cache..], || job.tx.is_closed())?;
-        if let Some(saved) = prefix.as_mut() {
-            saved.copy(false)?;
-            saved.ids.clone_from(&job.ids);
-        }
         history.extend_from_slice(&job.ids);
         let mut output = Output::default();
         let greedy = job.settings.is_greedy();
@@ -468,7 +573,7 @@ pub(super) fn serve(
         }
     });
     let mut history = Vec::new();
-    let mut prefix = Prefix::new(&session).ok();
+    let mut prefix = Checkpoints::new(&session);
     while let Some(job) = jobs.blocking_recv() {
         if session
             .respond(
@@ -487,6 +592,93 @@ pub(super) fn serve(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires GB10 and NC_MODEL"]
+    fn nc_chat_resume() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let tokenizer = Tekken::load(&root.join("tekken.json"))?;
+        let request = |user: &str| {
+            json!({
+                "messages":[{"role":"system","content":" test".repeat(2300)},{"role":"user","content":user}],
+                "tools":[{"type":"function","function":{"name":"example","parameters":{"type":"object"}}}]
+            })
+        };
+        let (a, _, boundary) = prompt(&tokenizer, &request("List three colors."))?;
+        let (b, _, other) = prompt(&tokenizer, &request("What is two plus two?"))?;
+        assert_eq!(boundary, other);
+        assert!(boundary > 2048 && a[..boundary] == b[..boundary]);
+        let mut loader = Loader::open(root)?;
+        loader.context = SERVER_CONTEXT;
+        loader.depth = 2;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let mut checkpoints = Checkpoints::new(&engine);
+        assert_eq!(checkpoints.recent.len(), 2);
+        let mut run = |ids: &[u32], expected: Option<usize>| -> Result<_> {
+            let start = std::time::Instant::now();
+            if let Some(hit) = expected {
+                let n = checkpoints.prepare(&mut engine, ids, boundary, &[], || false)?;
+                assert_eq!(n, hit);
+            } else {
+                engine.reset_chat()?;
+                engine.prompt(ids)?;
+            }
+            let mut logits = vec![0f32; 262144];
+            ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;
+            assert!(logits.iter().all(|x| x.is_finite()));
+            eprintln!(
+                "tokens={} cached={expected:?} ttft={:.4}",
+                ids.len(),
+                start.elapsed().as_secs_f64()
+            );
+            let mut output = Vec::new();
+            engine.generate_chat(16, true, None, |id| {
+                output.push(id);
+                Ok(())
+            })?;
+            Ok((
+                logits.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                output,
+            ))
+        };
+        let cold = run(&a, None)?;
+        let cold_b = run(&b, None)?;
+        assert!(cold == run(&a, Some(0))?);
+        assert!(cold_b == run(&b, Some(boundary))?);
+        assert!(cold == run(&a, Some(a.len() - 1))?);
+        let mut continued = a.clone();
+        continued.extend_from_slice(&[2, 3, 1234, 4]);
+        let reference = run(&continued, None)?;
+        assert!(reference == run(&continued, Some(a.len() - 1))?);
+        assert!(cold_b == run(&b, Some(b.len() - 1))?);
+        assert!(reference == run(&continued, Some(continued.len() - 1))?);
+        // Exercise final positions with zero-filled history. This checks
+        // addressing and capacity, not long-range model quality.
+        engine.reset_chat()?;
+        for stage in &engine.model.stages {
+            if let Some(m) = &stage.mixer
+                && !m.keys.is_null()
+            {
+                ok(unsafe { cudaMemset(stage.state, 0, SERVER_CONTEXT * 512 * 4) })?;
+                ok(unsafe { cudaMemset(m.keys, 0, SERVER_CONTEXT * 128 * 4) })?;
+            }
+        }
+        if let Some(m) = &engine.model.mtp {
+            ok(unsafe { cudaMemset(m.cache, 0, SERVER_CONTEXT * 512 * 4) })?;
+            ok(unsafe { cudaMemset(m.mixer.keys, 0, SERVER_CONTEXT * 128 * 4) })?;
+        }
+        engine.pos = (SERVER_CONTEXT - 35) as u32;
+        engine.prompt(&[1234; 35])?;
+        engine.token.words()?;
+        assert_eq!(engine.pos as usize, SERVER_CONTEXT);
+        assert!(engine.step(Some(1234), true).is_err());
+        Ok(())
+    }
     use super::*;
     #[test]
     fn split_unicode_thought_and_tool() {

@@ -426,6 +426,7 @@ impl Loader {
         })
     }
 }
+const SERVER_CONTEXT: usize = 262144;
 const PATTERN: &[u8] = b"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
 // Blocks are numbered by mixer, not the sublayer IDs in Safetensors.
@@ -630,14 +631,19 @@ impl Session {
         Ok(())
     }
     fn prompt(&mut self, ids: &[u32]) -> Result<()> {
-        self.prompt_until(ids, || false)
+        self.prompt_until(ids, true, || false)
     }
-    fn prompt_until(&mut self, mut ids: &[u32], cancelled: impl Fn() -> bool) -> Result<()> {
+    fn prompt_until(
+        &mut self,
+        mut ids: &[u32],
+        predict: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
         for width in [2048, 1024, 512, 32, 16, 4] {
             if width > self.token.1 / 4 {
                 continue;
             }
-            while ids.len() > width {
+            while ids.len() >= width + usize::from(predict) {
                 if cancelled() {
                     return Err("cancelled".into());
                 }
@@ -646,7 +652,7 @@ impl Session {
             }
         }
         for (i, id) in ids.iter().enumerate() {
-            self.step(Some(*id), i + 1 == ids.len())?;
+            self.step(Some(*id), predict && i + 1 == ids.len())?;
         }
         Ok(())
     }
@@ -791,7 +797,7 @@ pub(in crate::models) fn run(
     let mut l = Loader::open(dir)?;
     l.depth = depth.unwrap_or(0);
     if listen {
-        l.context = 32768;
+        l.context = SERVER_CONTEXT;
     }
     let plan = l.bind(edits.as_deref())?;
     if inspect {
@@ -868,6 +874,63 @@ pub(in crate::models) fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires GB10"]
+    fn nc_index_shared_reads() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_check_rank(s: Ptr, keys: Ptr, q: *const f32, count: u32, grouped: bool) -> i32;
+        }
+        let random = |i: u32| (i.wrapping_mul(2654435761) as i32) as f32 / 2147483648.;
+        let q: Vec<_> = (0..516 * 4).map(random).collect();
+        let keys: Vec<_> = (0..262144 * 128)
+            .flat_map(|i| random(i + 111).to_le_bytes())
+            .collect();
+        let device = Buffer::upload(&keys)?;
+        let scratch = Buffer::new(unsafe { nc_temp_bytes() * 4 })?;
+        for n in [32772, 131071, 262144] {
+            let rank = |grouped| -> Result<_> {
+                ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
+                ok(unsafe { nc_check_rank(scratch.0, device.0, q.as_ptr(), n, grouped) })?;
+                scratch.words()
+            };
+            assert!(rank(false)? == rank(true)?);
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires GB10 and NC_MODEL"]
+    fn nc_long_context() -> Result<()> {
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let mut loader = Loader::open(Path::new(&path))?;
+        loader.context = SERVER_CONTEXT;
+        loader.depth = 2;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let start = std::time::Instant::now();
+        for n in 1..=16 {
+            let mut ids = vec![1234; 8192];
+            if n == 1 {
+                ids[0] = 1;
+            }
+            engine.prompt(&ids)?;
+            engine.token.words()?;
+            eprintln!(
+                "positions={} seconds={:.2}",
+                engine.pos,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let mut logits = vec![0f32; 262144];
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(engine.pos, 131072);
+        engine.generate_chat(16, false, None, |_| Ok(()))?;
+        Ok(())
+    }
     use super::*;
     #[test]
     #[ignore = "requires GB10"]
@@ -876,7 +939,9 @@ mod tests {
             fn nc_check_topk(s: Ptr, keys: *const u32, count: u32, result: *mut u32) -> i32;
         }
         let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
-        for count in [2049u32, 4091, 8192, 9216, 9217, 16384, 32768] {
+        for count in [
+            2049u32, 4091, 8192, 9216, 9217, 16384, 32768, 65536, 131072, 262144,
+        ] {
             for mask in [0, 15, u32::MAX] {
                 let keys: Vec<_> = (0..count)
                     .map(|i| i.wrapping_mul(2654435761) & mask)

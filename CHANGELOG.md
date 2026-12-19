@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **NemoChonk on GB10.** The chat API now accepts up to 262,144 tokens including output. It can reuse shared instructions and tools across chats and resume either of two recent prompts. Cache capacity depends on available memory.
+
 - **GB10.** DeepSeek support is obsolete and no longer included by default. Use `--features nc-server` for NemoChonk. The legacy DeepSeek CLI remains available with `--features cuda,model-deepseek41`. A plain Cargo build now includes only the common CLI. On R9700, `hip` still selects DeepSeek.
 
 ## 0.4.0 (2026-12-19)
