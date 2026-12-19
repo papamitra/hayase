@@ -4,6 +4,15 @@
 mod deepseek;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "muse-server")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--muse")) {
+        let mut args = std::env::args_os().skip(2);
+        let dir = args.next().ok_or("--muse requires MODEL_DIR")?;
+        if args.next().is_some() {
+            return Err("expected --muse MODEL_DIR".into());
+        }
+        return hayase::models::serve_muse(&dir);
+    }
     #[cfg(feature = "nc-server")]
     {
         let mut args = std::env::args_os().skip(1);
@@ -25,5 +34,5 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "server")]
     return deepseek::start();
     #[cfg(not(feature = "server"))]
-    Err("use --nc MODEL_DIR with nc-server or build with the server feature for DeepSeek".into())
+    Err("use --muse MODEL_DIR with muse-server, --nc MODEL_DIR with nc-server or build with the server feature for DeepSeek".into())
 }

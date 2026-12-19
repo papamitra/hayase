@@ -1,4 +1,6 @@
 //! Single-sequence text completion for Meta Muse-Glimmer-1.5-30B-NVFP4.
+#[cfg(feature = "muse-server")]
+pub(super) mod server;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -334,6 +336,14 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
         return Err("Muse requires positive output within 8192 total tokens".into());
     }
     let mut session = Session::load(dir, ids.len() + n)?;
+    let result = generate(&mut session, &ids, n, timing)?;
+    writeln!(out, "{}", t.decode(&result, true)?)?;
+    Ok(())
+}
+
+fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Result<Vec<u32>> {
+    // Every request overwrites its own causal prefix before reading it.
+    session.pos = 0;
     let mut logits = vec![0.; V];
     let mut generated = vec![];
     let start = std::time::Instant::now();
@@ -363,8 +373,7 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
             })
         );
     }
-    writeln!(out, "{}", t.decode(&generated, true)?)?;
-    Ok(())
+    Ok(generated)
 }
 
 #[cfg(test)]

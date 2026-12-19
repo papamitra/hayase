@@ -1,5 +1,7 @@
 #[cfg(all(feature = "model-muse", feature = "cuda"))]
 mod muse;
+#[cfg(feature = "muse-server")]
+pub use muse::server::serve as serve_muse;
 #[cfg(feature = "model-nemochonk")]
 mod nemochonk;
 use std::{
