@@ -2733,6 +2733,10 @@ mod tests {
         };
         let expected = run(1)?;
         assert!(expected.iter().any(|b| *b != 0));
+        #[cfg(feature = "hip")]
+        for width in 2..=4 {
+            assert_eq!(expected, run(width)?, "gate width {width}");
+        }
         assert_eq!(expected, run(12)?);
         assert_eq!(expected, run(19)?);
         assert_eq!(expected, run(20)?);

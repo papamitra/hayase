@@ -5,6 +5,7 @@
 ## Unreleased
 
 - **DeepSeek on R9700.** Short expert batches can start computing as soon as the gate and up weights arrive from the SSD staging buffer. The final projection still waits for its own weights.
+  Shared experts reuse Q5_K weights across two to four positions during speculative verification, reducing repeated reads.
 
 ## 0.5.3 (2026-12-20)
 
