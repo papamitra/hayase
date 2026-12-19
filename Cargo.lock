@@ -686,6 +686,7 @@ dependencies = [
  "libc",
  "minijinja",
  "minijinja-contrib",
+ "rand",
  "rayon",
  "serde",
  "serde_json",

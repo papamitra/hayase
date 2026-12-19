@@ -38,6 +38,18 @@ Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7
 
 Mistral 5 NanoのチャットAPIは、既定でgreedyを使う。サンプリングを使うには、例えば `{"temperature":0.8,"top_p":0.95,"seed":42}` を指定する。`temperature: 0` は最大スコアの候補を選ぶ。温度の指定がなく、候補を絞るフィルターのみ指定した場合は温度1を使う。ほかに `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty` も指定できる。
 
+## GB10でMuse-Glimmerを起動
+
+```sh
+cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
+```
+
+モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。接続先は `http://127.0.0.1:8092/v1`。Bearer認証で `/chat/completions` と `/completions` を使える。チャットには公式の `chat_template.jinja` が必要。テキスト専用で、入力と出力を合わせて8,192トークンまで。画像とツール呼び出しには未対応。
+
+既定はgreedy。DFlash-2を使う場合は起動前に `HAYASE_MUSE_ASSISTANT` に補助モデルのディレクトリを指定する。サンプリング時は本体だけで生成する。チャットの `reasoning_effort` は `low`、`medium`、`high`、`xhigh`（既定）から選べる。思考は `reasoning_content`、本文は `content` に返す。
+
 ## R9700でDeepSeekのOpenAI互換サーバーを起動
 
 RustとGPU用の開発ツールをインストールする。GGUFの全分割ファイルを同じディレクトリに置き、公式の[トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)と同じモデル用のDSpark重みを用意する。以下のパスを置き換え、リポジトリのルートで実行する。

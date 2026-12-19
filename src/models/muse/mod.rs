@@ -1,4 +1,6 @@
 //! Single-sequence text completion for Meta Muse-Glimmer-1.5-30B-NVFP4.
+#[cfg(feature = "muse-server")]
+mod chat;
 mod draft;
 #[cfg(feature = "muse-server")]
 pub(super) mod server;
@@ -487,6 +489,22 @@ fn complete(
     timing: bool,
     prefix: &mut Prefix,
 ) -> Result<Vec<u32>> {
+    generate_with(session, ids, n, timing, prefix, true, Session::next, |_| {
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_with(
+    session: &mut Session,
+    ids: &[u32],
+    n: usize,
+    timing: bool,
+    prefix: &mut Prefix,
+    greedy: bool,
+    mut next: impl FnMut(&mut Session, &[u32]) -> Result<u32>,
+    mut emit: impl FnMut(u32) -> Result<()>,
+) -> Result<Vec<u32>> {
     let reused = prefix.resume(ids, unsafe { muse_local_rows() });
     let mut written = if reused == 0 { 0 } else { prefix.written };
     // A long prompt materializes only the trailing draft window. A rewind
@@ -502,7 +520,7 @@ fn complete(
     session.pos = reused;
     let mut generated = vec![];
     let start = std::time::Instant::now();
-    let mut id = session.next(&ids[reused..])?;
+    let mut id = next(session, &ids[reused..])?;
     let ttft = start.elapsed();
     let mut steps = 1;
     let mut proposed = 0;
@@ -511,12 +529,14 @@ fn complete(
     // A wider tree only pays when multiple levels tend to survive verification.
     let mut adaptive_width = 8;
     if !eos(id) {
+        emit(id)?;
         generated.push(id);
     }
     while steps < n && !eos(id) {
         let remaining = n - steps;
         let mut tokens = [0u32; MAX_BLOCK];
-        let count = if let Some(draft) = session.draft.as_ref().filter(|_| remaining >= 2) {
+        let count = if let Some(draft) = session.draft.as_ref().filter(|_| greedy && remaining >= 2)
+        {
             let limit = remaining.min(draft.width.unwrap_or(adaptive_width));
             let width = if (12..MAX_BLOCK).contains(&limit) {
                 12
@@ -536,7 +556,7 @@ fn complete(
             accepted += count - 1;
             count
         } else {
-            tokens[0] = session.next(&[id])?;
+            tokens[0] = next(session, &[id])?;
             1
         };
         for &token in &tokens[..count] {
@@ -545,6 +565,7 @@ fn complete(
             if eos(id) {
                 break;
             }
+            emit(id)?;
             generated.push(id);
         }
     }

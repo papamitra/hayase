@@ -1,28 +1,42 @@
 //! One resident GPU session, accessed only by its owning thread.
-use super::{LIMIT, Prefix, Result, Session, Tokenizer, encode};
+use super::{LIMIT, Prefix, Result, Session, Tokenizer, V, chat, encode};
 use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{ffi::OsStr, path::Path, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    prompt: String,
+    prompt: Option<String>,
+    messages: Option<Vec<chat::Message>>,
+    reasoning_effort: Option<String>,
     model: Option<String>,
+    #[serde(alias = "max_completion_tokens")]
     max_tokens: Option<usize>,
     temperature: Option<f64>,
+    top_p: Option<f64>,
+    top_k: Option<usize>,
+    seed: Option<u64>,
     stream: Option<bool>,
+    stream_options: Option<StreamOptions>,
 }
-type Response = std::result::Result<Json<Value>, StatusCode>;
-struct Job(Request, oneshot::Sender<Response>, OwnedSemaphorePermit);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamOptions {
+    include_usage: bool,
+}
+type Http<T> = std::result::Result<T, StatusCode>;
+struct Job(Request, mpsc::Sender<Http<Value>>, OwnedSemaphorePermit);
 #[derive(Clone)]
 struct Api {
     bearer: Arc<str>,
@@ -43,7 +57,7 @@ impl Api {
 async fn health(State(api): State<Api>) -> Json<Value> {
     Json(json!({"status":"ok","busy":api.slot.available_permits()==0}))
 }
-async fn models(State(api): State<Api>, headers: HeaderMap) -> Response {
+async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
     Ok(Json(
         json!({"object":"list","data":[{"object":"model","id":MODEL}]}),
@@ -53,11 +67,27 @@ async fn complete(
     State(api): State<Api>,
     headers: HeaderMap,
     Json(req): Json<Request>,
-) -> Response {
+) -> Http<Response> {
+    dispatch(api, headers, req, false).await
+}
+async fn conversation(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(req): Json<Request>,
+) -> Http<Response> {
+    dispatch(api, headers, req, true).await
+}
+async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Http<Response> {
     api.auth(&headers)?;
-    if req.stream == Some(true)
-        || req.temperature.unwrap_or(0.) != 0.
+    let stream = req.stream.unwrap_or(false);
+    if (!stream && req.stream_options.is_some())
+        || chat != req.messages.is_some()
+        || chat == req.prompt.is_some()
+        || (!chat && req.reasoning_effort.is_some())
         || req.model.as_deref().is_some_and(|m| m != MODEL)
+        || req.temperature.is_some_and(|v| !(0.0..=100.).contains(&v))
+        || req.top_p.is_some_and(|v| v <= 0. || v > 1.)
+        || req.top_k.unwrap_or(0) > V
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -65,27 +95,198 @@ async fn complete(
         .slot
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = mpsc::channel(32);
     api.tx
         .send(Job(req, tx, guard))
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    rx.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let first = rx.recv().await.ok_or(StatusCode::SERVICE_UNAVAILABLE)??;
+    if !stream {
+        return Ok(Json(first).into_response());
+    }
+    let events = async_stream::stream! {
+        yield Ok::<_,std::convert::Infallible>(Event::default().data(first.to_string()));
+        while let Some(chunk)=rx.recv().await{
+            match chunk{
+                Ok(v)=>yield Ok(Event::default().data(v.to_string())),
+                Err(_)=>{yield Ok(Event::default().data(r#"{"error":{"message":"inference failed"}}"#));return;}
+            }
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Ok(Sse::new(events).into_response())
 }
-fn infer(model: &mut Session, prefix: &mut Prefix, t: &Tokenizer, req: Request) -> Response {
-    let ids = encode(t, &req.prompt).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let n = req.max_tokens.unwrap_or(32);
+
+fn sample(logits: &[f32], req: &Request, rng: &mut StdRng) -> Result<u32> {
+    if logits.iter().any(|v| !v.is_finite()) {
+        return Err("invalid logits".into());
+    }
+    let mut ids: Vec<usize> = (0..logits.len()).collect();
+    let order = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
+    let k = req.top_k.unwrap_or(0);
+    if k > 0 && k < ids.len() {
+        ids.select_nth_unstable_by(k, order);
+        ids.truncate(k)
+    }
+    if req.top_p.unwrap_or(1.) < 1. {
+        ids.sort_unstable_by(order);
+    }
+    let peak = f64::from(
+        ids.iter()
+            .map(|&i| logits[i])
+            .fold(f32::NEG_INFINITY, f32::max),
+    );
+    let weight = |i: usize| ((f64::from(logits[i]) - peak) / req.temperature.unwrap()).exp();
+    let cutoff = ids.iter().map(|&i| weight(i)).sum::<f64>() * req.top_p.unwrap_or(1.);
+    let mut mass = 0.;
+    for (i, &id) in ids.iter().enumerate() {
+        mass += weight(id);
+        if mass >= cutoff {
+            ids.truncate(i + 1);
+            break;
+        }
+    }
+    let mut draw = rng.random::<f64>() * mass;
+    for &id in &ids {
+        draw -= weight(id);
+        if draw < 0. {
+            return Ok(id as u32);
+        }
+    }
+    Ok(*ids.last().unwrap() as u32)
+}
+
+fn infer(
+    model: &mut Session,
+    prefix: &mut Prefix,
+    t: &Tokenizer,
+    env: Option<&minijinja::Environment<'_>>,
+    req: Request,
+    tx: &mpsc::Sender<Http<Value>>,
+) -> Http<()> {
+    let chat = req.messages.is_some();
+    let ids = if let Some(messages) = &req.messages {
+        chat::encode(
+            env.ok_or(StatusCode::NOT_IMPLEMENTED)?,
+            t,
+            messages,
+            req.reasoning_effort.as_deref(),
+        )
+    } else {
+        encode(t, req.prompt.as_deref().unwrap())
+    }
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let n = req.max_tokens.unwrap_or(if chat {
+        LIMIT.saturating_sub(ids.len()).min(1024)
+    } else {
+        32
+    });
     if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let result = super::complete(model, &ids, n, false, prefix)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let text = t
-        .decode(&result, true)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({"object":"text_completion","model":MODEL,
-      "choices":[{"index":0,"text":text,"finish_reason":if result.len()==n {"length"}else{"stop"}}],
-      "usage":{"prompt_tokens":ids.len(),"completion_tokens":result.len(),"total_tokens":ids.len()+result.len()}})))
+    let stream = req.stream.unwrap_or(false);
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let id = format!("cmpl-{:016x}", rand::random::<u64>());
+    let envelope = |choice: Value| json!({"id":id,"created":created,"model":MODEL,"object":if !chat{"text_completion"}else if stream{"chat.completion.chunk"}else{"chat.completion"},"choices":[choice]});
+    let chunk = |key: &str, s: &str, finish: Option<&str>| {
+        let mut c = json!({"index":0,"finish_reason":finish});
+        if chat {
+            c["delta"] = if finish.is_some() {
+                json!({})
+            } else {
+                json!({(key):s})
+            }
+        } else {
+            c["text"] = json!(s)
+        }
+        envelope(c)
+    };
+    if stream && chat {
+        tx.blocking_send(Ok(chunk("role", "assistant", None)))
+            .map_err(|_| StatusCode::GONE)?;
+    }
+    let mut decoder = t.decode_stream(!chat);
+    let mut parser = chat::Parser::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let greedy = req.temperature.unwrap_or(0.) == 0. || req.top_k == Some(1);
+    let mut rng = req
+        .seed
+        .map(StdRng::seed_from_u64)
+        .unwrap_or_else(StdRng::from_os_rng);
+    let mut logits = if greedy { vec![] } else { vec![0.; V] };
+    let result = super::generate_with(
+        model,
+        &ids,
+        n,
+        false,
+        prefix,
+        greedy,
+        |m, input| {
+            if tx.is_closed() {
+                return Err("disconnected".into());
+            }
+            if greedy {
+                return m.next(input);
+            }
+            m.run(input, None, Some(&mut logits))?;
+            sample(&logits, &req, &mut rng)
+        },
+        |token| {
+            if tx.is_closed() {
+                return Err("disconnected".into());
+            }
+            if let Some(text) = decoder.step(token)? {
+                let part = if chat {
+                    parser.push(&text)
+                } else {
+                    Some(("text", text))
+                };
+                if let Some((key, s)) = part {
+                    if stream {
+                        tx.blocking_send(Ok(chunk(key, &s, None)))
+                            .map_err(|_| "disconnected")?;
+                    } else if key == "reasoning_content" {
+                        reasoning.push_str(&s)
+                    } else {
+                        content.push_str(&s)
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let finish = if result.len() == n { "length" } else { "stop" };
+    let usage = json!({"prompt_tokens":ids.len(),"completion_tokens":result.len(),"total_tokens":ids.len()+result.len()});
+    let response = if stream {
+        chunk("", "", Some(finish))
+    } else {
+        let mut c = json!({"index":0,"finish_reason":finish});
+        if chat {
+            c["message"] = json!({"role":"assistant","content":content});
+            if !reasoning.is_empty() {
+                c["message"]["reasoning_content"] = json!(reasoning)
+            }
+        } else {
+            c["text"] = json!(content)
+        }
+        let mut v = envelope(c);
+        v["usage"] = usage.clone();
+        v
+    };
+    tx.blocking_send(Ok(response))
+        .map_err(|_| StatusCode::GONE)?;
+    if req.stream_options.is_some_and(|o| o.include_usage) {
+        let mut last = envelope(Value::Null);
+        last["choices"] = json!([]);
+        last["usage"] = usage;
+        tx.blocking_send(Ok(last)).map_err(|_| StatusCode::GONE)?;
+    }
+    Ok(())
 }
 pub fn serve(dir: &OsStr) -> Result<()> {
     let dir = Path::new(dir);
@@ -94,6 +295,11 @@ pub fn serve(dir: &OsStr) -> Result<()> {
         return Err("empty HAYASE_API_KEY".into());
     }
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+    let env = dir
+        .join("chat_template.jinja")
+        .is_file()
+        .then(|| chat::template(dir))
+        .transpose()?;
     let mut model = Session::load(dir, LIMIT)?;
     if let Some(path) = std::env::var_os("HAYASE_MUSE_ASSISTANT") {
         model.configure_draft(Some(Path::new(&path)), None)?;
@@ -108,6 +314,7 @@ pub fn serve(dir: &OsStr) -> Result<()> {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/completions", post(complete))
+        .route("/v1/chat/completions", post(conversation))
         .with_state(api);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -118,9 +325,30 @@ pub fn serve(dir: &OsStr) -> Result<()> {
     let mut prefix = Prefix::default();
     while let Some(Job(req, reply, _guard)) = rx.blocking_recv() {
         if !reply.is_closed() {
-            let _ = reply.send(infer(&mut model, &mut prefix, &t, req));
+            if let Err(status) = infer(&mut model, &mut prefix, &t, env.as_ref(), req, &reply) {
+                let _ = reply.blocking_send(Err(status));
+            }
         }
     }
     runtime.block_on(server)??;
     Ok(())
+}
+
+#[test]
+fn sampling_respects_filters() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut req = Request {
+        temperature: Some(1.),
+        top_p: Some(0.1),
+        ..Default::default()
+    };
+    let logits = [1., 3., 2.];
+    for _ in 0..16 {
+        assert_eq!(sample(&logits, &req, &mut rng).unwrap(), 1);
+    }
+    req.top_p = None;
+    req.top_k = Some(2);
+    for _ in 0..32 {
+        assert_ne!(sample(&logits, &req, &mut rng).unwrap(), 0);
+    }
 }

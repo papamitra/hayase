@@ -38,6 +38,18 @@ For optional refusal suppression, [download the edit file (about 1 MB)](https://
 
 Mistral 5 Nano chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.
 
+## Run Muse-Glimmer on GB10
+
+```sh
+cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
+```
+
+Use model `Muse-Glimmer-1.5-30B-NVFP4` at `http://127.0.0.1:8092/v1`. Both `/chat/completions` and `/completions` use bearer authentication. Chat requires the official `chat_template.jinja`. Input and output share an 8,192-token limit. Only text is supported. Images and tool calls are unavailable.
+
+Decoding defaults to greedy. To enable DFlash-2, set `HAYASE_MUSE_ASSISTANT` to the assistant directory before launch. Sampling uses the main model alone. Chat accepts `low`, `medium`, `high` or `xhigh` (default) for `reasoning_effort`. Responses separate `reasoning_content` from `content`.
+
 ## Start the DeepSeek OpenAI-compatible server on R9700
 
 Install Rust and the GPU toolkit. Download all GGUF shards to one directory, the official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) and the matching DSpark weights. Run from the repository root with your file paths.

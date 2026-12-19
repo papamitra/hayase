@@ -5,6 +5,14 @@ mod deepseek;
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "muse-server")]
+    if std::env::args_os().nth(1).is_none_or(|arg| arg == "--help") {
+        println!(
+            "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR"
+        );
+        #[cfg(not(any(feature = "server", feature = "nc-server")))]
+        return Ok(());
+    }
+    #[cfg(feature = "muse-server")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--muse")) {
         let mut args = std::env::args_os().skip(2);
         let dir = args.next().ok_or("--muse requires MODEL_DIR")?;
