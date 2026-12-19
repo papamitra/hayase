@@ -6,11 +6,16 @@ struct alignas(128) Scratch {
     float q[4096], k[9216], v[4608], gate[1536], beta[72], decay[24], attention[4096];
     float ffn[12288], narrow[768], scores[512], weights[10], hidden[40960], parts[7680];
     int ids[10];
-    float logits[262144];
+    // Routing finishes before projection staging. Index selection copies its
+    // winners to selected before attention reuses this page for scores.
+    union {
+        float logits[262144];
+        unsigned idx_rank[262144];
+    };
     unsigned partial[256];
     unsigned position, sibling; // Last verification row may share the previous row's parent.
     float idx_q[512],idx_k[128],idx_input[3072],idx_w[4];
-    unsigned idx_rank[262144],selected[2048];
+    unsigned selected[2048];
 };
 
 __device__ float sigmoid(float v) { return 1.f/(1.f+expf(-v)); }
@@ -1597,12 +1602,6 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     constexpr int step=sizeof(Scratch)/4;
     constexpr int tile=256;
     if(width<512 || width%tile)return cudaErrorInvalidValue;
-    if(m && m->cq){
-        expand_projection<9216><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
-        expand_projection<4608><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
-        expand_projection<3072><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
-        expand_projection<1536><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
-    }
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         for(int i=0;i<width;i+=tile) {
@@ -1622,6 +1621,13 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         for(int i=0;i<width;i+=tile)
             batch_mv<tile,3072,768>(f->up,s[i].narrow,s[i].extra);
     }
+    // group_routes uses the first scratch page until grouped_down finishes.
+    if(m && m->cq){
+        expand_projection<9216><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
+        expand_projection<4608><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
+        expand_projection<3072><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
+        expand_projection<1536><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
+    }
     // Finish the mixer before its scratch pages become feed weights.
     if(m)for(int i=0;i<width;i+=tile)
         if(int err=mixer<tile>(m,e,s+i,r+i*9216,memory,pos+i,s))return err;
@@ -1636,7 +1642,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
     switch(width) {
-    case 2048: case 1024: case 512: return wide_stage(m,f,e,s,r,memory,pos,width);
+    case 4096: case 2048: case 1024: case 512: return wide_stage(m,f,e,s,r,memory,pos,width);
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);
     case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);

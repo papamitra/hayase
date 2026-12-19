@@ -493,7 +493,7 @@ impl Session {
         // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
         let available = total.min(crate::memory::host_available());
         let row = unsafe { nc_temp_bytes() };
-        let width = [2048, 1024, 512, 32]
+        let width = [4096, 2048, 1024, 512, 32]
             .into_iter()
             .find(|&width| {
                 width <= l.context
@@ -525,7 +525,7 @@ impl Session {
     }
     fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
-        if !(matches!(width, 4 | 16 | 32 | 512 | 1024 | 2048)
+        if !(matches!(width, 4 | 16 | 32 | 512 | 1024 | 2048 | 4096)
             || (width >= 2 && width <= self.model.depth + 1))
             || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
@@ -640,7 +640,7 @@ impl Session {
         predict: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
-        for width in [2048, 1024, 512, 32, 16, 4] {
+        for width in [4096, 2048, 1024, 512, 32, 16, 4] {
             if width > self.token.1 / 4 {
                 continue;
             }
