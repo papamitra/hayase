@@ -4,9 +4,9 @@
 
 ## Unreleased
 
+- **GB10 performance.** NemoChonk reuses weights and attention values during prompt processing. MTP verification shares index reads across candidates, including branches.
 - **NemoChonk chat on GB10.** After an edit, Hayase can resume from checkpoints spaced 8,192 tokens apart within a cached prompt.
 - **NemoChonk on GB10.** The chat API now accepts up to 262,144 tokens including output. It can reuse shared instructions and tools across chats and resume either of two recent prompts. Cache capacity depends on available memory.
-
 - **GB10.** DeepSeek support is obsolete and no longer included by default. Use `--features nc-server` for NemoChonk. The legacy DeepSeek CLI remains available with `--features cuda,model-deepseek41`. A plain Cargo build now includes only the common CLI. On R9700, `hip` still selects DeepSeek.
 
 ## 0.4.0 (2026-12-19)

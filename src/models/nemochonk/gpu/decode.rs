@@ -875,10 +875,78 @@ pub(in crate::models) fn run(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "GB10 synthetic long prompt, requires NC_MODEL"]
+    fn nc_long_bench() -> Result<()> {
+        use std::time::Instant;
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let mut loader = Loader::open(root)?;
+        loader.depth = 2;
+        loader.context = SERVER_CONTEXT;
+        loader.bind(None)?;
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let mut ids = t.chat("", "low")?;
+        ids.pop();
+        let suffix=t.encode("\nWrite a detailed Python implementation of a database for this inventory, with full unit tests.")?;
+        let body = t.encode(
+            &(0..5000)
+                .map(|i| format!("Item {i} costs {} credits.\n", 17 * i + 9))
+                .collect::<String>(),
+        )?;
+        let n = std::env::var("NC_LEN")
+            .unwrap_or("34817".into())
+            .parse::<usize>()?;
+        ids.extend_from_slice(&body[..n - ids.len() - suffix.len() - 1]);
+        ids.extend(suffix);
+        ids.push(4);
+        engine.token.words()?;
+        let start = Instant::now();
+        engine.prompt(&ids)?;
+        engine.token.words()?;
+        let ttft = start.elapsed().as_secs_f64();
+        let mut logits = vec![0f32; 262144];
+        ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;
+        assert!(logits.iter().all(|x| x.is_finite()));
+        let hash = |h: u64, x: u32| (h ^ u64::from(x)).wrapping_mul(0x100000001b3);
+        let bits = logits
+            .iter()
+            .map(|x| x.to_bits())
+            .fold(0xcbf29ce484222325, hash);
+        let mut first = None;
+        let mut out = 0u64;
+        let generated = engine.generate_chat(128, false, None, |id| {
+            first.get_or_insert_with(Instant::now);
+            out = hash(out, id);
+            Ok(())
+        })?;
+        let dt = first.unwrap().elapsed().as_secs_f64();
+        eprintln!(
+            "n={n} ttft={ttft:.3} pp={:.2} logits={bits:x} generated={generated} decode={:.2} hash={out:x} accepted={}/{}",
+            n as f64 / ttft,
+            generated as f64 / dt,
+            engine.accepted,
+            engine.proposed
+        );
+        Ok(())
+    }
+    #[test]
     #[ignore = "requires GB10"]
     fn nc_index_shared_reads() -> Result<()> {
         unsafe extern "C" {
-            fn nc_check_rank(s: Ptr, keys: Ptr, q: *const f32, count: u32, grouped: bool) -> i32;
+            fn nc_check_rank(
+                s: Ptr,
+                keys: Ptr,
+                q: *const f32,
+                count: u32,
+                grouped: bool,
+                rows: u32,
+                fork: bool,
+            ) -> i32;
         }
         let random = |i: u32| (i.wrapping_mul(2654435761) as i32) as f32 / 2147483648.;
         let q: Vec<_> = (0..516 * 4).map(random).collect();
@@ -887,13 +955,17 @@ mod tests {
             .collect();
         let device = Buffer::upload(&keys)?;
         let scratch = Buffer::new(unsafe { nc_temp_bytes() * 4 })?;
-        for n in [32772, 131071, 262144] {
-            let rank = |grouped| -> Result<_> {
-                ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
-                ok(unsafe { nc_check_rank(scratch.0, device.0, q.as_ptr(), n, grouped) })?;
-                scratch.words()
-            };
-            assert!(rank(false)? == rank(true)?);
+        for (rows, fork) in [(2, false), (3, false), (3, true), (4, false)] {
+            for n in [32772, 131071, 262144] {
+                let rank = |grouped| -> Result<_> {
+                    ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
+                    ok(unsafe {
+                        nc_check_rank(scratch.0, device.0, q.as_ptr(), n, grouped, rows, fork)
+                    })?;
+                    scratch.words()
+                };
+                assert!(rank(false)? == rank(true)?);
+            }
         }
         Ok(())
     }

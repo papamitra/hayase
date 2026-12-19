@@ -176,19 +176,22 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
         }
     }
 }
-// During wide prefill four adjacent queries use the same index key.
+// Share the key across a prompt tile or an MTP verification group.
 // Preserve lane order, head order and each row's causal limit.
-__global__ void index_rank4(Scratch* s,const float* keys,unsigned pos) {
-    s+=4*blockIdx.y;
-    unsigned first=pos+4*blockIdx.y;
+template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* keys,unsigned pos) {
+    s+=Rows*blockIdx.y;
+    unsigned first=pos==~0u?s->position:pos+Rows*blockIdx.y;
+    if(first+Rows<=2048)return;
+    bool sibling=Rows==3 && s[2].sibling;
     unsigned lane=threadIdx.x%32;
-    for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+4;j+=gridDim.x*8){
+    for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+Rows;j+=gridDim.x*8){
         float key[4];
         #pragma unroll
         for(int i=0;i<4;i++)key[i]=keys[j*128+i*32+lane];
         #pragma unroll
-        for(int r=0;r<4;r++){
-            if(j>first+r)continue;
+        for(int r=0;r<Rows;r++){
+            // In a fork row 2 skips row 1 and occupies its logical slot.
+            if(j>first+r || (r==2 && sibling && j==first+1))continue;
             float total=0;
             for(int h=0;h<4;h++){
                 float dot=0;
@@ -197,7 +200,7 @@ __global__ void index_rank4(Scratch* s,const float* keys,unsigned pos) {
             }
             if(!lane){
                 unsigned bits=__float_as_uint(total==0?0.f:total);
-                s[r].idx_rank[j]=bits^(bits>>31?~0u:0x80000000u);
+                s[r].idx_rank[j-(r==2 && sibling && j==first+2)]=bits^(bits>>31?~0u:0x80000000u);
             }
         }
     }
@@ -300,6 +303,7 @@ __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
         if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
     }
 }
+template<int Heads>
 __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     s+=blockIdx.y;
     unsigned sibling=gridDim.y==3 && blockIdx.y==2 && s->sibling;
@@ -308,30 +312,38 @@ __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     count=min(count,2048u);
 
     float* y=s->attention;
-    const float* raw=s->logits+blockIdx.x*2048;
-    // Stage the selected rows alongside their scores. This removes a
-    // dependent global index load from every value accumulation.
+    // Each query head keeps its own softmax and FP32 sum. A single
+    // selected value row feeds all heads in the block in the same order.
     __shared__ unsigned keys[2048];
-    __shared__ float scores[2048];
+    __shared__ float scores[Heads][2048];
     __shared__ float partial[8];
-    unsigned i=threadIdx.x, head=blockIdx.x;
-    float maxval=-CUDART_INF_F;
-    for(unsigned j=i;j<count;j+=256)maxval=fmaxf(maxval,raw[j]);
-    for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(~0u,maxval,d));
-    if(i%32==0) partial[i/32]=maxval;
-    __syncthreads();
-    for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
-    float sum=0;
-    for(unsigned j=i;j<count;j+=256) {
-        keys[j]=selected?selected[j]:j;
-        float p=expf(raw[j]-maxval);
-        scores[j]=p;sum+=p;
+    unsigned i=threadIdx.x, head=blockIdx.x*Heads;
+    float denom[Heads],out[Heads]={};
+    for(unsigned j=i;j<count;j+=256)keys[j]=selected?selected[j]:j;
+    #pragma unroll
+    for(int h=0;h<Heads;h++){
+        const float* raw=s->logits+(head+h)*2048;
+        float maxval=-CUDART_INF_F;
+        for(unsigned j=i;j<count;j+=256)maxval=fmaxf(maxval,raw[j]);
+        for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(~0u,maxval,d));
+        if(i%32==0) partial[i/32]=maxval;
+        __syncthreads();
+        for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
+        float sum=0;
+        for(unsigned j=i;j<count;j+=256) {
+            float p=expf(raw[j]-maxval);
+            scores[h][j]=p;sum+=p;
+        }
+        denom[h]=block_sum(sum);
+        if(h+1<Heads)__syncthreads();
     }
-    float denom=block_sum(sum);
-    float out=0;
     #pragma unroll 16
-    for(unsigned j=0;j<count;++j) out+=scores[j]*cache[keys[j]*512+256+i];
-    y[head*256+i]=out/denom;
+    for(unsigned j=0;j<count;++j) {
+        float value=cache[keys[j]*512+256+i];
+        #pragma unroll
+        for(int h=0;h<Heads;h++)out[h]+=scores[h][j]*value;
+    }
+    for(int h=0;h<Heads;h++)y[(head+h)*256+i]=out[h]/denom[h];
 }
 
 template<bool Final>
@@ -565,12 +577,12 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     constexpr int stride=sizeof(Scratch)/sizeof(float);
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
     if constexpr(Batch==4 && N<256) { x+=blockIdx.y*4*stride; y+=blockIdx.y*4*stride; }
-    // Split a prompt warp across four output rows and 8 positions.
+    // Split a prompt warp across four output rows and 16 positions.
     // Each activation feeds all four rows, keeping the original lane dot order.
     if constexpr(Batch==32 && N>=256 && !Selected && Fuse==ProjectionGroup::Single) {
-        constexpr int T=8;
+        constexpr int T=16;
         const unsigned* flags=w+N*K/8*3;
-        int base=(row&~3), start=(row&3)*T;
+        int base=(row/2)*4, start=(row%2)*T;
         float sums[4][T]={};
         #pragma unroll 1
         for(int j=0;j<K/256;j++) {
@@ -716,14 +728,17 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
 }
 // Compare the scalar and four-query kernels using the same synthetic inputs.
 extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queries,
-                              unsigned count,bool grouped) {
+                              unsigned count,bool grouped,unsigned rows,bool fork) {
     if(count<32768 || count>262144)return cudaErrorInvalidValue;
     for(int r=0;r<4;r++) {
         if(auto e=cudaMemcpy(s[r].idx_q,queries+r*516,512*4,cudaMemcpyHostToDevice))return e;
         if(auto e=cudaMemcpy(s[r].idx_w,queries+r*516+512,4*4,cudaMemcpyHostToDevice))return e;
     }
-    if(grouped)nc::index_rank4<<<128,256>>>(s,keys,count-4);
-    else nc::index_rank<<<dim3(128,4),256>>>(s,keys,count-4);
+    if(fork)if(auto e=cudaMemset(&s[2].sibling,1,4))return e;
+    if(!grouped)nc::index_rank<<<dim3(128,rows),256>>>(s,keys,count-rows);
+    else if(rows==2)nc::index_rank_shared<2><<<256,256>>>(s,keys,count-2);
+    else if(rows==3)nc::index_rank_shared<3><<<256,256>>>(s,keys,count-3);
+    else nc::index_rank_shared<4><<<128,256>>>(s,keys,count-4);
     return cudaGetLastError();
 }
 extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,unsigned* result) {
@@ -740,13 +755,18 @@ extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams
     return cudaGetLastError();
 }
 namespace nc {
+// For a full 32-token tile, two warps each cover 16 tokens of
+// the same four outputs. A four-warp block produces eight rows.
+template<int Batch> constexpr int dense_grid(int outputs) {
+    return outputs/(Batch==32?8:4);
+}
 // Share each BF16 weight across consecutive prompt tokens. Each lane accumulates
 // the identical FP32 FMA chain and warp reduction as the single-token kernel.
 template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y) {
     if constexpr(Batch==32 && N<256) {
         // Short projections need more than a handful of thread blocks.
         packed_dense<4,N,K><<<dim3(N/4,8),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
-    } else packed_dense<Batch,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+    } else packed_dense<Batch,N,K><<<dense_grid<Batch>(N),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
 namespace nc {
@@ -760,8 +780,10 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     index_norm<<<Batch,256>>>(s,m->iqw,m->iqb,nullptr,pos);
     batch_mv<Batch,512,3072>(m->iq,s->idx_input,s->idx_q);
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
-    if(Batch>=32 && pos!=~0u && pos>=32768)
-        index_rank4<<<dim3(128,Batch/4),256>>>(s,m->keys,pos);
+    if constexpr(Batch==2 || Batch==3)
+        index_rank_shared<Batch><<<256,256>>>(s,m->keys,pos);
+    else if(Batch>=32 && pos!=~0u && pos>=32768)
+        index_rank_shared<4><<<dim3(128,Batch/4),256>>>(s,m->keys,pos);
     else index_rank<<<dim3(128,Batch),256>>>(s,m->keys,pos);
     index_select<<<Batch,256>>>(s,pos);
 }
@@ -804,7 +826,8 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
         constexpr int heads=8;
         attention_dot<heads><<<dim3(tiles,16/heads,Batch),256>>>(memory,s,pos);
-        attend<<<dim3(16,Batch),256>>>(memory,s,pos);
+        constexpr int value_heads=Batch==32?2:1;
+        attend<value_heads><<<dim3(16/value_heads,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
@@ -947,9 +970,9 @@ template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
         if(auto e=cudaEventRecord(branch.start,cudaStreamPerThread))return e;
         if(auto e=cudaStreamWaitEvent(route,branch.start))return e;
     }
-    packed_dense<Batch,512,3072,true><<<128,128,0,route>>>(
+    packed_dense<Batch,512,3072,true><<<dense_grid<Batch>(512),128,0,route>>>(
         reinterpret_cast<const unsigned*>(f->router),s->skip,s->scores);
-    packed_dense<Batch,768,3072><<<192,128,0,route>>>(
+    packed_dense<Batch,768,3072><<<dense_grid<Batch>(768),128,0,route>>>(
         reinterpret_cast<const unsigned*>(f->down),s->skip,s->narrow);
     select_routes<step><<<dim3(1,Batch),32,0,route>>>(s->scores,f->bias,s->ids,s->weights);
     // Keep the same strip of rows hot across all prompt routes.
@@ -961,7 +984,7 @@ template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
     expert_project<768,4096,stride>(second,route,f->second,f->compact_out,s->ids,s->hidden,s->parts);
     reduce<step><<<dim3(3,Batch),256,0,route>>>(s->parts,s->weights,s->narrow);
     norm<step><<<dim3(1,Batch),256,0,route>>>(s->narrow,f->norm);
-    packed_dense<Batch,3072,768><<<768,128,0,route>>>((const unsigned*)f->up,s->narrow,s->extra);
+    packed_dense<Batch,3072,768><<<dense_grid<Batch>(3072),128,0,route>>>((const unsigned*)f->up,s->narrow,s->extra);
     if(branch.stream) {
         if(auto e=cudaEventRecord(branch.done,route))return e;
     }
@@ -978,7 +1001,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         }
         batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
         activate<step><<<dim3(16,Batch),256>>>(s->ffn);
-        packed_dense<Batch,3072,4096,false,false,true><<<768,128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         if(branch.stream) {
             if(auto e=cudaStreamWaitEvent(cudaStreamPerThread,branch.done))return e;
         }
@@ -986,7 +1009,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
     } else {
         batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
         activate<step><<<dim3(48,Batch),256>>>(s->ffn);
-        packed_dense<Batch,3072,12288,false,false,true><<<768,128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
     if constexpr(Batch==1) f->residual.output(streams,s->update,f->router?s->extra:nullptr);
@@ -1103,7 +1126,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         for(int i=0;i<width;i+=32) {
-            packed_dense<32,512,3072,true><<<128,128>>>((const unsigned*)f->router,s[i].skip,s[i].scores);
+            packed_dense<32,512,3072,true><<<dense_grid<32>(512),128>>>((const unsigned*)f->router,s[i].skip,s[i].scores);
             batch_mv<32,768,3072>(f->down,s[i].skip,s[i].narrow);
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
