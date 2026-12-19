@@ -62,11 +62,23 @@ def summarize(spans, start, end, host=()):
     kernel_only = Counter()
     buckets = Counter()
     gaps = []
+    # Optimistic bound, keeping measured busy durations fixed. Each phase
+    # ends when the host knows the routes. These are host boundaries, not
+    # GPU fences. A transfer moved across phases invalidates this estimate.
+    phase_kernel = phase_copy = phase_floor = boundaries = 0
     gap_start = start
     prev = start
     for at, kind, delta in sorted(events):
         label = "+".join(sorted(k for k, v in active.items() if v)) or "no_traced_work"
         buckets[label] += at - prev
+        if active["kernel"]:
+            phase_kernel += at - prev
+        if active["h2d"]:
+            phase_copy += at - prev
+        if delta == -1 and kind in ("cpu:route_batch", "cpu:route_experts"):
+            phase_floor += max(phase_kernel - phase_copy, 0)
+            boundaries += 1
+            phase_kernel = phase_copy = 0
         if active["kernel"] and not active["h2d"]:
             phase = "+".join(sorted(k for k, v in stages.items() if v)) or "outside"
             kernel_only[phase] += at - prev
@@ -96,6 +108,10 @@ def summarize(spans, start, end, host=()):
                          max_ms=max(gaps, default=0) / 1e6,
                          over_1ms_ms=sum(g for g in gaps if g > 1_000_000) / 1e6)
     h2d = sum(t for k, t in buckets.items() if "h2d" in k)
+    phase_floor += max(phase_kernel - phase_copy, 0)
+    if gap_stats and boundaries:
+        gap_stats["route_boundaries"] = boundaries
+        gap_stats["fixed_phase_kernel_only_floor_ms"] = phase_floor / 1e6
     overlap = sum(t for k, t in buckets.items() if "h2d" in k and "kernel" in k)
     return dict(window_ms=(end - start) / 1e6, calls=calls,
                 kernel_without_h2d_ms={k: v / 1e6 for k, v in kernel_only.items() if v},

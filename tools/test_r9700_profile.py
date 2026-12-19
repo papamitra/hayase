@@ -35,6 +35,13 @@ class TraceTest(unittest.TestCase):
                          {"outside": 3e-6, "route": 3e-6, "read+route": 2e-6})
         self.assertEqual(data["h2d_gaps"], summarize(spans, 0, 10)["h2d_gaps"])
 
+    def test_overlap_bound_respects_route_boundaries(self):
+        # Equal busy times, but only two units of copy per six units of
+        # computation before the first route decision.
+        data = summarize([(0, 6, "kernel", "k"), (4, 10, "h2d", "")],
+                         0, 10, [(1, 6, "route_batch")])
+        self.assertEqual(data["h2d_gaps"]["fixed_phase_kernel_only_floor_ms"], 4e-6)
+
     def test_zero_counter_warning(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "pmc.csv"
