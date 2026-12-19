@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **GB10.** DeepSeek support is obsolete and no longer included by default. Use `--features nc-server` for NemoChonk. The legacy DeepSeek CLI remains available with `--features cuda,model-deepseek41`. A plain Cargo build now includes only the common CLI. On R9700, `hip` still selects DeepSeek.
+
 ## 0.4.0 (2026-12-19)
 
 - **NemoChonk Nano 95B A7B Preview (NC) on GB10.** Hayase keeps the official BF16/MXFP4 weights on the GPU, compresses them losslessly and groups up to 2,048 input tokens by expert. The largest batch adds about 3 GiB of workspace. Hayase selects smaller batches when memory is tight.

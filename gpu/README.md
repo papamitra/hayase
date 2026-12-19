@@ -74,7 +74,7 @@ GPUでAttentionを計算する場合、既定ではKVをFP16で保持する。
 対応する射影では活性値をQ8に量子化する。圧縮KVが512行を超えると、
 モデルの索引で参照する512行を選ぶ。
 
-GB10では `--features cuda` を選べる。GB10上でCUDA版CLIのビルドとリンクを確認し、
+GB10のDeepSeek対応は保守対象外（obsolete）。旧CLIは `--features cuda,model-deepseek41` でビルドできる。GB10上でCUDA版CLIのビルドとリンクを確認し、
 DSの生成はR9700で確認した。比較したAbyssの参照データとは上位トークンが
 一致しない位置がある。262,144トークン枠での起動とGPU上の最終位置の
 読み出しは確認したが、全長を使った生成は未検証。
@@ -141,13 +141,11 @@ GB10で `--direct-expert-reads --expert-profile <ファイル> --warm-expert-cac
 
 ## ビルドするモデルの選択
 
-DeepSeek V4.1 FlashはCargoの既定feature `model-deepseek41` に含まれる。モデルを明示して選ぶ場合は次のように指定する。
+機能を指定しない場合は共通CLIのみをビルドする。R9700では `hip` でDeepSeek V4.1 Flashが有効になる。
 
-```sh
-cargo build --locked --release --no-default-features --features hip,model-deepseek41 --target-dir target
-```
+GB10ではNemoChonkを使用する。サーバーは `nc-server`、CLIは `cuda,model-nemochonk` を指定する。`cuda` 単独ではモデルを選択しない。旧DeepSeek用の設定ファイルと実装は残している。
 
-モデルを含めずに共通CLIをビルドする場合は `--no-default-features` を単独で指定する。量子化演算の共通部だけをGPU向けにビルドする場合は `hip,packed-gguf` または `cuda,packed-gguf` を明示する。Stories260Kのサンプルは [独立したビルド手順](../cuda/README.md) で扱う。
+Stories260Kのサンプルは [独立したビルド手順](../cuda/README.md) で扱う。
 
 [Unslothの分割GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) ·
 [DeepSeekのトークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/tokenizer.json) ·

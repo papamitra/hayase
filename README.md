@@ -27,7 +27,7 @@ Refusal suppression was off on both systems. R9700 used an external expert frequ
 Place the official checkpoint shards and `tekken.json` in the same directory.
 
 ```sh
-cargo build --locked --release --no-default-features --features nc-server --bin hayase-server --target-dir target
+cargo build --locked --release --features nc-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
 ```

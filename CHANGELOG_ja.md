@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **GB10。** DeepSeek対応を保守対象から外し、既定のビルドから除外。NemoChonkは `--features nc-server` で、旧DeepSeek CLIは `--features cuda,model-deepseek41` でビルドできる。機能を指定しない場合は共通CLIのみをビルドする。R9700では従来どおり `hip` でDeepSeekが有効になる。
+
 ## 0.4.0 (2026-12-19)
 
 - **GB10でNemoChonk Nano 95B A7B Preview（NC）に対応。** 公式BF16/MXFP4重みをGPUに常駐させる。重みは可逆圧縮し、最大2,048トークンの入力をexpertごとにまとめる。最大幅では作業領域が約3 GiB増え、空きメモリが少ないときは幅を縮める。
