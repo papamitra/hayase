@@ -159,7 +159,7 @@ __device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y,
             }
             // On wide prompt tiles, finish two output rows across all inputs
             // before advancing. Each individual accumulator keeps its original order.
-            constexpr int rows = Tiles >= 4 ? 2 : R;
+            constexpr int rows = Tiles >= 4 ? 2 : (Tiles == 2 && R == 8 ? 1 : R);
             static_assert(R % rows == 0);
 #pragma unroll
             for (int first = 0; first < R; first += rows) {
@@ -236,6 +236,13 @@ __global__ void project_attention(Matrix q, Matrix gate, Matrix k, Matrix v, con
         y = t->gate;
     }
     project_tile<D, 8, R, sizeof(Temp) / sizeof(float), true, Tiles>(m, x, y, row);
+}
+
+template <int Tiles, int R>
+__global__ void project_pair(Matrix up, Matrix mul, const float *x, Temp *t) {
+    unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R;
+    project_tile<D, 8, R, sizeof(Temp) / 4, true, Tiles>(
+        blockIdx.y ? mul : up, x, blockIdx.y ? t->mul : t->up, row);
 }
 
 template <int N, int M, int B> void project_rows(Matrix m, const float *x, float *y) {
@@ -486,22 +493,26 @@ __device__ __forceinline__ void mma16(float *o, unsigned a, unsigned b, unsigned
 // the score matrix. Ring indexing and the warp split are specific to Muse.
 // One warp shares a KV tile across 16 query heads. Split long histories
 // among warps and combine their online softmax states in FP32.
-template <int W, bool Branched = false>
+template <int W, bool Branched = false, bool Draft = false>
 __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out,
                                  const Tree *tree = nullptr, float *scratch = nullptr) {
     static_assert(W == 4 || W == 32);
     unsigned lane = threadIdx.x % 32, w = blockIdx.z * 4 + threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
-    t += blockIdx.y;
-    unsigned end = pos + (Branched ? tree->depth[blockIdx.y] : blockIdx.y) + 1,
+    // The noncausal assistant shares one KV head across four heads
+    // and four positions. The target shares it across sixteen heads.
+    static_assert(!Draft || (W == 32 && !Branched));
+    t += Draft ? blockIdx.y * 4 + r / 4 : blockIdx.y;
+    unsigned end = Draft ? pos : pos + (Branched ? tree->depth[blockIdx.y] : blockIdx.y) + 1,
              count = local ? min(end, unsigned(Window)) : end;
-    const float *q = t->q + blockIdx.x * 2048 + r * 128 + c;
+    unsigned channel = (Draft ? blockIdx.x * 4 + r % 4 : blockIdx.x * 16 + r) * 128 + c;
+    const float *q[2] = {t->q + channel, Draft ? t[2].q + channel : t->q + channel + 1024};
     kv += blockIdx.x * 128;
     unsigned qs[8][4];
 #pragma unroll
     for (int i = 0; i < 8; i++)
 #pragma unroll
         for (int j = 0; j < 4; j++)
-            qs[i][j] = load_pair(q + 16 * i + 1024 * (j % 2) + 8 * (j / 2));
+            qs[i][j] = load_pair(q[j % 2] + 16 * i + 8 * (j / 2));
     float acc[16][4] = {}, z[2] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F};
     for (unsigned n = w * 16; n < count; n += 16 * W) {
         const float *k[2];
@@ -513,7 +524,7 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             if constexpr (Branched)
                 if (p >= pos)
                     p = pos + tree->path[blockIdx.y][p - pos];
-            k[j] = kv + 512 * (local ? p % Ring : p) + c;
+            k[j] = kv + (Draft ? 2048 : 512) * (local ? p % Ring : p) + c;
         }
         float score[2][4] = {};
 #pragma unroll
@@ -559,7 +570,7 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             for (int b = 0; b < 2; b++)
                 asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;"
                     : "=r"(v[b])
-                    : "r"(load_pair(k[b] + 256 + 8 * j)));
+                    : "r"(load_pair(k[b] + (Draft ? 1024 : 256) + 8 * j)));
             mma16(acc[j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v[0], v[1]);
         }
     }
@@ -569,7 +580,9 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
 
 #pragma unroll
         for (int a = 0; a < 2; a++) {
-            float *row = scratch + ((blockIdx.y * 32 + blockIdx.x * 16 + r + a * 8) * W + w) * 132;
+            unsigned head = Draft ? (blockIdx.y * 4 + r / 4 + 2 * a) * 32 + blockIdx.x * 4 + r % 4
+                                  : blockIdx.y * 32 + blockIdx.x * 16 + r + a * 8;
+            float *row = scratch + (head * W + w) * 132;
             if (!c) {
                 row[128] = peak[a];
                 row[129] = z[a];
@@ -615,7 +628,7 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
         }
     }
 }
-template <int W> __global__ void combine_attention(Temp *t, const float *out) {
+template <int W, bool Draft = false> __global__ void combine_attention(Temp *t, const float *out) {
     unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
     auto src = out + (r * 32 + h) * W * 132;
     float p = -CUDART_INF_F;
@@ -630,7 +643,7 @@ template <int W> __global__ void combine_attention(Temp *t, const float *out) {
         s += f * src[j * 132 + 129];
     }
     unsigned idx = h * 128 + i;
-    t[r].mix[idx] = v / s / (1 + expf(-t[r].gate[idx]));
+    t[r].mix[idx] = Draft ? v / s : v / s / (1 + expf(-t[r].gate[idx]));
 }
 
 // A group of four lanes owns four adjacent NVFP4 blocks. Interleave
@@ -861,8 +874,13 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             norm<<<active, 256>>>(t->x, m.pre, t->norm, true, false);
             pack_prompt<D, B>(tensor, t->norm, packed);
         }
-        prompt_matrix<D, F, B>(tensor, product, m.up, packed, t->up);
-        prompt_matrix<D, F, B>(tensor, product, m.mul, packed, t->mul);
+        if constexpr (B == 8 || B == 16) {
+            constexpr int threads = B == 8 ? 256 : 128;
+            project_pair<B / 8, B / 2><<<dim3(F / (threads / 8), 2), threads>>>(m.up, m.mul, packed, t);
+        } else {
+            prompt_matrix<D, F, B>(tensor, product, m.up, packed, t->up);
+            prompt_matrix<D, F, B>(tensor, product, m.mul, packed, t->mul);
+        }
         if constexpr (B == Wide) {
             wide_swiglu<<<dim3(F / 256, active), 256>>>(t, wide->inputs);
         } else {
