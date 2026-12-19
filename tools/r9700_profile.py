@@ -23,7 +23,47 @@ def rows(path):
         yield from csv.DictReader(f)
 
 
-def timeline(kernels, copies, duration, host=()):
+def eviction_overlap(samples, spans, start, end):
+    # KFD increments evicted_ms on resume. Polling delay and ms rounding
+    # shift the inferred intervals. Never subtract this estimate from TPS.
+    intervals = []
+    previous = None
+    for t, value in samples:
+        if previous:
+            ts, old = previous
+            if t <= ts or value < old:
+                raise ValueError("expected monotonic samples from one KFD process")
+            if value > old:
+                a, b = max(start, t - (value - old) * 1_000_000), min(end, t)
+                if a < b:
+                    intervals.append((a, b))
+        previous = (t, value)
+
+    def merged(ranges):
+        result = []
+        for a, b in sorted(ranges):
+            if result and a <= result[-1][1]:
+                result[-1] = (result[-1][0], max(b, result[-1][1]))
+            else:
+                result.append((a, b))
+        return result
+
+    evicted = merged(intervals)
+    kernels = merged((a, b) for a, b, kind, _ in spans if kind == "kernel")
+    overlap = total = i = 0
+    for a, b in evicted:
+        total += b - a
+        while i < len(kernels) and kernels[i][0] < b:
+            x, y = kernels[i]
+            overlap += max(0, min(y, b) - max(x, a))
+            if y > b:
+                break
+            i += 1
+    return dict(total_ms=total / 1e6, in_kernel_ms=overlap / 1e6,
+                in_gap_ms=(total - overlap) / 1e6)
+
+
+def timeline(kernels, copies, duration, host=(), kfd=None):
     spans = []
     for item in rows(kernels):
         name = item["Kernel_Name"]
@@ -36,7 +76,12 @@ def timeline(kernels, copies, duration, host=()):
     start = min(a for a, _, _, _ in spans) if duration is None else end - duration
     if end <= start:
         raise ValueError("Empty time window")
-    return summarize(spans, start, end, host)
+    report = summarize(spans, start, end, host)
+    if kfd:
+        with kfd.open() as f:
+            samples = (tuple(map(int, line.split()[:2])) for line in f if line.strip())
+            report["estimated_kfd_eviction"] = eviction_overlap(samples, spans, start, end)
+    return report
 
 
 def summarize(spans, start, end, host=()):
@@ -152,6 +197,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("directory", type=Path)
     p.add_argument("--timing", type=Path)
+    p.add_argument("--kfd", type=Path, help="one GPU/process, whitespace columns: CLOCK_MONOTONIC ns, cumulative evicted_ms")
     args = p.parse_args()
 
     def one(suffix, optional=False):
@@ -162,8 +208,8 @@ def main():
             p.error(f"expected one {suffix} CSV, found {len(matches)}")
         return matches[0]
     if any(args.directory.rglob("*_counter_collection.csv")):
-        if args.timing:
-            p.error("--timing applies only to a timeline")
+        if args.timing or args.kfd:
+            p.error("--timing/--kfd apply only to a timeline")
         result = counters(one("counter_collection"))
     else:
         duration = None
@@ -181,7 +227,7 @@ def main():
                 p.error("expected one nonempty decode summary")
             duration = samples[0]
         copies = one("memory_copy_trace", optional=True)
-        result = timeline(one("kernel_trace"), copies, duration, host)
+        result = timeline(one("kernel_trace"), copies, duration, host, args.kfd)
         result["copy_trace_present"] = copies is not None
         if copies is None:
             result["kernel_without_h2d_ms"] = None

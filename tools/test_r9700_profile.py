@@ -3,10 +3,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from r9700_profile import counters, summarize
+from r9700_profile import counters, summarize, eviction_overlap
 
 
 class TraceTest(unittest.TestCase):
+    def test_eviction_during_kernel_and_gap(self):
+        ms = 1_000_000
+        spans = [(0, 5*ms, "kernel", ""), (2*ms, 7*ms, "kernel", ""),
+                 (7*ms, 10*ms, "runtime", "")]
+        samples = [(0, 10), (3*ms, 13), (8*ms, 17), (10*ms, 20)]
+        self.assertEqual(eviction_overlap(samples, spans, ms, 9*ms),
+                         dict(total_ms=7, in_kernel_ms=5, in_gap_ms=2))
+        with self.assertRaises(ValueError):
+            eviction_overlap([(0, 2), (ms, 1)], spans, 0, ms)
+
     def test_clip_and_merge_overlapping_streams(self):
         data = summarize([
             (0, 20, "h2d", ""), (10, 40, "h2d", ""),
