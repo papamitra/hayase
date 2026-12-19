@@ -1,0 +1,49 @@
+"""Check interval accounting without a GPU."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from r9700_profile import counters, summarize
+
+
+class TraceTest(unittest.TestCase):
+    def test_clip_and_merge_overlapping_streams(self):
+        data = summarize([
+            (0, 20, "h2d", ""), (10, 40, "h2d", ""),
+            (12, 22, "kernel", "a"), (18, 25, "kernel", "b"),
+            (45, 80, "other_copy", ""),
+        ], 5, 50)
+        self.assertEqual(data["h2d_ms"], 35 / 1e6)
+        self.assertEqual(data["h2d_with_kernel_ms"], 13 / 1e6)
+        self.assertEqual(data["calls"]["kernel"], 2)
+
+    def test_gaps(self):
+        data = summarize([(2, 6, "h2d", ""), (5, 7, "h2d", ""),
+                          (7, 8, "h2d", ""), (1, 9, "kernel", "a")], 0, 12)
+        gaps = data["h2d_gaps"]
+        self.assertEqual(gaps["count"], 2)
+        self.assertEqual(gaps["total_ms"], 6 / 1e6)
+        self.assertEqual(gaps["kernel_ms"], 2 / 1e6)
+        self.assertEqual(gaps["no_traced_work_ms"], 4 / 1e6)
+        self.assertEqual(gaps["p95_us"], 4 / 1e3)
+        self.assertIsNone(summarize([], 0, 12)["h2d_gaps"])
+
+    def test_host_spans_leave_gpu_totals_unchanged(self):
+        spans = [(0, 10, "kernel", "x"), (4, 6, "h2d", "")]
+        data = summarize(spans, 0, 10, [(1, 8, "route"), (3, 7, "read")])
+        self.assertEqual(data["kernel_without_h2d_ms"],
+                         {"outside": 3e-6, "route": 3e-6, "read+route": 2e-6})
+        self.assertEqual(data["h2d_gaps"], summarize(spans, 0, 10)["h2d_gaps"])
+
+    def test_zero_counter_warning(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "pmc.csv"
+            path.write_text("Kernel_Name,Counter_Name,Counter_Value\n"
+                            "foo,read,0\nfoo,waves,4\nfoo,waves,8\n")
+            data = counters(path)
+        self.assertEqual(data["kernels"]["foo"]["waves"], 12)
+        self.assertEqual(data["all_zero_check_support"], ["read"])
+
+
+if __name__ == "__main__":
+    unittest.main()
