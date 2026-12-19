@@ -156,17 +156,24 @@ __global__ void project(Matrix m, const float *x, float *y) {
                 lo[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1));
                 hi[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1));
             }
+            // On wide prompt tiles, finish two output rows across all inputs
+            // before advancing. Each individual accumulator keeps its original order.
+            constexpr int rows = Tiles >= 4 ? 2 : R;
+            static_assert(R % rows == 0);
 #pragma unroll
-            for (int r = 0; r < B; r++) {
-                float4 a = Packed ? reinterpret_cast<const float4 *>(
-                                        x)[(i / 32) * 128 * B * Tiles + (j * B * Tiles + r) * 32 + lane]
-                                  : reinterpret_cast<const float4 *>(x)[4 * i + j];
+            for (int first = 0; first < R; first += rows) {
 #pragma unroll
-                for (int k = 0; k < R; k++) {
-                    part[k][r] += lo[k].x * a.x;
-                    part[k][r] += lo[k].y * a.y;
-                    part[k][r] += hi[k].x * a.z;
-                    part[k][r] += hi[k].y * a.w;
+                for (int r = 0; r < B; r++) {
+                    float4 a = Packed ? reinterpret_cast<const float4 *>(
+                                            x)[(i / 32) * 128 * B * Tiles + (j * B * Tiles + r) * 32 + lane]
+                                      : reinterpret_cast<const float4 *>(x)[4 * i + j];
+#pragma unroll
+                    for (int k = first; k < first + rows; k++) {
+                        part[k][r] += lo[k].x * a.x;
+                        part[k][r] += lo[k].y * a.y;
+                        part[k][r] += hi[k].x * a.z;
+                        part[k][r] += hi[k].y * a.w;
+                    }
                 }
             }
         }
