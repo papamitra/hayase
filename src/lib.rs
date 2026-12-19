@@ -14,6 +14,9 @@ pub mod sampling;
 
 #[cfg(any(
     all(feature = "packed-gguf", any(feature = "cuda", feature = "hip")),
-    all(feature = "cuda", feature = "model-nemochonk")
+    all(
+        feature = "cuda",
+        any(feature = "model-nemochonk", feature = "model-muse")
+    )
 ))]
 mod memory;

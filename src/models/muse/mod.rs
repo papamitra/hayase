@@ -47,6 +47,7 @@ struct Layer {
 unsafe extern "C" {
     fn cudaMalloc(p: *mut Ptr, bytes: usize) -> i32;
     fn cudaFree(p: Ptr) -> i32;
+    fn cudaGetLastError() -> i32;
     fn cudaMemcpy(dst: Ptr, src: *const c_void, size: usize, kind: i32) -> i32;
     fn muse_tile(w: Ptr, scale: Ptr, rows: u32, cols: u32) -> i32;
     fn muse_workspace() -> usize;
@@ -153,11 +154,25 @@ impl Loader {
         })
     }
     fn alloc(&mut self, n: usize) -> Result<Ptr> {
+        self.try_alloc(n)?
+            .ok_or_else(|| format!("Muse: cannot allocate {n} CUDA bytes").into())
+    }
+    fn try_alloc(&mut self, n: usize) -> Result<Option<Ptr>> {
+        const CUDA_ERROR_MEMORY_ALLOCATION: i32 = 2;
         let mut p = null_mut();
-        ok(unsafe { cudaMalloc(&mut p, n) })?;
+        let status = unsafe { cudaMalloc(&mut p, n) };
+        if status == CUDA_ERROR_MEMORY_ALLOCATION {
+            // Do not carry a recoverable allocation failure into the next kernel.
+            let last = unsafe { cudaGetLastError() };
+            if last != status {
+                ok(last)?;
+            }
+            return Ok(None);
+        }
+        ok(status)?;
         self.buffers.push(Device(p));
         self.allocated += n;
-        Ok(p)
+        Ok(Some(p))
     }
     fn tensor(&mut self, key: &str, dtype: &str, shape: &[usize]) -> Result<Ptr> {
         let (file, base, m) = self
@@ -251,6 +266,21 @@ struct Wide {
     handle: Ptr,
     buffer: Ptr,
 }
+impl Wide {
+    fn load(loader: &mut Loader, layers: &[Layer]) -> Result<Option<Self>> {
+        // GB10 shares RAM with the host. Leave room for DFlash-2, cuBLAS and the OS.
+        let bytes = unsafe { muse_wide_size() };
+        if crate::memory::host_available().saturating_sub(4 << 30) < bytes {
+            return Ok(None);
+        }
+        let Some(buffer) = loader.try_alloc(bytes)? else {
+            return Ok(None);
+        };
+        let mut handle = null_mut();
+        ok(unsafe { muse_expand(layers.as_ptr(), buffer, &mut handle) })?;
+        Ok(Some(Self { handle, buffer }))
+    }
+}
 impl Drop for Wide {
     fn drop(&mut self) {
         unsafe { muse_end(self.handle) }
@@ -275,9 +305,9 @@ impl Session {
             return Err("Muse supports 8192 total tokens".into());
         }
         let (tensor_prefill, wide) = match std::env::var("HAYASE_MUSE_PREFILL").as_deref() {
-            Ok("fp32") | Err(std::env::VarError::NotPresent) => (false, false),
+            Ok("fp32") => (false, false),
             Ok("tensor") => (true, false),
-            Ok("wide") => (true, true),
+            Ok("wide") | Err(std::env::VarError::NotPresent) => (true, true),
             _ => return Err("HAYASE_MUSE_PREFILL must be fp32, tensor or wide".into()),
         };
         let mut l = Loader::open(dir)?;
@@ -287,12 +317,11 @@ impl Session {
         let head = l.matrix("lm_head", V, D)?;
         let work = l.alloc(unsafe { muse_workspace() })?;
         let wide = if wide && ctx >= 256 {
-            let buffer = l.alloc(unsafe { muse_wide_size() }).map_err(|e| {
-                format!("Muse wide prefill allocation failed ({e}). Try HAYASE_MUSE_PREFILL=tensor")
-            })?;
-            let mut handle = null_mut();
-            ok(unsafe { muse_expand(layers.as_ptr(), buffer, &mut handle) })?;
-            Some(Wide { handle, buffer })
+            let expanded = Wide::load(&mut l, &layers)?;
+            if expanded.is_none() {
+                eprintln!("Muse: insufficient memory for wide prefill, using tensor prefill");
+            }
+            expanded
         } else {
             None
         };
