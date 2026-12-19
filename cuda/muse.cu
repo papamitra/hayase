@@ -430,6 +430,126 @@ __global__ void capture(const Temp *t, float *dst, int tap) {
     dst[(blockIdx.y * 5 + tap) * D + i] = t[blockIdx.y].x[i];
 }
 
+__device__ __forceinline__ unsigned half_pair(float x, float y) {
+    __half2_raw v = __floats2half2_rn(x, y);
+    return v.x | (unsigned(v.y) << 16);
+}
+__device__ __forceinline__ unsigned load_pair(const float *p) {
+    float2 v = *reinterpret_cast<const float2 *>(p);
+    return half_pair(v.x, v.y);
+}
+__device__ __forceinline__ void mma16(float *o, unsigned a, unsigned b, unsigned c, unsigned d, unsigned x,
+                                      unsigned y) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+        "{%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(o[0]), "+f"(o[1]), "+f"(o[2]), "+f"(o[3])
+        : "r"(a), "r"(b), "r"(c), "r"(d), "r"(x), "r"(y));
+}
+
+// https://arxiv.org/abs/2205.14135 — use tiled online softmax to avoid storing
+// the score matrix. Ring indexing and the warp split are specific to Muse.
+// One warp shares a KV tile across 16 query heads. Split long histories
+// among warps and combine their online softmax states in FP32.
+template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsigned pos, bool local) {
+    static_assert(W > 0 && W <= 4);
+    unsigned lane = threadIdx.x % 32, w = threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
+    t += blockIdx.y;
+    unsigned end = pos + blockIdx.y + 1, count = local ? min(end, unsigned(Window)) : end;
+    const float *q = t->q + blockIdx.x * 2048 + r * 128 + c;
+    kv += blockIdx.x * 128;
+    unsigned qs[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            qs[i][j] = load_pair(q + 16 * i + 1024 * (j % 2) + 8 * (j / 2));
+    float acc[16][4] = {}, z[2] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F};
+    for (unsigned n = w * 16; n < count; n += 16 * W) {
+        const float *k[2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            unsigned p = end - count + min(count - 1, n + r + j * 8);
+            k[j] = kv + 512 * (local ? p % Ring : p) + c;
+        }
+        float score[2][4] = {};
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+#pragma unroll
+            for (int j = 0; j < 2; j++)
+                mma16(score[j], qs[i][0], qs[i][1], qs[i][2], qs[i][3], load_pair(k[j] + i * 16),
+                      load_pair(k[j] + i * 16 + 8));
+        unsigned prob[2][2];
+#pragma unroll
+        for (int a = 0; a < 2; a++) {
+            float p = peak[a];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float &s = score[j / 2][2 * a + j % 2];
+                s = n + c + 8 * (j / 2) + j % 2 < count ? s * rsqrtf(128.f) : -CUDART_INF_F;
+                p = fmaxf(p, s);
+            }
+            p = fmaxf(p, __shfl_xor_sync(~0u, p, 1));
+            p = fmaxf(p, __shfl_xor_sync(~0u, p, 2));
+            float scale = __expf(peak[a] - p);
+            peak[a] = p;
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float x = __expf(score[j][2 * a] - p), y = __expf(score[j][2 * a + 1] - p);
+                sum += x + y;
+                prob[j][a] = half_pair(x, y);
+            }
+            sum += __shfl_xor_sync(~0u, sum, 1);
+            sum += __shfl_xor_sync(~0u, sum, 2);
+            z[a] = z[a] * scale + sum;
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                acc[j][2 * a] *= scale;
+                acc[j][2 * a + 1] *= scale;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            unsigned v[2];
+#pragma unroll
+            for (int b = 0; b < 2; b++)
+                asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;"
+                    : "=r"(v[b])
+                    : "r"(load_pair(k[b] + 256 + 8 * j)));
+            mma16(acc[j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v[0], v[1]);
+        }
+    }
+    __shared__ float partial[W][16][130];
+#pragma unroll
+    for (int a = 0; a < 2; a++) {
+        auto row = partial[w][r + 8 * a];
+        if (!c) {
+            row[128] = peak[a];
+            row[129] = z[a];
+        }
+#pragma unroll
+        for (int j = 0; j < 32; j++)
+            row[8 * (j / 2) + c + j % 2] = acc[j / 2][2 * a + j % 2];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 2048; i += 32 * W) {
+        unsigned h = i / 128;
+        float p = partial[0][h][128];
+#pragma unroll
+        for (int b = 1; b < W; b++)
+            p = fmaxf(p, partial[b][h][128]);
+        float v = 0, s = 0;
+#pragma unroll
+        for (int b = 0; b < W; b++) {
+            float f = __expf(partial[b][h][128] - p);
+            v += f * partial[b][h][i % 128];
+            s += f * partial[b][h][129];
+        }
+        unsigned idx = blockIdx.x * 2048 + i;
+        t->mix[idx] = v / s / (1 + expf(-t->gate[idx]));
+    }
+}
+
 // A group of four lanes owns four adjacent NVFP4 blocks. Interleave
 // matching activation pairs so each lane can load both halves of its
 // m16n8k16 B fragment together.
@@ -479,11 +599,7 @@ __global__ void tensor_project(Matrix m, const float *x, float *y) {
 #pragma unroll
                 for (int a = 0; a < Rows / 16; a++) {
                     float *o = acc[a][b];
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-                        "{%8,%9}, {%0,%1,%2,%3};"
-                        : "+f"(o[0]), "+f"(o[1]), "+f"(o[2]), "+f"(o[3])
-                        : "r"(lo[2 * a]), "r"(lo[2 * a + 1]), "r"(hi[2 * a]), "r"(hi[2 * a + 1]), "r"(v.x),
-                          "r"(v.y));
+                    mma16(o, lo[2 * a], lo[2 * a + 1], hi[2 * a], hi[2 * a + 1], v.x, v.y);
                 }
             }
         }
@@ -538,17 +654,21 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         prompt_matrix<D, 256, B>(tensor, m.k, packed, t->kv);
         prompt_matrix<D, 256, B>(tensor, m.v, packed, t->kv + 256);
         qk<Branched><<<dim3(38, B), 64>>>(t, m.kv, pos, local, &work->tree);
-        // Keep the score scratch bounded even for a large prompt tile.
-        constexpr int chunk = B > Batch ? 8 : B;
-        for (int offset = 0; offset < B; offset += chunk) {
-            auto rows = t + offset;
-            unsigned start = pos + offset;
-            unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
-            dot8<4, 8, Branched><<<dim3((count + 15) / 16, 4, chunk), 128>>>(rows, m.kv, start, local,
-                                                                           packed, count, &work->tree);
-            constexpr unsigned values = chunk == 16 ? 4 : chunk >= 8 ? 2 : 1;
-            warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
-                                                                             local, packed, &work->tree);
+        if (B >= 64 && tensor) {
+            prompt_attention<4><<<dim3(2, B), 128>>>(t, m.kv, pos, local);
+        } else {
+            // Keep the score scratch bounded even for a large prompt tile.
+            constexpr int chunk = B > Batch ? 8 : B;
+            for (int offset = 0; offset < B; offset += chunk) {
+                auto rows = t + offset;
+                unsigned start = pos + offset;
+                unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
+                dot8<4, 8, Branched><<<dim3((count + 15) / 16, 4, chunk), 128>>>(rows, m.kv, start, local,
+                                                                               packed, count, &work->tree);
+                constexpr unsigned values = chunk == 16 ? 4 : chunk >= 8 ? 2 : 1;
+                warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
+                                                                                 local, packed, &work->tree);
+            }
         }
         pack_prompt<A, B>(tensor, t->mix, packed);
         prompt_matrix<A, D, B>(tensor, m.out, packed, t->tmp);
