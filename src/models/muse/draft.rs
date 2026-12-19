@@ -52,6 +52,7 @@ unsafe extern "C" {
         pos: u32,
         anchor: u32,
         width: u32,
+        tensor: u32,
         out: *mut u32,
     ) -> i32;
 }
@@ -170,6 +171,7 @@ impl Session {
                 self.pos as u32,
                 anchor,
                 width as u32,
+                u32::from(self.tensor_prefill),
                 out.as_mut_ptr(),
             )
         })?;

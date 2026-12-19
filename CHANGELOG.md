@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **Muse-Glimmer on GB10.** Prompt processing now defaults to `wide`, which uses cuBLAS for up to 1,024 tokens at a time. It needs about 47 GiB of additional memory and falls back to `tensor` if memory is low. Set `HAYASE_MUSE_PREFILL=tensor` to skip weight expansion or `HAYASE_MUSE_PREFILL=fp32` for the original calculation. Both accelerated modes round inputs to FP16 and can change generated tokens. Decoding still uses the original NVFP4 weights. Building Muse requires cuBLAS.
+- **Muse-Glimmer on GB10.** Prompt processing now defaults to `wide`, which uses cuBLAS for up to 1,024 tokens at a time. It needs about 47 GiB of additional memory and falls back to `tensor` if memory is low. Set `HAYASE_MUSE_PREFILL=tensor` to skip weight expansion or `HAYASE_MUSE_PREFILL=fp32` for the original calculation. Both accelerated modes also use Tensor Cores for attention during generation and DFlash-2 verification. They keep the NVFP4 weights but round attention inputs to FP16, which can change generated tokens. Building Muse requires cuBLAS.
 
 - **Muse-Glimmer on GB10.** Enable speculative decoding with the optional DFlash-2 assistant. Pass `--assistant DIR` to the CLI or set `HAYASE_MUSE_ASSISTANT=DIR` for the completion server. The main model checks multiple candidate paths in one pass and keeps only the path that matches greedy decoding. Reading contiguous blocks of cached values speeds up verification in long conversations. The CLI also accepts `--draft-width 2|4|8|12|16` to override automatic block sizing.
 

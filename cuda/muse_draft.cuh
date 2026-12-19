@@ -322,9 +322,9 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
 }
 template <int B>
 void run(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const BF *norm,
-         const Weights &weights, const Block *blocks, float *features, unsigned pos, unsigned anchor) {
+         const Weights &weights, const Block *blocks, float *features, unsigned pos, unsigned anchor, bool tensor) {
     propose<B>(w, embedding, head, weights, blocks, pos, anchor);
-    forward<B, true>(w, embedding, layers, nullptr, pos, features);
+    forward<B, true>(w, embedding, layers, nullptr, pos, features, tensor);
     head_ids<B>(w, head, norm, w->ids);
     follow<<<1, 1>>>(&w->tree, w->ids, w->draft, B);
     Caches kv;
@@ -336,7 +336,7 @@ void run(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const
 extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *head, const Layer *layers,
                           const __nv_bfloat16 *norm, const mgdraft::Weights *weights,
                           const mgdraft::Block *blocks, float *features, unsigned prev, unsigned pos,
-                          unsigned anchor, unsigned width, unsigned *out) {
+                          unsigned anchor, unsigned width, unsigned tensor, unsigned *out) {
     using namespace mgdraft;
     unsigned start = std::max(prev, pos > Window ? pos - Window : 0u);
     while (start < pos) {
@@ -358,7 +358,7 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
             context<8>(w, *weights, blocks, features, start, n);
         start += n;
     }
-#define RUN(B) run<B>(w, *embedding, *head, layers, norm, *weights, blocks, features, pos, anchor)
+#define RUN(B) run<B>(w, *embedding, *head, layers, norm, *weights, blocks, features, pos, anchor, tensor != 0)
     if (width == 16)
         RUN(16);
     else if (width == 12)

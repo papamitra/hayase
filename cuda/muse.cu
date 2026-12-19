@@ -455,11 +455,14 @@ __device__ __forceinline__ void mma16(float *o, unsigned a, unsigned b, unsigned
 // the score matrix. Ring indexing and the warp split are specific to Muse.
 // One warp shares a KV tile across 16 query heads. Split long histories
 // among warps and combine their online softmax states in FP32.
-template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out) {
-    static_assert(W > 0 && W <= 4);
-    unsigned lane = threadIdx.x % 32, w = threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
+template <int W, bool Branched = false>
+__global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out,
+                                 const Tree *tree = nullptr, float *scratch = nullptr) {
+    static_assert(W == 4 || W == 32);
+    unsigned lane = threadIdx.x % 32, w = blockIdx.z * 4 + threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
     t += blockIdx.y;
-    unsigned end = pos + blockIdx.y + 1, count = local ? min(end, unsigned(Window)) : end;
+    unsigned end = pos + (Branched ? tree->depth[blockIdx.y] : blockIdx.y) + 1,
+             count = local ? min(end, unsigned(Window)) : end;
     const float *q = t->q + blockIdx.x * 2048 + r * 128 + c;
     kv += blockIdx.x * 128;
     unsigned qs[8][4];
@@ -474,6 +477,11 @@ template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsi
 #pragma unroll
         for (int j = 0; j < 2; j++) {
             unsigned p = end - count + min(count - 1, n + r + j * 8);
+            // Past tokens are contiguous. Only the path since the anchor
+            // needs translation from logical depth to physical KV slots.
+            if constexpr (Branched)
+                if (p >= pos)
+                    p = pos + tree->path[blockIdx.y][p - pos];
             k[j] = kv + 512 * (local ? p % Ring : p) + c;
         }
         float score[2][4] = {};
@@ -524,39 +532,74 @@ template <int W> __global__ void prompt_attention(Temp *t, const float *kv, unsi
             mma16(acc[j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v[0], v[1]);
         }
     }
-    __shared__ float partial[W][16][130];
+    // For small batches, expose more blocks per query. Each warp saves
+    // its 128 values, peak and sum. Pad to a float4 boundary.
+    if constexpr (W > 4) {
+
 #pragma unroll
-    for (int a = 0; a < 2; a++) {
-        auto row = partial[w][r + 8 * a];
-        if (!c) {
-            row[128] = peak[a];
-            row[129] = z[a];
+        for (int a = 0; a < 2; a++) {
+            float *row = scratch + ((blockIdx.y * 32 + blockIdx.x * 16 + r + a * 8) * W + w) * 132;
+            if (!c) {
+                row[128] = peak[a];
+                row[129] = z[a];
+            }
+#pragma unroll
+            for (int j = 0; j < 16; j++)
+                *reinterpret_cast<float2 *>(row + j * 8 + c) =
+                    make_float2(acc[j][a * 2], acc[j][a * 2 + 1]);
         }
+    } else {
+        __shared__ float partial[W][16][130];
 #pragma unroll
-        for (int j = 0; j < 32; j++)
-            row[8 * (j / 2) + c + j % 2] = acc[j / 2][2 * a + j % 2];
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < 2048; i += 32 * W) {
-        unsigned h = i / 128;
-        float p = partial[0][h][128];
+        for (int a = 0; a < 2; a++) {
+            auto row = partial[w][r + 8 * a];
+            if (!c) {
+                row[128] = peak[a];
+                row[129] = z[a];
+            }
 #pragma unroll
-        for (int b = 1; b < W; b++)
-            p = fmaxf(p, partial[b][h][128]);
-        float v = 0, s = 0;
-#pragma unroll
-        for (int b = 0; b < W; b++) {
-            float f = __expf(partial[b][h][128] - p);
-            v += f * partial[b][h][i % 128];
-            s += f * partial[b][h][129];
+            for (int j = 0; j < 32; j++)
+                row[8 * (j / 2) + c + j % 2] = acc[j / 2][2 * a + j % 2];
         }
-        unsigned idx = blockIdx.x * 2048 + i;
-        float value = v / s / (1 + expf(-t->gate[idx]));
-        if (out)
-            out[blockIdx.y * A + idx] = __float2half_rn(value);
-        else
-            t->mix[idx] = value;
+        __syncthreads();
+        for (int i = threadIdx.x; i < 2048; i += 32 * W) {
+            unsigned h = i / 128;
+            float p = partial[0][h][128];
+#pragma unroll
+            for (int b = 1; b < W; b++)
+                p = fmaxf(p, partial[b][h][128]);
+            float v = 0, s = 0;
+#pragma unroll
+            for (int b = 0; b < W; b++) {
+                float f = __expf(partial[b][h][128] - p);
+                v += f * partial[b][h][i % 128];
+                s += f * partial[b][h][129];
+            }
+            unsigned idx = blockIdx.x * 2048 + i;
+            float value = v / s / (1 + expf(-t->gate[idx]));
+            if (out)
+                out[blockIdx.y * A + idx] = __float2half_rn(value);
+            else
+                t->mix[idx] = value;
+        }
     }
+}
+template <int W> __global__ void combine_attention(Temp *t, const float *out) {
+    unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
+    auto src = out + (r * 32 + h) * W * 132;
+    float p = -CUDART_INF_F;
+#pragma unroll
+    for (int j = 0; j < W; j++)
+        p = fmaxf(p, src[j * 132 + 128]);
+    float s = 0, v = 0;
+#pragma unroll
+    for (int j = 0; j < W; j++) {
+        float f = __expf(src[j * 132 + 128] - p);
+        v += f * src[j * 132 + i];
+        s += f * src[j * 132 + 129];
+    }
+    unsigned idx = h * 128 + i;
+    t[r].mix[idx] = v / s / (1 + expf(-t[r].gate[idx]));
 }
 
 // A group of four lanes owns four adjacent NVFP4 blocks. Interleave
@@ -747,8 +790,14 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         prompt_matrix<D, 256, B>(tensor, product, m.k, packed, t->kv);
         prompt_matrix<D, 256, B>(tensor, product, m.v, packed, t->kv + 256);
         qk<Branched><<<dim3(38, active), 64>>>(t, m.kv, pos, local, &work->tree);
-        if (B >= 64 && tensor) {
-            prompt_attention<4><<<dim3(2, active), 128>>>(t, m.kv, pos, local, B == Wide ? wide->inputs : nullptr);
+        if (B <= Batch && tensor) {
+            constexpr int splits = 32;
+            static_assert(splits * 132 * 32 * Batch <= Scratch);
+            tensor_attention<splits, Branched><<<dim3(2, B, splits / 4), 128>>>(
+                t, m.kv, pos, local, nullptr, &work->tree, packed);
+            combine_attention<splits><<<dim3(32, B), 128>>>(t, packed);
+        } else if (B >= 64 && tensor) {
+            tensor_attention<4><<<dim3(2, active), 128>>>(t, m.kv, pos, local, B == Wide ? wide->inputs : nullptr);
         } else {
             // Keep the score scratch bounded even for a large prompt tile.
             constexpr int chunk = B > Batch ? 8 : B;
@@ -830,21 +879,21 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
             forward<32>(w, *embedding, layers, ids, pos, features);
         } else if (n >= Batch) {
             count = Batch;
-            forward<Batch>(w, *embedding, layers, ids, pos, features);
+            forward<Batch>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 12) {
             count = 12;
-            forward<12>(w, *embedding, layers, ids, pos, features);
+            forward<12>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 8) {
             count = 8;
-            forward<8>(w, *embedding, layers, ids, pos, features);
+            forward<8>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 4) {
             count = 4;
-            forward<4>(w, *embedding, layers, ids, pos, features);
+            forward<4>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else if (n >= 2) {
             count = 2;
-            forward<2>(w, *embedding, layers, ids, pos, features);
+            forward<2>(w, *embedding, layers, ids, pos, features, tensor != 0);
         } else
-            forward<1>(w, *embedding, layers, ids, pos, features);
+            forward<1>(w, *embedding, layers, ids, pos, features, tensor != 0);
         last = (count > Prompt ? wide->rows : w->rows) + count - 1;
         ids += count;
         pos += count;
