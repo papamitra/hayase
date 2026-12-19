@@ -45,6 +45,14 @@ unsafe extern "C" {
     fn cudaFree(p: Ptr) -> i32;
     fn cudaMemcpy(dst: Ptr, src: *const c_void, size: usize, kind: i32) -> i32;
     fn muse_workspace() -> usize;
+    fn muse_prefill(
+        t: Ptr,
+        embed: &Matrix,
+        layers: *const Layer,
+        ids: *const u32,
+        pos: u32,
+        n: u32,
+    ) -> i32;
     fn muse_step(
         t: Ptr,
         embed: &Matrix,
@@ -249,6 +257,23 @@ impl Session {
             ctx,
         })
     }
+    fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.len() > self.ctx - self.pos {
+            return Err("invalid Muse prefill".into());
+        }
+        ok(unsafe {
+            muse_prefill(
+                self.work,
+                &self.embedding,
+                self.layers.as_ptr(),
+                ids.as_ptr(),
+                self.pos as u32,
+                ids.len() as u32,
+            )
+        })?;
+        self.pos += ids.len();
+        Ok(())
+    }
     fn step(&mut self, id: u32, logits: Option<&mut [f32]>) -> Result<()> {
         if self.pos >= self.ctx || id as usize >= V || logits.as_ref().is_some_and(|v| v.len() != V)
         {
@@ -286,7 +311,12 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     let dir = Path::new(&root);
     let mut text = None;
     let mut n: usize = 32;
+    let mut timing = false;
     while let Some(s) = args.next() {
+        if s == "--timing" {
+            timing = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or("missing Muse argument")?
@@ -295,7 +325,7 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
         match s.to_str() {
             Some("--prompt") => text = Some(value),
             Some("--max-tokens") => n = value.parse()?,
-            _ => return Err("expected --prompt or --max-tokens".into()),
+            _ => return Err("expected --prompt, --timing or --max-tokens".into()),
         }
     }
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
@@ -306,17 +336,32 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     let mut session = Session::load(dir, ids.len() + n)?;
     let mut logits = vec![0.; V];
     let mut generated = vec![];
-    for &id in &ids[..ids.len() - 1] {
-        session.step(id, None)?;
-    }
+    let start = std::time::Instant::now();
+    let mut first = None;
+    let mut steps = 0;
+    session.prefill(&ids[..ids.len() - 1])?;
     let mut id = *ids.last().unwrap();
     for _ in 0..n {
         session.step(id, Some(&mut logits))?;
         id = greedy(&logits)?;
+        steps += 1;
+        first.get_or_insert_with(|| start.elapsed());
         if matches!(id, 200001 | 200008) {
             break;
         }
         generated.push(id);
+    }
+    if timing {
+        let ttft = first.unwrap();
+        let decode = start.elapsed() - ttft;
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "prompt_tokens": ids.len(), "generated_tokens": generated.len(),
+                "first_token_ns": ttft.as_nanos(), "decode_ns": decode.as_nanos(),
+                "decode_steps": steps - 1,
+            })
+        );
     }
     writeln!(out, "{}", t.decode(&generated, true)?)?;
     Ok(())
@@ -357,6 +402,25 @@ mod tests {
         eprintln!("max logit delta {max}");
         assert!(greedy(&logits)? == greedy(&reference)?);
         assert!(max < 0.01);
+
+        // Reuse the allocation; causal attention only sees the rewritten prefix.
+        drop(session);
+        let prompt = ids.repeat(3);
+        let mut model = Session::load(dir, prompt.len())?;
+        let mut serial = vec![0.; V];
+        for &id in &prompt[..17] {
+            model.step(id, None)?;
+        }
+        model.step(prompt[17], Some(&mut serial))?;
+        model.pos = 0;
+        model.prefill(&prompt[..17])?;
+        model.step(prompt[17], Some(&mut logits))?;
+        assert!(
+            serial
+                .iter()
+                .zip(&logits)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
+        );
         Ok(())
     }
 }

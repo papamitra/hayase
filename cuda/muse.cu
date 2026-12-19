@@ -2,6 +2,7 @@
 // https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 namespace muse {
@@ -12,8 +13,8 @@ struct Layer {
     const __nv_bfloat16 *in,*post,*pre,*end;
     float *kv;
 };
-struct Temp {
-    float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F], logits[V];
+struct alignas(16) Temp {
+    float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F];
 };
 __device__ float fp4(unsigned code) {
     constexpr float values[]={0,.5f,1,1.5f,2,3,4,6};
@@ -29,20 +30,48 @@ __global__ void embed(Matrix m,unsigned id,float* x) {
     unsigned b=(id*D+i)/16;
     x[i]=fp4(m.w[b]>>(4*(i%16)))*float(m.scales[b])*m.global[0];
 }
+// Put adjacent lanes' float4 loads next to each other for each FP4 quartet.
+template<int B>
+__global__ void pack_inputs(const float* x, float* out) {
+    constexpr int stride=sizeof(Temp)/sizeof(float);
+    const unsigned i=threadIdx.x, r=blockIdx.y;
+    reinterpret_cast<float4*>(out)[blockIdx.x*128*B+((i%4)*B+r)*32+i/4] =
+        reinterpret_cast<const float4*>(x+r*stride)[blockIdx.x*128+i];
+}
 // The packed bytes and both scale levels stay resident. One warp owns a row.
-template<int N> __global__ void gemv(Matrix m,const float* x,float* y) {
+template<int N, int B=1, bool Packed=false> __global__ void gemv(Matrix m,const float* x,float* y) {
     unsigned row=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32;
-    float acc=0;
+    constexpr int stride=sizeof(Temp)/sizeof(float);
+    float acc[B]={};
     for(int i=lane;i<N/16;i+=32){
         unsigned b=row*(N/16)+i;
         auto packed=m.w[b];
-        float part=0;
+        float part[B]={};
         #pragma unroll
-        for(int j=0;j<16;j++)part+=fp4(packed>>(4*j))*x[16*i+j];
-        acc+=float(m.scales[b])*part;
+        for(int j=0;j<4;j++){
+            // Native E2M1 conversion is exact. Preserve the scalar FMA order.
+            const unsigned word = packed >> (16*j);
+            const __half2 lo = __nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1);
+            const __half2 hi = __nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1);
+            #pragma unroll
+            for(int r=0;r<B;r++){
+                const float4 a = Packed
+                    ? reinterpret_cast<const float4*>(x)[(i/32)*128*B+(j*B+r)*32+lane]
+                    : reinterpret_cast<const float4*>(x+r*stride)[4*i+j];
+                part[r] += __low2float(lo)*a.x;
+                part[r] += __high2float(lo)*a.y;
+                part[r] += __low2float(hi)*a.z;
+                part[r] += __high2float(hi)*a.w;
+            }
+        }
+        #pragma unroll
+        for(int r=0;r<B;r++) acc[r]+=float(m.scales[b])*part[r];
     }
-    acc=sum(acc);
-    if(!lane)y[row]=acc*m.global[0];
+    #pragma unroll
+    for(int r=0;r<B;r++){
+        float result=sum(acc[r]);
+        if(!lane)y[r*stride+row]=result*m.global[0];
+    }
 }
 __device__ float reduce(float v) {
     __shared__ float r[8];
@@ -76,14 +105,22 @@ __global__ void qk(float* q,float* k,unsigned pos,bool rope) {
     v[t]=inv*(a*c-b*s);
     v[64+t]=inv*(b*c+a*s);
 }
-__global__ void attend(Temp* t,const float* kv,unsigned pos,bool local) {
-    int h=blockIdx.x,i=threadIdx.x;
-    const float* q=t->q+h*128;
+// Compute independent dot products in parallel, retaining the original
+// 128-thread reduction tree and sequential online softmax order.
+__global__ void scores(const Temp* t,const float* kv,unsigned start,bool local,float* out) {
+    unsigned h=blockIdx.y,i=threadIdx.x,j=start+blockIdx.x;
+    auto k=kv+512*(local?j%2048:j)+(h/16)*128;
+    float score=reduce(t->q[h*128+i]*k[i])*rsqrtf(128.f);
+    if(i==0) out[h*gridDim.x+blockIdx.x]=score;
+}
+__global__ void attend(Temp* t,const float* kv,unsigned start,unsigned count,bool local,
+                       const float* dots) {
+    unsigned h=blockIdx.x,i=threadIdx.x;
     float a=0,z=0,peak=-CUDART_INF_F;
-    for(int j=local?max(0,int(pos)-2047):0;j<=int(pos);j++){
+    for(unsigned n=0;n<count;n++){
+        unsigned j=start+n;
         auto k=kv+512*(local?j%2048:j)+(h/16)*128;
-        float score=reduce(q[i]*k[i])*rsqrtf(128.f);
-        __syncthreads();
+        float score=dots[h*count+n];
         float p=fmaxf(peak,score),u=expf(peak-p),v=expf(score-p);
         a=a*u+k[256+i]*v;
         z=z*u+v;
@@ -102,38 +139,78 @@ __global__ void cap(float* x){
 }
 }
 using namespace muse;
-extern "C" size_t muse_workspace(){return sizeof(Temp);}
+constexpr int Batch=8;
+// Reuse scratch between packed activations, attention scores and logits.
+constexpr int Scratch=32*8192;
+static_assert(Batch*F<=Scratch && V<=Scratch);
+extern "C" size_t muse_workspace(){return Batch*sizeof(Temp)+Scratch*sizeof(float);}
+
+// Share a weight block across prompt positions. Commit KV in token order
+// so a later token cannot overwrite an earlier token's local attention window.
+template<int B>
+static void forward(Temp* t,const Matrix& embedding,const Layer* layers,
+                    const unsigned* ids,unsigned pos){
+    auto packed=reinterpret_cast<float*>(t+Batch);
+    for(int r=0;r<B;r++){
+        embed<<<D/256,256>>>(embedding,ids[r],t[r].x);
+        norm<<<1,256>>>(t[r].x,nullptr,t[r].x,false,false);
+    }
+    for(int l=0;l<52;l++) {
+        auto& m=layers[l];
+        bool local=(l%4)!=3;
+        for(int r=0;r<B;r++)
+            norm<<<1,256>>>(t[r].x,m.in,t[r].norm,true,false);
+        pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
+        gemv<D,B,true><<<A/8,256>>>(m.q,packed,t->q);
+        gemv<D,B,true><<<A/8,256>>>(m.gate,packed,t->gate);
+        for(int r=0;r<B;r++){
+            unsigned p=pos+r;
+            auto k=m.kv+512*(local?p%2048:p);
+            gemv<D><<<32,256>>>(m.k,t[r].norm,k);
+            gemv<D><<<32,256>>>(m.v,t[r].norm,k+256);
+            qk<<<34,64>>>(t[r].q,k,p,local);
+            unsigned count=local?min(p+1,2048u):p+1;
+            unsigned start=p+1-count;
+            scores<<<dim3(count,32),128>>>(t+r,m.kv,start,local,packed);
+            attend<<<32,128>>>(t+r,m.kv,start,count,local,packed);
+        }
+        pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
+        gemv<A,B,true><<<D/8,256>>>(m.out,packed,t->tmp);
+        for(int r=0;r<B;r++){
+            norm<<<1,256>>>(t[r].tmp,m.post,t[r].x,true,true);
+            norm<<<1,256>>>(t[r].x,m.pre,t[r].norm,true,false);
+        }
+        pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
+        gemv<D,B,true><<<F/8,256>>>(m.up,packed,t->up);
+        gemv<D,B,true><<<F/8,256>>>(m.mul,packed,t->mul);
+        for(int r=0;r<B;r++)swiglu<<<F/256,256>>>(t+r);
+        pack_inputs<B><<<dim3(F/512,B),128>>>(t->up,packed);
+        gemv<F,B,true><<<D/8,256>>>(m.down,packed,t->tmp);
+        for(int r=0;r<B;r++)norm<<<1,256>>>(t[r].tmp,m.end,t[r].x,true,true);
+    }
+}
+
+extern "C" int muse_prefill(Temp* t,const Matrix* embedding,const Layer* layers,
+                            const unsigned* ids,unsigned pos,unsigned n){
+    if(pos>8192 || n>8192-pos)return cudaErrorInvalidValue;
+    for(unsigned i=0;i<n;i++)if(ids[i]>=V)return cudaErrorInvalidValue;
+    unsigned i=0;
+    for(;i+Batch<=n;i+=Batch)forward<Batch>(t,*embedding,layers,ids+i,pos+i);
+    for(;i<n;i++)forward<1>(t,*embedding,layers,ids+i,pos+i);
+    return cudaGetLastError();
+}
+
 extern "C" int muse_step(Temp* t,const Matrix* embedding,const Layer* layers,
                          const __nv_bfloat16* final_norm,const Matrix* head,
                          unsigned id,unsigned pos,float* logits){
     if(id>=V || pos>=8192)return cudaErrorInvalidValue;
-    embed<<<D/256,256>>>(*embedding,id,t->x);
-    norm<<<1,256>>>(t->x,nullptr,t->x,false,false);
-    for(int l=0;l<52;l++) {
-        auto& m=layers[l];
-        bool local=(l%4)!=3;
-        auto k=m.kv+512*(local?pos%2048:pos);
-        norm<<<1,256>>>(t->x,m.in,t->norm,true,false);
-        gemv<D><<<A/8,256>>>(m.q,t->norm,t->q);
-        gemv<D><<<32,256>>>(m.k,t->norm,k);
-        gemv<D><<<32,256>>>(m.v,t->norm,k+256);
-        gemv<D><<<A/8,256>>>(m.gate,t->norm,t->gate);
-        qk<<<34,64>>>(t->q,k,pos,local);
-        attend<<<32,128>>>(t,m.kv,pos,local);
-        gemv<A><<<D/8,256>>>(m.out,t->mix,t->tmp);
-        norm<<<1,256>>>(t->tmp,m.post,t->x,true,true);
-        norm<<<1,256>>>(t->x,m.pre,t->norm,true,false);
-        gemv<D><<<F/8,256>>>(m.up,t->norm,t->up);
-        gemv<D><<<F/8,256>>>(m.mul,t->norm,t->mul);
-        swiglu<<<F/256,256>>>(t);
-        gemv<F><<<D/8,256>>>(m.down,t->up,t->tmp);
-        norm<<<1,256>>>(t->tmp,m.end,t->x,true,true);
-    }
+    forward<1>(t,*embedding,layers,&id,pos);
     if(logits){
+        auto output=reinterpret_cast<float*>(t+Batch);
         norm<<<1,256>>>(t->x,final_norm,t->norm,false,false);
-        gemv<D><<<V/8,256>>>(*head,t->norm,t->logits);
-        cap<<<(V+255)/256,256>>>(t->logits);
-        if(auto e=cudaMemcpy(logits,t->logits,sizeof(t->logits),cudaMemcpyDeviceToHost))return e;
+        gemv<D><<<V/8,256>>>(*head,t->norm,output);
+        cap<<<(V+255)/256,256>>>(output);
+        if(auto e=cudaMemcpy(logits,output,V*sizeof(float),cudaMemcpyDeviceToHost))return e;
     }
     return cudaGetLastError();
 }
