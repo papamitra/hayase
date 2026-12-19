@@ -47,22 +47,17 @@ unsafe extern "C" {
     fn cudaFree(p: Ptr) -> i32;
     fn cudaMemcpy(dst: Ptr, src: *const c_void, size: usize, kind: i32) -> i32;
     fn muse_workspace() -> usize;
-    fn muse_prefill(
-        t: Ptr,
-        embed: &Matrix,
-        layers: *const Layer,
-        ids: *const u32,
-        pos: u32,
-        n: u32,
-    ) -> i32;
-    fn muse_step(
+    fn muse_local_rows() -> usize;
+    fn muse_run(
         t: Ptr,
         embed: &Matrix,
         layers: *const Layer,
         norm: Ptr,
         head: &Matrix,
-        id: u32,
+        ids: *const u32,
         pos: u32,
+        n: u32,
+        next: *mut u32,
         logits: *mut f32,
     ) -> i32;
 }
@@ -223,7 +218,14 @@ impl Loader {
                 "BF16",
                 &[D],
             )?,
-            kv: self.alloc(512 * 4 * if i % 4 == 3 { ctx } else { ctx.min(2048) })?,
+            kv: self.alloc(
+                512 * 4
+                    * if i % 4 == 3 {
+                        ctx
+                    } else {
+                        ctx.min(unsafe { muse_local_rows() })
+                    },
+            )?,
         })
     }
 }
@@ -259,42 +261,46 @@ impl Session {
             ctx,
         })
     }
-    fn prefill(&mut self, ids: &[u32]) -> Result<()> {
-        if ids.len() > self.ctx - self.pos {
-            return Err("invalid Muse prefill".into());
-        }
-        ok(unsafe {
-            muse_prefill(
-                self.work,
-                &self.embedding,
-                self.layers.as_ptr(),
-                ids.as_ptr(),
-                self.pos as u32,
-                ids.len() as u32,
-            )
-        })?;
-        self.pos += ids.len();
-        Ok(())
-    }
-    fn step(&mut self, id: u32, logits: Option<&mut [f32]>) -> Result<()> {
-        if self.pos >= self.ctx || id as usize >= V || logits.as_ref().is_some_and(|v| v.len() != V)
+    fn run(
+        &mut self,
+        ids: &[u32],
+        next: Option<&mut u32>,
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        if ids.is_empty()
+            || ids.len() > self.ctx - self.pos
+            || logits.as_ref().is_some_and(|v| v.len() != V)
         {
-            return Err("invalid Muse step".into());
+            return Err("invalid Muse input".into());
         }
         ok(unsafe {
-            muse_step(
+            muse_run(
                 self.work,
                 &self.embedding,
                 self.layers.as_ptr(),
                 self.norm,
                 &self.head,
-                id,
+                ids.as_ptr(),
                 self.pos as u32,
+                ids.len() as u32,
+                next.map_or(null_mut(), |x| x),
                 logits.map_or(null_mut(), |l| l.as_mut_ptr()),
             )
         })?;
-        self.pos += 1;
+        self.pos += ids.len();
         Ok(())
+    }
+    fn next(&mut self, ids: &[u32]) -> Result<u32> {
+        let mut id = V as u32;
+        self.run(ids, Some(&mut id), None)?;
+        if id as usize >= V {
+            return Err("non-finite Muse logits".into());
+        }
+        Ok(id)
+    }
+    #[cfg(test)]
+    fn step(&mut self, id: u32, logits: Option<&mut [f32]>) -> Result<()> {
+        self.run(&[id], None, logits)
     }
 }
 fn encode(t: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
@@ -302,6 +308,7 @@ fn encode(t: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
     ids.extend_from_slice(t.encode(prompt, false)?.get_ids());
     Ok(ids)
 }
+#[cfg(test)]
 fn greedy(logits: &[f32]) -> Result<u32> {
     if !logits.iter().all(|v| v.is_finite()) {
         return Err("non-finite Muse logits".into());
@@ -344,16 +351,17 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
 fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Result<Vec<u32>> {
     // Every request overwrites its own causal prefix before reading it.
     session.pos = 0;
-    let mut logits = vec![0.; V];
     let mut generated = vec![];
     let start = std::time::Instant::now();
     let mut first = None;
     let mut steps = 0;
-    session.prefill(&ids[..ids.len() - 1])?;
-    let mut id = *ids.last().unwrap();
-    for _ in 0..n {
-        session.step(id, Some(&mut logits))?;
-        id = greedy(&logits)?;
+    let mut id = 0;
+    for i in 0..n {
+        id = session.next(if i == 0 {
+            ids
+        } else {
+            std::slice::from_ref(&id)
+        })?;
         steps += 1;
         first.get_or_insert_with(|| start.elapsed());
         if matches!(id, 200001 | 200008) {
@@ -422,8 +430,12 @@ mod tests {
         }
         model.step(prompt[17], Some(&mut serial))?;
         model.pos = 0;
-        model.prefill(&prompt[..17])?;
-        model.step(prompt[17], Some(&mut logits))?;
+        for n in [1, 2, 4, 8, 15, 18] {
+            model.pos = 0;
+            model.run(&prompt[..n], None, Some(&mut logits))?;
+            model.pos = 0;
+            assert_eq!(model.next(&prompt[..n])?, greedy(&logits)?);
+        }
         assert!(
             serial
                 .iter()

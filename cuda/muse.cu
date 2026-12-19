@@ -7,6 +7,45 @@
 #include <math_constants.h>
 namespace muse {
 constexpr int D=6656, F=19968, A=4096, V=202048;
+// Preserve the lowest ID on ties. Promote a non-finite score to a sentinel
+// so the host rejects the step just as it does in the reference path.
+struct Best {float value; unsigned id;};
+__device__ Best better(Best a, Best b) {
+    return b.value>a.value || (b.value==a.value && b.id<a.id) ? b : a;
+}
+__device__ Best max_block(Best v){
+    __shared__ Best shared[8];
+    int lane=threadIdx.x%32,warp=threadIdx.x/32;
+    for(int i=16;i;i>>=1)
+        v=better(v,{__shfl_down_sync(~0u,v.value,i),__shfl_down_sync(~0u,v.id,i)});
+    if(lane==0)shared[warp]=v;
+    __syncthreads();
+    if(warp==0){
+        v=lane<8?shared[lane]:Best{-CUDART_INF_F,V};
+        for(int i=16;i;i>>=1)
+            v=better(v,{__shfl_down_sync(~0u,v.value,i),__shfl_down_sync(~0u,v.id,i)});
+    }
+    return v;
+}
+constexpr int Groups=(V+255)/256;
+__global__ void best_chunk(const float* logits,Best* partial){
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    Best v={-CUDART_INF_F,V};
+    if(i<V){
+        float s=20*tanhf(logits[blockIdx.y*V+i]*0.19611613513818404f/20);
+        v=isfinite(s)?Best{s,i}:Best{CUDART_INF_F,V};
+    }
+    v=max_block(v);
+    if(threadIdx.x==0)partial[blockIdx.y*Groups+blockIdx.x]=v;
+}
+__global__ void best_token(const Best* partial,unsigned* ids){
+    Best v={-CUDART_INF_F,V};
+    for(int i=threadIdx.x;i<Groups;i+=256)v=better(v,partial[blockIdx.x*Groups+i]);
+    v=max_block(v);
+    if(threadIdx.x==0)ids[blockIdx.x]=v.id;
+}
+
+constexpr int Batch=8, Window=2048, Ring=Window+Batch-1;
 struct Matrix {const unsigned long long* w; const __nv_fp8_e4m3* scales; const float* global;};
 struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
@@ -14,7 +53,7 @@ struct Layer {
     float *kv;
 };
 struct alignas(16) Temp {
-    float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F];
+    float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F], kv[512];
 };
 __device__ float fp4(unsigned code) {
     constexpr float values[]={0,.5f,1,1.5f,2,3,4,6};
@@ -38,40 +77,62 @@ __global__ void pack_inputs(const float* x, float* out) {
     reinterpret_cast<float4*>(out)[blockIdx.x*128*B+((i%4)*B+r)*32+i/4] =
         reinterpret_cast<const float4*>(x+r*stride)[blockIdx.x*128+i];
 }
-// The packed bytes and both scale levels stay resident. One warp owns a row.
-template<int N, int B=1, bool Packed=false> __global__ void gemv(Matrix m,const float* x,float* y) {
-    unsigned row=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32;
-    constexpr int stride=sizeof(Temp)/sizeof(float);
-    float acc[B]={};
-    for(int i=lane;i<N/16;i+=32){
-        unsigned b=row*(N/16)+i;
-        auto packed=m.w[b];
-        float part[B]={};
+// Keep each row's accumulation order, sharing one activation among R rows.
+template<int N, int B=1, int R=1, int OutStride=sizeof(Temp)/sizeof(float),bool Packed=true>
+__global__ void project(Matrix m, const float* x, float* y) {
+    const unsigned row=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*R,lane=threadIdx.x%32;
+    float acc[R][B]={};
+    for(unsigned i=lane;i<N/16;i+=32){
+        unsigned long long weights[R];
+        float scale[R], part[R][B]={};
+        #pragma unroll
+        for(int k=0;k<R;k++){
+            const unsigned b=(row+k)*(N/16)+i;
+            weights[k]=m.w[b];
+            scale[k]=float(m.scales[b]);
+        }
         #pragma unroll
         for(int j=0;j<4;j++){
-            // Native E2M1 conversion is exact. Preserve the scalar FMA order.
-            const unsigned word = packed >> (16*j);
-            const __half2 lo = __nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1);
-            const __half2 hi = __nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1);
+            float2 lo[R],hi[R];
+            #pragma unroll
+            for(int k=0;k<R;k++){
+                const unsigned word=weights[k]>>(16*j);
+                lo[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2(word,__NV_E2M1));
+                hi[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2(word>>8,__NV_E2M1));
+            }
             #pragma unroll
             for(int r=0;r<B;r++){
-                const float4 a = Packed
-                    ? reinterpret_cast<const float4*>(x)[(i/32)*128*B+(j*B+r)*32+lane]
-                    : reinterpret_cast<const float4*>(x+r*stride)[4*i+j];
-                part[r] += __low2float(lo)*a.x;
-                part[r] += __high2float(lo)*a.y;
-                part[r] += __low2float(hi)*a.z;
-                part[r] += __high2float(hi)*a.w;
+                float4 a=Packed?reinterpret_cast<const float4*>(x)[(i/32)*128*B+(j*B+r)*32+lane]
+                               :reinterpret_cast<const float4*>(x)[4*i+j];
+                #pragma unroll
+                for(int k=0;k<R;k++){
+                    part[k][r]+=lo[k].x*a.x;
+                    part[k][r]+=lo[k].y*a.y;
+                    part[k][r]+=hi[k].x*a.z;
+                    part[k][r]+=hi[k].y*a.w;
+                }
             }
         }
         #pragma unroll
-        for(int r=0;r<B;r++) acc[r]+=float(m.scales[b])*part[r];
+        for(int k=0;k<R;k++){
+            #pragma unroll
+            for(int r=0;r<B;r++)acc[k][r]+=scale[k]*part[k][r];
+        }
     }
     #pragma unroll
-    for(int r=0;r<B;r++){
-        float result=sum(acc[r]);
-        if(!lane)y[r*stride+row]=result*m.global[0];
+    for(int k=0;k<R;k++){
+        #pragma unroll
+        for(int r=0;r<B;r++){
+            float result=sum(acc[k][r]);
+            if(!lane)y[r*OutStride+row+k]=result*m.global[0];
+        }
     }
+}
+
+template<int N, int M, int B>
+void project_rows(Matrix m,const float* x,float* y) {
+    if constexpr (B>=8 && N==D && M==F)project<N,B,4><<<M/16,128>>>(m,x,y);
+    else project<N,B><<<M/8,256>>>(m,x,y);
 }
 __device__ float reduce(float v) {
     __shared__ float r[8];
@@ -87,6 +148,9 @@ __device__ float reduce(float v) {
     return r[0];
 }
 __global__ void norm(const float* x,const __nv_bfloat16* w,float* y,bool centered,bool residual) {
+    const int offset=blockIdx.x*(sizeof(Temp)/sizeof(float));
+    x+=offset;
+    y+=offset;
     float ss=0;
     for(int i=threadIdx.x;i<D;i+=256)ss+=x[i]*x[i];
     float inv=rsqrtf(reduce(ss)/D+(residual?1.e-8f:1.e-5f));
@@ -95,10 +159,20 @@ __global__ void norm(const float* x,const __nv_bfloat16* w,float* y,bool centere
         y[i]=residual?y[i]+v:v;
     }
 }
-__global__ void qk(float* q,float* k,unsigned pos,bool rope) {
+// The ring keeps the earliest window alive until the whole batch has read it.
+__global__ void qk(Temp* rows,float* cache,unsigned pos,bool rope) {
+    auto& row=rows[blockIdx.y];
+    pos+=blockIdx.y;
+    auto k=cache+512*(rope?pos%Ring:pos);
     int h=blockIdx.x,t=threadIdx.x;
-    float* v=h<32?q+h*128:k+(h-32)*128;
-    float a=v[t],b=v[64+t];
+    if(h>=34){
+        int i=256+(h-34)*64+t;
+        k[i]=row.kv[i];
+        return;
+    }
+    float* v=h<32?row.q+h*128:k+(h-32)*128;
+    const float* in=h<32?v:row.kv+(h-32)*128;
+    float a=in[t],b=in[64+t];
     float inv=rsqrtf(reduce(a*a+b*b)/128+1.e-5f)*(h<32?3.87f:1.f);
     float c=1,s=0;
     if(rope)sincosf(pos*powf(500000.f,-t/64.f),&s,&c);
@@ -107,20 +181,29 @@ __global__ void qk(float* q,float* k,unsigned pos,bool rope) {
 }
 // Compute independent dot products in parallel, retaining the original
 // 128-thread reduction tree and sequential online softmax order.
-__global__ void scores(const Temp* t,const float* kv,unsigned start,bool local,float* out) {
-    unsigned h=blockIdx.y,i=threadIdx.x,j=start+blockIdx.x;
-    auto k=kv+512*(local?j%2048:j)+(h/16)*128;
+__global__ void scores(const Temp* t,const float* kv,unsigned pos,bool local,float* out) {
+    unsigned p=pos+blockIdx.z;
+    unsigned n=local?min(p+1,unsigned(Window)):p+1;
+    if(blockIdx.x>=n)return;
+    t+=blockIdx.z;
+    unsigned h=blockIdx.y,i=threadIdx.x,j=p+1-n+blockIdx.x;
+    auto k=kv+512*(local?j%Ring:j)+(h/16)*128;
     float score=reduce(t->q[h*128+i]*k[i])*rsqrtf(128.f);
-    if(i==0) out[h*gridDim.x+blockIdx.x]=score;
+    if(i==0) out[(32*blockIdx.z+h)*gridDim.x+blockIdx.x]=score;
 }
-__global__ void attend(Temp* t,const float* kv,unsigned start,unsigned count,bool local,
+__global__ void attend(Temp* t,const float* kv,unsigned pos,unsigned stride,bool local,
                        const float* dots) {
     unsigned h=blockIdx.x,i=threadIdx.x;
+    t+=blockIdx.y;
+    pos+=blockIdx.y;
+    unsigned count=local?min(pos+1,unsigned(Window)):pos+1;
+    unsigned start=pos+1-count;
+    dots+=(32*blockIdx.y+h)*stride;
     float a=0,z=0,peak=-CUDART_INF_F;
     for(unsigned n=0;n<count;n++){
         unsigned j=start+n;
-        auto k=kv+512*(local?j%2048:j)+(h/16)*128;
-        float score=dots[h*count+n];
+        auto k=kv+512*(local?j%Ring:j)+(h/16)*128;
+        float score=dots[n];
         float p=fmaxf(peak,score),u=expf(peak-p),v=expf(score-p);
         a=a*u+k[256+i]*v;
         z=z*u+v;
@@ -130,6 +213,7 @@ __global__ void attend(Temp* t,const float* kv,unsigned start,unsigned count,boo
 }
 __global__ void swiglu(Temp* t){
     int i=blockIdx.x*256+threadIdx.x;
+    t+=blockIdx.y;
     float g=t->mul[i];
     t->up[i]*=g/(1+expf(-g));
 }
@@ -139,78 +223,88 @@ __global__ void cap(float* x){
 }
 }
 using namespace muse;
-constexpr int Batch=8;
+extern "C" size_t muse_local_rows(){return Ring;}
 // Reuse scratch between packed activations, attention scores and logits.
-constexpr int Scratch=32*8192;
+constexpr int Scratch=32*8192*Batch;
 static_assert(Batch*F<=Scratch && V<=Scratch);
-extern "C" size_t muse_workspace(){return Batch*sizeof(Temp)+Scratch*sizeof(float);}
+struct Workspace {
+    Temp rows[Batch];
+    float scratch[Scratch];
+    Best partial[Batch*Groups];
+    unsigned ids[Batch];
+};
+extern "C" size_t muse_workspace(){return sizeof(Workspace);}
 
-// Share a weight block across prompt positions. Commit KV in token order
-// so a later token cannot overwrite an earlier token's local attention window.
+// Share weights across prompt positions. Attention reads only the causal prefix.
 template<int B>
-static void forward(Temp* t,const Matrix& embedding,const Layer* layers,
+static void forward(Workspace* work,const Matrix& embedding,const Layer* layers,
                     const unsigned* ids,unsigned pos){
-    auto packed=reinterpret_cast<float*>(t+Batch);
-    for(int r=0;r<B;r++){
-        embed<<<D/256,256>>>(embedding,ids[r],t[r].x);
-        norm<<<1,256>>>(t[r].x,nullptr,t[r].x,false,false);
-    }
-    for(int l=0;l<52;l++) {
+    Temp* t=work->rows;
+    auto packed=work->scratch;
+    for(int r=0;r<B;r++)embed<<<D/256,256>>>(embedding,ids[r],t[r].x);
+    norm<<<B,256>>>(t->x,nullptr,t->x,false,false);
+    for(int l=0;l<52;l++){
         auto& m=layers[l];
         bool local=(l%4)!=3;
-        for(int r=0;r<B;r++)
-            norm<<<1,256>>>(t[r].x,m.in,t[r].norm,true,false);
+        norm<<<B,256>>>(t->x,m.in,t->norm,true,false);
         pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
-        gemv<D,B,true><<<A/8,256>>>(m.q,packed,t->q);
-        gemv<D,B,true><<<A/8,256>>>(m.gate,packed,t->gate);
-        for(int r=0;r<B;r++){
-            unsigned p=pos+r;
-            auto k=m.kv+512*(local?p%2048:p);
-            gemv<D><<<32,256>>>(m.k,t[r].norm,k);
-            gemv<D><<<32,256>>>(m.v,t[r].norm,k+256);
-            qk<<<34,64>>>(t[r].q,k,p,local);
-            unsigned count=local?min(p+1,2048u):p+1;
-            unsigned start=p+1-count;
-            scores<<<dim3(count,32),128>>>(t+r,m.kv,start,local,packed);
-            attend<<<32,128>>>(t+r,m.kv,start,count,local,packed);
-        }
+        project_rows<D,A,B>(m.q,packed,t->q);
+        project_rows<D,A,B>(m.gate,packed,t->gate);
+        project<D,B><<<32,256>>>(m.k,packed,t->kv);
+        project<D,B><<<32,256>>>(m.v,packed,t->kv+256);
+        qk<<<dim3(38,B),64>>>(t,m.kv,pos,local);
+        unsigned count=local?min(pos+B,unsigned(Window)):pos+B;
+        scores<<<dim3(count,32,B),128>>>(t,m.kv,pos,local,packed);
+        attend<<<dim3(32,B),128>>>(t,m.kv,pos,count,local,packed);
         pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
-        gemv<A,B,true><<<D/8,256>>>(m.out,packed,t->tmp);
-        for(int r=0;r<B;r++){
-            norm<<<1,256>>>(t[r].tmp,m.post,t[r].x,true,true);
-            norm<<<1,256>>>(t[r].x,m.pre,t[r].norm,true,false);
-        }
+        project_rows<A,D,B>(m.out,packed,t->tmp);
+        norm<<<B,256>>>(t->tmp,m.post,t->x,true,true);
+        norm<<<B,256>>>(t->x,m.pre,t->norm,true,false);
         pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
-        gemv<D,B,true><<<F/8,256>>>(m.up,packed,t->up);
-        gemv<D,B,true><<<F/8,256>>>(m.mul,packed,t->mul);
-        for(int r=0;r<B;r++)swiglu<<<F/256,256>>>(t+r);
+        project_rows<D,F,B>(m.up,packed,t->up);
+        project_rows<D,F,B>(m.mul,packed,t->mul);
+        swiglu<<<dim3(F/256,B),256>>>(t);
         pack_inputs<B><<<dim3(F/512,B),128>>>(t->up,packed);
-        gemv<F,B,true><<<D/8,256>>>(m.down,packed,t->tmp);
-        for(int r=0;r<B;r++)norm<<<1,256>>>(t[r].tmp,m.end,t[r].x,true,true);
+        project_rows<F,D,B>(m.down,packed,t->tmp);
+        norm<<<B,256>>>(t->tmp,m.end,t->x,true,true);
     }
 }
 
-extern "C" int muse_prefill(Temp* t,const Matrix* embedding,const Layer* layers,
-                            const unsigned* ids,unsigned pos,unsigned n){
-    if(pos>8192 || n>8192-pos)return cudaErrorInvalidValue;
-    for(unsigned i=0;i<n;i++)if(ids[i]>=V)return cudaErrorInvalidValue;
-    unsigned i=0;
-    for(;i+Batch<=n;i+=Batch)forward<Batch>(t,*embedding,layers,ids+i,pos+i);
-    for(;i<n;i++)forward<1>(t,*embedding,layers,ids+i,pos+i);
-    return cudaGetLastError();
-}
-
-extern "C" int muse_step(Temp* t,const Matrix* embedding,const Layer* layers,
-                         const __nv_bfloat16* final_norm,const Matrix* head,
-                         unsigned id,unsigned pos,float* logits){
-    if(id>=V || pos>=8192)return cudaErrorInvalidValue;
-    forward<1>(t,*embedding,layers,&id,pos);
+static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
+                   int row,unsigned* id,float* logits){
+    auto t=work->rows+row;
+    auto output=work->scratch;
+    norm<<<1,256>>>(t->x,final_norm,t->norm,false,false);
+    project<D,1,1,V,false><<<V/8,256>>>(head,t->norm,output);
     if(logits){
-        auto output=reinterpret_cast<float*>(t+Batch);
-        norm<<<1,256>>>(t->x,final_norm,t->norm,false,false);
-        gemv<D><<<V/8,256>>>(*head,t->norm,output);
-        cap<<<(V+255)/256,256>>>(output);
-        if(auto e=cudaMemcpy(logits,output,V*sizeof(float),cudaMemcpyDeviceToHost))return e;
+        cap<<<Groups,256>>>(output);
+        return cudaMemcpy(logits,output,V*sizeof(float),cudaMemcpyDeviceToHost);
     }
-    return cudaGetLastError();
+    best_chunk<<<Groups,256>>>(output,work->partial);
+    best_token<<<1,256>>>(work->partial,work->ids);
+    return cudaMemcpy(id,work->ids,sizeof(unsigned),cudaMemcpyDeviceToHost);
+}
+extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers,
+                        const __nv_bfloat16* final_norm,const Matrix* head,
+                        const unsigned* ids,unsigned pos,unsigned n,unsigned* next,float* logits){
+    if(!n || pos>8192 || n>8192-pos)return cudaErrorInvalidValue;
+    for(unsigned i=0;i<n;i++)if(ids[i]>=V)return cudaErrorInvalidValue;
+    unsigned last=0;
+    while(n){
+        unsigned count=1;
+        if(n>=Batch){
+            count=Batch;
+            forward<Batch>(w,*embedding,layers,ids,pos);
+        }else if(n>=4){
+            count=4;
+            forward<4>(w,*embedding,layers,ids,pos);
+        }else if(n>=2){
+            count=2;
+            forward<2>(w,*embedding,layers,ids,pos);
+        }else forward<1>(w,*embedding,layers,ids,pos);
+        last=count-1;
+        ids+=count;pos+=count;n-=count;
+    }
+    if(auto e=cudaGetLastError())return e;
+    return next||logits?predict(w,final_norm,*head,last,next,logits):cudaSuccess;
 }

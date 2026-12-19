@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Muse-Glimmer on GB10.** Batch attention and normalization across prompt tokens and select the greedy token on the GPU. The CLI and local completion API now transfer just the selected token ID to the CPU.
+
 ## 0.4.1 (2026-12-19)
 
 - **NemoChonk prompt batches on GB10.** Hayase now groups up to 4,096 tokens by expert when memory allows. Reusing index storage for attention scores limits the extra workspace to about 0.9 GiB compared with the previous 2,048-token maximum.
