@@ -56,7 +56,11 @@ fn main() {
                 .args([
                     "-std=c++17",
                     "-O3",
-                    "-arch=sm_121",
+                    if source == "muse" {
+                        "-arch=sm_121a"
+                    } else {
+                        "-arch=sm_121"
+                    },
                     "-Xcompiler=-fPIC",
                     "--default-stream=per-thread",
                     "--lib",

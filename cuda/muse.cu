@@ -45,7 +45,7 @@ __global__ void best_token(const Best* partial,unsigned* ids){
     if(threadIdx.x==0)ids[blockIdx.x]=v.id;
 }
 
-constexpr int Batch=12, Window=2048, Ring=Window+Batch-1;
+constexpr int Batch=12, Prompt=64, Window=2048, Ring=Window+Prompt-1;
 struct Matrix {const unsigned long long* w; const __nv_fp8_e4m3* scales; const float* global;};
 struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
@@ -78,68 +78,111 @@ __global__ void pack_inputs(const float* x, float* out) {
     reinterpret_cast<float4*>(out)[blockIdx.x*128*B+((i%4)*B+r)*32+i/4] =
         reinterpret_cast<const float4*>(x+r*stride)[blockIdx.x*128+i];
 }
-// Keep each row's accumulation order, sharing one activation among R rows.
-template<int N, int B=1, int R=1, int OutStride=sizeof(Temp)/sizeof(float),bool Packed=true>
-__global__ void project(Matrix m, const float* x, float* y) {
-    const unsigned row=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*R,lane=threadIdx.x%32;
-    float acc[R][B]={};
-    for(unsigned i=lane;i<N/16;i+=32){
-        unsigned long long weights[R];
-        float scale[R], part[R][B]={};
-        #pragma unroll
-        for(int k=0;k<R;k++){
-            const unsigned b=(row+k)*(N/16)+i;
-            weights[k]=m.w[b];
-            scale[k]=float(m.scales[b]);
+// As in the Mistral 5 Nano projection, reduce 32 independent dot products
+// over the same warp. Lane i receives result i without reordering its sums.
+template <int Span = 16> __device__ __forceinline__ float fold(float (&v)[32]) {
+    unsigned lane = threadIdx.x & 31;
+    if constexpr (Span > 0) {
+#pragma unroll
+        for (int i = 0; i < Span; i++) {
+            float x = v[i], y = v[i + Span];
+            float z = __shfl_xor_sync(~0u, lane & Span ? x : y, Span);
+            v[i] = (lane & Span ? y : x) + z;
         }
-        #pragma unroll
-        for(int j=0;j<4;j++){
-            float2 lo[R],hi[R];
-            #pragma unroll
-            for(int k=0;k<R;k++){
-                const unsigned word=weights[k]>>(16*j);
-                lo[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2(word,__NV_E2M1));
-                hi[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2(word>>8,__NV_E2M1));
+        return fold<Span / 2>(v);
+    } else
+        return v[0];
+}
+// Keep each row's accumulation order, sharing one activation among R rows.
+template <int N, int B = 1, int R = 1, int OutStride = sizeof(Temp) / sizeof(float), bool Packed = true,
+          int Tiles = 1>
+__global__ void project(Matrix m, const float *x, float *y) {
+    const unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R,
+                   lane = threadIdx.x % 32;
+    // Each tile starts within the first quartet of a packed 512-column block.
+    x += 128 * B * (blockIdx.x % Tiles);
+    y += B * OutStride * (blockIdx.x % Tiles);
+    float acc[R][B] = {};
+    for (unsigned i = lane; i < N / 16; i += 32) {
+        unsigned long long weights[R];
+        float scale[R], part[R][B] = {};
+#pragma unroll
+        for (int k = 0; k < R; k++) {
+            const unsigned b = (row + k) * (N / 16) + i;
+            weights[k] = m.w[b];
+            scale[k] = float(m.scales[b]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float2 lo[R], hi[R];
+#pragma unroll
+            for (int k = 0; k < R; k++) {
+                const unsigned word = weights[k] >> (16 * j);
+                lo[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1));
+                hi[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1));
             }
-            #pragma unroll
-            for(int r=0;r<B;r++){
-                float4 a=Packed?reinterpret_cast<const float4*>(x)[(i/32)*128*B+(j*B+r)*32+lane]
-                               :reinterpret_cast<const float4*>(x)[4*i+j];
-                #pragma unroll
-                for(int k=0;k<R;k++){
-                    part[k][r]+=lo[k].x*a.x;
-                    part[k][r]+=lo[k].y*a.y;
-                    part[k][r]+=hi[k].x*a.z;
-                    part[k][r]+=hi[k].y*a.w;
+#pragma unroll
+            for (int r = 0; r < B; r++) {
+                float4 a = Packed ? reinterpret_cast<const float4 *>(
+                                        x)[(i / 32) * 128 * B * Tiles + (j * B * Tiles + r) * 32 + lane]
+                                  : reinterpret_cast<const float4 *>(x)[4 * i + j];
+#pragma unroll
+                for (int k = 0; k < R; k++) {
+                    part[k][r] += lo[k].x * a.x;
+                    part[k][r] += lo[k].y * a.y;
+                    part[k][r] += hi[k].x * a.z;
+                    part[k][r] += hi[k].y * a.w;
                 }
             }
         }
-        #pragma unroll
-        for(int k=0;k<R;k++){
-            #pragma unroll
-            for(int r=0;r<B;r++)acc[k][r]+=scale[k]*part[k][r];
+#pragma unroll
+        for (int k = 0; k < R; k++) {
+#pragma unroll
+            for (int r = 0; r < B; r++)
+                acc[k][r] += scale[k] * part[k][r];
         }
     }
-    #pragma unroll
-    for(int k=0;k<R;k++){
-        #pragma unroll
-        for(int r=0;r<B;r++){
-            float result=sum(acc[k][r]);
-            if(!lane)y[r*OutStride+row+k]=result*m.global[0];
+    if constexpr (Tiles > 1) {
+        constexpr int C = 32;
+        static_assert(B * R % C == 0);
+#pragma unroll
+        for (int group = 0; group < B * R; group += C) {
+            float v[C];
+#pragma unroll
+            for (int i = 0; i < C; i++)
+                v[i] = acc[(i + group) % R][(i + group) / R];
+            float z = fold(v);
+            unsigned idx = group + lane;
+            y[(idx / R) * OutStride + row + idx % R] = z * m.global[0];
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < R; k++) {
+#pragma unroll
+            for (int r = 0; r < B; r++) {
+                float result = sum(acc[k][r]);
+                if (!lane)
+                    y[r * OutStride + row + k] = result * m.global[0];
+            }
         }
     }
 }
 
-template<int N, int M, int B>
-void project_rows(Matrix m,const float* x,float* y) {
+template <int N, int M, int B> void project_rows(Matrix m, const float *x, float *y) {
     // Share input loads across rows. The longer down projection benefits
     // from more independent accumulators per warp on GB10.
-    if constexpr (B == 12 || (B == 8 && N == D && M == F))
-        project<N, B, 2><<<M / 8, 128>>>(m, x, y);
+    if constexpr (B >= 32) {
+        constexpr int tiles = B / 8;
+        static_assert(B % 16 == 0 && M % 32 == 0);
+        project<N, 8, 8, sizeof(Temp) / 4, true, tiles><<<M / 32 * tiles, 128>>>(m, x, y);
+    } else if constexpr (B == 12 && N == F)
+        project<N, 12, 4><<<M / 8, 64>>>(m, x, y);
+    else if constexpr (B == 12 || (B == 8 && N == D && M == F))
+        project<N, B, 4><<<M / 16, 128>>>(m, x, y);
     else if constexpr (B == 8 && N == F)
         project<N, B, 4><<<M / 32, 256>>>(m, x, y);
     else if constexpr (B == 4 && N == F)
-        project<N, B, 2><<<M / 16, 256>>>(m, x, y);
+        project<N, B, 2><<<M / 8, 128>>>(m, x, y);
     else
         project<N, B><<<M / 8, 256>>>(m, x, y);
 }
@@ -191,70 +234,88 @@ __global__ void qk(Temp* rows,float* cache,unsigned pos,bool rope) {
     const float* in=h<32?v:row.kv+(h-32)*128;
     float a=in[t],b=in[64+t];
     float inv=rsqrtf(reduce(a*a+b*b)/128+1.e-5f)*(h<32?3.87f:1.f);
-    float c=1,s=0;
-    if(rope)sincosf(pos*powf(500000.f,-t/64.f),&s,&c);
-    v[t]=inv*(a*c-b*s);
-    v[64+t]=inv*(b*c+a*s);
+    float c = 1, s = 0;
+    if (rope)
+        sincosf(pos * powf(500000.f, -t / 64.f), &s, &c);
+    v[t] = inv * (a * c - b * s);
+    v[64 + t] = inv * (b * c + a * s);
 }
-// Each warp reproduces the original four 32-lane reductions and then
-// (s0 + s2) + (s1 + s3). No cross-warp synchronization or reassociation.
-// Eight warps per CTA. Reuse a key across adjacent heads in its KV group.
-template <int H>
-__global__ void scores(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
-                       unsigned stride) {
+// The 32 partial sums cover two positions, four heads and the four
+// original 32-element slices. Fold over lanes, then combine the slices
+// in the original order (0 + 2) + (1 + 3).
+template <int K, int H>
+__global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
+                     unsigned stride) {
     unsigned p = pos + blockIdx.z;
     unsigned n = local ? min(p + 1, unsigned(Window)) : p + 1;
-    unsigned idx = blockIdx.x * 8 + threadIdx.x / 32;
+    unsigned idx = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * K;
     if (idx >= n)
         return;
     t += blockIdx.z;
     unsigned h = blockIdx.y * H, i = threadIdx.x % 32, j = p + 1 - n + idx;
-    auto k = kv + 512 * (local ? j % Ring : j) + (h / 16) * 128;
     auto q = t->q + h * 128;
-    float s[H][4];
+    float s[32];
+    static_assert(K * H == 8);
 #pragma unroll
-    for (int a = 0; a < 4; a++) {
-        float key = k[a * 32 + i];
+    for (int b = 0; b < K; b++) {
+        unsigned key = j + min(unsigned(b), n - idx - 1);
+        auto k = kv + 512 * (local ? key % Ring : key) + (h / 16) * 128;
 #pragma unroll
-        for (int b = 0; b < H; b++)
-            s[b][a] = q[b * 128 + a * 32 + i] * key;
-    }
+        for (int a = 0; a < 4; a++) {
+            float keypart = k[a * 32 + i];
 #pragma unroll
-    for (int step = 16; step; step >>= 1) {
-#pragma unroll
-        for (int b = 0; b < H; b++) {
-#pragma unroll
-            for (int a = 0; a < 4; a++)
-                s[b][a] += __shfl_down_sync(~0u, s[b][a], step);
+            for (int g = 0; g < H; g++)
+                s[a * 8 + g * K + b] = q[g * 128 + a * 32 + i] * keypart;
         }
     }
-    if (!i) {
-#pragma unroll
-        for (int b = 0; b < H; b++)
-            out[(32 * blockIdx.z + h + b) * stride + idx] =
-                ((s[b][0] + s[b][2]) + (s[b][1] + s[b][3])) * rsqrtf(128.f);
-    }
+    float v = fold(s);
+    v += __shfl_xor_sync(~0u, v, 16);
+    v += __shfl_xor_sync(~0u, v, 8);
+    if (i < 8 && idx + i % K < n)
+        out[(32 * blockIdx.z + h + i / K) * stride + idx + i % K] = v * rsqrtf(128.f);
 }
-__global__ void attend(Temp* t,const float* kv,unsigned pos,unsigned stride,bool local,
-                       const float* dots) {
-    unsigned h=blockIdx.x,i=threadIdx.x;
-    t+=blockIdx.y;
-    pos+=blockIdx.y;
-    unsigned count=local?min(pos+1,unsigned(Window)):pos+1;
-    unsigned start=pos+1-count;
-    dots+=(32*blockIdx.y+h)*stride;
-    float a=0,z=0,peak=-CUDART_INF_F;
-    #pragma unroll 8
-    for(unsigned n=0;n<count;n++){
-        unsigned j=start+n;
-        auto k=kv+512*(local?j%Ring:j)+(h/16)*128;
-        float score=dots[n];
-        float p=fmaxf(peak,score),u=expf(peak-p),v=expf(score-p);
-        a=a*u+k[256+i]*v;
-        z=z*u+v;
-        peak=p;
+// Each warp handles a slice of a head. The prefix maximum can be computed in parallel;
+// the running normalizer and value updates retain their chronological order.
+template <int R>
+__global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned stride, bool local,
+                            const float *dots) {
+    unsigned h = blockIdx.x, i = threadIdx.x;
+    t += blockIdx.y;
+    pos += blockIdx.y;
+    unsigned count = local ? min(pos + 1, unsigned(Window)) : pos + 1;
+    unsigned start = pos + 1 - count;
+    dots += (32 * blockIdx.y + h) * stride;
+    float a[R] = {}, z = 0, peak = -CUDART_INF_F;
+    unsigned lane = i % 32;
+    for (unsigned n = 0; n < count; n += 32) {
+        float score = n + lane < count ? dots[n + lane] : -CUDART_INF_F;
+        float p = fmaxf(peak, score);
+#pragma unroll
+        for (int step = 1; step < 32; step *= 2)
+            p = fmaxf(p, __shfl_up_sync(~0u, p, step));
+        float prev = __shfl_up_sync(~0u, p, 1);
+        if (!lane)
+            prev = peak;
+        float u = expf(prev - p), v = expf(score - p);
+        peak = __shfl_sync(~0u, p, 31);
+#pragma unroll 8
+        for (int r = 0; r < 32; r++) {
+            if (n + r >= count)
+                break;
+            unsigned j = start + n + r;
+            auto k = kv + 512 * (local ? j % Ring : j) + (h / 16) * 128;
+            float x = __shfl_sync(~0u, u, r), y = __shfl_sync(~0u, v, r);
+#pragma unroll
+            for (int b = 0; b < R; b++)
+                a[b] = a[b] * x + k[256 + i + b * 128 / R] * y;
+            z = z * x + y;
+        }
     }
-    t->mix[h*128+i]=a/z/(1+expf(-t->gate[h*128+i]));
+#pragma unroll
+    for (int b = 0; b < R; b++) {
+        int idx=h*128+i+b*128/R;
+        t->mix[idx]=a[b]/z/(1+expf(-t->gate[idx]));
+    }
 }
 __global__ void swiglu(Temp* t){
     int i=blockIdx.x*256+threadIdx.x;
@@ -271,9 +332,9 @@ using namespace muse;
 extern "C" size_t muse_local_rows(){return Ring;}
 // Reuse scratch between packed activations, attention scores and logits.
 constexpr int Scratch=32*8192*Batch;
-static_assert(Batch*F<=Scratch && V<=Scratch);
+static_assert(Prompt*F<=Scratch && V<=Scratch);
 struct Workspace {
-    Temp rows[Batch];
+    Temp rows[Prompt];
     float scratch[Scratch];
     Best partial[Batch*Groups];
     unsigned ids[Batch], draft[Batch];
@@ -282,35 +343,40 @@ extern "C" size_t muse_workspace(){return sizeof(Workspace);}
 
 // DFlash-2 pools target residuals after layers 1, 13, 25, 37 and 49.
 // https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/blob/main/config.json
-__global__ void capture(const Temp* t,float* dst,int tap){
-    unsigned i=blockIdx.x*256+threadIdx.x;
-    dst[(blockIdx.y*5+tap)*D+i]=t[blockIdx.y].x[i];
+__global__ void capture(const Temp *t, float *dst, int tap) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    dst[(blockIdx.y * 5 + tap) * D + i] = t[blockIdx.y].x[i];
 }
 
 // Share weights across prompt positions. Attention reads only the causal prefix.
-template<int B>
-static void forward(Workspace* work,const Matrix& embedding,const Layer* layers,
-                    const unsigned* ids,unsigned pos,float* features){
-    Temp* t=work->rows;
-    auto packed=work->scratch;
-    for(int r=0;r<B;r++)embed<<<D/256,256>>>(embedding,ids?ids[r]:0,t[r].x,ids?nullptr:work->draft+r);
-    norm<<<B,256>>>(t->x,nullptr,t->x,false,false);
-    for(int l=0;l<52;l++){
-        auto& m=layers[l];
-        bool local=(l%4)!=3;
-        norm<<<B,256>>>(t->x,m.in,t->norm,true,false);
-        pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
-        project_rows<D,A,B>(m.q,packed,t->q);
+template <int B>
+static void forward(Workspace *work, const Matrix &embedding, const Layer *layers, const unsigned *ids,
+                    unsigned pos, float *features) {
+    Temp *t = work->rows;
+    auto packed = work->scratch;
+    for (int r = 0; r < B; r++)
+        embed<<<D / 256, 256>>>(embedding, ids ? ids[r] : 0, t[r].x, ids ? nullptr : work->draft + r);
+    norm<<<B, 256>>>(t->x, nullptr, t->x, false, false);
+    for (int l = 0; l < 52; l++) {
+        auto &m = layers[l];
+        bool local = (l % 4) != 3;
+        norm<<<B, 256>>>(t->x, m.in, t->norm, true, false);
+        pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->norm, packed);
+        project_rows<D, A, B>(m.q, packed, t->q);
         project_rows<D, A, B>(m.gate, packed, t->gate);
-        project<D, B><<<32, 256>>>(m.k, packed, t->kv);
-        project<D,B><<<32,256>>>(m.v,packed,t->kv+256);
-        qk<<<dim3(38,B),64>>>(t,m.kv,pos,local);
-        unsigned count=local?min(pos+B,unsigned(Window)):pos+B;
-        if (count >= 512)
-            scores<8><<<dim3((count + 7) / 8, 4, B), 256>>>(t, m.kv, pos, local, packed, count);
-        else
-            scores<1><<<dim3((count + 7) / 8, 32, B), 256>>>(t, m.kv, pos, local, packed, count);
-        attend<<<dim3(32,B),128>>>(t,m.kv,pos,count,local,packed);
+        project_rows<D, 256, B>(m.k, packed, t->kv);
+        project_rows<D, 256, B>(m.v, packed, t->kv + 256);
+        qk<<<dim3(38, B), 64>>>(t, m.kv, pos, local);
+        // Keep the score scratch bounded even for a large prompt tile.
+        constexpr int chunk=B>Batch?8:B;
+        for(int offset=0;offset<B;offset+=chunk){
+            auto rows=t+offset;
+            unsigned start=pos+offset;
+            unsigned count=local?min(start+chunk,unsigned(Window)):start+chunk;
+            dot8<2,4><<<dim3((count+7)/8,8,chunk),128>>>(rows,m.kv,start,local,packed,count);
+            constexpr unsigned values=chunk>=8?2:1;
+            warp_attend<values><<<dim3(32,chunk),128/values>>>(rows,m.kv,start,count,local,packed);
+        }
         pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
         project_rows<A,D,B>(m.out,packed,t->tmp);
         norm<<<B,256>>>(t->tmp,m.post,t->x,true,true);
@@ -349,7 +415,13 @@ extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers
     unsigned last=0;
     while(n){
         unsigned count=1;
-        if(n>=Batch){
+        if(n>=Prompt){
+            count=Prompt;
+            forward<Prompt>(w,*embedding,layers,ids,pos,features);
+        }else if(n>=32){
+            count=32;
+            forward<32>(w,*embedding,layers,ids,pos,features);
+        }else if(n>=Batch){
             count=Batch;
             forward<Batch>(w,*embedding,layers,ids,pos,features);
         }else if(n>=8){
