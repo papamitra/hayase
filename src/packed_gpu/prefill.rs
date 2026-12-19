@@ -1015,6 +1015,17 @@ impl PackedMatvec {
             count += 1;
             tokens += work.uses.len();
         }
+        // Submit the first ready group while the copy stream fills the next
+        // slots. Avoid a single-expert tail that cannot use the batch kernels.
+        #[cfg(feature = "hip")]
+        if loading
+            && !mixed
+            && input_tokens <= 4
+            && count >= 5
+            && self.pipeline.as_ref().is_some_and(|p| p.has_copy_stream())
+        {
+            count -= 2;
+        }
         if count < 2 {
             return Ok(0);
         }

@@ -224,6 +224,7 @@ extern "C" int ds_gpu_upload_file_experts(const FileExpertTransfer* transfers, u
             used_copy_stream |= stream != nullptr;
             const unsigned end = split && pass == 0 ? 2 : 3;
             for (unsigned part = pass * 2; part < end && status == RUNTIME(Success); ++part) {
+                if (!transfer.sizes[part]) continue;
                 status = RUNTIME(MemcpyAsync)(transfer.destinations[part], transfer.sources[part],
                                              transfer.sizes[part], RUNTIME(MemcpyHostToDevice), stream);
             }

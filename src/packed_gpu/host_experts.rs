@@ -75,6 +75,27 @@ struct Slot {
     sizes: [usize; 3],
 }
 
+#[cfg(feature = "hip")]
+fn batch_sizes(
+    source: Source,
+    dst: [*mut c_void; 3],
+    sizes: [usize; 3],
+    split: bool,
+) -> [usize; 3] {
+    // Copy slots pack three matrices in a single pinned allocation. File
+    // registrations can be separate even when their addresses are adjacent.
+    // Never merge across the event between gate/up and down.
+    if !split
+        && matches!(source, Source::Copy(_))
+        && dst[1] == dst[0].wrapping_byte_add(sizes[0])
+        && dst[2] == dst[1].wrapping_byte_add(sizes[1])
+    {
+        [sizes.iter().sum(), 0, 0]
+    } else {
+        sizes
+    }
+}
+
 struct Placement {
     layer: usize,
     expert: usize,
@@ -444,7 +465,7 @@ impl HostExperts {
             *entry = FileExpertTransfer {
                 sources,
                 destinations: claim.addresses,
-                sizes,
+                sizes: batch_sizes(source, claim.addresses, sizes, defer_wait),
                 copy_safe: u8::from(claim.copy_safe),
             };
         }
@@ -619,6 +640,25 @@ mod tests {
         let host = PinnedMemory::register(pages)?;
         assert_eq!(host.bytes(), 48);
         check_upload(host)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn batch_merge_respects_slot_layout_and_fences() {
+        let mut out = [0u8; 64];
+        let base = out.as_mut_ptr().cast::<c_void>();
+        let sizes = [8, 24, 16];
+        let packed = [base, base.wrapping_byte_add(8), base.wrapping_byte_add(32)];
+        let src = Source::Copy(0);
+        assert_eq!(batch_sizes(src, packed, sizes, false), [48, 0, 0]);
+        assert_eq!(batch_sizes(src, packed, sizes, true), sizes);
+        let file = Source::File(packed.map(|p| p.cast_const()));
+        assert_eq!(batch_sizes(file, packed, sizes, false), sizes);
+        for index in [1, 2] {
+            let mut padded = packed;
+            padded[index] = padded[index].wrapping_byte_add(8);
+            assert_eq!(batch_sizes(src, padded, sizes, false), sizes);
+        }
     }
 
     fn test_bytes() -> [u8; 48] {
