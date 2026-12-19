@@ -309,7 +309,11 @@ impl Output {
 // before the answer as well as the live continuation. KV is append-only.
 // A restore after an unrelated request must also restore the attention rows.
 // The recurrent state alone is valid only while those rows are still live.
+// Keep immutable KV/index rows once per slot. Only recurrent and draft
+// state need a separate image at each interior restart point.
+const INTERVAL: usize = 8192;
 struct Prefix {
+    valid: Vec<bool>,
     ids: Vec<u32>,
     capacity: usize,
     states: Vec<(Ptr, Buffer)>,
@@ -317,6 +321,7 @@ struct Prefix {
 }
 impl Prefix {
     fn new(session: &Session, capacity: usize) -> Result<Self> {
+        let copies = 1 + capacity / INTERVAL;
         let mut states = Vec::new();
         let mut rows = Vec::new();
         let mut attention = |kv, keys| -> Result<()> {
@@ -330,51 +335,96 @@ impl Prefix {
                 if m.cq.is_null() {
                     attention(stage.state, m.keys)?;
                 } else {
-                    states.push((stage.state, Buffer::new(unsafe { nc_history_bytes() })?));
+                    states.push((
+                        stage.state,
+                        Buffer::new(copies * unsafe { nc_history_bytes() })?,
+                    ));
                 }
             }
         }
         if let Some(m) = &session.model.mtp {
             attention(m.cache, m.mixer.keys)?;
-            states.push((m.last, Buffer::new(3072 * 4)?));
-            states.push((m.list, Buffer::new(2048 * 4)?));
+            states.push((m.last, Buffer::new(copies * 3072 * 4)?));
+            states.push((m.list, Buffer::new(copies * 2048 * 4)?));
         }
         Ok(Self {
             ids: Vec::new(),
             capacity,
+            valid: vec![false; copies],
             states,
             rows,
         })
     }
+    fn matched(&self, ids: &[u32]) -> usize {
+        let common = self
+            .ids
+            .iter()
+            .zip(&ids[..ids.len() - 1])
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common == self.ids.len() {
+            return common;
+        }
+        (1..=common / INTERVAL)
+            .rev()
+            .find(|&i| self.valid[i])
+            .unwrap_or(0)
+            * INTERVAL
+    }
     fn copy(&self, restore: bool, start: usize, len: usize) -> Result<()> {
-        let transfer = |live: Ptr, backup: &Buffer, offset: usize, bytes| {
+        let slot = if len % INTERVAL == 0 {
+            len / INTERVAL
+        } else {
+            0
+        };
+        let transfer = |live: Ptr, backup: Ptr, bytes: usize| {
             let (dst, src) = if restore {
-                (live, backup.0)
+                (live, backup)
             } else {
-                (backup.0, live)
+                (backup, live)
             };
-            ok(unsafe {
-                super::super::cudaMemcpy(dst.byte_add(offset), src.byte_add(offset), bytes, 3)
-            })
+            ok(unsafe { super::super::cudaMemcpy(dst, src, bytes, 3) })
         };
         for (live, backup) in &self.states {
-            transfer(*live, backup, 0, backup.1)?;
+            let size = backup.1 / self.valid.len();
+            transfer(*live, unsafe { backup.0.byte_add(size * slot) }, size)?;
         }
         for (live, backup, stride) in &self.rows {
-            transfer(*live, backup, start * stride, (len - start) * stride)?;
+            let offset = start * stride;
+            unsafe {
+                transfer(
+                    live.byte_add(offset),
+                    backup.0.byte_add(offset),
+                    (len - start) * stride,
+                )?;
+            }
         }
         Ok(())
     }
     fn save(&mut self, ids: &[u32]) -> Result<()> {
-        // A continuing prompt only adds rows to its immutable prefix.
-        let offset = if ids.starts_with(&self.ids) {
-            self.ids.len()
-        } else {
-            0
-        };
+        let offset = self.ids.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        self.valid[1 + offset / INTERVAL..].fill(false);
         self.ids.clear();
         self.copy(false, offset, ids.len())?;
+        if ids.len() % INTERVAL == 0 {
+            self.valid[ids.len() / INTERVAL] = true;
+        }
         self.ids.extend_from_slice(ids);
+        Ok(())
+    }
+    fn extend(
+        &mut self,
+        session: &mut Session,
+        ids: &[u32],
+        mut start: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        while start < ids.len() {
+            let end = ids.len().min((1 + start / INTERVAL) * INTERVAL);
+            session.prompt_until(&ids[start..end], false, cancelled)?;
+            self.save(&ids[..end])?;
+            start = end;
+        }
         Ok(())
     }
 }
@@ -389,7 +439,8 @@ impl Checkpoints {
         // and graph creation. Retry smaller slots before disabling reuse.
         let allocate = |mut n: usize| {
             while n >= 2048 {
-                if crate::memory::host_available() > (5usize << 30) + n * 9 * 640 * 4
+                if crate::memory::host_available()
+                    > (5usize << 30) + n * 9 * 640 * 4 + (1 + n / INTERVAL) * (32 << 20)
                     && let Ok(slot) = Prefix::new(session, n)
                 {
                     return Some(slot);
@@ -421,42 +472,40 @@ impl Checkpoints {
         } else {
             0
         };
-        let best = self
-            .system
+        let recent = self
+            .recent
             .iter()
-            .chain(&self.recent)
-            .filter(|p| p.ids.len() > live && matches(&p.ids))
-            .max_by_key(|p| p.ids.len());
-        let cache = if let Some(p) = best {
-            p.copy(true, 0, p.ids.len())?;
-            session.pos = p.ids.len() as u32;
-            p.ids.len()
-        } else {
-            if live == 0 {
-                session.reset_chat()?;
-            }
-            live
-        };
+            .enumerate()
+            .map(|(i, p)| (p.matched(ids), i))
+            .max();
+        let system = self.system.as_ref().map_or(0, |p| p.matched(ids));
+        let (saved, index) = recent.unwrap_or_default();
+        let cache = live.max(system).max(saved);
+        if cache == 0 {
+            session.reset_chat()?;
+        } else if cache > live {
+            let p = if saved == cache {
+                &self.recent[index]
+            } else {
+                self.system.as_ref().unwrap()
+            };
+            p.copy(true, 0, cache)?;
+            session.pos = cache as u32;
+        }
         let mut start = cache;
         if let Some(slot) = &mut self.system {
             let end = boundary.min(slot.capacity);
             if start < end {
-                session.prompt_until(&ids[start..end], false, &cancelled)?;
-                slot.save(&ids[..end])?;
+                slot.extend(session, &ids[..end], start, &cancelled)?;
                 start = end;
             }
         }
         // Refresh a continuing conversation in place. Otherwise evict LRU.
-        let index = self
-            .recent
-            .iter()
-            .rposition(|p| matches(&p.ids))
-            .unwrap_or(0);
+        let index = if saved > system { index } else { 0 };
         if let Some(slot) = self.recent.get_mut(index) {
             let end = (ids.len() - 1).min(slot.capacity);
             if start < end {
-                session.prompt_until(&ids[start..end], false, &cancelled)?;
-                slot.save(&ids[..end])?;
+                slot.extend(session, &ids[..end], start, &cancelled)?;
                 start = end;
             }
             self.recent[index..].rotate_left(1);
@@ -657,6 +706,15 @@ mod tests {
         assert!(reference == run(&continued, Some(a.len() - 1))?);
         assert!(cold_b == run(&b, Some(b.len() - 1))?);
         assert!(reference == run(&continued, Some(continued.len() - 1))?);
+        let mut long = a.clone();
+        long.resize(INTERVAL + 64, 1234);
+        long.push(4);
+        run(&long, Some(boundary))?;
+        let mut edited = long.clone();
+        edited[INTERVAL + 3] = 4321;
+        let expected = run(&edited, None)?;
+        assert!(expected == run(&edited, Some(INTERVAL))?);
+        assert!(expected == run(&edited, Some(edited.len() - 1))?);
         // Exercise final positions with zero-filled history. This checks
         // addressing and capacity, not long-range model quality.
         engine.reset_chat()?;
