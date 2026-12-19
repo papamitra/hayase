@@ -4,7 +4,7 @@
 
 ## 未リリース
 
-- **GB10のMuse-Glimmer** は入力処理の既定を `wide` に変更した。cuBLASで最大1,024トークンずつ処理する。追加の約47 GiBを確保できない場合は `tensor` に切り替える。重みの展開を省くには `HAYASE_MUSE_PREFILL=tensor`、従来の計算を使うには `HAYASE_MUSE_PREFILL=fp32` を指定する。どちらの高速化モードも生成時とDFlash-2の候補検証時にAttentionをTensor Coreで計算する。重みは元のNVFP4のままだが、Attentionの入力をFP16に丸めるため、生成結果が変わる場合がある。ビルドにはcuBLASが必要になる。
+- **GB10のMuse-Glimmer** は入力処理の既定を `wide` に変更した。cuBLASで最大1,024トークンずつ処理する。追加の約47 GiBを確保できない場合は `tensor` に切り替える。重みの展開を省くには `HAYASE_MUSE_PREFILL=tensor`、従来の計算を使うには `HAYASE_MUSE_PREFILL=fp32` を指定する。どちらの高速化モードも生成時とDFlash-2の候補検証時にAttentionをTensor Coreで計算する。重みは元のNVFP4のままだが、Attentionの入力をFP16に丸めるため、生成結果が変わる場合がある。DFlash-2の候補を8件または16件ずつ検証するときは、本体のAttentionの4つの射影をまとめ、生成時間を短縮した。ビルドにはcuBLASが必要になる。
 
 - **GB10のMuse-Glimmer。** DFlash-2の補助モデルで投機デコードを使える。CLIでは `--assistant DIR`、補完サーバーでは `HAYASE_MUSE_ASSISTANT=DIR` で補助モデルを指定する。複数の候補列を本体で一度に検証し、greedy生成と一致した経路だけを残す。長い会話では、連続したKVキャッシュをまとめて読み、候補の検証時間を短縮した。検証幅は自動で調整し、CLIでは `--draft-width 2|4|8|12|16` で固定できる。
 

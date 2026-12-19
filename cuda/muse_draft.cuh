@@ -41,7 +41,11 @@ __global__ void rotate(Temp *t, float *kv, const BF *qn, const BF *kn, unsigned 
 }
 template <int B> void store_kv(Workspace *w, const Block &l, unsigned pos, int n, bool query) {
     float *k = l.kv + pos * 2048;
-    if constexpr (B >= 16) {
+    if constexpr (B == 8 || B == 16) {
+        constexpr int tiles = B / 8;
+        project<D, 8, 4, 2048, true, tiles><<<KV / 8 * tiles, 64>>>(l.k, w->scratch, k);
+        project<D, 8, 4, 2048, true, tiles><<<KV / 8 * tiles, 64>>>(l.v, w->scratch, k + KV);
+    } else if constexpr (B >= 16) {
         constexpr int tiles = B / 8;
         project<D, 8, 8, 2048, true, tiles><<<KV / 32 * tiles, 128>>>(l.k, w->scratch, k);
         project<D, 8, 8, 2048, true, tiles><<<KV / 32 * tiles, 128>>>(l.v, w->scratch, k + KV);

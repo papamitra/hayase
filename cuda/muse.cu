@@ -130,11 +130,9 @@ template <int Span = 16> __device__ __forceinline__ float fold(float (&v)[32]) {
         return v[0];
 }
 // Keep each row's accumulation order, sharing one activation among R rows.
-template <int N, int B = 1, int R = 1, int OutStride = sizeof(Temp) / sizeof(float), bool Packed = true,
-          int Tiles = 1>
-__global__ void project(Matrix m, const float *x, float *y) {
-    const unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R,
-                   lane = threadIdx.x % 32;
+template <int N, int B, int R, int OutStride, bool Packed, int Tiles>
+__device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y, unsigned row) {
+    const unsigned lane = threadIdx.x % 32;
     // Each tile starts within the first quartet of a packed 512-column block.
     x += 128 * B * (blockIdx.x % Tiles);
     y += B * OutStride * (blockIdx.x % Tiles);
@@ -185,7 +183,7 @@ __global__ void project(Matrix m, const float *x, float *y) {
                 acc[k][r] += scale[k] * part[k][r];
         }
     }
-    if constexpr (Tiles > 1) {
+    if constexpr (Tiles > 1 || (B == 8 && R == 4)) {
         constexpr int C = 32;
         static_assert(B * R % C == 0);
 #pragma unroll
@@ -211,10 +209,41 @@ __global__ void project(Matrix m, const float *x, float *y) {
     }
 }
 
+template <int N, int B = 1, int R = 1, int OutStride = sizeof(Temp) / sizeof(float), bool Packed = true,
+          int Tiles = 1>
+__global__ void project(Matrix m, const float *x, float *y) {
+    unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R;
+    project_tile<N, B, R, OutStride, Packed, Tiles>(m, x, y, row);
+}
+
+// Give the small K/V matrices the same launch as the Q and gate projections.
+// Each warp still computes rows of only one matrix with its own scale.
+template <int R, int Tiles>
+__global__ void project_attention(Matrix q, Matrix gate, Matrix k, Matrix v, const float *x, Temp *t) {
+    unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R;
+    Matrix m = q;
+    float *y = t->q;
+    if (row >= 2 * A) {
+        row -= 2 * A;
+        m = row < 256 ? k : v;
+        y = t->kv + (row < 256 ? 0 : 256);
+        row %= 256;
+    } else if (row >= A) {
+        row -= A;
+        m = gate;
+        y = t->gate;
+    }
+    project_tile<D, 8, R, sizeof(Temp) / sizeof(float), true, Tiles>(m, x, y, row);
+}
+
 template <int N, int M, int B> void project_rows(Matrix m, const float *x, float *y) {
     // Share input loads across rows. The longer down projection benefits
     // from more independent accumulators per warp on GB10.
-    if constexpr (B >= 16) {
+    if constexpr (B == 16 && N == F) {
+        project<N, 8, 4, sizeof(Temp) / 4, true, 2><<<M / 16 * 2, 128>>>(m, x, y);
+    } else if constexpr (B == 8 && (M == A || N == A)) {
+        project<N, 8, 4><<<M / 8, 64>>>(m, x, y);
+    } else if constexpr (B >= 16) {
         constexpr int tiles = B / 8;
         static_assert(B % 16 == 0 && M % 32 == 0);
         project<N, 8, 8, sizeof(Temp) / 4, true, tiles><<<M / 32 * tiles, 128>>>(m, x, y);
@@ -785,10 +814,18 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             norm<<<active, 256>>>(t->x, m.in, t->norm, true, false);
             pack_prompt<D, B>(tensor, t->norm, packed);
         }
-        prompt_matrix<D, A, B>(tensor, product, m.q, packed, t->q);
-        prompt_matrix<D, A, B>(tensor, product, m.gate, packed, t->gate);
-        prompt_matrix<D, 256, B>(tensor, product, m.k, packed, t->kv);
-        prompt_matrix<D, 256, B>(tensor, product, m.v, packed, t->kv + 256);
+        if constexpr (B == 8 || B == 16) {
+            constexpr int R = B == 8 ? 4 : 8;
+            constexpr int T = B == 8 ? 64 : 128;
+            constexpr int tiles = B / 8;
+            constexpr int blocks = (2 * A + 512) / (T / 32 * R);
+            project_attention<R, tiles><<<blocks * tiles, T>>>(m.q, m.gate, m.k, m.v, packed, t);
+        } else {
+            prompt_matrix<D, A, B>(tensor, product, m.q, packed, t->q);
+            prompt_matrix<D, A, B>(tensor, product, m.gate, packed, t->gate);
+            prompt_matrix<D, 256, B>(tensor, product, m.k, packed, t->kv);
+            prompt_matrix<D, 256, B>(tensor, product, m.v, packed, t->kv + 256);
+        }
         qk<Branched><<<dim3(38, active), 64>>>(t, m.kv, pos, local, &work->tree);
         if (B <= Batch && tensor) {
             constexpr int splits = 32;
