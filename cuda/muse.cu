@@ -289,8 +289,8 @@ __global__ void qk(Temp *rows, float *cache, unsigned pos, bool rope, const Tree
     v[t] = inv * (a * c - b * s);
     v[64 + t] = inv * (b * c + a * s);
 }
-// The 32 partial sums cover two positions, four heads and the four
-// original 32-element slices. Fold over lanes, then combine the slices
+// Each group reduces eight scores from four 32-element slices.
+// Fold over lanes, then combine the slices
 // in the original order (0 + 2) + (1 + 3).
 template <int K, int H, bool Branched, bool Draft = false>
 __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
@@ -307,8 +307,9 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
     t += blockIdx.z;
     unsigned h = blockIdx.y * H, i = threadIdx.x % 32, j = p + 1 - n + idx;
     auto q = t->q + h * 128;
-    float s[32];
-    static_assert(K * H == 8);
+    constexpr int groups = H * K / 8;
+    static_assert(H * K % 8 == 0 && 8 % K == 0);
+    float s[groups][32];
 #pragma unroll
     for (int b = 0; b < K; b++) {
         unsigned key = j + min(unsigned(b), n - idx - 1);
@@ -321,14 +322,18 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
             float keypart = k[a * 32 + i];
 #pragma unroll
             for (int g = 0; g < H; g++)
-                s[a * 8 + g * K + b] = q[g * 128 + a * 32 + i] * keypart;
+                s[g * K / 8][a * 8 + (g * K) % 8 + b] = q[g * 128 + a * 32 + i] * keypart;
         }
     }
-    float v = fold(s);
-    v += __shfl_xor_sync(~0u, v, 16);
-    v += __shfl_xor_sync(~0u, v, 8);
-    if (i < 8 && idx + i % K < n)
-        out[(32 * blockIdx.z + h + i / K) * stride + idx + i % K] = v * rsqrtf(128.f);
+#pragma unroll
+    for (int group = 0; group < groups; group++) {
+        float v = fold(s[group]);
+        v += __shfl_xor_sync(~0u, v, 16);
+        v += __shfl_xor_sync(~0u, v, 8);
+        unsigned head = h + group * (8 / K) + i / K;
+        if (i < 8 && idx + i % K < n)
+            out[(32 * blockIdx.z + head) * stride + idx + i % K] = v * rsqrtf(128.f);
+    }
 }
 // Each warp handles a slice of a head. The prefix maximum can be computed in parallel;
 // the running normalizer and value updates retain their chronological order.
@@ -450,7 +455,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             auto rows = t + offset;
             unsigned start = pos + offset;
             unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
-            dot8<2, 4, Branched><<<dim3((count + 7) / 8, 8, chunk), 128>>>(rows, m.kv, start, local,
+            dot8<4, 8, Branched><<<dim3((count + 15) / 16, 4, chunk), 128>>>(rows, m.kv, start, local,
                                                                            packed, count, &work->tree);
             constexpr unsigned values = chunk == 16 ? 4 : chunk >= 8 ? 2 : 1;
             warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,

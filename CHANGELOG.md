@@ -6,7 +6,7 @@
 
 - **Muse-Glimmer on GB10.** Enable speculative decoding with the optional DFlash-2 assistant. Pass `--assistant DIR` to the CLI or set `HAYASE_MUSE_ASSISTANT=DIR` for the completion server. The main model checks multiple candidate paths in one pass and keeps only the path that matches greedy decoding. Reading contiguous blocks of cached values speeds up verification in long conversations. The CLI also accepts `--draft-width 2|4|8|12|16` to override automatic block sizing.
 
-- **Muse-Glimmer on GB10.** At load time, group NVFP4 weights and scales by eight output rows to speed up decoding without extra GPU buffers. Process up to 128 prompt tokens together and schedule matrix operations in pairs of rows for faster prefill. The main model and DFlash-2 share attention keys across heads within each model. Building Muse now targets sm_121a for native FP4 conversion. The completion server reuses the matching prefix from the last request when the required KV history is still available. Greedy token selection runs on the GPU, and `--timing` reports CUDA buffer sizes.
+- **Muse-Glimmer on GB10.** At load time, group NVFP4 weights and scales by eight output rows to speed up decoding without extra GPU buffers. Process up to 128 prompt tokens together and schedule matrix operations in pairs of rows for faster prefill. Both the main model and DFlash-2 reuse each query across more keys when computing attention scores. Building Muse now targets sm_121a for native FP4 conversion. The completion server reuses the matching prefix from the last request when the required KV history is still available. Greedy token selection runs on the GPU, and `--timing` reports CUDA buffer sizes.
 
 ## 0.4.1 (2026-12-19)
 

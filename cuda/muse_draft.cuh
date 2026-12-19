@@ -299,7 +299,7 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
         project_rows<D, A, B>(l.q, w->scratch, t->q);
         store_kv<B>(w, l, pos, B, true);
         auto kv = l.kv + (pos + B - n) * 2048;
-        dot8<2, 4, false, true><<<dim3((n + 7) / 8, 8, B), 128>>>(t, kv, 0, false, w->scratch, n, nullptr);
+        dot8<8, 4, false, true><<<dim3((n + 31) / 32, 8, B), 128>>>(t, kv, 0, false, w->scratch, n, nullptr);
         draft_attention<<<dim3(32, B), 128>>>(t, kv, n, w->scratch);
         pack_inputs<B><<<dim3(A / 512, B), 128>>>(t->mix, w->scratch);
         project_rows<A, D, B>(l.o, w->scratch, t->tmp);
