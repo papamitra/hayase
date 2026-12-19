@@ -278,9 +278,10 @@ __device__ __forceinline__ float fold(float (&v)[Count]){
 }
 // Share the key across a prompt tile or an MTP verification group.
 // Preserve lane order, head order and each row's causal limit.
-template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* keys,unsigned pos) {
-    s+=Rows*blockIdx.y;
-    unsigned first=pos==~0u?s->position:pos+Rows*blockIdx.y;
+template<int Rows,bool Segmented=false> __global__ void index_rank_shared(Scratch* s,const float* keys,unsigned pos) {
+    unsigned row=Rows*(Segmented?blockIdx.x:blockIdx.y);
+    s+=row;
+    unsigned first=pos==~0u?s->position:pos+row;
     if(first+Rows<=2048)return;
     bool sibling=Rows==3 && s[2].sibling;
     float q[Rows][4][4];
@@ -301,7 +302,16 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
         float weight[4];
         #pragma unroll
         for(int h=0;h<4;h++)weight[h]=s[lane%4].idx_w[h];
-        for(unsigned j=blockIdx.x*8+threadIdx.x/32;j<first+Rows;j+=gridDim.x*8){
+        unsigned begin=blockIdx.x*8,end=first+Rows,step=gridDim.x*8;
+        if constexpr(Segmented){
+            // Schedule consecutive query groups on the same key segment.
+            // The final segment is clipped separately for every query group.
+            unsigned size=((pos+gridDim.x*Rows+63)/64+7)&~7u;
+            begin=blockIdx.y*size;
+            end=min(end,begin+size);
+            step=8;
+        }
+        for(unsigned j=begin+threadIdx.x/32;j<end;j+=step){
             float key[4],dot[16]={};
             unpack_key(keys,j,key);
             #pragma unroll
@@ -889,6 +899,7 @@ extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queri
     else if(rows==1)nc::index_rank_shared<1><<<128,256>>>(s,keys,count-1);
     else if(rows==2)nc::index_rank_shared<2><<<512,256>>>(s,keys,count-2);
     else if(rows==3)nc::index_rank_shared<3><<<512,256>>>(s,keys,count-3);
+    else if(count>=65540)nc::index_rank_shared<4,true><<<dim3(1,64),256>>>(s,keys,count-4);
     else nc::index_rank_shared<4><<<16,256>>>(s,keys,count-4);
     return cudaGetLastError();
 }
@@ -1023,6 +1034,8 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
     if constexpr(Batch==2 || Batch==3)
         index_rank_shared<Batch><<<512,256>>>(s,m->keys,pos);
+    else if(Batch>=32 && pos!=~0u && pos>=65536)
+        index_rank_shared<4,true><<<dim3(Batch/4,64),256>>>(s,m->keys,pos);
     else if(Batch>=32 && pos!=~0u)
         index_rank_shared<4><<<dim3(16,Batch/4),256>>>(s,m->keys,pos);
     else index_rank_shared<1><<<dim3(128,Batch),256>>>(s,m->keys,pos);
