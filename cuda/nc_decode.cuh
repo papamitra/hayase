@@ -1035,17 +1035,18 @@ constexpr int key=0;
 constexpr int value=key+9216/128;
 constexpr int query=value+4608/128;
 constexpr int gate=query+3072/128;
-constexpr int input=gate+1536/128;
+constexpr int output=gate+1536/128;
+constexpr int input=output+3072/128;
 static_assert(input+3<=512);
 }
-template<int N,int K=3072>
+template<int N,int K=3072,bool Centered=false>
 __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr){
     constexpr int rows=page_rows<K>;
     static_assert(N%rows==0 && rows*K/2<=262144);
     int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
     float v[8];
     unpack_tile(w,w+N*K/8*3,row*(K/256)+j,lane,v);
-    if constexpr(K!=3072){
+    if constexpr(Centered){
         auto off=reinterpret_cast<const uint2*>(offsets)[j*32+lane];
         #pragma unroll
         for(int k=0;k<8;k++)v[k]=uncenter(v[k],off,k);
@@ -1062,11 +1063,11 @@ __global__ void stage_input(const float* x,Scratch* pages){
     auto src=x+t*stride+j*256+k;
     *dst=make_float4(*src,src[stride],src[2*stride],src[3*stride]);
 }
-template<int N,int K=3072>
+template<int N,int K=3072,bool Sigmoid=false>
 __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
     constexpr int stride=sizeof(Scratch)/4;
     constexpr int chunk=16;
-    static_assert(N%(16*chunk)==0 && K%1024==0);
+    static_assert(N%(16*chunk)==0 && K%256==0);
     int lane=threadIdx.x%32,warp=blockIdx.x*4+threadIdx.x/32;
     int local=warp%(chunk*32),base=(warp/(chunk*32)*chunk+local/4%chunk)*16;
     int start=local/(chunk*4)*32+local%4*8;
@@ -1074,10 +1075,11 @@ __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float
     float sums[16][8]={};
     // Each input page holds four consecutive 256-column tiles.
     #pragma unroll 1
-    for(int page=0;page<K/1024;page++){
+    for(int page=0;page<(K+1023)/1024;page++){
         #pragma unroll
         for(int part=0;part<4;part++){
             int j=page*4+part;
+            if constexpr(K%1024)if(j>=K/256)break;
             float v[16][8];
             #pragma unroll
             for(int r=0;r<16;r++){
@@ -1109,13 +1111,14 @@ __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float
         float tmp[32];
         #pragma unroll
         for(int k=0;k<32;k++)tmp[k]=sums[k%16][b+k/16];
-        y[(start+b+lane/16)*stride+base+lane%16]=fold(tmp);
+        float sum=fold(tmp);
+        y[(start+b+lane/16)*stride+base+lane%16]=Sigmoid?sigmoid(sum):sum;
     }
 }
 template<int Hidden>
 void prepare_feed(const Feed* f,Scratch* pages){
     expand_projection<Hidden><<<Hidden,384>>>((const unsigned*)f->in,pages);
-    expand_projection<3072,Hidden><<<dim3(3072,Hidden/4096),512>>>(
+    expand_projection<3072,Hidden,true><<<dim3(3072,Hidden/4096),512>>>(
         (const unsigned*)f->out,pages+Hidden/128,f->offsets);
 }
 template<int Hidden>
@@ -1179,7 +1182,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         if constexpr(Batch>=32)prompt_delta<Batch,2><<<192,128>>>(s,m->a,m->bias,h);
         else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
-        batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
+        if constexpr(Batch==256){
+            stage_input<<<dim3(64,6),256>>>(s->attention,pages+recurrent_pages::input);
+            wide_projection<3072,1536><<<1536,128>>>(pages+recurrent_pages::output,pages+recurrent_pages::input,s->update);
+        } else batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
         const unsigned* current = pos==~0u ? &s->position : nullptr;
         if(!current && pos>=(m->keys?262144:2048)) return cudaErrorInvalidValue;
@@ -1604,9 +1610,13 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     if(width<512 || width%tile)return cudaErrorInvalidValue;
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
+        constexpr int down=512/128, input=down+768/128;
+        expand_projection<512><<<512,384>>>((const unsigned*)f->router,s);
+        expand_projection<768><<<768,384>>>((const unsigned*)f->down,s+down);
         for(int i=0;i<width;i+=tile) {
-            packed_dense<tile,512,3072,true><<<dense_grid<tile>(512),128>>>((const unsigned*)f->router,s[i].skip,s[i].scores);
-            batch_mv<tile,768,3072>(f->down,s[i].skip,s[i].narrow);
+            stage_input<<<dim3(64,12),256>>>(s[i].skip,s+input);
+            wide_projection<512,3072,true><<<256,128>>>(s,s+input,s[i].scores);
+            wide_projection<768><<<384,128>>>(s+down,s+input,s[i].narrow);
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
         group_routes<<<1,512>>>(s,width*10);
@@ -1618,8 +1628,12 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         else grouped_down<false><<<grid,1024>>>(f->second,s,width*10);
         reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
         norm<step><<<dim3(1,width),256>>>(s->narrow,f->norm);
-        for(int i=0;i<width;i+=tile)
-            batch_mv<tile,3072,768>(f->up,s[i].narrow,s[i].extra);
+        constexpr int up_input=3072/128;
+        expand_projection<3072,768><<<3072,96>>>((const unsigned*)f->up,s);
+        for(int i=0;i<width;i+=tile){
+            stage_input<<<dim3(64,3),256>>>(s[i].narrow,s+up_input);
+            wide_projection<3072,768><<<1536,128>>>(s,s+up_input,s[i].extra);
+        }
     }
     // group_routes uses the first scratch page until grouped_down finishes.
     if(m && m->cq){
@@ -1627,6 +1641,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         expand_projection<4608><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
         expand_projection<3072><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
         expand_projection<1536><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
+        expand_projection<3072,1536><<<3072,192>>>((const unsigned*)m->o,s+recurrent_pages::output);
     }
     // Finish the mixer before its scratch pages become feed weights.
     if(m)for(int i=0;i<width;i+=tile)
