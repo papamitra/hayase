@@ -76,7 +76,7 @@ impl PackedMatvec {
             || !b.dim.is_multiple_of(256)
             || !b.width.is_multiple_of(256)
         {
-            return self.run_prefill_matrices(model, expert.sources, Some(slot), b, count);
+            return self.run_prefill_matrices(model, expert.sources, Some(slot), b, count, None);
         }
         tune.temp
             .require("expert FP16 expansion", b.dim * b.width * 2)?;
@@ -120,7 +120,7 @@ impl PackedMatvec {
         }
         let half_ms = self.gemm.as_ref().unwrap().stop()?;
         self.gemm.as_ref().unwrap().start()?;
-        self.run_prefill_matrices(model, expert.sources, Some(slot), b, count)?;
+        self.run_prefill_matrices(model, expert.sources, Some(slot), b, count, None)?;
         let tune = self.gemm.as_mut().unwrap();
         let mmq_ms = tune.stop()?;
         tune.decisions

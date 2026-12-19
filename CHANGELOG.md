@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek on R9700.** Short expert batches can start computing as soon as the gate and up weights arrive from the SSD staging buffer. The final projection still waits for its own weights.
+
 ## 0.5.3 (2026-12-20)
 
 - Muse-Glimmer queues up to two requests for up to 60 seconds while another request runs. HTTP 429 responses now include a reason and a retry delay.

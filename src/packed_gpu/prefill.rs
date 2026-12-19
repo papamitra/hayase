@@ -1290,6 +1290,18 @@ impl PackedMatvec {
                 && slot.sizes == ready.sizes
             {
                 let upload = self.upload_prefetched_expert(ready, *slot)?;
+                #[cfg(feature = "hip")]
+                if upload.separate && split == count && count <= 6 && buffers.q8.is_some() {
+                    slot.hit = true;
+                    return self.run_prefill_matrices(
+                        model,
+                        expert.sources,
+                        available,
+                        buffers,
+                        count,
+                        Some(upload),
+                    );
+                }
                 // The copy stream records the last event after all three
                 // matrices. One dependency suffices before the fused gate.
                 self.prefetch
@@ -1324,7 +1336,7 @@ impl PackedMatvec {
                 return self.tuned_expert(model, expert, slot, buffers, count);
             }
             if split != 0 && split < count {
-                self.run_prefill_matrices(model, expert.sources, available, buffers, split)?;
+                self.run_prefill_matrices(model, expert.sources, available, buffers, split, None)?;
                 if let Some(slot) = &mut available {
                     slot.hit = true;
                 }
@@ -1335,9 +1347,10 @@ impl PackedMatvec {
                     available,
                     WorkBuffers { uses, ..buffers },
                     count - split,
+                    None,
                 )
             } else {
-                self.run_prefill_matrices(model, expert.sources, available, buffers, count)
+                self.run_prefill_matrices(model, expert.sources, available, buffers, count, None)
             }
         })();
         if let (Some(claim), Some(cache)) = (claim, &mut self.routed) {
@@ -1355,6 +1368,7 @@ impl PackedMatvec {
         claim: Option<Claim>,
         buffers: WorkBuffers,
         count: usize,
+        pending: Option<super::PrefetchedUpload>,
     ) -> io::Result<()> {
         let WorkBuffers {
             input,
@@ -1372,8 +1386,24 @@ impl PackedMatvec {
         if self.try_expert_graph(model, sources, claim, buffers, count)? {
             return Ok(());
         }
-        let fused =
-            self.run_prefill_gate_up(model, [sources[0], sources[1]], claim, buffers, count)?;
+        // A cold expert can start its fused gate as soon as gate/up arrive.
+        // Fence down even on gate failure before the slot can be reused.
+        let gate_result = (|| {
+            if let Some(upload) = pending {
+                self.prefetch
+                    .as_ref()
+                    .expect("active reader")
+                    .wait_part(upload, 1)?;
+            }
+            self.run_prefill_gate_up(model, [sources[0], sources[1]], claim, buffers, count)
+        })();
+        if let Some(upload) = pending {
+            self.prefetch
+                .as_ref()
+                .expect("active reader")
+                .wait_part(upload, 2)?;
+        }
+        let fused = gate_result?;
         let geometry = [(dim, width), (dim, width), (width, dim)];
         let addresses = [
             (input, gate),
