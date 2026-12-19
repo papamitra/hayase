@@ -1,5 +1,5 @@
 //! One resident GPU session, accessed only by its owning thread.
-use super::{LIMIT, Result, Session, Tokenizer, encode, generate};
+use super::{LIMIT, Prefix, Result, Session, Tokenizer, encode};
 use axum::{
     Json, Router,
     extract::State,
@@ -72,13 +72,14 @@ async fn complete(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     rx.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
-fn infer(model: &mut Session, t: &Tokenizer, req: Request) -> Response {
+fn infer(model: &mut Session, prefix: &mut Prefix, t: &Tokenizer, req: Request) -> Response {
     let ids = encode(t, &req.prompt).map_err(|_| StatusCode::BAD_REQUEST)?;
     let n = req.max_tokens.unwrap_or(32);
     if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let result = generate(model, &ids, n, false).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = super::complete(model, &ids, n, false, prefix)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let text = t
         .decode(&result, true)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -114,9 +115,10 @@ pub fn serve(dir: &OsStr) -> Result<()> {
         .build()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:8092"))?;
     let server = runtime.spawn(async move { axum::serve(listener, app).await });
+    let mut prefix = Prefix::default();
     while let Some(Job(req, reply, _guard)) = rx.blocking_recv() {
         if !reply.is_closed() {
-            let _ = reply.send(infer(&mut model, &t, req));
+            let _ = reply.send(infer(&mut model, &mut prefix, &t, req));
         }
     }
     runtime.block_on(server)??;

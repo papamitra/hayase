@@ -45,7 +45,7 @@ __global__ void best_token(const Best* partial,unsigned* ids){
     if(threadIdx.x==0)ids[blockIdx.x]=v.id;
 }
 
-constexpr int Batch=8, Window=2048, Ring=Window+Batch-1;
+constexpr int Batch=12, Window=2048, Ring=Window+Batch-1;
 struct Matrix {const unsigned long long* w; const __nv_fp8_e4m3* scales; const float* global;};
 struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
@@ -132,8 +132,16 @@ __global__ void project(Matrix m, const float* x, float* y) {
 
 template<int N, int M, int B>
 void project_rows(Matrix m,const float* x,float* y) {
-    if constexpr (B>=8 && N==D && M==F)project<N,B,4><<<M/16,128>>>(m,x,y);
-    else project<N,B><<<M/8,256>>>(m,x,y);
+    // Share input loads across rows. The longer down projection benefits
+    // from more independent accumulators per warp on GB10.
+    if constexpr (B == 12 || (B == 8 && N == D && M == F))
+        project<N, B, 2><<<M / 8, 128>>>(m, x, y);
+    else if constexpr (B == 8 && N == F)
+        project<N, B, 4><<<M / 32, 256>>>(m, x, y);
+    else if constexpr (B == 4 && N == F)
+        project<N, B, 2><<<M / 16, 256>>>(m, x, y);
+    else
+        project<N, B><<<M / 8, 256>>>(m, x, y);
 }
 __device__ float reduce(float v) {
     __shared__ float r[8];
@@ -148,16 +156,24 @@ __device__ float reduce(float v) {
     __syncthreads();
     return r[0];
 }
-__global__ void norm(const float* x,const __nv_bfloat16* w,float* y,bool centered,bool residual) {
-    const int offset=blockIdx.x*(sizeof(Temp)/sizeof(float));
-    x+=offset;
-    y+=offset;
-    float ss=0;
-    for(int i=threadIdx.x;i<D;i+=256)ss+=x[i]*x[i];
-    float inv=rsqrtf(reduce(ss)/D+(residual?1.e-8f:1.e-5f));
-    for(int i=threadIdx.x;i<D;i+=256){
-        float v=x[i]*inv*(w?float(w[i])+float(centered):1.f);
-        y[i]=residual?y[i]+v:v;
+__global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool centered, bool residual) {
+    const int offset = blockIdx.x * (sizeof(Temp) / sizeof(float));
+    x += offset;
+    y += offset;
+    float ss = 0;
+    float values[D / 256];
+#pragma unroll
+    for (int j = 0; j < D / 256; j++) {
+        float a = x[threadIdx.x + j * 256];
+        values[j] = a;
+        ss += a * a;
+    }
+    float inv = rsqrtf(reduce(ss) / D + (residual ? 1.e-8f : 1.e-5f));
+#pragma unroll
+    for (int j = 0; j < D / 256; j++) {
+        int i = threadIdx.x + j * 256;
+        float v = values[j] * inv * (w ? float(w[i]) + float(centered) : 1.f);
+        y[i] = residual ? y[i] + v : v;
     }
 }
 // The ring keeps the earliest window alive until the whole batch has read it.
@@ -180,17 +196,44 @@ __global__ void qk(Temp* rows,float* cache,unsigned pos,bool rope) {
     v[t]=inv*(a*c-b*s);
     v[64+t]=inv*(b*c+a*s);
 }
-// Compute independent dot products in parallel, retaining the original
-// 128-thread reduction tree and sequential online softmax order.
-__global__ void scores(const Temp* t,const float* kv,unsigned pos,bool local,float* out) {
-    unsigned p=pos+blockIdx.z;
-    unsigned n=local?min(p+1,unsigned(Window)):p+1;
-    if(blockIdx.x>=n)return;
-    t+=blockIdx.z;
-    unsigned h=blockIdx.y,i=threadIdx.x,j=p+1-n+blockIdx.x;
-    auto k=kv+512*(local?j%Ring:j)+(h/16)*128;
-    float score=reduce(t->q[h*128+i]*k[i])*rsqrtf(128.f);
-    if(i==0) out[(32*blockIdx.z+h)*gridDim.x+blockIdx.x]=score;
+// Each warp reproduces the original four 32-lane reductions and then
+// (s0 + s2) + (s1 + s3). No cross-warp synchronization or reassociation.
+// Eight warps per CTA. Reuse a key across adjacent heads in its KV group.
+template <int H>
+__global__ void scores(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
+                       unsigned stride) {
+    unsigned p = pos + blockIdx.z;
+    unsigned n = local ? min(p + 1, unsigned(Window)) : p + 1;
+    unsigned idx = blockIdx.x * 8 + threadIdx.x / 32;
+    if (idx >= n)
+        return;
+    t += blockIdx.z;
+    unsigned h = blockIdx.y * H, i = threadIdx.x % 32, j = p + 1 - n + idx;
+    auto k = kv + 512 * (local ? j % Ring : j) + (h / 16) * 128;
+    auto q = t->q + h * 128;
+    float s[H][4];
+#pragma unroll
+    for (int a = 0; a < 4; a++) {
+        float key = k[a * 32 + i];
+#pragma unroll
+        for (int b = 0; b < H; b++)
+            s[b][a] = q[b * 128 + a * 32 + i] * key;
+    }
+#pragma unroll
+    for (int step = 16; step; step >>= 1) {
+#pragma unroll
+        for (int b = 0; b < H; b++) {
+#pragma unroll
+            for (int a = 0; a < 4; a++)
+                s[b][a] += __shfl_down_sync(~0u, s[b][a], step);
+        }
+    }
+    if (!i) {
+#pragma unroll
+        for (int b = 0; b < H; b++)
+            out[(32 * blockIdx.z + h + b) * stride + idx] =
+                ((s[b][0] + s[b][2]) + (s[b][1] + s[b][3])) * rsqrtf(128.f);
+    }
 }
 __global__ void attend(Temp* t,const float* kv,unsigned pos,unsigned stride,bool local,
                        const float* dots) {
@@ -201,6 +244,7 @@ __global__ void attend(Temp* t,const float* kv,unsigned pos,unsigned stride,bool
     unsigned start=pos+1-count;
     dots+=(32*blockIdx.y+h)*stride;
     float a=0,z=0,peak=-CUDART_INF_F;
+    #pragma unroll 8
     for(unsigned n=0;n<count;n++){
         unsigned j=start+n;
         auto k=kv+512*(local?j%Ring:j)+(h/16)*128;
@@ -257,12 +301,15 @@ static void forward(Workspace* work,const Matrix& embedding,const Layer* layers,
         norm<<<B,256>>>(t->x,m.in,t->norm,true,false);
         pack_inputs<B><<<dim3(D/512,B),128>>>(t->norm,packed);
         project_rows<D,A,B>(m.q,packed,t->q);
-        project_rows<D,A,B>(m.gate,packed,t->gate);
-        project<D,B><<<32,256>>>(m.k,packed,t->kv);
+        project_rows<D, A, B>(m.gate, packed, t->gate);
+        project<D, B><<<32, 256>>>(m.k, packed, t->kv);
         project<D,B><<<32,256>>>(m.v,packed,t->kv+256);
         qk<<<dim3(38,B),64>>>(t,m.kv,pos,local);
         unsigned count=local?min(pos+B,unsigned(Window)):pos+B;
-        scores<<<dim3(count,32,B),128>>>(t,m.kv,pos,local,packed);
+        if (count >= 512)
+            scores<8><<<dim3((count + 7) / 8, 4, B), 256>>>(t, m.kv, pos, local, packed, count);
+        else
+            scores<1><<<dim3((count + 7) / 8, 32, B), 256>>>(t, m.kv, pos, local, packed, count);
         attend<<<dim3(32,B),128>>>(t,m.kv,pos,count,local,packed);
         pack_inputs<B><<<dim3(A/512,B),128>>>(t->mix,packed);
         project_rows<A,D,B>(m.out,packed,t->tmp);
@@ -305,6 +352,9 @@ extern "C" int muse_run(Workspace* w,const Matrix* embedding,const Layer* layers
         if(n>=Batch){
             count=Batch;
             forward<Batch>(w,*embedding,layers,ids,pos,features);
+        }else if(n>=8){
+            count=8;
+            forward<8>(w,*embedding,layers,ids,pos,features);
         }else if(n>=4){
             count=4;
             forward<4>(w,*embedding,layers,ids,pos,features);

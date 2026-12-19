@@ -20,6 +20,7 @@ const A: usize = 4096;
 const F: usize = 19968;
 const V: usize = 202048;
 const LIMIT: usize = 8192;
+const MAX_BLOCK: usize = 12;
 
 #[repr(C)]
 struct Matrix {
@@ -81,6 +82,7 @@ struct Loader {
     shards: Vec<File>,
     tensors: HashMap<String, (usize, u64, Value)>,
     buffers: Vec<Device>,
+    allocated: usize,
 }
 impl Loader {
     fn open(dir: &Path) -> Result<Self> {
@@ -140,12 +142,14 @@ impl Loader {
             shards,
             tensors,
             buffers: vec![],
+            allocated: 0,
         })
     }
     fn alloc(&mut self, n: usize) -> Result<Ptr> {
         let mut p = null_mut();
         ok(unsafe { cudaMalloc(&mut p, n) })?;
         self.buffers.push(Device(p));
+        self.allocated += n;
         Ok(p)
     }
     fn tensor(&mut self, key: &str, dtype: &str, shape: &[usize]) -> Result<Ptr> {
@@ -381,16 +385,59 @@ fn eos(id: u32) -> bool {
     matches!(id, 200001 | 200008)
 }
 fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Result<Vec<u32>> {
-    // Every request overwrites its own causal prefix before reading it.
-    session.pos = 0;
+    complete(session, ids, n, timing, &mut Prefix::default())
+}
+
+// The server owns a single session. Keep only the last confirmed token IDs;
+// local attention can rewind only while its entire history still fits.
+#[derive(Default)]
+struct Prefix {
+    ids: Vec<u32>,
+    written: usize,
+    draft_start: usize,
+    draft_end: usize,
+}
+impl Prefix {
+    fn resume(&self, ids: &[u32], ring: usize) -> usize {
+        let matched = self.ids.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        // Recompute the last token to recover the logits, even on an exact hit.
+        let pos = matched.min(ids.len().saturating_sub(1));
+        if self.written.saturating_sub(ring) > (pos + 1).saturating_sub(2048) {
+            0
+        } else {
+            pos
+        }
+    }
+}
+
+fn complete(
+    session: &mut Session,
+    ids: &[u32],
+    n: usize,
+    timing: bool,
+    prefix: &mut Prefix,
+) -> Result<Vec<u32>> {
+    let reused = prefix.resume(ids, unsafe { muse_local_rows() });
+    let mut written = if reused == 0 { 0 } else { prefix.written };
+    // A long prompt materializes only the trailing draft window. A rewind
+    // before its start must rebuild that window from target features.
+    let draft_start = ids.len().saturating_sub(2048);
+    let mut cached = if draft_start >= prefix.draft_start {
+        prefix.draft_end.min(reused)
+    } else {
+        0
+    };
+    // A failed GPU call must not leave a resumable, partially overwritten prefix.
+    prefix.ids.clear();
+    session.pos = reused;
     let mut generated = vec![];
     let start = std::time::Instant::now();
-    let mut id = session.next(ids)?;
+    let mut id = session.next(&ids[reused..])?;
     let ttft = start.elapsed();
     let mut steps = 1;
     let mut proposed = 0;
     let mut accepted = 0;
-    let mut cached = 0;
+
     // Widen only after two consecutive full blocks. Reset on every request.
     let mut streak: usize = 0;
     if !eos(id) {
@@ -398,11 +445,22 @@ fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Resul
     }
     while steps < n && !eos(id) {
         let remaining = n - steps;
-        let mut tokens = [0u32; 8];
+        let mut tokens = [0u32; MAX_BLOCK];
         let count = if let Some(draft) = session.draft.as_ref().filter(|_| remaining >= 2) {
-            let limit = draft.width.unwrap_or(if streak >= 2 { 8 } else { 4 });
-            let width = 1usize << remaining.min(limit).ilog2();
+            let limit = draft.width.unwrap_or(if streak >= 3 {
+                MAX_BLOCK
+            } else if streak >= 2 {
+                8
+            } else {
+                4
+            });
+            let width = if remaining.min(limit) == MAX_BLOCK {
+                MAX_BLOCK
+            } else {
+                1usize << remaining.min(limit).ilog2()
+            };
             let base = session.pos;
+            written = written.max(base + width);
             let count = session.speculate(id, cached, width, &mut tokens)?;
             streak = if count == width { streak + 1 } else { 0 };
             cached = base;
@@ -422,12 +480,20 @@ fn generate(session: &mut Session, ids: &[u32], n: usize, timing: bool) -> Resul
             generated.push(id);
         }
     }
+    prefix.ids.extend_from_slice(ids);
+    prefix
+        .ids
+        .extend_from_slice(&generated[..generated.len().min(session.pos - ids.len())]);
+    prefix.written = written.max(session.pos);
+    prefix.draft_start = draft_start;
+    prefix.draft_end = cached;
     if timing {
         let decode = start.elapsed() - ttft;
         eprintln!(
             "{}",
             serde_json::json!({
-                "prompt_tokens": ids.len(), "generated_tokens": generated.len(),
+                "cuda_allocated_bytes":session._loader.allocated+session.draft.as_ref().map_or(0, |d| d.allocated()),
+                "reused_tokens":reused,"prompt_tokens": ids.len(), "generated_tokens": generated.len(),
                 "first_token_ns": ttft.as_nanos(), "decode_ns": decode.as_nanos(),
                 "decode_steps": steps - 1, "accepted":accepted,"proposed":proposed,
             })
@@ -482,7 +548,7 @@ mod tests {
         }
         model.step(prompt[17], Some(&mut serial))?;
         model.pos = 0;
-        for n in [1, 2, 4, 8, 15, 18] {
+        for n in [1, 2, 4, 8, 12, 15, 18] {
             model.pos = 0;
             model.run(&prompt[..n], None, Some(&mut logits))?;
             model.pos = 0;
@@ -517,7 +583,7 @@ mod tests {
             eprintln!("case={case} serial");
             let expected = generate(&mut m, &ids, 96, true)?;
             assert!(!expected.is_empty());
-            for width in [2, 4, 8, 0] {
+            for width in [2, 4, 8, 12, 0] {
                 assistant.width = (width != 0).then_some(width);
                 m.draft = Some(assistant);
                 eprintln!("case={case} width={width}");
@@ -543,7 +609,15 @@ mod tests {
         let expected = generate(&mut m, &ids, 25, true)?;
         assert_eq!(expected.len(), 25);
         m.configure_draft(Some(Path::new(&draft)), Some(8))?;
-        assert!(generate(&mut m, &ids, 25, true)? == expected);
+        let mut prefix = Prefix::default();
+        assert!(complete(&mut m, &ids, 25, true, &mut prefix)? == expected);
+        let mut continued = ids;
+        continued.extend_from_slice(&expected[..20]);
+        assert_eq!(
+            prefix.resume(&continued, unsafe { muse_local_rows() }),
+            continued.len() - 1
+        );
+        assert!(complete(&mut m, &continued, 5, true, &mut prefix)? == expected[20..]);
         Ok(())
     }
 
@@ -560,10 +634,10 @@ mod tests {
         let prompt = [200000, 954, 7963, 323, 11197, 373];
         let mut anchor = m.next(&prompt)?;
         let mut prev = 0;
-        let mut verified = vec![vec![0.0f32; V]; 8];
+        let mut verified = vec![vec![0.0f32; V]; MAX_BLOCK];
         let mut serial = vec![0.0f32; V];
-        for width in [8, 4, 2, 4, 8, 8] {
-            let mut ids = [0; 8];
+        for width in [12, 4, 2, 4, 8, 12] {
+            let mut ids = [0; MAX_BLOCK];
             let base = m.pos;
             let count = m.speculate(anchor, prev, width, &mut ids)?;
             for (row, values) in verified[..count].iter_mut().enumerate() {
@@ -584,6 +658,46 @@ mod tests {
                 anchor = id;
             }
             prev = base;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_rewind() {
+        let mut prefix = Prefix {
+            ids: vec![1; 4100],
+            written: 4107,
+            draft_start: 0,
+            draft_end: 0,
+        };
+        assert_eq!(prefix.resume(&[1; 4101], 2055), 4100);
+        assert_eq!(prefix.resume(&[1; 4099], 2055), 0);
+        prefix.written = 2055;
+        assert_eq!(prefix.resume(&[1, 1, 2], 2055), 2);
+        assert_eq!(prefix.resume(&[1, 1], 2055), 1);
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_prefix() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let mut m = Session::load(Path::new(&root), 512)?;
+        let mut prefix = Prefix::default();
+        let mut prompt = [200000, 954, 7963, 323, 11197, 373].repeat(30);
+        m.configure_draft(Some(Path::new(&path)), None)?;
+        let mut reference = Session::load(Path::new(&root), 512)?;
+        for i in 0..4 {
+            if i == 2 {
+                prompt.truncate(137);
+                prompt.push(107459);
+            }
+            let result = complete(&mut m, &prompt, 16, true, &mut prefix)?;
+            // Cold serial reference must not overwrite the session under test.
+            assert!(result == generate(&mut reference, &prompt, 16, false)?);
+            if i == 2 {
+                prompt.extend(result);
+            }
         }
         Ok(())
     }
