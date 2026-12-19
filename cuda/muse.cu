@@ -130,19 +130,21 @@ template <int Span = 16> __device__ __forceinline__ float fold(float (&v)[32]) {
         return v[0];
 }
 // Keep each row's accumulation order, sharing one activation among R rows.
-template <int N, int B, int R, int OutStride, bool Packed, int Tiles>
-__device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y, unsigned row) {
+template <int N, int B, int R, int OutStride, bool Packed, int Tiles, int Used = N>
+__device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y, unsigned row,
+                                             unsigned weight_offset = 0) {
+    static_assert(Used > 0 && Used <= N && Used % 512 == 0);
     const unsigned lane = threadIdx.x % 32;
     // Each tile starts within the first quartet of a packed 512-column block.
     x += 128 * B * (blockIdx.x % Tiles);
     y += B * OutStride * (blockIdx.x % Tiles);
     float acc[R][B] = {};
-    for (unsigned i = lane; i < N / 16; i += 32) {
+    for (unsigned i = lane; i < Used / 16; i += 32) {
         unsigned long long weights[R];
         float scale[R], part[R][B] = {};
 #pragma unroll
         for (int k = 0; k < R; k++) {
-            const unsigned b = tile_index(row + k, i, N / 16);
+            const unsigned b = tile_index(weight_offset + row + k, i, N / 16);
             weights[k] = m.w[b];
             scale[k] = float(m.scales[b]);
         }
@@ -210,10 +212,10 @@ __device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y,
 }
 
 template <int N, int B = 1, int R = 1, int OutStride = sizeof(Temp) / sizeof(float), bool Packed = true,
-          int Tiles = 1>
+          int Tiles = 1, int Used = N>
 __global__ void project(Matrix m, const float *x, float *y) {
     unsigned row = ((blockIdx.x / Tiles) * (blockDim.x / 32) + threadIdx.x / 32) * R;
-    project_tile<N, B, R, OutStride, Packed, Tiles>(m, x, y, row);
+    project_tile<N, B, R, OutStride, Packed, Tiles, Used>(m, x, y, row);
 }
 
 // Give the small K/V matrices the same launch as the Q and gate projections.

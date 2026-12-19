@@ -175,14 +175,27 @@ __global__ void selector_hidden(const BF *weights, Temp *t) {
     if (!lane)
         t[r].gate[i] = a;
 }
-template <int B> float *head_scores(Workspace *w, Matrix head, const BF *weight) {
+// Only the assistant screens the vocabulary. Keep the original row stride
+// during screening, then rescore each stripe's winners with every channel.
+// Verification always computes the main model's full vocabulary.
+__global__ void rescore(Matrix head, const Temp *t, Best *partial) {
+    unsigned r = blockIdx.y;
+    Best &entry = partial[r * Stripes * K + blockIdx.x * 8 + threadIdx.x / 32];
+    unsigned id = entry.id;
+    if (id < V)
+        project_tile<D, 1, 1, 1, false, 1>(head, t[r].norm, &entry.value, 0, id);
+}
+
+template <int B, int Used = D> float *head_scores(Workspace *w, Matrix head, const BF *weight) {
     auto t = w->rows;
     norm<<<B, 256>>>(t->x, weight, t->norm, false, false);
     pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->norm, w->scratch);
     static_assert((V + D) * B <= Scratch);
     auto output = w->scratch + D * B;
     if constexpr (B == 16)
-        project<D, 8, 8, V, true, 2><<<V / 16, 128>>>(head, w->scratch, output);
+        project<D, 8, 8, V, true, 2, Used><<<V / 16, 128>>>(head, w->scratch, output);
+    else if constexpr (B == 8)
+        project<D, 8, 4, V, true, 1, Used><<<V / 16, 128>>>(head, w->scratch, output);
     else
         project<D, B, 1, V><<<V / 8, 256>>>(head, w->scratch, output);
     return output;
@@ -316,10 +329,13 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
         project_rows<F, D, B>(l.down, w->scratch, t->tmp);
         convolve<true><<<dim3(D / 256, B), 256>>>(t, l.mlp.base);
     }
-    auto logits = head_scores<B>(w, head, weights.norm);
+    constexpr int channels = B == 8 || B == 16 ? 3072 : D;
+    auto logits = head_scores<B, channels>(w, head, weights.norm);
     auto partial = reinterpret_cast<Best *>(w->scratch);
     static_assert(Stripes * K * 2 <= D);
     shortlist<false><<<dim3(Stripes, B), 256>>>(logits, nullptr, partial);
+    if constexpr (channels < D)
+        rescore<<<dim3(Stripes * K / 8, B), 256>>>(head, t, partial);
     shortlist<true><<<dim3(1, B), 256>>>(nullptr, partial, w->partial);
     selector_hidden<<<dim3(32, B), 256>>>(weights.projection, t);
     branch<<<1, K * 32>>>(t, w->partial, w->draft, anchor, B, weights.pred, weights.succ, &w->tree);
