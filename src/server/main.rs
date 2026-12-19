@@ -37,7 +37,7 @@ struct Api {
     activity: Arc<tokio::sync::Semaphore>,
 }
 
-fn main() -> Result<(), Error> {
+pub(super) fn start() -> Result<(), Error> {
     #[cfg(feature = "hip")]
     if env::var_os("HSA_ENABLE_MWAITX").is_none() {
         use std::os::unix::process::CommandExt;

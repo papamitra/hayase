@@ -39,9 +39,9 @@ NemoChonk optimizations target **bit-exact results** against the original Hayase
 Place the official checkpoint shards and `tekken.json` in the same directory.
 
 ```sh
-cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
+cargo build --locked --release --no-default-features --features nc-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase --nc /path/to/NemoChonk --serve --graph --mtp 2
+./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
 ```
 
 NemoChonk serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined limit of 32,768 tokens. For optional refusal suppression, add `--uncensor /path/to/abliteration_edit.safetensors` with a separately supplied edit file.
@@ -53,7 +53,7 @@ NemoChonk chat defaults to greedy decoding. For sampling, try `{"temperature":0.
 Install Rust and the GPU toolkit. Download all GGUF shards to one directory, the official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) and the matching DSpark weights. Run from the repository root with your file paths.
 
 ```sh
-cargo build --locked --release --features hip,deepseek-recipe --target-dir target
+cargo build --locked --release --features hip,deepseek-recipe --bin hayase-server --target-dir target
 
 export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
 export HAYASE_API_KEY="$(openssl rand -hex 32)"

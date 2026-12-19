@@ -39,9 +39,9 @@ NemoChonkの最適化では、最適化前のHayaseとの**ビット完全一致
 公式の重みと `tekken.json` を同じディレクトリに置きます。
 
 ```sh
-cargo build --locked --release --no-default-features --features nc-server --bin hayase --target-dir target
+cargo build --locked --release --no-default-features --features nc-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
-./target/release/hayase --nc /path/to/NemoChonk --serve --graph --mtp 2
+./target/release/hayase-server --nc /path/to/NemoChonk --graph --mtp 2
 ```
 
 NemoChonkは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供します。テキスト専用、同時1件、入力と出力の合計は最大32,768トークンです。任意の拒否抑制には `--uncensor /path/to/abliteration_edit.safetensors` を指定します。編集ファイルは別途必要です。
@@ -53,7 +53,7 @@ NemoChonkのチャットAPIは、指定なしではgreedyです。サンプリ�
 RustとGPU用の開発ツールをインストールします。GGUFの全分割ファイルを同じディレクトリに置き、公式の[トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)と同じモデル用のDSpark重みを用意してください。以下のパスを置き換え、リポジトリのルートで実行します。
 
 ```sh
-cargo build --locked --release --features hip,deepseek-recipe --target-dir target
+cargo build --locked --release --features hip,deepseek-recipe --bin hayase-server --target-dir target
 
 export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
 export HAYASE_API_KEY="$(openssl rand -hex 32)"

@@ -7,13 +7,14 @@ license = "MIT"
 
 [[bin]]
 name = "hayase-server"
-path = "src/server/main.rs"
-required-features = ["server"]
+path = "src/server/entry.rs"
+required-features = ["server-bin"]
 
 [features]
-nc-server = ["model-nemochonk", "cuda", "dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
+server-bin = ["dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
+nc-server = ["model-nemochonk", "cuda", "server-bin"]
 deepseek-recipe = ["model-deepseek41", "server", "dep:deepseek-recipe", "dep:deepseek-recipe-encoding"]
-server = ["dep:serde", "dep:serde_json", "dep:axum", "dep:tokio", "dep:async-stream", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "serde_json/preserve_order"]
+server = ["server-bin", "dep:serde", "dep:serde_json", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile"]
 default = ["model-deepseek41"]
 teacher-bench = ["model-deepseek41"]
 hip = ["dep:libc", "dep:io-uring"]

@@ -5,7 +5,7 @@
 ## Unreleased
 
 - **NemoChonk Nano 95B A7B Preview (NC) on GB10.** Hayase keeps the official BF16/MXFP4 weights on the GPU, compresses them losslessly and groups up to 2,048 input tokens by expert. The largest batch adds about 3 GiB of workspace. Hayase selects smaller batches when memory is tight.
-- **NC chat API.** The `nc-server` feature supports authenticated text chat, streaming and tool calls with up to 32,768 input and output tokens combined. Greedy decoding is the default. Requests can set temperature, candidate filters, penalties and seed. The single-request CLI supports 2,048 total tokens.
+- **NC chat API.** Build with `nc-server` and run `hayase-server --nc MODEL_DIR`. The existing `hayase --nc MODEL_DIR --serve` command still works. The API supports authenticated text chat, streaming and tool calls with up to 32,768 input and output tokens combined. Greedy decoding is the default. Requests can set temperature, candidate filters, penalties and seed. The single-request CLI supports 2,048 total tokens.
 - **NC speculative decoding.** With `--graph --mtp 2`, Hayase drafts up to two tokens and verifies them against the full vocabulary. MTP is off by default. Optional refusal suppression requires a separate edit file.
 
 ## 0.3.3 (2026-12-18)
