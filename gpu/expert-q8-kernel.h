@@ -209,15 +209,15 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         const unsigned high = le(block + 34 + chunk * 2, 2);
         const unsigned code = block[2 + group] | (((high >> (3 * slice)) & 7) << 8);
 #if defined(__HIP__)
-        const int offset = (high & 0x8000) ? -1 : 1;
+        // Bias each scaled level (-8, 0, 8) by 128. Adding +/-1 to
+        // all four bytes cannot carry or borrow across byte boundaries.
+        const unsigned delta = (high & 0x8000) ? -0x01010101u : 0x01010101u;
         grid = iq1s_grid[code];
-        uint32_t values[2] = {};
-#pragma unroll
-        for (unsigned i = 0; i < 8; ++i) {
-            const int level = int8_t(grid >> (i * 8));
-            values[i / 4] |= uint32_t(uint8_t(level * 8 + offset)) << ((i % 4) * 8);
-        }
-        return {values[0], values[1], base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+        auto unpack = [delta](uint32_t levels) {
+            const unsigned scaled = (levels & 0x1f1f1f1fu) << 3;
+            return ((scaled ^ 0x80808080u) + delta) ^ 0x80808080u;
+        };
+        return {unpack(uint32_t(grid)), unpack(uint32_t(grid >> 32)), base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
 #else
         // Byte lookup inspired by Basalt's packed vector dots:
         // https://github.com/jesdga95/basalt/blob/16917ab4852388d97dd2fe8da85284fef3a2c7f4/src/kernels/cuda/iq_kernels_vecdot.cuh
