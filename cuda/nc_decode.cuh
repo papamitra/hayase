@@ -512,16 +512,38 @@ __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
         #pragma unroll
         for(int h=0;h<Heads;h++)dot[h]+=s->q[(head+h)*256+d]*k;
     }
-    if constexpr(Heads==16) {
-        float sum=fold(dot);
-        if(!(lane&1))s->logits[(head+lane/2)*2048+j]=sum/16.f;
-    } else {
+    #pragma unroll
+    for(int h=0;h<Heads;h++) {
+        float val=warp_sum(dot[h]);
+        if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
+    }
+}
+// Coarse Semantic Blocks for Efficient Training-Free Sparse Attention,
+// https://arxiv.org/abs/2611.04313 section 3.4. Borrow only KV-outer scheduling:
+// blockIdx.y spans 16 entries in each query's time-ordered selection. Adjacent
+// blockIdx.x queries may hit the same keys in L2, but need not select the same
+// positions. No clustering or change to top-2048, reduction or softmax order.
+// One warp computes two keys x 16 heads, reusing the query for both keys.
+__global__ void prompt_dot(const float* cache,Scratch* s,unsigned pos){
+    s+=blockIdx.x;
+    unsigned count=pos+blockIdx.x+1;
+    unsigned j=blockIdx.y*16+threadIdx.x/32*2,lane=threadIdx.x%32;
+    if(j>=count)return;
+    unsigned a=count>2048?s->selected[j]:j;
+    unsigned b=count>2048?s->selected[j+1]:min(j+1,count-1);
+    float dot[32]={};
+    #pragma unroll
+    for(int d=0;d<256;d+=32){
+        float x=cache[a*512+d+lane],y=cache[b*512+d+lane];
         #pragma unroll
-        for(int h=0;h<Heads;h++) {
-            float val=warp_sum(dot[h]);
-            if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
+        for(int h=0;h<16;h++){
+            float q=s->q[h*256+d+lane];
+            dot[h]+=q*x;
+            dot[16+h]+=q*y;
         }
     }
+    float sum=fold(dot);
+    if(j+lane/16<count)s->logits[(lane%16)*2048+j+lane/16]=sum/16.f;
 }
 template<int Heads>
 __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
@@ -1154,8 +1176,9 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         }
         save_batch<<<Batch,256>>>(memory,s,pos);
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
-        constexpr int heads=Batch>=32?16:8;
-        attention_dot<heads><<<dim3(tiles,16/heads,Batch),256>>>(memory,s,pos);
+        if constexpr(Batch>=32)
+            prompt_dot<<<dim3(Batch,(tiles+1)/2),256>>>(memory,s,pos);
+        else attention_dot<8><<<dim3(tiles,2,Batch),256>>>(memory,s,pos);
         constexpr int value_heads=Batch>=32?2:1;
         attend<value_heads><<<dim3(16/value_heads,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
