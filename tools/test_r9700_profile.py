@@ -17,6 +17,15 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(data["h2d_with_kernel_ms"], 13 / 1e6)
         self.assertEqual(data["calls"]["kernel"], 2)
 
+    def test_kernel_gaps_include_dma_and_exclude_concurrent_kernels(self):
+        spans = [(1, 9, "h2d", ""), (2, 4, "kernel", "x"), (3, 6, "kernel", "y"),
+                 (6, 7, "kernel", "z"), (9, 11, "runtime", "copy")]
+        gaps = summarize(spans, 0, 12)["kernel_gaps"]
+        self.assertEqual(gaps["count"], 2)
+        self.assertEqual(gaps["total_ms"], 7e-6)
+        self.assertEqual(gaps["max_ms"], 5e-6)
+        self.assertEqual(summarize([], 0, 12)["kernel_gaps"]["total_ms"], 12e-6)
+
     def test_gaps(self):
         data = summarize([(2, 6, "h2d", ""), (5, 7, "h2d", ""),
                           (7, 8, "h2d", ""), (1, 9, "kernel", "a")], 0, 12)

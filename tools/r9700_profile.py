@@ -66,6 +66,8 @@ def summarize(spans, start, end, host=()):
     # ends when the host knows the routes. These are host boundaries, not
     # GPU fences. A transfer moved across phases invalidates this estimate.
     phase_kernel = phase_copy = phase_floor = boundaries = 0
+    kernel_end = start
+    idle = []
     gap_start = start
     prev = start
     for at, kind, delta in sorted(events):
@@ -86,6 +88,11 @@ def summarize(spans, start, end, host=()):
             stages[kind[4:]] += delta
             prev = at
             continue
+        if kind == "kernel":
+            if not active[kind] and at > kernel_end:
+                idle.append(at - kernel_end)
+            if active[kind] + delta == 0:
+                kernel_end = at
         if kind == "h2d":
             if not active[kind] and at > gap_start:
                 gaps.append(at - gap_start)
@@ -96,6 +103,13 @@ def summarize(spans, start, end, host=()):
     buckets["no_traced_work"] += end - prev
     if gap_start < end:
         gaps.append(end - gap_start)
+    if kernel_end < end:
+        idle.append(end - kernel_end)
+    # No inference kernels running. DMA may still run and kernel execution
+    # does not imply that a VRAM read was issued during every cycle.
+    kernel_gaps = dict(total_ms=sum(idle) / 1e6, count=len(idle),
+                       max_ms=max(idle, default=0) / 1e6,
+                       over_1ms_ms=sum(x for x in idle if x > 1_000_000) / 1e6)
     gaps.sort()
     gap_stats = None
     if calls["h2d"]:
@@ -113,7 +127,7 @@ def summarize(spans, start, end, host=()):
         gap_stats["route_boundaries"] = boundaries
         gap_stats["fixed_phase_kernel_only_floor_ms"] = phase_floor / 1e6
     overlap = sum(t for k, t in buckets.items() if "h2d" in k and "kernel" in k)
-    return dict(window_ms=(end - start) / 1e6, calls=calls,
+    return dict(window_ms=(end - start) / 1e6, calls=calls, kernel_gaps=kernel_gaps,
                 kernel_without_h2d_ms={k: v / 1e6 for k, v in kernel_only.items() if v},
                 exclusive_ms={k: round(v / 1e6, 3) for k, v in buckets.items() if v},
                 h2d_gaps=gap_stats, h2d_ms=h2d / 1e6, h2d_with_kernel_ms=overlap / 1e6,
@@ -169,6 +183,9 @@ def main():
         copies = one("memory_copy_trace", optional=True)
         result = timeline(one("kernel_trace"), copies, duration, host)
         result["copy_trace_present"] = copies is not None
+        if copies is None:
+            result["kernel_without_h2d_ms"] = None
+            result["h2d_ms"] = result["h2d_with_kernel_ms"] = None
         result["estimated_decode_window"] = bool(duration)
     print(json.dumps(result, indent=2))
 
