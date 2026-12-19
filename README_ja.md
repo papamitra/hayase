@@ -9,32 +9,20 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 
-## R9700のベンチマーク
+## ベンチマーク
 
-| 32K入力処理 | 32Kの初回予測まで | 6ターンの生成速度 | 平均KL |
-|---:|---:|---:|---:|
-| 1,001 tok/s | 32.75秒 | 30.46 tok/s | 0.0726 nats |
+| GPU・モデル | 入力処理（32K） | 生成速度 | 平均KL |
+|---|---:|---:|---:|
+| R9700・DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| GB10・NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
 
-Ryzen 5 7500F、NVMe SSD 1台、UD-IQ2_XXS、[無印](configs/r9700.toml)で測定しました。DSparkと外部のexpert頻度表（しきい値0.25%）を使用し、拒否抑制は無効です。頻度表は同梱していません。
+入力処理は32,768トークンを初めて読み込むときの速度です。生成速度には応答が始まるまでの待ち時間を含みません。
 
-- **入力処理**はKVを再利用せず、32,768トークンの入力10件で測定しました。長文では上層の計算を一部省略します。
-- **生成速度**は会話とコード作成を含む合成6ターンを2回測定した値です。KVを再利用し、各回1,920トークンを生成しました。各ターンの初動待ちを含めると20.12 tok/sです。
-- **KL**は[Anemoneの参照分布](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden)と全語彙の確率を比較した値です。18問、計2,080地点で参照モデルのトークン列を入力しました。
-
-## GB10の簡易ベンチマーク（NemoChonk）
-
-| 32K入力処理 | 32Kの初回予測まで | 6ターンの生成速度 |
-|---:|---:|---:|
-| 283.0 tok/s | 115.78秒 | 45.43 tok/s |
-
-公式BF16/MXFP4重み、greedy、MTP深さ2、CUDA Graph有効、拒否抑制なし。モデル読み込みとHTTP通信を除いたエンジン内部の測定値です。
-
-- **入力処理**は[合成10問](tools/nc_pp32.py)を各32,768トークン、推論強度lowで測定。KVを再利用せず、全層を計算しました。
-- **生成速度**は[会話とコード作成の6ターン](tools/nc_session_tasks.py)を推論強度highで2回測定。各回1,920トークンを生成し、各ターンの初動待ちを除きました。最初の4,091トークンの入力から初回予測までは約14.8秒です。
-
-NemoChonkの最適化では、最適化前のHayaseとの**ビット完全一致**を目標にしています。重みは可逆圧縮し、固定入力32位置で全語彙のlogitsが参照値とビット単位で一致することを確認しました。別の6ターン試験ではMTPの有無で全1,920個の生成トークンIDが一致しました。
+両機とも拒否抑制は無効です。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成しました。
 
 ## GB10でNemoChonkを起動
+
+NemoChonkの重みは可逆圧縮し、最適化前のHayaseとのビット完全一致を目指しています。
 
 公式の重みと `tekken.json` を同じディレクトリに置きます。
 

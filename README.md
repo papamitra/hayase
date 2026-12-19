@@ -9,32 +9,20 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [NemoChonk Nano 95B A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 
-## R9700 benchmark
+## Benchmarks
 
-| 32K prefill | First prediction at 32K | Six-turn streaming | Mean KL |
-|---:|---:|---:|---:|
-| 1,001 tok/s | 32.75 s | 30.46 tok/s | 0.0726 nats |
+| GPU and model | 32K prefill | Decode | Mean KL |
+|---|---:|---:|---:|
+| R9700 · DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| GB10 · NemoChonk | 283.0 tok/s | 45.43 tok/s | — |
 
-Ryzen 5 7500F, one NVMe SSD, UD-IQ2_XXS, [Default](configs/r9700.toml), DSpark and a local expert frequency map (0.25% cutoff). Refusal suppression was off. The map is not bundled.
+Prefill measures 32,768-token prompts without prefix reuse. Decode excludes the wait for the first token of each response.
 
-- **Prefill** is measured across ten 32,768-token prompts with no KV reuse. Hayase skips some upper-layer computation on long prompts.
-- **Streaming** excludes the wait for each first token and covers two runs of a six-turn synthetic chat and coding session with prefix reuse and 1,920 output tokens per run. Including the initial wait on each turn gives 20.12 tok/s.
-- **KL** compares full-vocabulary probabilities against [Anemone](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) at 2,080 teacher-forced positions across 18 prompts.
-
-## GB10 quick benchmark (NemoChonk)
-
-| 32K prefill | First prediction at 32K | Six-turn decode |
-|---:|---:|---:|
-| 283.0 tok/s | 115.78 s | 45.43 tok/s |
-
-Official BF16/MXFP4 weights, greedy decoding, MTP depth 2, CUDA Graphs enabled, refusal suppression disabled. These engine timings exclude model loading and HTTP.
-
-- **Prefill** covers [ten synthetic prompts](tools/nc_pp32.py) of 32,768 tokens each at low reasoning effort. Hayase runs all layers without KV reuse.
-- **Decode** covers two runs of a [six-turn chat and coding session](tools/nc_session_tasks.py) at high reasoning effort, with 1,920 output tokens per run. It excludes the wait for each turn’s first token. The initial 4,091-token prompt took about 14.8 seconds to first prediction.
-
-NemoChonk optimizations target **bit-exact results** against the original Hayase implementation. Weight compression is lossless. Full-vocabulary logits matched the reference bit for bit at 32 fixed input positions. In a separate six-turn test, all 1,920 generated token IDs matched with and without MTP.
+Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
 ## Run NemoChonk on GB10
+
+Hayase compresses NemoChonk weights losslessly and targets bit-exact results against the original Hayase implementation.
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
 
