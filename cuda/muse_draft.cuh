@@ -110,13 +110,6 @@ template <int B> void prepare(Workspace *w, Conv c, const BF *weight) {
     convolve<false><<<dim3(D / 256, B), 256>>>(t, c.base);
     pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->tmp, w->scratch);
 }
-__global__ void draft_scores(Temp *t, const float *kv, float *out) {
-    unsigned h = blockIdx.y, i = threadIdx.x, j = blockIdx.x, r = blockIdx.z;
-    auto k = kv + j * 2048 + (h / 4) * 128;
-    float score = reduce(t[r].q[h * 128 + i] * k[i]) * rsqrtf(128.f);
-    if (!i)
-        out[(32 * r + h) * gridDim.x + j] = score;
-}
 __global__ void draft_attention(Temp *t, const float *kv, unsigned n, const float *dots) {
     unsigned h = blockIdx.x, i = threadIdx.x, r = blockIdx.y;
     dots += (r * 32 + h) * n;
@@ -306,7 +299,7 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
         project_rows<D, A, B>(l.q, w->scratch, t->q);
         store_kv<B>(w, l, pos, B, true);
         auto kv = l.kv + (pos + B - n) * 2048;
-        draft_scores<<<dim3(n, 32, B), 128>>>(t, kv, w->scratch);
+        dot8<2, 4, false, true><<<dim3((n + 7) / 8, 8, B), 128>>>(t, kv, 0, false, w->scratch, n, nullptr);
         draft_attention<<<dim3(32, B), 128>>>(t, kv, n, w->scratch);
         pack_inputs<B><<<dim3(A / 512, B), 128>>>(t->mix, w->scratch);
         project_rows<A, D, B>(l.o, w->scratch, t->tmp);

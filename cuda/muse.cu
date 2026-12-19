@@ -250,10 +250,14 @@ __global__ void qk(Temp *rows, float *cache, unsigned pos, bool rope, const Tree
 // The 32 partial sums cover two positions, four heads and the four
 // original 32-element slices. Fold over lanes, then combine the slices
 // in the original order (0 + 2) + (1 + 3).
-template <int K, int H, bool Branched>
+template <int K, int H, bool Branched, bool Draft = false>
 __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
                      unsigned stride, const Tree *tree) {
-    unsigned p = pos + (Branched ? tree->depth[blockIdx.z] : blockIdx.z);
+    // DFlash queries share one unmasked window, including the full draft.
+    // The target instead ends each window at the query's own position.
+    constexpr unsigned heads = Draft ? 4 : 16;
+    static_assert(heads % H == 0 && !(Draft && Branched));
+    unsigned p = Draft ? stride - 1 : pos + (Branched ? tree->depth[blockIdx.z] : blockIdx.z);
     unsigned n = local ? min(p + 1, unsigned(Window)) : p + 1;
     unsigned idx = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * K;
     if (idx >= n)
@@ -269,7 +273,7 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
         if constexpr (Branched)
             if (key >= pos)
                 key = pos + tree->path[blockIdx.z][key - pos];
-        auto k = kv + 512 * (local ? key % Ring : key) + (h / 16) * 128;
+        auto k = kv + (Draft ? 2048 : 512) * (local ? key % Ring : key) + (h / heads) * 128;
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             float keypart = k[a * 32 + i];
