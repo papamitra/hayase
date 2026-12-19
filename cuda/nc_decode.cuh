@@ -255,6 +255,24 @@ __global__ void index_rank(Scratch* s,const float* keys,unsigned pos) {
         }
     }
 }
+// Reduce Count dot products over one warp with the same addition tree as
+// warp_sum. Each result is broadcast to 32/Count consecutive lanes.
+template<int Span=16,int Count>
+__device__ __forceinline__ float fold(float (&v)[Count]){
+    static_assert(Count==16 || Count==32);
+    constexpr int gap=32/Count;
+    unsigned lane=threadIdx.x&31;
+    if constexpr(Span>=gap) {
+        #pragma unroll
+        for(int i=0;i<Span/gap;i++) {
+            float x=v[i], y=v[i+Span/gap];
+            float z=__shfl_xor_sync(~0u,lane&Span?x:y,Span);
+            v[i]=(lane&Span?y:x)+z;
+        }
+        return fold<Span/2>(v);
+    } else if constexpr(Span==1) return v[0]+__shfl_xor_sync(~0u,v[0],1);
+    else return v[0];
+}
 // Share the key across a prompt tile or an MTP verification group.
 // Preserve lane order, head order and each row's causal limit.
 template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* keys,unsigned pos) {
@@ -291,16 +309,7 @@ template<int Rows> __global__ void index_rank_shared(Scratch* s,const float* key
                     for(int i=0;i<4;i++)dot[4*h+r]+=q[r][h][i]*key[i];
                 }
             }
-            #pragma unroll
-            for(int bit=8;bit;bit/=2){
-                #pragma unroll
-                for(int i=0;i<bit;i++){
-                    float x=dot[i], y=dot[i+bit];
-                    float z=__shfl_xor_sync(~0u,lane&(bit*2)?x:y,bit*2);
-                    dot[i]=(lane&(bit*2)?y:x)+z;
-                }
-            }
-            float d=dot[0]+__shfl_xor_sync(~0u,dot[0],1);
+            float d=fold(dot);
             float total=0;
             #pragma unroll
             for(int h=0;h<4;h++)total+=weight[h]*fmaxf(0.f,__shfl_sync(~0u,d,8*h+2*(lane%4)));
@@ -423,10 +432,15 @@ __global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
         #pragma unroll
         for(int h=0;h<Heads;h++)dot[h]+=s->q[(head+h)*256+d]*k;
     }
-    #pragma unroll
-    for(int h=0;h<Heads;h++) {
-        float val=warp_sum(dot[h]);
-        if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
+    if constexpr(Heads==16) {
+        float sum=fold(dot);
+        if(!(lane&1))s->logits[(head+lane/2)*2048+j]=sum/16.f;
+    } else {
+        #pragma unroll
+        for(int h=0;h<Heads;h++) {
+            float val=warp_sum(dot[h]);
+            if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
+        }
     }
 }
 template<int Heads>
@@ -690,21 +704,6 @@ extern "C" int nc_unpack_test(const unsigned* data,unsigned* out,int count,const
     unpack_test<<<count/256,32>>>(data,out,count,offsets,width);
     return cudaGetLastError();
 }
-// Pack 32 reductions into a butterfly. At each shuffle a lane keeps
-// the output whose index bit matches its own, preserving the dot tree.
-template<int Span,int Count>
-__device__ __forceinline__ float fold(float (&v)[Count]){
-    unsigned lane=threadIdx.x&31;
-    if constexpr(Span>0) {
-        #pragma unroll
-        for(int i=0;i<Span;i++) {
-            float x=v[i], y=v[i+Span];
-            float z=__shfl_xor_sync(~0u,lane&Span?x:y,Span);
-            v[i]=(lane&Span?y:x)+z;
-        }
-        return fold<Span/2>(v);
-    } else return v[0];
-}
 // All projections in the group read the same 3072-element input. Each
 // output row belongs to one warp and keeps its original FMA order.
 enum class ProjectionGroup { Single, GDP, Attention };
@@ -758,7 +757,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
             float partial[32];
             #pragma unroll
             for(int k=0;k<32;k++)partial[k]=sums[k%4][b+k/4];
-            float sum=nc::fold<16>(partial);
+            float sum=nc::fold(partial);
             y[(start+b+l/4)*stride+base+l%4]=Sigmoid?sigmoid(sum):sum;
         }
         return;
@@ -919,6 +918,96 @@ template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y
 }
 }
 namespace nc {
+// Restore BF16 weights once per wide prompt. Recurrent and feed stages
+// can reuse idle logits pages after attention has consumed its scores.
+// A page contains 262144 words. Keep a power-of-two number of rows per page.
+template<int K> constexpr int page_rows=K<=4096?128:32;
+namespace recurrent_pages {
+constexpr int key=0;
+constexpr int value=key+9216/128;
+constexpr int query=value+4608/128;
+constexpr int gate=query+3072/128;
+constexpr int input=gate+1536/128;
+static_assert(input+3<=512);
+}
+template<int N,int K=3072>
+__global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr){
+    constexpr int rows=page_rows<K>;
+    static_assert(N%rows==0 && rows*K/2<=262144);
+    int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
+    float v[8];
+    unpack_tile(w,w+N*K/8*3,row*(K/256)+j,lane,v);
+    if constexpr(K!=3072){
+        auto off=reinterpret_cast<const uint2*>(offsets)[j*32+lane];
+        #pragma unroll
+        for(int k=0;k<8;k++)v[k]=uncenter(v[k],off,k);
+    }
+    auto out=reinterpret_cast<unsigned*>(pages[row/rows].logits)+(row%rows)*(K/2)+j*128+lane;
+    #pragma unroll
+    for(int u=0;u<4;u++)out[u*32]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
+}
+__global__ void stage_input(const float* x,Scratch* pages){
+    int t=blockIdx.x,j=blockIdx.y;
+    pages[j/4].logits[(j%4)*65536+t*256+threadIdx.x]=x[t*(sizeof(Scratch)/4)+j*256+threadIdx.x];
+}
+template<int N,int K=3072>
+__global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
+    constexpr int stride=sizeof(Scratch)/4;
+    constexpr int chunk=32;
+    static_assert(N%(8*chunk)==0 && K%256==0);
+    int lane=threadIdx.x%32,warp=blockIdx.x*4+threadIdx.x/32;
+    int local=warp%(chunk*16),base=(warp/(chunk*16)*chunk+local/2%chunk)*8;
+    int start=local/(chunk*2)*32+local%2*16;
+    auto w=reinterpret_cast<const unsigned*>(pages[base/page_rows<K>].logits)+(base%page_rows<K>)*(K/2)+lane;
+    float sums[8][16]={};
+    #pragma unroll 1
+    for(int j=0;j<K/256;j++){
+        float v[8][8];
+        #pragma unroll
+        for(int r=0;r<8;r++){
+            #pragma unroll
+            for(int u=0;u<4;u++){
+                unsigned pair=w[r*(K/2)+j*128+u*32];
+                v[r][u*2]=__uint_as_float(pair<<16);
+                v[r][u*2+1]=__uint_as_float(pair&0xffff0000);
+            }
+        }
+        auto x=inputs[j/4].logits+(j%4)*65536+start*256+lane;
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            #pragma unroll
+            for(int t=0;t<16;t++){
+                float a=x[t*256+k*32];
+                #pragma unroll
+                for(int r=0;r<8;r++)sums[r][t]=fmaf(v[r][k],a,sums[r][t]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<16;b+=4){
+        float tmp[32];
+        #pragma unroll
+        for(int k=0;k<32;k++)tmp[k]=sums[k%8][b+k/8];
+        y[(start+b+lane/8)*stride+base+lane%8]=fold(tmp);
+    }
+}
+template<int Hidden>
+void prepare_feed(const Feed* f,Scratch* pages){
+    expand_projection<Hidden><<<Hidden,384>>>((const unsigned*)f->in,pages);
+    expand_projection<3072,Hidden><<<dim3(3072,Hidden/4096),512>>>(
+        (const unsigned*)f->out,pages+Hidden/128,f->offsets);
+}
+template<int Hidden>
+void wide_feed(Scratch* s,Scratch* pages){
+    constexpr int weights=Hidden/128+3072/page_rows<Hidden>;
+    static_assert(weights+Hidden/1024<=512);
+    auto input=pages+weights;
+    stage_input<<<dim3(256,12),256>>>(s->x,input);
+    wide_projection<Hidden><<<Hidden/2,128>>>(pages,input,s->ffn);
+    activate<sizeof(Scratch)/4><<<dim3(Hidden/256,256),256>>>(s->ffn);
+    stage_input<<<dim3(256,Hidden/256),256>>>(s->ffn,input);
+    wide_projection<3072,Hidden><<<1536,128>>>(pages+Hidden/128,input,s->update);
+}
 template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
     batch_mv<Batch,128,3072>(m->ik,s->x,s->idx_k);
     index_norm<<<Batch,256>>>(s,m->ikw,m->ikb,m->keys,pos);
@@ -938,7 +1027,7 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
-                         float* streams,float* memory,unsigned pos) {
+                         float* streams,float* memory,unsigned pos,nc::Scratch* pages=nullptr) {
     using namespace nc;
     if constexpr(Batch==1) m->residual.input(streams,s->x);
     else read_streams<<<Batch,256>>>(streams,m->residual.read,m->residual.scale,s->x);
@@ -948,10 +1037,18 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             packed_dense<Batch,3072,3072,false,false,false,ProjectionGroup::GDP><<<18528/4,128>>>(
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
         } else {
-            batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
-            batch_mv<Batch,9216,3072>(m->k,s->x,s->k);
-            batch_mv<Batch,4608,3072>(m->v,s->x,s->v);
-            batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
+            if constexpr(Batch==256){
+                stage_input<<<dim3(256,12),256>>>(s->x,pages+recurrent_pages::input);
+                wide_projection<9216><<<4608,128>>>(pages+recurrent_pages::key,pages+recurrent_pages::input,s->k);
+                wide_projection<4608><<<2304,128>>>(pages+recurrent_pages::value,pages+recurrent_pages::input,s->v);
+                wide_projection<3072><<<1536,128>>>(pages+recurrent_pages::query,pages+recurrent_pages::input,s->q);
+                wide_projection<1536><<<768,128>>>(pages+recurrent_pages::gate,pages+recurrent_pages::input,s->gate);
+            } else {
+                batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
+                batch_mv<Batch,9216,3072>(m->k,s->x,s->k);
+                batch_mv<Batch,4608,3072>(m->v,s->x,s->v);
+                batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
+            }
             batch_mv<Batch,72,3072>(m->beta,s->x,s->beta);
             batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
         }
@@ -973,7 +1070,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         }
         save_batch<<<Batch,256>>>(memory,s,pos);
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
-        constexpr int heads=8;
+        constexpr int heads=Batch>=32?16:8;
         attention_dot<heads><<<dim3(tiles,16/heads,Batch),256>>>(memory,s,pos);
         constexpr int value_heads=Batch>=32?2:1;
         attend<value_heads><<<dim3(16/value_heads,Batch),256>>>(memory,s,pos);
@@ -1139,7 +1236,7 @@ template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
     }
     return cudaGetLastError();
 }
-template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch* s,float* streams) {
+template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch* s,float* streams,nc::Scratch* pages=nullptr) {
     using namespace nc;
     if constexpr(Batch==1) f->residual.input(streams,s->x);
     else read_streams<<<Batch,256>>>(streams,f->residual.read,f->residual.scale,s->x);
@@ -1148,17 +1245,23 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         if constexpr(Batch==1) {
             if(int err=route_early<Batch>(f,s))return err;
         }
-        batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
-        activate<step><<<dim3(16,Batch),256>>>(s->ffn);
-        packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        if constexpr(Batch==256)wide_feed<4096>(s,pages);
+        else {
+            batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
+            activate<step><<<dim3(16,Batch),256>>>(s->ffn);
+            packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        }
         if(branch.stream) {
             if(auto e=cudaStreamWaitEvent(cudaStreamPerThread,branch.done))return e;
         }
         for(int j=0;j<Batch;j++) edit->apply(s[j].extra);
     } else {
-        batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
-        activate<step><<<dim3(48,Batch),256>>>(s->ffn);
-        packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        if constexpr(Batch==256)wide_feed<12288>(s,pages);
+        else {
+            batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
+            activate<step><<<dim3(48,Batch),256>>>(s->ffn);
+            packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+        }
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
     if constexpr(Batch==1) f->residual.output(streams,s->update,f->router?s->extra:nullptr);
@@ -1204,33 +1307,33 @@ __global__ void group_routes(nc::Scratch* s,int count) {
     if(!t) groups=0;
     unsigned start=t?offsets[t-1]:0;
     __syncthreads();
-    // A descriptor packs the expert (9 bits), length minus one (3 bits)
-    // and starting route. At most ceil(count/8)+512 groups are needed.
+    // A descriptor packs the expert (9 bits), length minus one (4 bits)
+    // and starting route. At most ceil(count/16)+512 groups are needed.
     unsigned* table=s->idx_rank+count;
     if(sum>start) {
-        unsigned base=atomicAdd(&groups,(sum-start+7)/8);
-        for(unsigned j=start;j<sum;j+=8)
-            table[1+base++]=(j<<12)|((min(sum-j,8u)-1)<<9)|t;
+        unsigned base=atomicAdd(&groups,(sum-start+15)/16);
+        for(unsigned j=start;j<sum;j+=16)
+            table[1+base++]=(j<<13)|((min(sum-j,16u)-1)<<9)|t;
     }
     for(int i=t;i<count;i+=512)
         s->idx_rank[atomicSub(offsets+s[i/10].ids[i%10],1u)-1]=i;
     __syncthreads();
     if(!t)*table=groups;
 }
-// Each warp unpacks eight rows once for up to eight tokens of the same expert.
+// Each warp unpacks four rows once for up to sixteen tokens of the same expert.
 // Keep lane pairing, FMA order and warp reduction identical to project().
 template<bool Compact>
 __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count) {
     const unsigned* table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
-    unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&7);
-    constexpr int R=8;
+    unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&15);
+    constexpr int R=4;
     int lane=threadIdx.x%32,row=(blockIdx.x*4+threadIdx.x/32)*R;
     auto matrix=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
-    unsigned routes[8];
-    float sums[R][8]={};
+    unsigned routes[16];
+    float sums[R][16]={};
     #pragma unroll
-    for(int k=0;k<8;k++) routes[k]=s->idx_rank[(desc>>12)+(k<len?k:0)];
+    for(int k=0;k<16;k++) routes[k]=s->idx_rank[(desc>>13)+(k<len?k:0)];
     #pragma unroll 1
     for(int b=0;b<3;b++) {
         unsigned word[R],q[R];
@@ -1251,7 +1354,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
                 factors[r]=__uint_as_float(e?e<<23:0x00400000u);
             }
             #pragma unroll
-            for(int k=0;k<8;k++) {
+            for(int k=0;k<16;k++) {
                 float2 a=reinterpret_cast<const float2*>(s[routes[k]/10].narrow)[i];
                 #pragma unroll
                 for(int r=0;r<R;r++)
@@ -1260,19 +1363,19 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
         }
     }
     #pragma unroll
-    for(int z=0;z<R;z+=4){
+    for(int z=0;z<16;z+=8){
         float partial[32];
         #pragma unroll
         for(int k=0;k<8;k++) {
             #pragma unroll
-            for(int r=0;r<4;r++)partial[k*4+r]=sums[z+r][k];
+            for(int r=0;r<4;r++)partial[k*4+r]=sums[r][z+k];
         }
-        float sum=nc::fold<16>(partial);
-        if(lane/4<len){
-            unsigned route=s->idx_rank[(desc>>12)+lane/4];
+        float sum=nc::fold(partial);
+        if(z+lane/4<len){
+            unsigned route=s->idx_rank[(desc>>13)+z+lane/4];
             float v=16.f*tanhf(fmaxf(0.f,sum)/16.f);
             // Transpose pairs within each half for contiguous down-projection reads.
-            int pair=(row+z+lane%4)/2;
+            int pair=(row+lane%4)/2;
             int dst=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
             s[route/10].hidden[route%10*4096+dst*2+lane%2]=v*v;
         }
@@ -1284,9 +1387,9 @@ template<bool Compact>
 __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
     constexpr int T=4;
     auto tab=s->idx_rank+n;
-    int g=blockIdx.y/(8/T);
+    int g=blockIdx.y/(16/T);
     if(g>=*tab)return;
-    unsigned desc=tab[g+1], first=(blockIdx.y%(8/T))*T, len=1+((desc>>9)&7);
+    unsigned desc=tab[g+1], first=(blockIdx.y%(16/T))*T, len=1+((desc>>9)&15);
     if(first>=len)return;
     unsigned lane=threadIdx.x%32,col=threadIdx.x/32;
     auto base=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
@@ -1300,7 +1403,7 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
     float2 v[T][2];
     #pragma unroll
     for(int t=0;t<T;t++){
-        unsigned id=ids[t]=s->idx_rank[(desc>>12)+first+(first+t<len?t:0)];
+        unsigned id=ids[t]=s->idx_rank[(desc>>13)+first+(first+t<len?t:0)];
         auto a=(const float2*)(s[id/10].hidden+(id%10)*4096);
         v[t][0]=a[col*32+lane];
         v[t][1]=a[1024+col*32+lane];
@@ -1354,7 +1457,13 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     using namespace nc;
     constexpr int step=sizeof(Scratch)/4;
     constexpr int tile=256;
-    if(width%tile)return cudaErrorInvalidValue;
+    if(width<512 || width%tile)return cudaErrorInvalidValue;
+    if(m && m->cq){
+        expand_projection<9216><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
+        expand_projection<4608><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
+        expand_projection<3072><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
+        expand_projection<1536><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
+    }
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         for(int i=0;i<width;i+=tile) {
@@ -1363,10 +1472,10 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
         group_routes<<<1,512>>>(s,width*10);
-        dim3 grid(128,512+10*width/8);
+        dim3 grid(256,512+10*width/16);
         if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
-        grid=dim3(6,2*grid.y);
+        grid=dim3(6,4*grid.y);
         if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,s,width*10);
         else grouped_down<false><<<grid,1024>>>(f->second,s,width*10);
         reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
@@ -1374,9 +1483,14 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         for(int i=0;i<width;i+=tile)
             batch_mv<tile,3072,768>(f->up,s[i].narrow,s[i].extra);
     }
-    for(int i=0;i<width;i+=tile) {
-        if(m) if(int err=mixer<tile>(m,e,s+i,r+i*9216,memory,pos+i))return err;
-        if(f) if(int err=feed<tile>(f,e,s+i,r+i*9216))return err;
+    // Finish the mixer before its scratch pages become feed weights.
+    if(m)for(int i=0;i<width;i+=tile)
+        if(int err=mixer<tile>(m,e,s+i,r+i*9216,memory,pos+i,s))return err;
+    if(f){
+        if(f->router)prepare_feed<4096>(f,s);
+        else prepare_feed<12288>(f,s);
+        for(int i=0;i<width;i+=tile)
+            if(int err=feed<tile>(f,e,s+i,r+i*9216,s))return err;
     }
     return cudaGetLastError();
 }
