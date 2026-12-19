@@ -205,8 +205,9 @@ template <int B> void head_ids(Workspace *w, Matrix head, const BF *weight, unsi
     best_chunk<<<dim3(Groups, B), 256>>>(output, w->partial);
     best_token<<<B, 256>>>(w->partial, dest);
 }
-// Expand one new node at a time. The frontier contains normalized log
-// probabilities of complete paths, not independent scores from each depth.
+// Expand one node at a time. Rank complete paths by the sum of conditional
+// log probabilities plus a small per-edge bonus. This counteracts the
+// tendency for shallow alternatives to crowd out longer continuations.
 __global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor, unsigned n,
                        const BF *pred, const BF *succ, Tree *tree) {
     const unsigned lane = threadIdx.x % 32, k = threadIdx.x / 32;
@@ -226,9 +227,9 @@ __global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor,
             for (int j = lane; j < 256; j += 32)
                 a += float(pred[ids[node] * 256 + j]) * t[r].gate[j] * float(succ[v.id * 256 + j]);
         }
-        // Flatten only the draft distribution to keep alternative paths
-        // in the beam. The target still uses a full greedy comparison.
-        float edge = (sum(a) + v.value) / 1.5f;
+        // Temper the assistant's predecessor correction relative to its
+        // vocabulary score. The target still uses a full greedy comparison.
+        float edge = (0.8f * sum(a) + v.value) / 1.5f;
         if (!lane)
             score[k] = isfinite(edge) ? edge : -1.e20f;
         __syncthreads();
@@ -239,7 +240,7 @@ __global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor,
                 hi = fmaxf(hi, __shfl_xor_sync(~0u, hi, s));
             float z = logf(sum(expf(x - hi)));
             if (lane < K)
-                frontier[node * K + lane] = path_score[node] + (x - hi) - z;
+                frontier[node * K + lane] = path_score[node] + (x - hi) - z + 0.2f;
             __syncwarp();
             Best best = {-CUDART_INF_F, V};
             for (unsigned i = lane; i < (node + 1) * K; i += 32)
