@@ -14,7 +14,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 | GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |
 |---|---:|---:|---:|---:|
-| R9700・DeepSeek V4.1 Flash 1214 | 32K | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700・DeepSeek V4.1 Flash 1214 | 32K | 992 tok/s | 34.24 tok/s | [0.0723 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
