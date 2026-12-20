@@ -8,17 +8,19 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
+| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 | 128 GB unified | CUDA 13 + cuBLAS |
 
 ## Benchmarks
 
-| GPU and model | 32K prefill | Decode | Mean KL |
-|---|---:|---:|---:|
-| R9700 · DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
-| GB10 · Mistral 5 Nano | 608.3 tok/s | 45.26 tok/s | — |
+| GPU and model | Prefill length | Prefill | Decode | Mean KL |
+|---|---:|---:|---:|---:|
+| R9700 · DeepSeek V4.1 Flash 1214 | 32K | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
+| GB10 · Muse-Glimmer 1.5 30B | 8K | 1,056.6 tok/s | 50.63 tok/s | — |
 
 **Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
 
-Prefill measures 32,768-token prompts without prefix reuse. Decode excludes the wait for the first token of each response.
+Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer uses its 8,192-token limit for prefill and DFlash-2 for decoding. Decode combines two synthetic conversations of 1,920 generated tokens each.
 
 Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
@@ -40,17 +42,18 @@ Mistral 5 Nano chat defaults to greedy decoding. For sampling, try `{"temperatur
 
 ## Run Muse-Glimmer on GB10
 
+Download the [official NVFP4 model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4). For the benchmark configuration, put the [DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) in a separate directory. Omit the `HAYASE_MUSE_ASSISTANT` line to run without it.
+
 ```sh
 cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
+export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-Use model `Muse-Glimmer-1.5-30B-NVFP4` at `http://127.0.0.1:8092/v1`. Both `/chat/completions` and `/completions` use bearer authentication. Chat requires the official `chat_template.jinja`. Input and output share an 8,192-token limit. Pass functions in `tools` and return their results as `tool` messages with a matching `tool_call_id`.
+Point an OpenAI-compatible client at `http://127.0.0.1:8092/v1` with model `Muse-Glimmer-1.5-30B-NVFP4` and the key in `HAYASE_API_KEY`. Input, including images, and output share an 8,192-token limit. Chat requires the official `chat_template.jinja`.
 
-Include images in the user's `content` array as `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`. Multiple PNG and JPEG data URLs are supported, up to 4,096 image tokens per image and 16 MiB per request. Remote URLs and video are unsupported. Requests with images skip prefix reuse.
-
-Decoding defaults to greedy. To enable DFlash-2, set `HAYASE_MUSE_ASSISTANT` to the assistant directory before launch. Sampling uses the main model alone. Chat accepts `low`, `medium`, `high` or `xhigh` (default) for `reasoning_effort`. Responses separate `reasoning_content` from `content`.
+Decoding defaults to greedy. Sampling uses the main model alone. Chat supports function calling via `tools` and inline PNG and JPEG data URLs via `image_url`. Set `reasoning_effort` to `low`, `medium`, `high` or `xhigh` (default).
 
 For optional refusal suppression, download the [Muse-Glimmer edit (5.6 MB)](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz) and append `--uncensor /path/to/abliteration-edit.npz` at launch. It is off by default.
 

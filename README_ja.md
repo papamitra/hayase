@@ -8,17 +8,19 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
+| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
 
 ## ベンチマーク
 
-| GPU・モデル | 入力処理（32K） | 生成速度 | 平均KL |
-|---|---:|---:|---:|
-| R9700・DeepSeek V4.1 Flash 1214 | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
-| GB10・Mistral 5 Nano | 608.3 tok/s | 45.26 tok/s | — |
+| GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |
+|---|---:|---:|---:|---:|
+| R9700・DeepSeek V4.1 Flash 1214 | 32K | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
+| GB10・Muse-Glimmer 1.5 30B | 8K | 1,056.6 tok/s | 50.63 tok/s | — |
 
 **Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
-入力処理は32,768トークンを初めて読み込むときの速度を示す。生成速度には応答が始まるまでの待ち時間を含まない。
+入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerは入力上限の8,192トークンで測定し、生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
 
 両機とも拒否抑制を無効にした。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成した。
 
@@ -40,17 +42,18 @@ Mistral 5 NanoのチャットAPIは、既定でgreedyを使う。サンプリン
 
 ## GB10でMuse-Glimmerを起動
 
+[公式のNVFP4モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)を用意する。ベンチマークと同じ設定で生成するには、[DFlash-2の補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)も別のディレクトリに置く。補助モデルを使わない場合は `HAYASE_MUSE_ASSISTANT` の行を省く。
+
 ```sh
 cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
+export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。接続先は `http://127.0.0.1:8092/v1`。Bearer認証で `/chat/completions` と `/completions` を使える。チャットには公式の `chat_template.jinja` が必要。画像を含む入力と出力を合わせて8,192トークンまで。関数の定義を `tools` で渡し、実行結果を `tool_call_id` 付きの `tool` メッセージで返せる。
+OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。APIキーには `HAYASE_API_KEY` の値を使う。画像を含む入力と出力は合計8,192トークンまで。チャットには公式の `chat_template.jinja` が必要。
 
-画像はユーザーの `content` 配列に `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` として渡す。PNGとJPEGを複数指定できる。1枚あたり最大4,096画像トークン、リクエスト全体で16 MiBまで。外部URLと動画には未対応。画像付きのリクエストでは前回のKVキャッシュを使わない。
-
-既定はgreedy。DFlash-2を使う場合は起動前に `HAYASE_MUSE_ASSISTANT` に補助モデルのディレクトリを指定する。サンプリング時は本体だけで生成する。チャットの `reasoning_effort` は `low`、`medium`、`high`、`xhigh`（既定）から選べる。思考は `reasoning_content`、本文は `content` に返す。
+既定はgreedy。サンプリング時は本体だけで生成する。チャットでは `tools` による関数呼び出しと、`image_url` に埋め込んだPNG・JPEGに対応する。思考の強度は `reasoning_effort` で `low`、`medium`、`high`、`xhigh`（既定）から選べる。
 
 拒否抑制を使う場合は、[Muse-Glimmer専用の編集ファイル（約5.6 MB）](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz)をダウンロードし、起動時に `--uncensor /path/to/abliteration-edit.npz` を追加する。既定は無効。
 

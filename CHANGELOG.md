@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.0 (2026-12-20)
+
 - **Optional refusal suppression for Muse-Glimmer.** Pass `--uncensor FILE.npz` to the CLI or server to apply mrfakename’s edit without modifying the original weights.
 - **Image input for Muse-Glimmer on GB10.** Send inline PNG and JPEG images in chat, including requests that use tools. The server reserves memory for the vision weights and workspace at startup.
 - **Muse-Glimmer function calling.** Chat accepts tool definitions and results and returns function calls in regular or streaming responses. The client executes the functions.
