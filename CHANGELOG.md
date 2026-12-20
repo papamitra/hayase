@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Muse-Glimmer now accepts SillyTavern's default `frequency_penalty: 0`, `presence_penalty: 0` and `n: 1`. Nonzero penalties and multiple responses remain unsupported.
+
 - On R9700, `--config auto` selects the standard GSQ preset for the original GSQ-1.75 first-shard filename. It uses a DSpark threshold of 0.30 and can skip prompt routes, which may change output. Use `--config configs/r9700.toml` to restore the previous behavior.
 
 ## 0.5.5 (2026-12-24)
@@ -11,7 +13,6 @@
 - An optional R9700 GSQ preset keeps all main-model experts in VRAM or RAM when capacity permits.
 
 - **R9700 decode.** GSQ-RCO now batches BF16 router projections during verification and tunes Q5_K attention projections for short windows. No configuration change is needed.
-
 - **GSQ-RCO on R9700.** Long prompts now batch BF16 routing and use smaller Q5_K tiles. Hayase computes the Q5_K offset correction sum once per input block. The optional `configs/r9700-gsq.toml` also enables approximate prefill and can change generated text.
 
 - **R9700 prefill.** Hayase now uses RDNA 4 matrix instructions for Q5_K projections and batches Q5_K Engram projections during long prompts with GSQ-RCO IQ1_M. Large Q5_K shared expert batches use Q8 activations when expert WMMA is enabled. This can change generated text.

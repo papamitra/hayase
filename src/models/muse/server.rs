@@ -30,6 +30,10 @@ struct Request {
     temperature: Option<f64>,
     top_p: Option<f64>,
     top_k: Option<usize>,
+    // SillyTavern sends neutral penalties even when they are disabled.
+    frequency_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    n: Option<usize>,
     seed: Option<u64>,
     // OpenAI clients may explicitly opt out of storing completions.
     store: Option<bool>,
@@ -101,6 +105,9 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
     api.auth(&headers)?;
     let stream = req.stream.unwrap_or(false);
     if req.store == Some(true)
+        || req.frequency_penalty.unwrap_or_default() != 0.
+        || req.presence_penalty.unwrap_or_default() != 0.
+        || req.n.unwrap_or(1) != 1
         || (!stream && req.stream_options.is_some())
         || chat != req.messages.is_some()
         || chat == req.prompt.is_some()
@@ -525,14 +532,21 @@ fn chat_store_dispatch() {
                 assert_eq!(req.store, Some(false));
                 reply.send(Ok(json!({"choices":[]}))).await.unwrap();
             });
-            for store in [true, false] {
+            for (store, freq, presence, n) in [
+                (true, 0., 0., 1),
+                (false, -0.1, 0., 1),
+                (false, 0., 0.1, 1),
+                (false, 0., 0., 2),
+                (false, 0., 0., 1),
+            ] {
                 let req = serde_json::from_value(json!({
                     "messages":[{"role":"user","content":"test"}],
-                    "store":store, "stream":true, "stream_options":{"include_usage":true}
+                    "store":store, "stream":true, "stream_options":{"include_usage":true},
+                    "frequency_penalty":freq, "presence_penalty":presence, "n":n
                 }))
                 .unwrap();
                 let result = conversation(State(api.clone()), headers.clone(), Json(req)).await;
-                if store {
+                if store || freq != 0. || presence != 0. || n != 1 {
                     assert_eq!(result.unwrap_err(), StatusCode::BAD_REQUEST);
                 } else {
                     assert_eq!(result.unwrap().status(), StatusCode::OK);
