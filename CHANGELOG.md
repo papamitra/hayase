@@ -4,18 +4,11 @@
 
 ## Unreleased
 
-- **R9700 profiling.** With kernel and copy traces, `tools/r9700_profile.py` reports gaps with no recorded GPU work and their overlap with instrumented expert waits.
+## 0.5.4 (2026-12-20)
 
-- **R9700 startup.** Hayase registers large host expert caches in smaller groups to reduce the risk of GPU queue evictions during model loading.
-
-- **R9700 diagnostics.** Use `tools/trace-kfd.bt` with the optional `--timeline` output of `tools/session_bench.py` to correlate GPU queue evictions with pauses in streamed responses. The timeline records timing and process metadata only.
-
-- **R9700 expert cache.** Batches of up to 512 tokens now reuse idle prefill VRAM for expert weights by default. Larger batches reclaim the space. This can change generated text. Set `HAYASE_PREFILL_LOAN=0` to disable it.
-
-- **DeepSeek on R9700.** Short expert batches can start computing as soon as the gate and up weights arrive from the SSD staging buffer. The final projection still waits for its own weights.
-  Shared experts reuse Q5_K weights across two to six positions during speculative verification, reducing repeated reads.
-  Hayase combines contiguous expert transfers from RAM and starts computing the first group while the last two experts transfer in larger batches.
-  Hayase decodes four IQ1_S expert weights at a time to reduce unpacking work.
+- **DeepSeek on R9700.** Hayase overlaps expert transfers with computation and reuses weights during speculative decoding. It also registers large host caches in smaller groups to reduce GPU queue evictions during startup.
+- **VRAM use.** Batches of up to 512 tokens now use idle prefill VRAM for expert weights by default. Larger batches reclaim that space. This can change generated text. Set `HAYASE_PREFILL_LOAN=0` to disable it.
+- **Diagnostics.** Use `tools/trace-kfd.bt` and the `--timeline` option of `tools/session_bench.py` to investigate pauses. `tools/r9700_profile.py` reports gaps in GPU activity and their overlap with expert read waits.
 
 ## 0.5.3 (2026-12-20)
 
