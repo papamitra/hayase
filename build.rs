@@ -47,6 +47,7 @@ fn main() {
         println!("cargo:rerun-if-changed=cuda/{source}.cu");
         if source == "muse" {
             println!("cargo:rerun-if-changed=cuda/muse_draft.cuh");
+            println!("cargo:rerun-if-changed=cuda/muse_vision.cuh");
         }
         if source == "nemochonk" {
             println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");

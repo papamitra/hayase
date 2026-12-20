@@ -13,7 +13,7 @@ required-features = ["server-bin"]
 [features]
 server-bin = ["dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
 nc-server = ["model-nemochonk", "cuda", "server-bin"]
-muse-server = ["model-muse", "cuda", "server-bin", "dep:serde", "dep:minijinja", "dep:minijinja-contrib", "dep:rand"]
+muse-server = ["model-muse", "cuda", "server-bin", "dep:serde", "dep:minijinja", "dep:minijinja-contrib", "dep:rand", "dep:base64", "dep:image"]
 deepseek-recipe = ["model-deepseek41", "server", "dep:deepseek-recipe", "dep:deepseek-recipe-encoding"]
 server = ["server-bin", "dep:serde", "dep:serde_json", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile"]
 default = []
@@ -26,6 +26,7 @@ model-nemochonk = ["dep:serde_json", "dep:serde", "dep:base64", "dep:fancy-regex
 model-muse = ["dep:serde_json"]
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png","jpeg"], optional = true }
 rand = { version = "0.9", optional = true }
 fancy-regex = { version = "0.17.0", optional = true }
 deepseek-recipe = { version = "0.2.0", optional = true }

@@ -1,4 +1,4 @@
-//! Single-sequence text completion for Meta Muse-Glimmer-1.5-30B-NVFP4.
+//! Single-sequence text and image inference for Meta Muse-Glimmer-1.5-30B-NVFP4.
 #[cfg(feature = "muse-server")]
 mod chat;
 mod draft;
@@ -6,6 +6,8 @@ mod draft;
 pub(super) mod server;
 #[cfg(feature = "muse-server")]
 mod tools;
+#[cfg(feature = "muse-server")]
+mod vision;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -74,6 +76,8 @@ unsafe extern "C" {
         tensor: u32,
         handle: Ptr,
         wide: Ptr,
+        images: Ptr,
+        image_count: u32,
     ) -> i32;
 }
 fn ok(code: i32) -> Result<()> {
@@ -292,6 +296,8 @@ impl Drop for Wide {
 }
 struct Session {
     wide: Option<Wide>,
+    images: Ptr,
+    image_count: u32,
     _loader: Loader,
     layers: Vec<Layer>,
     norm: Ptr,
@@ -331,6 +337,8 @@ impl Session {
         };
         Ok(Self {
             _loader: l,
+            images: null_mut(),
+            image_count: 0,
             layers,
             norm,
             head,
@@ -371,6 +379,8 @@ impl Session {
                 u32::from(self.tensor_prefill),
                 self.wide.as_ref().map_or(null_mut(), |w| w.handle),
                 self.wide.as_ref().map_or(null_mut(), |w| w.buffer),
+                self.images,
+                self.image_count,
             )
         })?;
         self.pos += ids.len();

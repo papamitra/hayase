@@ -809,16 +809,24 @@ void prompt_matrix(bool tensor, WideProduct *wide, Matrix m, float *x, float *y)
     project_rows<N, M, B>(m, x, y);
 }
 
+__global__ void image_row(const float *src,float *dst) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    dst[i]=src[i];
+}
+
 // Share weights across prompt positions. Attention reads only the causal prefix.
 template <int B, bool Branched = false>
 static void forward(Workspace *work, const Matrix &embedding, const Layer *layers, const unsigned *ids,
                     unsigned pos, float *features, bool tensor = false,
-                    WideProduct *product = nullptr, WideBuffers *wide = nullptr) {
+                    WideProduct *product = nullptr, WideBuffers *wide = nullptr, const float *images = nullptr) {
     const int active = B == Wide ? product->batch : B;
     Temp *t = B == Wide ? wide->rows : work->rows;
     auto packed = B == Wide ? reinterpret_cast<float *>(wide->inputs) : work->scratch;
     for (int r = 0; r < active; r++)
-        embed<<<D / 256, 256>>>(embedding, ids ? ids[r] : 0, t[r].x, ids ? nullptr : work->draft + r);
+        if (ids && ids[r] >= V)
+            image_row<<<D / 256, 256>>>(images + (ids[r]-V)*D, t[r].x);
+        else
+            embed<<<D / 256, 256>>>(embedding, ids ? ids[r] : 0, t[r].x, ids ? nullptr : work->draft + r);
     norm<<<active, 256>>>(t->x, nullptr, t->x, false, false);
     for (int l = 0; l < 52; l++) {
         auto &m = layers[l];
@@ -910,11 +918,11 @@ static int predict(Workspace* work,const __nv_bfloat16* final_norm,Matrix head,
 extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *layers,
                         const __nv_bfloat16 *final_norm, const Matrix *head, const unsigned *ids,
                         unsigned pos, unsigned n, unsigned *next, float *logits, float *features, unsigned tensor,
-                        cublasHandle_t handle, WideBuffers *wide) {
+                        cublasHandle_t handle, WideBuffers *wide, const float *images, unsigned image_count) {
     if (!n || pos > 8192 || n > 8192 - pos)
         return cudaErrorInvalidValue;
     for (unsigned i = 0; i < n; i++)
-        if (ids[i] >= V)
+        if (ids[i] >= V && (!images || ids[i]-V >= image_count))
             return cudaErrorInvalidValue;
     Temp *last = nullptr;
     while (n) {
@@ -922,35 +930,35 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
         if (wide && tensor && n >= 256) {
             count = min(n, unsigned(Wide));
             WideProduct product{handle, reinterpret_cast<const half *>(wide + 1), &wide->zero, int(count)};
-            forward<Wide>(w, *embedding, layers, ids, pos, features, true, &product, wide);
+            forward<Wide>(w, *embedding, layers, ids, pos, features, true, &product, wide, images);
             if (product.failed)
                 return cudaErrorUnknown;
         } else if (n >= Prompt) {
             count = Prompt;
-            forward<Prompt>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<Prompt>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 64) {
             count = 64;
-            forward<64>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<64>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 32) {
             count = 32;
-            forward<32>(w, *embedding, layers, ids, pos, features);
+            forward<32>(w, *embedding, layers, ids, pos, features, false, nullptr, nullptr, images);
         } else if (n >= Batch) {
             count = Batch;
-            forward<Batch>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<Batch>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 12) {
             count = 12;
-            forward<12>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<12>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 8) {
             count = 8;
-            forward<8>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<8>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 4) {
             count = 4;
-            forward<4>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<4>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else if (n >= 2) {
             count = 2;
-            forward<2>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<2>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         } else
-            forward<1>(w, *embedding, layers, ids, pos, features, tensor != 0);
+            forward<1>(w, *embedding, layers, ids, pos, features, tensor != 0, nullptr, nullptr, images);
         last = (count > Prompt ? wide->rows : w->rows) + count - 1;
         ids += count;
         pos += count;
@@ -962,3 +970,5 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
 }
 
 #include "muse_draft.cuh"
+
+#include "muse_vision.cuh"

@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Image input for Muse-Glimmer on GB10.** Send inline PNG and JPEG images in chat, including requests that use tools. The server reserves memory for the vision weights and workspace at startup.
 - **Muse-Glimmer function calling.** Chat accepts tool definitions and results and returns function calls in regular or streaming responses. The client executes the functions.
 - **Text chat for Muse-Glimmer on GB10.** The server uses the official `chat_template.jinja` and returns reasoning separately from the answer. Chat and text completions support streaming, `temperature`, `top_p`, `top_k` and `seed`. Generation stops when a disconnect is detected.
 - **Faster prefill and decoding.** Muse builds require cuBLAS. The default `wide` mode falls back to `tensor` if the additional 47 GiB is unavailable. Both use FP16 for some operations, which may change generated tokens. Set `HAYASE_MUSE_PREFILL=fp32` for the original computation. The server reuses matching prefixes from the last request.

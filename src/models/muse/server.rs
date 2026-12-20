@@ -164,6 +164,7 @@ fn infer(
     prefix: &mut Prefix,
     t: &Tokenizer,
     env: Option<&minijinja::Environment<'_>>,
+    vision: Option<&super::vision::Vision>,
     mut req: Request,
     tx: &mpsc::Sender<Http<Value>>,
 ) -> Http<()> {
@@ -176,15 +177,10 @@ fn infer(
         Some("auto") | None => (),
         _ => return Err(StatusCode::BAD_REQUEST),
     }
-    let ids = if let Some(messages) = &mut req.messages {
+    let mut images = Vec::new();
+    let mut ids = if let Some(messages) = &mut req.messages {
         super::tools::prepare(messages, &req.tools).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if messages
-            .iter()
-            .any(|m| !(m.content.is_string() || m.content.is_null() && m.tool_calls.is_some()))
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-
+        images = super::vision::collect(messages).map_err(|_| StatusCode::BAD_REQUEST)?;
         chat::encode(
             env.ok_or(StatusCode::NOT_IMPLEMENTED)?,
             t,
@@ -196,6 +192,9 @@ fn infer(
         encode(t, req.prompt.as_deref().unwrap())
     }
     .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if chat {
+        super::vision::expand(&mut ids, &images).map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
     let n = req.max_tokens.unwrap_or(if chat {
         LIMIT.saturating_sub(ids.len()).min(1024)
     } else {
@@ -204,6 +203,20 @@ fn infer(
     if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Image row indices are request-local. Never reuse them by token ID.
+    model.image_count = 0;
+    let mut isolated = Prefix::default();
+    let prefix = if !images.is_empty() {
+        *prefix = Prefix::default();
+        vision
+            .ok_or(StatusCode::NOT_IMPLEMENTED)?
+            .project(model, &images)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        &mut isolated
+    } else {
+        prefix
+    };
+    drop(images);
     let stream = req.stream.unwrap_or(false);
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -348,6 +361,9 @@ pub fn serve(dir: &OsStr) -> Result<()> {
         .is_file()
         .then(|| chat::template(dir))
         .transpose()?;
+    // Reserve the encoder before deciding whether wide prefill fits.
+    let mut vision_weights = super::Loader::open(dir)?;
+    let vision = super::vision::Vision::load(&mut vision_weights)?;
     let mut model = Session::load(dir, LIMIT)?;
     if let Some(path) = std::env::var_os("HAYASE_MUSE_ASSISTANT") {
         model.configure_draft(Some(Path::new(&path)), None)?;
@@ -363,6 +379,7 @@ pub fn serve(dir: &OsStr) -> Result<()> {
         .route("/v1/models", get(models))
         .route("/v1/completions", post(complete))
         .route("/v1/chat/completions", post(conversation))
+        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(api);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -373,7 +390,15 @@ pub fn serve(dir: &OsStr) -> Result<()> {
     let mut prefix = Prefix::default();
     while let Some(Job(req, reply, _guard)) = rx.blocking_recv() {
         if !reply.is_closed() {
-            if let Err(status) = infer(&mut model, &mut prefix, &t, env.as_ref(), req, &reply) {
+            if let Err(status) = infer(
+                &mut model,
+                &mut prefix,
+                &t,
+                env.as_ref(),
+                vision.as_ref(),
+                req,
+                &reply,
+            ) {
                 let _ = reply.blocking_send(Err(status));
             }
         }
