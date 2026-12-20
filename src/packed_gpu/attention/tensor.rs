@@ -613,6 +613,20 @@ impl PackedMatvec {
         } else {
             MAX_KV_STORE_ROWS
         };
+        // Smaller prefill buffers can fit the original eight queries but
+        // not sixteen. Keep tiled scoring instead of falling back to serial.
+        #[cfg(feature = "hip")]
+        let group = if group > 8
+            && self.prefill.as_ref().is_some_and(|batch| {
+                let bytes = unsafe {
+                    ds_gpu_tiled_attention_bytes(work.shape.heads as u32, LOCAL_ROWS as u32)
+                };
+                batch.up.bytes / group < bytes
+            }) {
+            8
+        } else {
+            group
+        };
         for (batch, chunk) in steps.chunks(group).enumerate() {
             let base = batch * group;
             let mut phases = [[[0.; 2]; ROTARY_PAIRS]; MAX_KV_STORE_ROWS];
@@ -761,7 +775,7 @@ mod tests {
         }
         let mut expected = vec![0u32; B * n];
         gpu.download_bytes(gpu.output.address, expected.as_mut_ptr().cast(), B * n * 4)?;
-        for count in [2, 5, B] {
+        for count in [2, 5, B / 2, B] {
             gpu.upload_activation(gpu.output.address, &query)?;
             check("score query windows", unsafe {
                 ds_gpu_attention_queries(

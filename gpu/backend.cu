@@ -767,7 +767,7 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     unsigned active_tiles = 0;
     for (unsigned i = 0; i < count; ++i) active_tiles += results.tiles[i];
     // A complete batch can store weights in place of partial value vectors.
-    bool full = heads == 64 && count == QueryBatch && tiles == 640 / KeysPerTile;
+    bool full = heads == 64 && (count == 8 || count == QueryBatch) && tiles == 640 / KeysPerTile;
     for (unsigned i = 0; i < count; ++i) full &= batch.row[i].total == 640;
     if (full) {
         static const bool share = [] {
