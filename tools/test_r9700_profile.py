@@ -7,6 +7,17 @@ from r9700_profile import counters, summarize, eviction_overlap
 
 
 class TraceTest(unittest.TestCase):
+    def test_gpu_gaps_cover_only_untraced_intervals(self):
+        ms = 1_000_000
+        spans = [(0, ms, "kernel", ""), (ms, 2*ms, "runtime", ""),
+                 (4*ms, 6*ms, "h2d", ""), (5*ms, 7*ms, "other_copy", "")]
+        host = [(ms, 3*ms, "finish_expert_read"), (2*ms, 5*ms, "finish_expert_read")]
+        gaps = summarize(spans, 0, 8*ms, host)["gpu_gaps"]
+        self.assertEqual(gaps["count"], 2)
+        self.assertEqual(gaps["total_ms"], 3)
+        self.assertEqual(gaps["over_1ms"], dict(count=1, total_ms=2, expert_wait_overlap_ms=2))
+        self.assertIsNone(summarize(spans, 0, 8*ms)["gpu_gaps"]["expert_wait_overlap_ms"])
+
     def test_eviction_during_kernel_and_gap(self):
         ms = 1_000_000
         spans = [(0, 5*ms, "kernel", ""), (2*ms, 7*ms, "kernel", ""),

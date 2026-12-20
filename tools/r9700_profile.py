@@ -77,6 +77,8 @@ def timeline(kernels, copies, duration, host=(), kfd=None):
     if end <= start:
         raise ValueError("Empty time window")
     report = summarize(spans, start, end, host)
+    if not copies:
+        report["gpu_gaps"] = None
     if kfd:
         with kfd.open() as f:
             samples = (tuple(map(int, line.split()[:2])) for line in f if line.strip())
@@ -114,8 +116,23 @@ def summarize(spans, start, end, host=()):
     kernel_end = start
     idle = []
     gap_start = start
+    # Count contiguous gaps in the union of kernels, runtime and copies.
+    # CPU edges may split a gap into pieces but must not reset its length.
+    gpu_gaps = []
+    gap_ns = wait_ns = 0
+    measured_wait = any(kind == "cpu:finish_expert_read" for _, kind, _ in events)
     prev = start
-    for at, kind, delta in sorted(events):
+    for at, kind, delta in sorted(events) + [(end, "end", 0)]:
+        busy = any(active.values())
+        if not busy:
+            gap_ns += at - prev
+            if stages["finish_expert_read"]:
+                wait_ns += at - prev
+        if gap_ns and ((busy and at > prev) or at == end):
+            gpu_gaps.append((gap_ns, wait_ns))
+            gap_ns = wait_ns = 0
+        if kind == "end":
+            break
         label = "+".join(sorted(k for k, v in active.items() if v)) or "no_traced_work"
         buckets[label] += at - prev
         if active["kernel"]:
@@ -172,7 +189,14 @@ def summarize(spans, start, end, host=()):
         gap_stats["route_boundaries"] = boundaries
         gap_stats["fixed_phase_kernel_only_floor_ms"] = phase_floor / 1e6
     overlap = sum(t for k, t in buckets.items() if "h2d" in k and "kernel" in k)
-    return dict(window_ms=(end - start) / 1e6, calls=calls, kernel_gaps=kernel_gaps,
+    def gap_summary(intervals):
+        return dict(count=len(intervals), total_ms=sum(g for g, _ in intervals) / 1e6,
+                    expert_wait_overlap_ms=(sum(w for _, w in intervals) / 1e6
+                                            if measured_wait else None))
+
+    untraced = gap_summary(gpu_gaps)
+    untraced["over_1ms"] = gap_summary([(g, w) for g, w in gpu_gaps if g > 1_000_000])
+    return dict(gpu_gaps=untraced, window_ms=(end - start) / 1e6, calls=calls, kernel_gaps=kernel_gaps,
                 kernel_without_h2d_ms={k: v / 1e6 for k, v in kernel_only.items() if v},
                 exclusive_ms={k: round(v / 1e6, 3) for k, v in buckets.items() if v},
                 h2d_gaps=gap_stats, h2d_ms=h2d / 1e6, h2d_with_kernel_ms=overlap / 1e6,

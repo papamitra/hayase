@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 profiling.** With kernel and copy traces, `tools/r9700_profile.py` reports gaps with no recorded GPU work and their overlap with instrumented expert waits.
+
 - **R9700 startup.** Hayase registers large host expert caches in smaller groups to reduce the risk of GPU queue evictions during model loading.
 
 - **R9700 diagnostics.** Use `tools/trace-kfd.bt` with the optional `--timeline` output of `tools/session_bench.py` to correlate GPU queue evictions with pauses in streamed responses. The timeline records timing and process metadata only.
