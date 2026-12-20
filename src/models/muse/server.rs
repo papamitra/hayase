@@ -42,6 +42,7 @@ type Http<T> = std::result::Result<T, StatusCode>;
 struct Job(Request, mpsc::Sender<Http<Value>>, OwnedSemaphorePermit);
 #[derive(Clone)]
 struct Api {
+    max_output: usize,
     edited: bool,
     bearer: Arc<str>,
     slot: Arc<Semaphore>,
@@ -64,7 +65,7 @@ async fn health(State(api): State<Api>) -> Json<Value> {
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
     Ok(Json(
-        json!({"object":"list","data":[{"object":"model","id":MODEL}]}),
+        json!({"object":"list","data":[{"object":"model","id":MODEL,"max_model_len":LIMIT,"max_output_tokens":api.max_output}]}),
     ))
 }
 async fn complete(
@@ -92,6 +93,7 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
         || req.temperature.is_some_and(|v| !(0.0..=100.).contains(&v))
         || req.top_p.is_some_and(|v| v <= 0. || v > 1.)
         || req.top_k.unwrap_or(0) > V
+        || req.max_tokens.is_some_and(|v| v == 0 || v > api.max_output)
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -167,6 +169,7 @@ fn infer(
     env: Option<&minijinja::Environment<'_>>,
     vision: Option<&super::vision::Vision>,
     mut req: Request,
+    max_output: usize,
     tx: &mpsc::Sender<Http<Value>>,
 ) -> Http<()> {
     let chat = req.messages.is_some();
@@ -196,12 +199,11 @@ fn infer(
     if chat {
         super::vision::expand(&mut ids, &images).map_err(|_| StatusCode::BAD_REQUEST)?;
     }
-    let n = req.max_tokens.unwrap_or(if chat {
-        LIMIT.saturating_sub(ids.len()).min(1024)
-    } else {
-        32
-    });
-    if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
+    let budget = LIMIT.saturating_sub(ids.len()).min(max_output);
+    let n = req
+        .max_tokens
+        .unwrap_or(budget.min(if chat { 1024 } else { 32 }));
+    if n == 0 || n > budget {
         return Err(StatusCode::BAD_REQUEST);
     }
     // Image row indices are request-local. Never reuse them by token ID.
@@ -356,6 +358,15 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     if key.trim().is_empty() {
         return Err("empty HAYASE_API_KEY".into());
     }
+    // Keep the existing 1,024-token chat and 32-token completion defaults.
+    let max_output = match std::env::var("HAYASE_MUSE_MAX_OUTPUT") {
+        Ok(value) => value.parse::<usize>()?,
+        Err(std::env::VarError::NotPresent) => LIMIT,
+        Err(e) => return Err(e.into()),
+    };
+    if !(1..=LIMIT).contains(&max_output) {
+        return Err(format!("HAYASE_MUSE_MAX_OUTPUT must be in 1..={LIMIT}").into());
+    }
     let edits = super::edit::load(edit_path.map(Path::new))?;
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let env = dir
@@ -374,6 +385,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     }
     let (tx, mut rx) = mpsc::channel(1);
     let api = Api {
+        max_output,
         edited: edit_path.is_some(),
         bearer: format!("Bearer {key}").into(),
         slot: Arc::new(Semaphore::new(1)),
@@ -402,6 +414,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
                 env.as_ref(),
                 vision.as_ref(),
                 req,
+                max_output,
                 &reply,
             ) {
                 let _ = reply.blocking_send(Err(status));

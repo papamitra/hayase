@@ -20,7 +20,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 **Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
-入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerは入力上限の8,192トークンで測定し、生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
+入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの入力処理は8,192トークンで測定し、生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
 
 両機とも拒否抑制を無効にした。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成した。
 
@@ -51,7 +51,7 @@ export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。APIキーには `HAYASE_API_KEY` の値を使う。画像を含む入力と出力は合計8,192トークンまで。チャットには公式の `chat_template.jinja` が必要。
+OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。APIキーには `HAYASE_API_KEY` の値を使う。入力と出力は合計262,144トークンまで。このうち画像には合計8,192トークンまで使える。チャットには公式の `chat_template.jinja` が必要。
 
 既定はgreedy。サンプリング時は本体だけで生成する。チャットでは `tools` による関数呼び出しと、`image_url` に埋め込んだPNG・JPEGに対応する。思考の強度は `reasoning_effort` で `low`、`medium`、`high`、`xhigh`（既定）から選べる。
 

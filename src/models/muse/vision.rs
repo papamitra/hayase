@@ -7,6 +7,8 @@ const C: usize = 1536;
 const H: usize = 8960;
 const PATCH: u32 = 200092;
 const MAX: usize = 4096;
+// The image projector has its own bounded output arena, independent of text context.
+const IMAGE_ROWS: usize = 8192;
 
 #[repr(C)]
 struct Norm(Ptr, Ptr);
@@ -145,7 +147,7 @@ impl Vision {
             });
         }
         let work = l.alloc(unsafe { muse_vision_size() })?;
-        let output = l.alloc(8192 * D * 4)?;
+        let output = l.alloc(IMAGE_ROWS * D * 4)?;
         let mut handle = null_mut();
         ok(unsafe { muse_vision_init(&mut handle) })?;
         Ok(Some(Self {
@@ -160,7 +162,9 @@ impl Vision {
     pub fn project(&self, session: &mut Session, images: &[Image]) -> Result<()> {
         let mut start = 0;
         for img in images {
-            if start + img.len() > session.ctx || img.pixels.len() != img.len() * 4 * 1176 {
+            if start + img.len() > session.ctx.min(IMAGE_ROWS)
+                || img.pixels.len() != img.len() * 4 * 1176
+            {
                 return Err("invalid image grid".into());
             }
             ok(unsafe {
@@ -260,7 +264,7 @@ fn decode(url: &str, budget: usize) -> Result<Image> {
 }
 pub fn collect(messages: &mut [Message]) -> Result<Vec<Image>> {
     let mut images = Vec::new();
-    let mut remaining = super::LIMIT;
+    let mut remaining = IMAGE_ROWS;
     for msg in messages {
         if msg.content.is_string() || msg.content.is_null() && msg.tool_calls.is_some() {
             continue;

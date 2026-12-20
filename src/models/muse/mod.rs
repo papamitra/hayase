@@ -26,7 +26,7 @@ const D: usize = 6656;
 const A: usize = 4096;
 const F: usize = 19968;
 const V: usize = 202048;
-const LIMIT: usize = 8192;
+const LIMIT: usize = 256 * 1024;
 const MAX_BLOCK: usize = 16;
 
 #[repr(C)]
@@ -315,7 +315,7 @@ struct Session {
 impl Session {
     fn load(dir: &Path, ctx: usize) -> Result<Self> {
         if !(1..=LIMIT).contains(&ctx) {
-            return Err("Muse supports 8192 total tokens".into());
+            return Err(format!("Muse supports {LIMIT} total tokens").into());
         }
         let (tensor_prefill, wide) = match std::env::var("HAYASE_MUSE_PREFILL").as_deref() {
             Ok("fp32") => (false, false),
@@ -450,7 +450,7 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let ids = encode(&t, &text.ok_or("missing --prompt")?)?;
     if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
-        return Err("Muse requires positive output within 8192 total tokens".into());
+        return Err(format!("Muse requires positive output within {LIMIT} total tokens").into());
     }
     let edits = edit::load(edit_path.as_deref().map(Path::new))?;
     let mut session = Session::load(dir, ids.len() + n)?;
@@ -799,6 +799,93 @@ mod tests {
 
     #[test]
     #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_draft_ring() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let ring = unsafe { muse_local_rows() };
+        let ids = [200000, 954, 7963, 323, 11197, 373]
+            .into_iter()
+            .cycle()
+            .take(3 * ring + 1)
+            .collect::<Vec<_>>();
+        let mut session = Session::load(Path::new(&root), LIMIT)?;
+        let expected = generate(&mut session, &ids, 16, true)?;
+        assert_eq!(expected.len(), 16);
+        session.configure_draft(Some(Path::new(&path)), Some(8))?;
+        let mut prefix = Prefix::default();
+        assert!(complete(&mut session, &ids, 16, true, &mut prefix)? == expected);
+        // Rewind and force a different draft width across the same physical boundary.
+        session.draft.as_mut().unwrap().width = Some(2);
+        assert!(complete(&mut session, &ids, 16, true, &mut prefix)? == expected);
+        Ok(())
+    }
+
+    unsafe extern "C" {
+        fn muse_copy_verified(work: Ptr, width: u32, row: u32, out: *mut f32) -> i32;
+    }
+    // A synthetic global history exercises the far end of the arena without
+    // making every boundary test run a quadratic 256K prefill. The last
+    // local window and all DFlash inputs are computed by the real model.
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_context_boundary() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let mut m = Session::load(Path::new(&root), LIMIT)?;
+        m.configure_draft(Some(Path::new(&path)), Some(16))?;
+        let prompt = [200000, 954, 7963, 323, 11197, 373].repeat(512);
+        m.next(&prompt)?;
+        let end = LIMIT - MAX_BLOCK;
+        let tail = end - prompt.len();
+        for layer in m.layers.iter().skip(3).step_by(4) {
+            let mut rows = prompt.len();
+            while rows < tail {
+                let n = rows.min(tail - rows);
+                let stride = 512 * size_of::<f32>();
+                unsafe {
+                    ok(cudaMemcpy(
+                        layer.kv.byte_add(rows * stride),
+                        layer.kv,
+                        n * stride,
+                        3,
+                    ))?;
+                }
+                rows += n;
+            }
+        }
+        m.pos = tail;
+        let anchor = m.next(&prompt)?;
+        assert_eq!(m.pos, end);
+        let mut ids = [0; MAX_BLOCK];
+        let n = m.speculate(anchor, 0, MAX_BLOCK, &mut ids)?;
+        assert!((1..=MAX_BLOCK).contains(&n));
+        let mut scores = vec![vec![0.0; V]; n];
+        for (row, values) in scores.iter_mut().enumerate() {
+            ok(unsafe { muse_copy_verified(m.work, 16, row as u32, values.as_mut_ptr()) })?;
+        }
+        let mut serial = vec![0.0; V];
+        m.pos = end;
+        let mut tok = anchor;
+        for (row, &id) in scores.iter().zip(&ids[..n]) {
+            m.step(tok, Some(&mut serial))?;
+            assert!(
+                row.iter()
+                    .zip(&serial)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            tok = greedy(&serial)?;
+            assert_eq!(tok, id);
+        }
+        while m.pos < LIMIT {
+            tok = m.next(&[tok])?;
+        }
+        assert!(m.next(&[tok]).is_err());
+        assert!(m.speculate(tok, end, 2, &mut ids).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
     fn muse_verified_logits() -> Result<()> {
         compare_verifier(None)
     }
@@ -812,9 +899,6 @@ mod tests {
     }
 
     fn compare_verifier(edit: Option<&[f32]>) -> Result<()> {
-        unsafe extern "C" {
-            fn muse_copy_verified(work: Ptr, width: u32, row: u32, out: *mut f32) -> i32;
-        }
         let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
         let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
         let mut m = Session::load(Path::new(&root), 128)?;

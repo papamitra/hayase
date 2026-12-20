@@ -62,6 +62,7 @@ impl Assistant {
     }
 
     pub(super) fn load(path: &Path, ctx: usize, width: Option<usize>) -> Result<Self> {
+        let ctx = ctx.min(unsafe { muse_local_rows() });
         if !matches!(width, None | Some(2 | 4 | 8 | 12 | MAX_BLOCK)) {
             return Err("invalid Muse draft width".into());
         }
@@ -128,7 +129,7 @@ impl Assistant {
                 kn: l.tensor(&format!("{p}.self_attn.k_norm.weight"), "BF16", &[128])?,
                 attention: conv(&mut l, "attention")?,
                 mlp: conv(&mut l, "mlp")?,
-                kv: l.alloc((ctx + 8) * 2048 * 4)?,
+                kv: l.alloc((ctx + 64) * 2048 * 4)?,
             });
         }
         let features = l.alloc(ctx * 5 * D * 4)?;

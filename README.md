@@ -20,7 +20,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
 **Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
 
-Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer uses its 8,192-token limit for prefill and DFlash-2 for decoding. Decode combines two synthetic conversations of 1,920 generated tokens each.
+Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer uses 8,192 tokens for prefill and DFlash-2 for decoding. Decode combines two synthetic conversations of 1,920 generated tokens each.
 
 Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
@@ -51,7 +51,7 @@ export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-Point an OpenAI-compatible client at `http://127.0.0.1:8092/v1` with model `Muse-Glimmer-1.5-30B-NVFP4` and the key in `HAYASE_API_KEY`. Input, including images, and output share an 8,192-token limit. Chat requires the official `chat_template.jinja`.
+Point an OpenAI-compatible client at `http://127.0.0.1:8092/v1` with model `Muse-Glimmer-1.5-30B-NVFP4` and the key in `HAYASE_API_KEY`. Input and output share a 262,144-token limit. Images can occupy up to 8,192 tokens in total. Chat requires the official `chat_template.jinja`.
 
 Decoding defaults to greedy. Sampling uses the main model alone. Chat supports function calling via `tools` and inline PNG and JPEG data URLs via `image_url`. Set `reasoning_effort` to `low`, `medium`, `high` or `xhigh` (default).
 

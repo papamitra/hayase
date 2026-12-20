@@ -20,10 +20,10 @@ struct Weights {
     Matrix fc;
     const BF *hidden, *norm, *projection, *pred, *succ;
 };
-template <int B> __global__ void pack_context(const float *features, unsigned n, float *out) {
+template <int B> __global__ void pack_context(const float *features, unsigned start, unsigned n, float *out) {
     unsigned i = threadIdx.x, r = blockIdx.y;
     reinterpret_cast<float4 *>(out)[blockIdx.x * 128 * B + ((i % 4) * B + r) * 32 + i / 4] =
-        reinterpret_cast<const float4 *>(features)[min(r, n - 1) * Features / 4 + blockIdx.x * 128 + i];
+        reinterpret_cast<const float4 *>(features)[((start + min(r, n - 1)) % Ring) * Features / 4 + blockIdx.x * 128 + i];
 }
 __global__ void rotate(Temp *t, float *kv, const BF *qn, const BF *kn, unsigned start) {
     unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
@@ -36,11 +36,21 @@ __global__ void rotate(Temp *t, float *kv, const BF *qn, const BF *kn, unsigned 
     sincosf((start + r) * powf(500000.f, -float(i) / 64), &s, &c);
     a *= inv * float(w[i]);
     b *= inv * float(w[i + 64]);
+    // The projection writes consecutive rows into a padded tail. Commit
+    // wrapped keys and values to their final slots; RoPE uses absolute time.
+    if (!query && start % Ring + r >= Ring) {
+        float *dst = x - Ring * 2048;
+        dst[KV + i] = x[KV + i];
+        dst[KV + i + 64] = x[KV + i + 64];
+        x = dst;
+    }
     x[i] = a * c - b * s;
     x[i + 64] = b * c + a * s;
 }
 template <int B> void store_kv(Workspace *w, const Block &l, unsigned pos, int n, bool query) {
-    float *k = l.kv + pos * 2048;
+    static_assert(B <= 64);
+    unsigned slot = pos % Ring;
+    float *k = l.kv + slot * 2048;
     if constexpr (B == 8 || B == 16) {
         constexpr int tiles = B / 8;
         project<D, 8, 4, 2048, true, tiles><<<KV / 8 * tiles, 64>>>(l.k, w->scratch, k);
@@ -60,7 +70,7 @@ template <int B> void store_kv(Workspace *w, const Block &l, unsigned pos, int n
 template <int B>
 void context(Workspace *w, const Weights &weights, const Block *blocks, const float *features,
              unsigned start, unsigned n) {
-    pack_context<B><<<dim3(Features / 512, B), 128>>>(features + start * Features, n, w->scratch);
+    pack_context<B><<<dim3(Features / 512, B), 128>>>(features, start, n, w->scratch);
     static_assert(B * Features <= Scratch);
     if constexpr (B >= 16)
         project<Features, 8, 8, sizeof(Temp) / 4, true, B / 8>
@@ -114,13 +124,13 @@ template <int B> void prepare(Workspace *w, Conv c, const BF *weight) {
     convolve<false><<<dim3(D / 256, B), 256>>>(t, c.base);
     pack_inputs<B><<<dim3(D / 512, B), 128>>>(t->tmp, w->scratch);
 }
-__global__ void draft_attention(Temp *t, const float *kv, unsigned n, const float *dots) {
+__global__ void draft_attention(Temp *t, const float *kv, unsigned start, unsigned n, const float *dots) {
     unsigned h = blockIdx.x, i = threadIdx.x, r = blockIdx.y;
     dots += (r * 32 + h) * n;
     float a = 0, z = 0, peak = -CUDART_INF_F;
     for (unsigned j = 0; j < n; j++) {
         float score = dots[j], p = fmaxf(peak, score), u = expf(peak - p), v = expf(score - p);
-        a = a * u + kv[j * 2048 + KV + (h / 4) * 128 + i] * v;
+        a = a * u + kv[((start + j) % Ring) * 2048 + KV + (h / 4) * 128 + i] * v;
         z = z * u + v;
         peak = p;
     }
@@ -293,7 +303,7 @@ struct Caches {
 // source indices are strictly increasing, so this compaction is in-place.
 __global__ void compact(Caches kv, float *features, const Tree *tree, unsigned pos) {
     const int layer = blockIdx.x;
-    const bool cache = layer < 52, local = cache && layer % 4 != 3;
+    const bool cache = layer < 52, local = !cache || layer % 4 != 3;
     auto data = reinterpret_cast<float4 *>(cache ? kv.layer[layer] : features + (layer - 52) * 512);
     data += threadIdx.x;
     const int stride = cache ? 128 : Features / 4;
@@ -316,14 +326,14 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
         prepare<B>(w, l.attention, l.input);
         project_rows<D, A, B>(l.q, w->scratch, t->q);
         store_kv<B>(w, l, pos, B, true);
-        auto kv = l.kv + (pos + B - n) * 2048;
+        auto kv = l.kv;
         if constexpr (B % 4 == 0) {
             tensor_attention<32, false, true><<<dim3(8, B / 4, 8), 128>>>(
-                t, kv, n, false, nullptr, nullptr, w->scratch);
+                t, kv, pos + B, false, nullptr, nullptr, w->scratch);
             combine_attention<32, true><<<dim3(32, B), 128>>>(t, w->scratch);
         } else {
-            dot8<8, 4, false, true><<<dim3((n + 31) / 32, 8, B), 128>>>(t, kv, 0, false, w->scratch, n, nullptr);
-            draft_attention<<<dim3(32, B), 128>>>(t, kv, n, w->scratch);
+            dot8<8, 4, false, true><<<dim3((n + 31) / 32, 8, B), 128>>>(t, kv, pos + B - n, false, w->scratch, n, nullptr);
+            draft_attention<<<dim3(32, B), 128>>>(t, kv, pos + B - n, n, w->scratch);
         }
         pack_inputs<B><<<dim3(A / 512, B), 128>>>(t->mix, w->scratch);
         project_rows<A, D, B>(l.o, w->scratch, t->tmp);

@@ -354,12 +354,12 @@ __global__ void qk(Temp *rows, float *cache, unsigned pos, bool rope, const Tree
 // in the original order (0 + 2) + (1 + 3).
 template <int K, int H, bool Branched, bool Draft = false>
 __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, float *out,
-                     unsigned stride, const Tree *tree) {
+                     unsigned stride, const Tree *tree, unsigned offset = 0) {
     // DFlash queries share one unmasked window, including the full draft.
     // The target instead ends each window at the query's own position.
     constexpr unsigned heads = Draft ? 4 : 16;
     static_assert(heads % H == 0 && !(Draft && Branched));
-    unsigned p = Draft ? stride - 1 : pos + (Branched ? tree->depth[blockIdx.z] : blockIdx.z);
+    unsigned p = Draft ? stride - 1 : pos + (Branched ? tree->depth[offset + blockIdx.z] : blockIdx.z);
     unsigned n = local ? min(p + 1, unsigned(Window)) : p + 1;
     unsigned idx = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * K;
     if (idx >= n)
@@ -375,8 +375,9 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
         unsigned key = j + min(unsigned(b), n - idx - 1);
         if constexpr (Branched)
             if (key >= pos)
-                key = pos + tree->path[blockIdx.z][key - pos];
-        auto k = kv + (Draft ? 2048 : 512) * (local ? key % Ring : key) + (h / heads) * 128;
+                key = pos + tree->path[offset + blockIdx.z][key - pos];
+        unsigned slot = Draft ? (pos + key) % Ring : (local ? key % Ring : key);
+        auto k = kv + (Draft ? 2048 : 512) * slot + (h / heads) * 128;
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             float keypart = k[a * 32 + i];
@@ -399,11 +400,11 @@ __global__ void dot8(const Temp *t, const float *kv, unsigned pos, bool local, f
 // the running normalizer and value updates retain their chronological order.
 template <int R, bool Branched>
 __global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned stride, bool local,
-                            const float *dots, const Tree *tree) {
+                            const float *dots, const Tree *tree, unsigned offset = 0) {
     unsigned h = blockIdx.x, i = threadIdx.x;
     t += blockIdx.y;
     unsigned base = pos;
-    pos += Branched ? tree->depth[blockIdx.y] : blockIdx.y;
+    pos += Branched ? tree->depth[offset + blockIdx.y] : blockIdx.y;
     unsigned count = local ? min(pos + 1, unsigned(Window)) : pos + 1;
     unsigned start = pos + 1 - count;
     dots += (32 * blockIdx.y + h) * stride;
@@ -443,7 +444,7 @@ __global__ void warp_attend(Temp *t, const float *kv, unsigned pos, unsigned str
             unsigned j = start + n + r;
             if constexpr (Branched)
                 if (j >= base)
-                    j = base + tree->path[blockIdx.y][j - base];
+                    j = base + tree->path[offset + blockIdx.y][j - base];
             auto k = kv + 512 * (local ? j % Ring : j) + (h / 16) * 128;
             float x = __shfl_sync(~0u, u, r), y = __shfl_sync(~0u, v, r);
 #pragma unroll
@@ -472,8 +473,10 @@ __global__ void cap(float* x){
 using namespace muse;
 extern "C" size_t muse_local_rows(){return Ring;}
 // Reuse scratch between packed activations, attention scores and logits.
-constexpr int Scratch=32*8192*Batch;
-static_assert(Prompt*F<=Scratch && V<=Scratch);
+constexpr unsigned MaxContext = 262144;
+// Fit one full-length FP32 score row, or several short rows.
+constexpr int Scratch = 32 * MaxContext;
+static_assert(Prompt * F <= Scratch && V <= Scratch && MaxContext * 32 <= Scratch);
 struct Workspace {
     Temp rows[Prompt];
     float scratch[Scratch];
@@ -485,9 +488,9 @@ extern "C" size_t muse_workspace(){return sizeof(Workspace);}
 
 // DFlash-2 pools target residuals after layers 1, 13, 25, 37 and 49.
 // https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/blob/main/config.json
-__global__ void capture(const Temp *t, float *dst, int tap) {
+__global__ void capture(const Temp *t, float *dst, int tap, unsigned pos) {
     unsigned i = blockIdx.x * 256 + threadIdx.x;
-    dst[(blockIdx.y * 5 + tap) * D + i] = t[blockIdx.y].x[i];
+    dst[(((pos + blockIdx.y) % Ring) * 5 + tap) * D + i] = t[blockIdx.y].x[i];
 }
 
 __device__ __forceinline__ unsigned half_pair(float x, float y) {
@@ -506,24 +509,63 @@ __device__ __forceinline__ void mma16(float *o, unsigned a, unsigned b, unsigned
         : "r"(a), "r"(b), "r"(c), "r"(d), "r"(x), "r"(y));
 }
 
+// Reuse the exact half pairs consumed by MMA across a wide query tile.
+// FP32 KV stays intact for scalar tails, prefix reuse and decode.
+// FlashInfer head-group fusion (https://arxiv.org/abs/2501.01005):
+// group the 16 heads per KV head and place adjacent queries side by side.
+// One CTA lays out 16 positions by KV head in the order consumed by MMA.
+// Each lane loads four words from the same two 8-row panels at once.
+__global__ void stage_tiles(const float *kv, unsigned *tiles, unsigned rows) {
+    unsigned t = threadIdx.x;
+    unsigned row = min(rows - 1, blockIdx.x * 16 + (t / 64));
+    unsigned head = blockIdx.y, pair = t % 64;
+    unsigned k = load_pair(kv + row * 512 + head * 128 + pair * 2);
+    unsigned v = load_pair(kv + row * 512 + head * 128 + 256 + pair * 2);
+    unsigned tile = (blockIdx.x * 2 + head) * 2048;
+    unsigned dst = tile + ((t / 64) % 8 * 4 + pair % 4) * 4 + (t / 512) * 2 + pair / 4 % 2;
+    tiles[dst + (pair / 8) * 128] = k;
+    // The V operand is transposed once, rather than once per query.
+    __shared__ uint4 values[256];
+    reinterpret_cast<unsigned *>(values)[dst - tile + (pair / 8) * 128] = v;
+    __syncthreads();
+    if (t < 256) {
+        uint4 in = values[t];
+        unsigned a[4] = {in.x, in.y, in.z, in.w};
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(a[i]) : "r"(a[i]));
+        reinterpret_cast<uint4 *>(tiles + tile + 1024)[t] = make_uint4(a[0], a[1], a[2], a[3]);
+    }
+}
 // https://arxiv.org/abs/2205.14135 — use tiled online softmax to avoid storing
 // the score matrix. Ring indexing and the warp split are specific to Muse.
 // One warp shares a KV tile across 16 query heads. Split long histories
 // among warps and combine their online softmax states in FP32.
-template <int W, bool Branched = false, bool Draft = false>
+template <int W, bool Branched = false, bool Draft = false, bool Grouped = false>
 __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out,
-                                 const Tree *tree = nullptr, float *scratch = nullptr) {
+                                 const Tree *tree = nullptr, float *scratch = nullptr, const uint4 *tiles = nullptr,
+                                 unsigned active = 0) {
     static_assert(W == 4 || W == 32);
     unsigned lane = threadIdx.x % 32, w = blockIdx.z * 4 + threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
+    // Let four warps in a CTA visit the same history tile for adjacent queries.
+    // Only the KV read order changes. Per-query softmax stripes are unchanged.
+    static_assert(!Grouped || !Draft);
+    static_assert(32 * 132 * 32 * Batch <= Scratch);
+    static_assert(32 * 4 * 132 <= F); // Temp::up holds the four softmax partials before the MLP.
+    constexpr bool Sharing = W == 4 && Grouped;
+    unsigned query = Grouped ? blockIdx.y * 4 + threadIdx.x / 32 : blockIdx.y;
+    if (Sharing && query >= active) return;
+    if constexpr (Grouped)
+        w = blockIdx.z;
     // The noncausal assistant shares one KV head across four heads
     // and four positions. The target shares it across sixteen heads.
     static_assert(!Draft || (W == 32 && !Branched));
-    t += Draft ? blockIdx.y * 4 + r / 4 : blockIdx.y;
-    unsigned end = Draft ? pos : pos + (Branched ? tree->depth[blockIdx.y] : blockIdx.y) + 1,
-             count = local ? min(end, unsigned(Window)) : end;
+    t += Draft ? query * 4 + r / 4 : query;
+    unsigned end = Draft ? pos : pos + (Branched ? tree->depth[query] : query) + 1,
+             count = Draft ? min(end, unsigned(Window) + gridDim.y * 4) : (local ? min(end, unsigned(Window)) : end);
     unsigned channel = (Draft ? blockIdx.x * 4 + r % 4 : blockIdx.x * 16 + r) * 128 + c;
     const float *q[2] = {t->q + channel, Draft ? t[2].q + channel : t->q + channel + 1024};
-    kv += blockIdx.x * 128;
+    if constexpr (!Sharing) kv += blockIdx.x * 128;
     unsigned qs[8][4];
 #pragma unroll
     for (int i = 0; i < 8; i++)
@@ -532,24 +574,37 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             qs[i][j] = load_pair(q[j % 2] + 16 * i + 8 * (j / 2));
     float acc[16][4] = {}, z[2] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F};
     for (unsigned n = w * 16; n < count; n += 16 * W) {
-        const float *k[2];
-#pragma unroll
-        for (int j = 0; j < 2; j++) {
-            unsigned p = end - count + min(count - 1, n + r + j * 8);
-            // Past tokens are contiguous. Only the path since the anchor
-            // needs translation from logical depth to physical KV slots.
-            if constexpr (Branched)
-                if (p >= pos)
-                    p = pos + tree->path[blockIdx.y][p - pos];
-            k[j] = kv + (Draft ? 2048 : 512) * (local ? p % Ring : p) + c;
-        }
+        const uint4 *tile = nullptr;
+        if constexpr (Sharing)
+            tile = tiles + (n / 16 * 2 + blockIdx.x) * 512 + lane;
         float score[2][4] = {};
+        const float *k[2];
+        if constexpr (Sharing) {
 #pragma unroll
-        for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 8; i++) {
+                uint4 v = tile[i * 32];
+                mma16(score[0], qs[i][0], qs[i][1], qs[i][2], qs[i][3], v.x, v.y);
+                mma16(score[1], qs[i][0], qs[i][1], qs[i][2], qs[i][3], v.z, v.w);
+            }
+        } else {
 #pragma unroll
-            for (int j = 0; j < 2; j++)
-                mma16(score[j], qs[i][0], qs[i][1], qs[i][2], qs[i][3], load_pair(k[j] + i * 16),
-                      load_pair(k[j] + i * 16 + 8));
+            for (int j = 0; j < 2; j++) {
+                unsigned p = end - count + min(count - 1, n + r + j * 8);
+                // Past tokens are contiguous. Only the path since the anchor
+                // needs translation from logical depth to physical KV slots.
+                if constexpr (Branched)
+                    if (p >= pos)
+                        p = pos + tree->path[query][p - pos];
+                k[j] = kv + (Draft ? 2048 : 512) * ((Draft || local) ? p % Ring : p) + c;
+            }
+
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+#pragma unroll
+                for (int j = 0; j < 2; j++)
+                    mma16(score[j], qs[i][0], qs[i][1], qs[i][2], qs[i][3], load_pair(k[j] + i * 16),
+                          load_pair(k[j] + i * 16 + 8));
+        }
         unsigned prob[2][2];
 #pragma unroll
         for (int a = 0; a < 2; a++) {
@@ -574,32 +629,45 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             sum += __shfl_xor_sync(~0u, sum, 1);
             sum += __shfl_xor_sync(~0u, sum, 2);
             z[a] = z[a] * scale + sum;
+            // FlashAttention-4 (https://arxiv.org/abs/2603.05451), exact
+            // special case: skip rescaling only for a unit multiplier.
+            if constexpr (Sharing)
+                if (__all_sync(~0u, scale == 1.f)) continue;
 #pragma unroll
             for (int j = 0; j < 16; j++) {
                 acc[j][2 * a] *= scale;
                 acc[j][2 * a + 1] *= scale;
             }
         }
+        if constexpr (Sharing) {
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            unsigned v[2];
+            for (int j = 0; j < 8; ++j) {
+                uint4 v = tile[256 + j * 32];
+                mma16(acc[2 * j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v.x, v.z);
+                mma16(acc[2 * j + 1], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v.y, v.w);
+            }
+        } else {
 #pragma unroll
-            for (int b = 0; b < 2; b++)
-                asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;"
-                    : "=r"(v[b])
-                    : "r"(load_pair(k[b] + (Draft ? 1024 : 256) + 8 * j)));
-            mma16(acc[j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v[0], v[1]);
+            for (int j = 0; j < 16; j++) {
+                unsigned v[2];
+#pragma unroll
+                for (int b = 0; b < 2; b++)
+                    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;"
+                        : "=r"(v[b])
+                        : "r"(load_pair(k[b] + (Draft ? 1024 : 256) + 8 * j)));
+                mma16(acc[j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v[0], v[1]);
+            }
         }
     }
     // For small batches, expose more blocks per query. Each warp saves
     // its 128 values, peak and sum. Pad to a float4 boundary.
-    if constexpr (W > 4) {
+    if constexpr (W > 4 || Sharing) {
 
 #pragma unroll
         for (int a = 0; a < 2; a++) {
-            unsigned head = Draft ? (blockIdx.y * 4 + r / 4 + 2 * a) * 32 + blockIdx.x * 4 + r % 4
-                                  : blockIdx.y * 32 + blockIdx.x * 16 + r + a * 8;
-            float *row = scratch + (head * W + w) * 132;
+            unsigned head = Draft ? (query * 4 + r / 4 + 2 * a) * 32 + blockIdx.x * 4 + r % 4
+                                  : query * 32 + blockIdx.x * 16 + r + a * 8;
+            float *row = Sharing ? t->up + ((head % 32) * W + w) * 132 : scratch + (head * W + w) * 132;
             if (!c) {
                 row[128] = peak[a];
                 row[129] = z[a];
@@ -639,15 +707,15 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             unsigned idx = blockIdx.x * 2048 + i;
             float value = v / s / (1 + expf(-t->gate[idx]));
             if (out)
-                out[blockIdx.y * A + idx] = __float2half_rn(value);
+                out[query * A + idx] = __float2half_rn(value);
             else
                 t->mix[idx] = value;
         }
     }
 }
-template <int W, bool Draft = false> __global__ void combine_attention(Temp *t, const float *out) {
+template <int W, bool Draft = false> __global__ void combine_attention(Temp *t, const float *out, half *wide = nullptr) {
     unsigned h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
-    auto src = out + (r * 32 + h) * W * 132;
+    auto src = W == 4 ? t[r].up + h * W * 132 : out + (r * 32 + h) * W * 132;
     float p = -CUDART_INF_F;
 #pragma unroll
     for (int j = 0; j < W; j++)
@@ -660,7 +728,9 @@ template <int W, bool Draft = false> __global__ void combine_attention(Temp *t, 
         s += f * src[j * 132 + 129];
     }
     unsigned idx = h * 128 + i;
-    t[r].mix[idx] = Draft ? v / s : v / s / (1 + expf(-t[r].gate[idx]));
+    float value = Draft ? v / s : v / s / (1 + expf(-t[r].gate[idx]));
+    if constexpr (W == 4) wide[r * A + idx] = __float2half_rn(value);
+    else t[r].mix[idx] = value;
 }
 
 // A group of four lanes owns four adjacent NVFP4 blocks. Interleave
@@ -733,6 +803,7 @@ __global__ void tensor_project(Matrix m, const float *x, float *y) {
 struct alignas(256) WideBuffers {
     Temp rows[Wide];
     half inputs[Wide * F];
+    alignas(16) unsigned pairs[MaxContext * 256];
     float zero;
 };
 constexpr size_t per_layer = size_t(D) * (A * 3 + 512 + 3 * F);
@@ -868,25 +939,36 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         }
         qk<Branched><<<dim3(38, active), 64>>>(t, m.kv, pos, local, &work->tree);
         if (B <= Batch && tensor) {
-            constexpr int splits = 32;
-            static_assert(splits * 132 * 32 * Batch <= Scratch);
-            tensor_attention<splits, Branched><<<dim3(2, B, splits / 4), 128>>>(
-                t, m.kv, pos, local, nullptr, &work->tree, packed);
-            combine_attention<splits><<<dim3(32, B), 128>>>(t, packed);
+            if (B == 16 && !local && pos >= 8192) {
+                tensor_attention<32, Branched, false, true><<<dim3(2, 4, 32), 128>>>(
+                    t, m.kv, pos, false, nullptr, &work->tree, packed);
+            } else {
+                tensor_attention<32, Branched><<<dim3(2, B, 8), 128>>>(
+                    t, m.kv, pos, local, nullptr, &work->tree, packed);
+            }
+            combine_attention<32><<<dim3(32, B), 128>>>(t, packed);
+        } else if (B == Wide && !local && pos >= 8192) {
+            stage_tiles<<<dim3((pos + active + 15) / 16, 2), 1024>>>(m.kv, wide->pairs, pos + active);
+            tensor_attention<4, false, false, true><<<dim3(2, (active + 3) / 4, 4), 128>>>(
+                t, m.kv, pos, false, nullptr, nullptr, nullptr,
+                reinterpret_cast<const uint4 *>(wide->pairs), active);
+            combine_attention<4><<<dim3(32, active), 128>>>(t, nullptr, wide->inputs);
         } else if (B >= 64 && tensor) {
             tensor_attention<4><<<dim3(2, active), 128>>>(t, m.kv, pos, local, B == Wide ? wide->inputs : nullptr);
         } else {
             // Keep the score scratch bounded even for a large prompt tile.
             constexpr int chunk = B > Batch ? 8 : B;
-            for (int offset = 0; offset < B; offset += chunk) {
+            unsigned count = local ? min(pos + B, unsigned(Window)) : pos + B;
+            unsigned step = min(unsigned(chunk), Scratch / (32 * count));
+            for (unsigned offset = 0; offset < B; offset += step) {
                 auto rows = t + offset;
-                unsigned start = pos + offset;
-                unsigned count = local ? min(start + chunk, unsigned(Window)) : start + chunk;
-                dot8<4, 8, Branched><<<dim3((count + 15) / 16, 4, chunk), 128>>>(rows, m.kv, start, local,
-                                                                               packed, count, &work->tree);
+                unsigned start = Branched ? pos : pos + offset;
+                unsigned size = min(step, B - offset);
+                dot8<4, 8, Branched><<<dim3((count + 15) / 16, 4, size), 128>>>(
+                    rows, m.kv, start, local, packed, count, &work->tree, offset);
                 constexpr unsigned values = chunk == 16 ? 4 : chunk >= 8 ? 2 : 1;
-                warp_attend<values, Branched><<<dim3(32, chunk), 128 / values>>>(rows, m.kv, start, count,
-                                                                                 local, packed, &work->tree);
+                warp_attend<values, Branched><<<dim3(32, size), 128 / values>>>(
+                    rows, m.kv, start, count, local, packed, &work->tree, offset);
             }
         }
         if constexpr (B != Wide)
@@ -916,8 +998,8 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         prompt_matrix<F, D, B>(tensor, product, m.down, packed, t->tmp);
         if (m.edit) edit_writer<<<active, 256>>>(t, m.edit + 2 * D);
         norm<<<active,256>>>(t->tmp,m.end,t->x,true,true);
-        if(features && l%12==1)
-            capture<<<dim3(D/256,active),256>>>(t,features+pos*5*D,l/12);
+        if (features && l % 12 == 1)
+            capture<<<dim3(D / 256, active), 256>>>(t, features, l / 12, pos);
     }
 }
 
@@ -938,7 +1020,7 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
                         const __nv_bfloat16 *final_norm, const Matrix *head, const unsigned *ids,
                         unsigned pos, unsigned n, unsigned *next, float *logits, float *features, unsigned tensor,
                         cublasHandle_t handle, WideBuffers *wide, const float *images, unsigned image_count) {
-    if (!n || pos > 8192 || n > 8192 - pos)
+    if (!n || pos > MaxContext || n > MaxContext - pos)
         return cudaErrorInvalidValue;
     for (unsigned i = 0; i < n; i++)
         if (ids[i] >= V && (!images || ids[i]-V >= image_count))
