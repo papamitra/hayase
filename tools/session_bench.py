@@ -65,13 +65,14 @@ def prepare(tokenizer, binary):
     return messages
 
 
-def request(url, key, history, turn):
+def request(url, key, history, turn, timeline=None):
     payload = dict(model="bench", messages=history, stream=True, stream_options={"include_usage": True},
                    max_tokens=LIMITS[turn], reasoning_effort="auto", seed=1214 + turn)
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(payload).encode(),
                                  {"Content-Type": "application/json", "Authorization": "Bearer " + key})
     reply = {"role": "assistant", "content": "", "reasoning_content": ""}
     first = usage = finish = end = None
+    chunks = []
     start = time.monotonic_ns()
     with urllib.request.urlopen(req, timeout=120) as stream:
         for line in stream:
@@ -83,16 +84,25 @@ def request(url, key, history, turn):
             event = json.loads(line[6:])
             if event.get("usage"):
                 usage = event["usage"]
+            timestamp = None
             for choice in event.get("choices", []):
                 delta = choice.get("delta", {})
                 for name in ("content", "reasoning_content"):
                     if delta.get(name):
-                        if first is None:
-                            first = time.monotonic_ns()
+                        if timestamp is None and (timeline is not None or first is None):
+                            timestamp = time.monotonic_ns()
+                            if timeline is not None:
+                                chunks.append(timestamp)
+                            if first is None:
+                                first = timestamp
                         reply[name] += delta[name]
                 finish = choice.get("finish_reason") or finish
     if usage is None or end is None or first is None:
         raise ValueError("Missing stream timing or usage")
+    if timeline is not None:
+        # SSE events may contain multiple tokens. Do not interpret these as token timestamps.
+        print(json.dumps(dict(turn=turn + 1, start_ns=start, chunks_ns=chunks, end_ns=end)),
+              file=timeline, flush=True)
     history.append(reply)
     return dict(turn=turn + 1, prompt=usage["prompt_tokens"],
                 cached=usage["prompt_tokens_details"]["cached_tokens"],
@@ -111,7 +121,7 @@ def summary(turns):
                 turn_tps=[round(t["output"] * 1e9 / t["decode_ns"], 2) for t in turns])
 
 
-def run(args, messages):
+def run(args, messages, timeline=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         address = "127.0.0.1:" + str(sock.getsockname()[1])
@@ -124,6 +134,9 @@ def run(args, messages):
     proc = subprocess.Popen([str(args.binary) + "-server", *args.options, "--stream-json",
                              str(args.tokenizer)], env=env, stdout=subprocess.DEVNULL)
     try:
+        if timeline is not None:
+            print(json.dumps(dict(pid=proc.pid, clock="CLOCK_MONOTONIC", launched_ns=time.monotonic_ns())),
+                  file=timeline, flush=True)
         while proc.poll() is None:
             try:
                 with urllib.request.urlopen(url + "/health", timeout=1) as response:
@@ -142,7 +155,7 @@ def run(args, messages):
         history = [{"role": "system", "content": SYSTEM}]
         for index, text in enumerate(messages):
             history.append({"role": "user", "content": text})
-            result = request(url, key, history, index)
+            result = request(url, key, history, index, timeline)
             if args.summary_only:
                 turns.append(result)
             else:
@@ -160,6 +173,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/hayase"))
     parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--timeline", type=Path,
+                        help="Write server PID and monotonic request/SSE event times to a new JSONL file")
     parser.add_argument("--summary-only", action="store_true",
                         help="Print only aggregate counts and timings after all six turns")
     parser.add_argument("tokenizer", type=Path)
@@ -170,5 +185,8 @@ if __name__ == "__main__":
         payload = json.dumps(prepare(args.tokenizer, args.binary)).encode()
         args.inputs.write_bytes(payload)
         print(hashlib.sha256(payload).hexdigest())
+    elif args.timeline is not None:
+        with args.timeline.open("x") as timeline:
+            run(args, json.loads(args.inputs.read_bytes()), timeline)
     else:
         run(args, json.loads(args.inputs.read_bytes()))

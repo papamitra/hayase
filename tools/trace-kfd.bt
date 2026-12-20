@@ -1,0 +1,39 @@
+// Use only on a dedicated synthetic run. No model data is read.
+// sudo bpftrace -q -B line tools/trace-kfd.bt PID
+// Linux 7.0, amdgpu BTF, bpftrace 0.25. One GPU. Timestamps in monotonic ns.
+// E: time, task, trigger (0 SVM, 1 USERPTR), compaction path, invalidated VA.
+// R: time. Nested E/R are notifications, not independently additive durations.
+// Path: 0 other (inspect stack), 1 normal compact_node, 2 proactive,
+// 3 kcompactd_do_work (requested). Address 0 means no SVM range observed.
+// Treat the trace as private diagnostic data. Do not publish raw addresses.
+fentry:vmlinux:kcompactd_do_work { @cp[tid] = 3; }
+fexit:vmlinux:kcompactd_do_work { $ok = delete(@cp, tid); }
+fentry:vmlinux:compact_node { @cp[tid] = args.proactive ? 2 : 1; }
+fexit:vmlinux:compact_node { $ok = delete(@cp, tid); }
+
+// The invalidator can run on a kernel worker on behalf of another mm.
+fentry:amdgpu:svm_range_cpu_invalidate_pagetables
+/args.range->mm->owner->tgid == $1/
+{
+    @start[tid] = args.range->start;
+    @inv[@cp[tid], comm, args.range->event] = count();
+}
+fexit:amdgpu:svm_range_cpu_invalidate_pagetables
+/@start[tid]/
+{
+    $ok = delete(@start, tid);
+}
+fentry:amdgpu:kfd_smi_event_queue_eviction
+/args.pid == $1/
+{
+    printf("E %llu %s %u %u %lx\n", nsecs, comm, args.trigger, @cp[tid], @start[tid]);
+    @reason[kstack(20)] = count();
+}
+fentry:amdgpu:kfd_smi_event_queue_restore
+/args.pid == $1/
+{
+    printf("R %llu\n", nsecs);
+}
+tracepoint:sched:sched_process_exit /tid == $1/ { exit(); }
+BEGIN { printf("READY\n"); }
+interval:s:300 { exit(); }
