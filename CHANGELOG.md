@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.2 (2026-12-20)
+
 - Muse-Glimmer accepts `store: false` in OpenAI-compatible requests. Requests to store completions (`store: true`) return HTTP 400.
 
 ## 0.5.1 (2026-12-20)

@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+## 0.5.2 (2026-12-20)
+
 - Muse-GlimmerのOpenAI互換APIで `store: false` を受け付けるようにした。保存を求める `store: true` はHTTP 400を返す。
 
 ## 0.5.1 (2026-12-20)
