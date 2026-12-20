@@ -52,6 +52,8 @@ Include images in the user's `content` array as `{"type":"image_url","image_url"
 
 Decoding defaults to greedy. To enable DFlash-2, set `HAYASE_MUSE_ASSISTANT` to the assistant directory before launch. Sampling uses the main model alone. Chat accepts `low`, `medium`, `high` or `xhigh` (default) for `reasoning_effort`. Responses separate `reasoning_content` from `content`.
 
+For optional refusal suppression, download the [Muse-Glimmer edit (5.6 MB)](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz) and append `--uncensor /path/to/abliteration-edit.npz` at launch. It is off by default.
+
 ## Start the DeepSeek OpenAI-compatible server on R9700
 
 Install Rust and the GPU toolkit. Download all GGUF shards to one directory, the official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) and the matching DSpark weights. Run from the repository root with your file paths.

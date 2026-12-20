@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Optional refusal suppression for Muse-Glimmer.** Pass `--uncensor FILE.npz` to the CLI or server to apply mrfakename’s edit without modifying the original weights.
 - **Image input for Muse-Glimmer on GB10.** Send inline PNG and JPEG images in chat, including requests that use tools. The server reserves memory for the vision weights and workspace at startup.
 - **Muse-Glimmer function calling.** Chat accepts tool definitions and results and returns function calls in regular or streaming responses. The client executes the functions.
 - **Text chat for Muse-Glimmer on GB10.** The server uses the official `chat_template.jinja` and returns reasoning separately from the answer. Chat and text completions support streaming, `temperature`, `top_p`, `top_k` and `seed`. Generation stops when a disconnect is detected.

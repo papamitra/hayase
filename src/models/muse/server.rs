@@ -42,6 +42,7 @@ type Http<T> = std::result::Result<T, StatusCode>;
 struct Job(Request, mpsc::Sender<Http<Value>>, OwnedSemaphorePermit);
 #[derive(Clone)]
 struct Api {
+    edited: bool,
     bearer: Arc<str>,
     slot: Arc<Semaphore>,
     tx: mpsc::Sender<Job>,
@@ -58,7 +59,7 @@ impl Api {
     }
 }
 async fn health(State(api): State<Api>) -> Json<Value> {
-    Json(json!({"status":"ok","busy":api.slot.available_permits()==0}))
+    Json(json!({"status":"ok","uncensor":api.edited,"busy":api.slot.available_permits()==0}))
 }
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
@@ -349,12 +350,13 @@ fn infer(
     }
     Ok(())
 }
-pub fn serve(dir: &OsStr) -> Result<()> {
+pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     let dir = Path::new(dir);
     let key = std::env::var("HAYASE_API_KEY")?;
     if key.trim().is_empty() {
         return Err("empty HAYASE_API_KEY".into());
     }
+    let edits = super::edit::load(edit_path.map(Path::new))?;
     let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let env = dir
         .join("chat_template.jinja")
@@ -365,11 +367,14 @@ pub fn serve(dir: &OsStr) -> Result<()> {
     let mut vision_weights = super::Loader::open(dir)?;
     let vision = super::vision::Vision::load(&mut vision_weights)?;
     let mut model = Session::load(dir, LIMIT)?;
+    model.apply_edit(edits.as_deref())?;
+    drop(edits);
     if let Some(path) = std::env::var_os("HAYASE_MUSE_ASSISTANT") {
         model.configure_draft(Some(Path::new(&path)), None)?;
     }
     let (tx, mut rx) = mpsc::channel(1);
     let api = Api {
+        edited: edit_path.is_some(),
         bearer: format!("Bearer {key}").into(),
         slot: Arc::new(Semaphore::new(1)),
         tx,

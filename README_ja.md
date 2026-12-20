@@ -52,6 +52,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 既定はgreedy。DFlash-2を使う場合は起動前に `HAYASE_MUSE_ASSISTANT` に補助モデルのディレクトリを指定する。サンプリング時は本体だけで生成する。チャットの `reasoning_effort` は `low`、`medium`、`high`、`xhigh`（既定）から選べる。思考は `reasoning_content`、本文は `content` に返す。
 
+拒否抑制を使う場合は、[Muse-Glimmer専用の編集ファイル（約5.6 MB）](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz)をダウンロードし、起動時に `--uncensor /path/to/abliteration-edit.npz` を追加する。既定は無効。
+
 ## R9700でDeepSeekのOpenAI互換サーバーを起動
 
 RustとGPU用の開発ツールをインストールする。GGUFの全分割ファイルを同じディレクトリに置き、公式の[トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)と同じモデル用のDSpark重みを用意する。以下のパスを置き換え、リポジトリのルートで実行する。

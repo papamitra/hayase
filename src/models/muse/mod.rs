@@ -2,6 +2,7 @@
 #[cfg(feature = "muse-server")]
 mod chat;
 mod draft;
+mod edit;
 #[cfg(feature = "muse-server")]
 pub(super) mod server;
 #[cfg(feature = "muse-server")]
@@ -49,6 +50,7 @@ struct Layer {
     pre: Ptr,
     end: Ptr,
     kv: Ptr,
+    edit: Ptr,
 }
 unsafe extern "C" {
     fn cudaMalloc(p: *mut Ptr, bytes: usize) -> i32;
@@ -259,6 +261,7 @@ impl Loader {
                 "BF16",
                 &[D],
             )?,
+            edit: null_mut(),
             kv: self.alloc(
                 512 * 4
                     * if i % 4 == 3 {
@@ -418,6 +421,7 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     let mut n: usize = 32;
     let mut timing = false;
     let mut assistant = None;
+    let mut edit_path = None;
     let mut width = None;
     while let Some(s) = args.next() {
         if s == "--timing" {
@@ -431,12 +435,13 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
             .map_err(|_| "invalid UTF-8")?;
         match s.to_str() {
             Some("--draft-width") => width = Some(value.parse()?),
+            Some("--uncensor") if edit_path.is_none() => edit_path = Some(value),
             Some("--assistant") => assistant = Some(value),
             Some("--prompt") => text = Some(value),
             Some("--max-tokens") => n = value.parse()?,
             _ => {
                 return Err(
-                    "expected --prompt, --assistant, --draft-width, --timing or --max-tokens"
+                    "expected --prompt, --uncensor, --assistant, --draft-width, --timing or --max-tokens"
                         .into(),
                 );
             }
@@ -447,7 +452,9 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
     if n == 0 || n > LIMIT.saturating_sub(ids.len()) {
         return Err("Muse requires positive output within 8192 total tokens".into());
     }
+    let edits = edit::load(edit_path.as_deref().map(Path::new))?;
     let mut session = Session::load(dir, ids.len() + n)?;
+    session.apply_edit(edits.as_deref())?;
     session.configure_draft(assistant.as_deref().map(Path::new), width)?;
     let result = generate(&mut session, &ids, n, timing)?;
     writeln!(out, "{}", t.decode(&result, true)?)?;
@@ -793,6 +800,18 @@ mod tests {
     #[test]
     #[ignore = "GB10, MUSE_MODEL and MUSE_ASSISTANT"]
     fn muse_verified_logits() -> Result<()> {
+        compare_verifier(None)
+    }
+
+    #[test]
+    #[ignore = "requires GB10, MUSE_EDIT, MUSE_MODEL and MUSE_ASSISTANT"]
+    fn muse_edited_logits() -> Result<()> {
+        let path = std::env::var_os("MUSE_EDIT").ok_or("MUSE_EDIT")?;
+        let data = edit::load(Some(Path::new(&path)))?;
+        compare_verifier(data.as_deref())
+    }
+
+    fn compare_verifier(edit: Option<&[f32]>) -> Result<()> {
         unsafe extern "C" {
             fn muse_copy_verified(work: Ptr, width: u32, row: u32, out: *mut f32) -> i32;
         }
@@ -801,8 +820,25 @@ mod tests {
         let mut m = Session::load(Path::new(&root), 128)?;
         m.configure_draft(Some(Path::new(&path)), None)?;
         let prompt = [200000, 954, 7963, 323, 11197, 373];
+        if edit.is_some() {
+            let mut original = vec![0.; V];
+            let mut edited = vec![0.; V];
+            m.run(&prompt, None, Some(&mut original))?;
+            m.pos = 0;
+            m.apply_edit(edit)?;
+            m.run(&prompt, None, Some(&mut edited))?;
+            m.pos = 0;
+            assert!(edited.iter().all(|v| v.is_finite()));
+            assert!(
+                original
+                    .iter()
+                    .zip(edited)
+                    .any(|(a, b)| (*a - b).abs() > 1.0e-4)
+            );
+        }
         let mut anchor = m.next(&prompt)?;
         let mut reference = Session::load(Path::new(&root), 128)?;
+        reference.apply_edit(edit)?;
         assert_eq!(reference.next(&prompt)?, anchor);
         let mut prev = 0;
         let mut verified = vec![vec![0.0f32; V]; MAX_BLOCK];

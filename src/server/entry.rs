@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "muse-server")]
     if std::env::args_os().nth(1).is_none_or(|arg| arg == "--help") {
         println!(
-            "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR"
+            "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR [--uncensor FILE.npz]"
         );
         #[cfg(not(any(feature = "server", feature = "nc-server")))]
         return Ok(());
@@ -16,10 +16,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--muse")) {
         let mut args = std::env::args_os().skip(2);
         let dir = args.next().ok_or("--muse requires MODEL_DIR")?;
+        let edit = match args.next() {
+            None => None,
+            Some(flag) if flag == "--uncensor" => {
+                Some(args.next().ok_or("--uncensor requires FILE.npz")?)
+            }
+            _ => return Err("expected --muse MODEL_DIR [--uncensor FILE.npz]".into()),
+        };
         if args.next().is_some() {
-            return Err("expected --muse MODEL_DIR".into());
+            return Err("unexpected Muse options".into());
         }
-        return hayase::models::serve_muse(&dir);
+        return hayase::models::serve_muse(&dir, edit.as_deref());
     }
     #[cfg(feature = "nc-server")]
     {

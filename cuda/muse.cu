@@ -52,6 +52,7 @@ struct Layer {
     Matrix q,k,v,gate,out,up,mul,down;
     const __nv_bfloat16 *in,*post,*pre,*end;
     float *kv;
+    const float *edit;
 };
 struct alignas(16) Temp {
     float x[D], norm[D], q[A], gate[A], mix[A], tmp[D], up[F], mul[F], kv[512];
@@ -280,6 +281,22 @@ __device__ float reduce(float v) {
     __syncthreads();
     return r[0];
 }
+// Apply W' x = W x - s P P^T W x before the post-projection RMSNorm.
+// https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated
+__global__ void edit_writer(Temp *rows, const float *p) {
+    float *x = rows[blockIdx.x].tmp;
+    float a = 0, b = 0;
+    for (int i = threadIdx.x; i < D; i += 256) {
+        a += x[i] * p[i];
+        b += x[i] * p[D+i];
+    }
+    a = reduce(a);
+    __syncthreads();
+    b = reduce(b);
+    for (int i = threadIdx.x; i < D; i += 256)
+        x[i] -= a * p[i] + b * p[D+i];
+}
+
 template <bool Packed = false>
 __global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool centered, bool residual) {
     const int offset = blockIdx.x * (sizeof(Temp) / sizeof(float));
@@ -875,6 +892,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         if constexpr (B != Wide)
             pack_prompt<A, B>(tensor, t->mix, packed);
         prompt_matrix<A, D, B>(tensor, product, m.out, packed, t->tmp);
+        if (m.edit) edit_writer<<<active, 256>>>(t, m.edit);
         norm<<<active,256>>>(t->tmp,m.post,t->x,true,true);
         if constexpr (B == Wide) {
             norm<true><<<active, 256>>>(t->x, m.pre, packed, true, false);
@@ -896,6 +914,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             pack_prompt<F, B>(tensor, t->up, packed);
         }
         prompt_matrix<F, D, B>(tensor, product, m.down, packed, t->tmp);
+        if (m.edit) edit_writer<<<active, 256>>>(t, m.edit + 2 * D);
         norm<<<active,256>>>(t->tmp,m.end,t->x,true,true);
         if(features && l%12==1)
             capture<<<dim3(D/256,active),256>>>(t,features+pos*5*D,l/12);
