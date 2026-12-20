@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 prefill.** DeepSeek processes up to 16 query positions together during attention to reduce kernel launches on long prompts.
+
 ## 0.5.4 (2026-12-20)
 
 - **DeepSeek on R9700.** Hayase overlaps expert transfers with computation and reuses weights during speculative decoding. It also registers large host caches in smaller groups to reduce GPU queue evictions during startup.

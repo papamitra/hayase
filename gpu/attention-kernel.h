@@ -93,7 +93,13 @@ __global__ void store_attention_row(Cache* keys, Cache* values, const float* row
                                      phases, rotate, weights, epsilon);
 }
 
+// Match MAX_KV_STORE_ROWS. A wider HIP batch amortizes the ring write
+// and the two attention launches across more causal windows.
+#if defined(__HIP__)
+constexpr unsigned AttentionStoreRows = 16;
+#else
 constexpr unsigned AttentionStoreRows = 8;
+#endif
 struct RotaryBatch {
     RotaryPairs rows[AttentionStoreRows];
 };

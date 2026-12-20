@@ -291,7 +291,7 @@ __global__ void combine_attention_tiles(float* output, const float* partials, co
 }
 
 // Each query owns its causal window, rotary phases and range of partials.
-constexpr unsigned QueryBatch = 8;
+constexpr unsigned QueryBatch = AttentionStoreRows;
 struct TileQueries {
     struct Row {
         RotaryPairs forward;

@@ -691,7 +691,8 @@ mod tests {
     }
 
     fn check_batched_tiles(heads: usize) -> io::Result<()> {
-        check_tile_windows(heads, [0, 15, 16, 17, 223, 224, 511, 512])
+        let sizes = [0, 15, 16, 17, 223, 224, 511, 512];
+        check_tile_windows(heads, std::array::from_fn(|i| sizes[i % sizes.len()]))
     }
 
     fn check_tile_windows(heads: usize, compressed: [u32; MAX_KV_STORE_ROWS]) -> io::Result<()> {

@@ -19,7 +19,8 @@ const RING: usize = 384;
 // The draft block can see five proposal rows beyond the target window.
 const LOCAL_ROWS: usize = 517;
 const TOP: usize = 512;
-pub(crate) const MAX_KV_STORE_ROWS: usize = 8;
+// Must match AttentionStoreRows in gpu/attention-kernel.h.
+pub(crate) const MAX_KV_STORE_ROWS: usize = if cfg!(feature = "hip") { 16 } else { 8 };
 
 pub(crate) type DeviceRotaryPhases = ([[f32; 2]; ROTARY_PAIRS], [[f32; 2]; ROTARY_PAIRS]);
 
