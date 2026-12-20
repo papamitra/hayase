@@ -554,7 +554,9 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
     static_assert(32 * 4 * 132 <= F); // Temp::up holds the four softmax partials before the MLP.
     constexpr bool Sharing = W == 4 && Grouped;
     unsigned query = Grouped ? blockIdx.y * 4 + threadIdx.x / 32 : blockIdx.y;
-    if (Sharing && query >= active) return;
+    // A partial group still needs all four warps to copy the KV tiles.
+    bool padding = Sharing && query >= active;
+    if (padding) query = active - 1;
     if constexpr (Grouped)
         w = blockIdx.z;
     // The noncausal assistant shares one KV head across four heads
@@ -573,10 +575,33 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
         for (int j = 0; j < 4; j++)
             qs[i][j] = load_pair(q[j % 2] + 16 * i + 8 * (j / 2));
     float acc[16][4] = {}, z[2] = {}, peak[2] = {-CUDART_INF_F, -CUDART_INF_F};
-    for (unsigned n = w * 16; n < count; n += 16 * W) {
+    // FlashAttention-3 (https://arxiv.org/abs/2407.08608): overlap the
+    // next KV transfer with this tile's math. All warps issue cp.async
+    // on GB10, without a dedicated producer warp or a TMA descriptor.
+    __shared__ uint4 pages[Sharing ? 1024 : 1];
+    unsigned page = 0;
+    auto fetch = [&](unsigned n, unsigned offset) {
+#pragma unroll
+        for (unsigned i = threadIdx.x; i < 512; i += 128) {
+            unsigned dst = __cvta_generic_to_shared(pages + offset + i);
+            const uint4 *src = tiles + (n / 16 * 2 + blockIdx.x) * 512 + i;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    unsigned limit = Sharing ? pos + min(active, (blockIdx.y + 1) * 4) : count;
+    if constexpr (Sharing) fetch(w * 16, page);
+    for (unsigned n = w * 16; n < limit; n += 16 * W) {
         const uint4 *tile = nullptr;
-        if constexpr (Sharing)
-            tile = tiles + (n / 16 * 2 + blockIdx.x) * 512 + lane;
+        if constexpr (Sharing) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            // Every warp must finish reading the previous page before reuse.
+            __syncthreads();
+            tile = pages + page + lane;
+            page ^= 512;
+            if (n + 16 * W < limit) fetch(n + 16 * W, page);
+            if (n >= count) continue;
+        }
         float score[2][4] = {};
         const float *k[2];
         if constexpr (Sharing) {
@@ -604,6 +629,14 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
                 for (int j = 0; j < 2; j++)
                     mma16(score[j], qs[i][0], qs[i][1], qs[i][2], qs[i][3], load_pair(k[j] + i * 16),
                           load_pair(k[j] + i * 16 + 8));
+        }
+        // FlashAttention-3 (https://arxiv.org/abs/2407.08608), overlap only:
+        // issue this tile's V loads before softmax, in the same warp.
+        uint4 values[8];
+        if constexpr (Sharing) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                values[j] = tile[256 + j * 32];
         }
         unsigned prob[2][2];
 #pragma unroll
@@ -642,7 +675,7 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
         if constexpr (Sharing) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                uint4 v = tile[256 + j * 32];
+                uint4 v = values[j];
                 mma16(acc[2 * j], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v.x, v.z);
                 mma16(acc[2 * j + 1], prob[0][0], prob[0][1], prob[1][0], prob[1][1], v.y, v.w);
             }
@@ -659,6 +692,7 @@ __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool lo
             }
         }
     }
+    if (padding) return;
     // For small batches, expose more blocks per query. Each warp saves
     // its 128 values, peak and sum. Pad to a float4 boundary.
     if constexpr (W > 4 || Sharing) {
