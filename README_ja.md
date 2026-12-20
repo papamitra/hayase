@@ -46,7 +46,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。接続先は `http://127.0.0.1:8092/v1`。Bearer認証で `/chat/completions` と `/completions` を使える。チャットには公式の `chat_template.jinja` が必要。テキスト専用で、入力と出力を合わせて8,192トークンまで。画像とツール呼び出しには未対応。
+モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。接続先は `http://127.0.0.1:8092/v1`。Bearer認証で `/chat/completions` と `/completions` を使える。チャットには公式の `chat_template.jinja` が必要。テキスト専用で、入力と出力を合わせて8,192トークンまで。関数の定義を `tools` で渡し、実行結果を `tool_call_id` 付きの `tool` メッセージで返せる。画像には未対応。
 
 既定はgreedy。DFlash-2を使う場合は起動前に `HAYASE_MUSE_ASSISTANT` に補助モデルのディレクトリを指定する。サンプリング時は本体だけで生成する。チャットの `reasoning_effort` は `low`、`medium`、`high`、`xhigh`（既定）から選べる。思考は `reasoning_content`、本文は `content` に返す。
 

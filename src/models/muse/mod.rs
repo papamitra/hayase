@@ -4,6 +4,8 @@ mod chat;
 mod draft;
 #[cfg(feature = "muse-server")]
 pub(super) mod server;
+#[cfg(feature = "muse-server")]
+mod tools;
 use serde_json::Value;
 use std::{
     collections::HashMap,

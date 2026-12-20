@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Muse-Glimmer function calling.** Chat accepts tool definitions and results and returns function calls in regular or streaming responses. The client executes the functions.
 - **Text chat for Muse-Glimmer on GB10.** The server uses the official `chat_template.jinja` and returns reasoning separately from the answer. Chat and text completions support streaming, `temperature`, `top_p`, `top_k` and `seed`. Generation stops when a disconnect is detected.
 - **Faster prefill and decoding.** Muse builds require cuBLAS. The default `wide` mode falls back to `tensor` if the additional 47 GiB is unavailable. Both use FP16 for some operations, which may change generated tokens. Set `HAYASE_MUSE_PREFILL=fp32` for the original computation. The server reuses matching prefixes from the last request.
 - **Optional DFlash-2 for greedy decoding.** Set `HAYASE_MUSE_ASSISTANT` on the server or pass `--assistant DIR` to the CLI. The CLI accepts `--draft-width 2|4|8|12|16` to override automatic sizing.

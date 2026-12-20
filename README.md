@@ -46,7 +46,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-Use model `Muse-Glimmer-1.5-30B-NVFP4` at `http://127.0.0.1:8092/v1`. Both `/chat/completions` and `/completions` use bearer authentication. Chat requires the official `chat_template.jinja`. Input and output share an 8,192-token limit. Only text is supported. Images and tool calls are unavailable.
+Use model `Muse-Glimmer-1.5-30B-NVFP4` at `http://127.0.0.1:8092/v1`. Both `/chat/completions` and `/completions` use bearer authentication. Chat requires the official `chat_template.jinja`. Input and output share an 8,192-token limit. Only text is supported. Pass functions in `tools` and return their results as `tool` messages with a matching `tool_call_id`. Images are unavailable.
 
 Decoding defaults to greedy. To enable DFlash-2, set `HAYASE_MUSE_ASSISTANT` to the assistant directory before launch. Sampling uses the main model alone. Chat accepts `low`, `medium`, `high` or `xhigh` (default) for `reasoning_effort`. Responses separate `reasoning_content` from `content`.
 

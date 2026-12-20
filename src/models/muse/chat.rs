@@ -1,17 +1,27 @@
 use super::{Result, Tokenizer};
 use minijinja::{Environment, Error, ErrorKind, context};
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Value,
+    pub tool_calls: Option<Vec<Value>>,
+    pub tool_call_id: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub name: Option<String>,
 }
 
 pub fn template(dir: &Path) -> Result<Environment<'static>> {
     let mut env = Environment::new();
+    env.add_filter("tojson", |value: minijinja::Value| {
+        serde_json::to_string(&value)
+            .map_err(|_| Error::new(ErrorKind::InvalidOperation, "invalid JSON"))
+    });
     env.set_fuel(Some(2_000_000));
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.add_function(
@@ -32,13 +42,14 @@ pub fn encode(
     env: &Environment<'_>,
     t: &Tokenizer,
     messages: &[Message],
+    tools: &[Value],
     effort: Option<&str>,
 ) -> Result<Vec<u32>> {
     if messages.is_empty()
         || messages.iter().any(|m| {
             !matches!(
                 m.role.as_str(),
-                "user" | "assistant" | "system" | "developer"
+                "user" | "assistant" | "tool" | "system" | "developer"
             )
         })
         || !matches!(effort, None | Some("low" | "medium" | "high" | "xhigh"))
@@ -57,18 +68,19 @@ pub fn encode(
         1 + date.tm_mon,
         date.tm_mday
     );
-    encode_at(env, t, messages, effort, &current_date)
+    encode_at(env, t, messages, tools, effort, &current_date)
 }
 
 fn encode_at(
     env: &Environment<'_>,
     t: &Tokenizer,
     messages: &[Message],
+    tools: &[Value],
     effort: Option<&str>,
     current_date: &str,
 ) -> Result<Vec<u32>> {
     let text = env.get_template("chat")?.render(context! {
-        messages, reasoning_effort => effort.unwrap_or("xhigh"), current_date,
+        messages, tools, reasoning_effort => effort.unwrap_or("xhigh"), current_date,
         add_generation_prompt => true, bos_token => "<|begin_of_text|>"
     })?;
     let ids = t.encode(text, false)?.get_ids().to_vec();
@@ -81,13 +93,15 @@ fn encode_at(
 #[derive(Default)]
 pub struct Parser {
     header: String,
+    pub calls: Vec<(String, String)>,
     channel: Option<&'static str>,
 }
 impl Parser {
     pub fn push(&mut self, text: &str) -> Option<(&'static str, String)> {
         match text {
             "<|start|>" | "<|eom|>" => {
-                *self = Self::default();
+                self.header.clear();
+                self.channel = None;
                 None
             }
             "<|message|>" => {
@@ -100,13 +114,20 @@ impl Parser {
                 {
                     "to=user" | "to=commentary" | "" => Some("content"),
                     "to=self" => Some("reasoning_content"),
+                    x if x.starts_with("to=") => {
+                        self.calls.push((x[3..].to_string(), String::new()));
+                        Some("tool")
+                    }
                     _ => None,
                 };
                 self.header.clear();
                 None
             }
             _ => {
-                if let Some(key) = self.channel {
+                if self.channel == Some("tool") {
+                    self.calls.last_mut()?.1.push_str(text);
+                    None
+                } else if let Some(key) = self.channel {
                     Some((key, text.to_owned()))
                 } else {
                     if self.header.len() < 128 {
@@ -154,8 +175,9 @@ mod tests {
         .map(|(role, content)| Message {
             role: role.into(),
             content: content.into(),
+            ..Default::default()
         });
-        let ids = encode_at(&template(dir)?, &t, &m, Some("low"), "2026-12-20")?;
+        let ids = encode_at(&template(dir)?, &t, &m, &[], Some("low"), "2026-12-20")?;
         let expected: Vec<u32> = serde_json::from_reader(std::fs::File::open(
             std::env::var_os("MUSE_CHAT_REFERENCE").ok_or("MUSE_CHAT_REFERENCE")?,
         )?)?;

@@ -19,6 +19,9 @@ const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
 struct Request {
     prompt: Option<String>,
     messages: Option<Vec<chat::Message>>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    tool_choice: Option<String>,
     reasoning_effort: Option<String>,
     model: Option<String>,
     #[serde(alias = "max_completion_tokens")]
@@ -161,15 +164,32 @@ fn infer(
     prefix: &mut Prefix,
     t: &Tokenizer,
     env: Option<&minijinja::Environment<'_>>,
-    req: Request,
+    mut req: Request,
     tx: &mpsc::Sender<Http<Value>>,
 ) -> Http<()> {
     let chat = req.messages.is_some();
-    let ids = if let Some(messages) = &req.messages {
+    if !chat && (!req.tools.is_empty() || req.tool_choice.is_some()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    match req.tool_choice.as_deref() {
+        Some("none") => req.tools.clear(),
+        Some("auto") | None => (),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    let ids = if let Some(messages) = &mut req.messages {
+        super::tools::prepare(messages, &req.tools).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if messages
+            .iter()
+            .any(|m| !(m.content.is_string() || m.content.is_null() && m.tool_calls.is_some()))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+
         chat::encode(
             env.ok_or(StatusCode::NOT_IMPLEMENTED)?,
             t,
             messages,
+            &req.tools,
             req.reasoning_effort.as_deref(),
         )
     } else {
@@ -260,7 +280,29 @@ fn infer(
         },
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let finish = if result.len() == n { "length" } else { "stop" };
+    let mut calls = Vec::new();
+    for (name, body) in parser.calls {
+        if let Some(call) = super::tools::parse(&name, &body, &req.tools) {
+            if stream {
+                let mut delta = call.clone();
+                delta["index"] = json!(calls.len());
+                tx.blocking_send(Ok(envelope(
+                    json!({"index":0,"delta":{"tool_calls":[delta]},"finish_reason":null}),
+                )))
+                .map_err(|_| StatusCode::GONE)?;
+            }
+            calls.push(call);
+        } else if result.len() != n {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+    let finish = if !calls.is_empty() {
+        "tool_calls"
+    } else if result.len() == n {
+        "length"
+    } else {
+        "stop"
+    };
     let usage = json!({"prompt_tokens":ids.len(),"completion_tokens":result.len(),"total_tokens":ids.len()+result.len()});
     let response = if stream {
         chunk("", "", Some(finish))
@@ -268,6 +310,12 @@ fn infer(
         let mut c = json!({"index":0,"finish_reason":finish});
         if chat {
             c["message"] = json!({"role":"assistant","content":content});
+            if !calls.is_empty() {
+                if content.is_empty() {
+                    c["message"]["content"] = Value::Null;
+                }
+                c["message"]["tool_calls"] = json!(calls);
+            }
             if !reasoning.is_empty() {
                 c["message"]["reasoning_content"] = json!(reasoning)
             }
