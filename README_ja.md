@@ -16,11 +16,13 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 |---|---:|---:|---:|---:|
 | R9700・DeepSeek V4.1 Flash 1214 | 32K | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
-| GB10・Muse-Glimmer 1.5 30B | 8K | 1,056.6 tok/s | 50.63 tok/s | — |
+| GB10・Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
 **Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
-入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの入力処理は8,192トークンで測定し、生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
+入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
+
+Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransformers 5.17.0を基準に、短い合成入力4件の計512位置で全語彙を対象に測定した。DeepSeekとは基準も入力も異なるため、KLの値は直接比較できない。
 
 両機とも拒否抑制を無効にした。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成した。
 

@@ -16,11 +16,13 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 |---|---:|---:|---:|---:|
 | R9700 · DeepSeek V4.1 Flash 1214 | 32K | 1,001 tok/s | 30.46 tok/s | [0.0726 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
-| GB10 · Muse-Glimmer 1.5 30B | 8K | 1,056.6 tok/s | 50.63 tok/s | — |
+| GB10 · Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
 **Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
 
-Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer uses 8,192 tokens for prefill and DFlash-2 for decoding. Decode combines two synthetic conversations of 1,920 generated tokens each.
+Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer decode uses DFlash-2 over two synthetic conversations of 1,920 generated tokens each.
+
+Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to BF16) to Hayase over the full vocabulary at 512 positions across four short synthetic inputs. The reference and inputs differ from DeepSeek’s, so the KL values are not directly comparable.
 
 Refusal suppression was off on both systems. R9700 used an external expert frequency map. GB10 used greedy decoding.
 
