@@ -63,7 +63,8 @@ impl Drop for Registration {
 // here can trigger substantial memory compaction during model loading.
 pub(super) struct AnonymousPages {
     // Unregister before unmapping, also on early exit.
-    registration: Option<Registration>,
+    registrations: Vec<Registration>,
+    cuts: Vec<usize>,
     mapping: Mapping,
     bytes: usize,
 }
@@ -97,7 +98,8 @@ impl AnonymousPages {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
-            registration: None,
+            registrations: Vec::new(),
+            cuts: Vec::new(),
             mapping,
             bytes,
         })
@@ -108,13 +110,37 @@ impl AnonymousPages {
         unsafe { std::slice::from_raw_parts_mut(self.mapping.address.as_ptr(), self.bytes) }
     }
 
+    // Keep the KFD DMA address tables small enough to avoid high-order
+    // allocations during registration (#1). A single HIP copy must not
+    // straddle registrations, so wait for a page-aligned expert boundary.
+    pub(super) fn split_at_experts(
+        &mut self,
+        offsets: impl Iterator<Item = usize>,
+    ) -> io::Result<()> {
+        let page = page_size()?;
+        self.cuts.clear();
+        let mut last = 0;
+        for offset in offsets {
+            if offset >= last + (64 << 20) && offset < self.bytes && offset.is_multiple_of(page) {
+                self.cuts.push(offset);
+                last = offset;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn register(&mut self) -> io::Result<()> {
-        let ptr = self.mapping.address.as_ptr().cast();
-        let len = self.mapping.len;
-        check("register copied expert pages", unsafe {
-            ds_gpu_host_register_file(ptr, len)
-        })?;
-        self.registration = Some(Registration(ptr));
+        let mut offset = 0;
+        for end in self.cuts.iter().copied().chain([self.mapping.len]) {
+            // SAFETY: cuts are increasing and strictly inside this mapping.
+            let ptr = unsafe { self.mapping.address.as_ptr().add(offset).cast() };
+            let len = end - offset;
+            offset = end;
+            check("register copied expert pages", unsafe {
+                ds_gpu_host_register_file(ptr, len)
+            })?;
+            self.registrations.push(Registration(ptr));
+        }
         Ok(())
     }
 }
@@ -243,5 +269,33 @@ impl FilePages {
 
     pub(super) fn bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_cuts_keep_whole_experts_and_pages() {
+        let chunk = 64 << 20;
+        let page = page_size().unwrap();
+        let end = 4 * chunk;
+        let mut pages = AnonymousPages::new(end).unwrap();
+        pages
+            .split_at_experts(
+                [
+                    0,
+                    chunk - page,
+                    chunk + 256,
+                    chunk + page,
+                    2 * chunk,
+                    3 * chunk,
+                    end,
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+        assert_eq!(pages.cuts, [chunk + page, 3 * chunk]);
     }
 }

@@ -295,6 +295,7 @@ impl HostExperts {
             if used >= 1 << 30
                 && let Ok(mut pages) = super::file_pages::AnonymousPages::new(used)
             {
+                pages.split_at_experts(placements.iter().map(|p| p.offset))?;
                 let slots = populate(&placements, pages.as_mut_slice())?;
                 // A failed registration drops the mapping before retrying
                 // with the original HIP allocator and the same placement.

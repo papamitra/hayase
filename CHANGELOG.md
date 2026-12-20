@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 startup.** Hayase registers large host expert caches in smaller groups to reduce the risk of GPU queue evictions during model loading.
+
 - **R9700 diagnostics.** Use `tools/trace-kfd.bt` with the optional `--timeline` output of `tools/session_bench.py` to correlate GPU queue evictions with pauses in streamed responses. The timeline records timing and process metadata only.
 
 - **R9700 expert cache.** Batches of up to 512 tokens now reuse idle prefill VRAM for expert weights by default. Larger batches reclaim the space. This can change generated text. Set `HAYASE_PREFILL_LOAN=0` to disable it.
