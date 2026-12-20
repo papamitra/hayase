@@ -347,7 +347,7 @@ impl PackedMatvec {
         let hidden = tokens * width * size_of::<f32>();
         self.prefill = Some(PrefillScratch {
             #[cfg(feature = "hip")]
-            loan_rows: (tokens > 512 && std::env::var("HAYASE_PREFILL_LOAN").as_deref() == Ok("1"))
+            loan_rows: (tokens > 512 && std::env::var("HAYASE_PREFILL_LOAN").as_deref() != Ok("0"))
                 .then_some(512),
             #[cfg(feature = "hip")]
             loan_active: false,
@@ -1993,7 +1993,11 @@ mod tests {
             RoutedCacheProfile::default(),
             4 * stride,
         )?;
-        gpu.prefill.as_mut().unwrap().loan_rows = Some(512);
+        if std::env::var("HAYASE_PREFILL_LOAN").as_deref() == Ok("0") {
+            assert_eq!(gpu.prefill.as_ref().unwrap().loan_rows, None);
+            gpu.prefill.as_mut().unwrap().loan_rows = Some(512);
+        }
+        assert_eq!(gpu.prefill.as_ref().unwrap().loan_rows, Some(512));
         for n in [512, 3, 513, 1, 1024, 512] {
             let actual = run_fixture(&mut gpu, &model, &input[..n * 32])?;
             assert_eq!(actual, expected[..n * 32]);
