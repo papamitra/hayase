@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Muse-Glimmer accepts `store: false` in OpenAI-compatible requests. Requests to store completions (`store: true`) return HTTP 400.
+
 ## 0.5.1 (2026-12-20)
 
 - **Faster long prompts on GB10.** After 8,192 tokens, Muse-Glimmer shares attention data across four input positions during wide prefill and overlaps memory reads with computation. It still attends to the full history in global layers and uses up to 256 MiB of extra workspace.

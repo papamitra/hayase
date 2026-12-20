@@ -30,6 +30,8 @@ struct Request {
     top_p: Option<f64>,
     top_k: Option<usize>,
     seed: Option<u64>,
+    // OpenAI clients may explicitly opt out of storing completions.
+    store: Option<bool>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
 }
@@ -85,7 +87,8 @@ async fn conversation(
 async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Http<Response> {
     api.auth(&headers)?;
     let stream = req.stream.unwrap_or(false);
-    if (!stream && req.stream_options.is_some())
+    if req.store == Some(true)
+        || (!stream && req.stream_options.is_some())
         || chat != req.messages.is_some()
         || chat == req.prompt.is_some()
         || (!chat && req.reasoning_effort.is_some())
@@ -423,6 +426,55 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     }
     runtime.block_on(server)??;
     Ok(())
+}
+
+#[test]
+fn chat_store_dispatch() {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, mut rx) = mpsc::channel(1);
+            let api = Api {
+                max_output: 16384,
+                edited: false,
+                bearer: "Bearer test".into(),
+                slot: Arc::new(Semaphore::new(1)),
+                tx,
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer test".parse().unwrap());
+            tokio::spawn(async move {
+                let Job(req, reply, _) = rx.recv().await.unwrap();
+                assert_eq!(req.store, Some(false));
+                reply.send(Ok(json!({"choices":[]}))).await.unwrap();
+            });
+            for store in [true, false] {
+                let req = serde_json::from_value(json!({
+                    "messages":[{"role":"user","content":"test"}],
+                    "store":store, "stream":true, "stream_options":{"include_usage":true}
+                }))
+                .unwrap();
+                let result = conversation(State(api.clone()), headers.clone(), Json(req)).await;
+                if store {
+                    assert_eq!(result.unwrap_err(), StatusCode::BAD_REQUEST);
+                } else {
+                    assert_eq!(result.unwrap().status(), StatusCode::OK);
+                }
+            }
+        });
+}
+
+#[test]
+fn chat_store_option() {
+    let mut body = json!({"messages":[{"role":"user","content":"test"}],"stream":true});
+    for value in [Value::Null, json!(false), json!(true)] {
+        body["store"] = value.clone();
+        let request: Request = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(request.store, value.as_bool());
+    }
+    body["store"] = json!("false");
+    assert!(serde_json::from_value::<Request>(body).is_err());
 }
 
 #[test]
