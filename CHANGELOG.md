@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Muse-Glimmer queues up to two requests for up to 60 seconds while another request runs. HTTP 429 responses now include a reason and a retry delay.
+
 ## 0.5.2 (2026-12-20)
 
 - Muse-Glimmer accepts `store: false` in OpenAI-compatible requests. Requests to store completions (`store: true`) return HTTP 400.

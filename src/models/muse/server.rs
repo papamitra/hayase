@@ -14,6 +14,7 @@ use std::{ffi::OsStr, path::Path, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
+const WAITING: usize = 2;
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -48,6 +49,7 @@ struct Api {
     edited: bool,
     bearer: Arc<str>,
     slot: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
     tx: mpsc::Sender<Job>,
 }
 impl Api {
@@ -62,7 +64,18 @@ impl Api {
     }
 }
 async fn health(State(api): State<Api>) -> Json<Value> {
-    Json(json!({"status":"ok","uncensor":api.edited,"busy":api.slot.available_permits()==0}))
+    let queued = WAITING - api.waiting.available_permits();
+    Json(
+        json!({"status":"ok","uncensor":api.edited,"busy":api.slot.available_permits()==0 || queued>0,"queued":queued}),
+    )
+}
+fn busy(message: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("retry-after", "2")],
+        Json(json!({"error":{"type":"rate_limit_error","message":message}})),
+    )
+        .into_response()
 }
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
@@ -100,10 +113,22 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let guard = api
-        .slot
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    // Only the worker owns the inference permit. A cancelled waiter drops
+    // its queue permit without ever submitting a job to the GPU.
+    let Ok(waiter) = api.waiting.try_acquire() else {
+        return Ok(busy("Inference queue full"));
+    };
+    let guard = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        api.slot.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(guard)) => guard,
+        Ok(Err(_)) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => return Ok(busy("Inference queue timeout")),
+    };
+    drop(waiter);
     let (tx, mut rx) = mpsc::channel(32);
     api.tx
         .send(Job(req, tx, guard))
@@ -392,6 +417,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
         edited: edit_path.is_some(),
         bearer: format!("Bearer {key}").into(),
         slot: Arc::new(Semaphore::new(1)),
+        waiting: Arc::new(Semaphore::new(WAITING)),
         tx,
     };
     let app = Router::new()
@@ -429,8 +455,57 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
 }
 
 #[test]
+fn queue_serializes_requests_and_releases_cancelled_waiters() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, mut rx) = mpsc::channel(1);
+            let api = Api {
+                max_output: 8,
+                edited: false,
+                bearer: "Bearer test".into(),
+                slot: Arc::new(Semaphore::new(1)),
+                waiting: Arc::new(Semaphore::new(WAITING)),
+                tx,
+            };
+            let submit = |id: u64| {
+                let mut headers = HeaderMap::new();
+                headers.insert("authorization", "Bearer test".parse().unwrap());
+                let req = Request {
+                    prompt: Some(id.to_string()),
+                    ..Default::default()
+                };
+                tokio::spawn(dispatch(api.clone(), headers, req, false))
+            };
+            let running = api.slot.clone().acquire_owned().await.unwrap();
+            let cancelled = submit(1);
+            let queued = submit(2);
+            while api.waiting.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+            let full = submit(3).await.unwrap().unwrap();
+            assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(full.headers()["retry-after"], "2");
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            assert_eq!(api.waiting.available_permits(), 1);
+            assert!(rx.try_recv().is_err());
+            drop(running);
+            let Job(req, reply, guard) = rx.recv().await.unwrap();
+            assert_eq!(req.prompt.as_deref(), Some("2"));
+            reply.send(Ok(json!({}))).await.unwrap();
+            assert_eq!(queued.await.unwrap().unwrap().status(), StatusCode::OK);
+            drop(guard);
+            assert_eq!(api.waiting.available_permits(), WAITING);
+        });
+}
+
+#[test]
 fn chat_store_dispatch() {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
         .block_on(async {
@@ -440,6 +515,7 @@ fn chat_store_dispatch() {
                 edited: false,
                 bearer: "Bearer test".into(),
                 slot: Arc::new(Semaphore::new(1)),
+                waiting: Arc::new(Semaphore::new(WAITING)),
                 tx,
             };
             let mut headers = HeaderMap::new();
