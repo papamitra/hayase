@@ -259,6 +259,12 @@ extern "C" int ds_gpu_event_query(void* event, bool* ready) {
     return status == RUNTIME(ErrorNotReady) ? RUNTIME(Success) : status;
 }
 
+#if defined(__HIP__)
+extern "C" int ds_gpu_loan_fence() {
+    return hipDeviceSynchronize();
+}
+#endif
+
 extern "C" int ds_gpu_default_stream_wait() {
     return RUNTIME(StreamSynchronize)(0);
 }

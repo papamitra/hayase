@@ -242,6 +242,8 @@ struct Layer {
     prior: Vec<u8>,
     #[cfg(feature = "cuda")]
     prior_min_routes: usize,
+    #[cfg(feature = "hip")]
+    loan: Option<*mut c_void>,
     start: usize,
     layout: Layout,
     slots: usize,
@@ -259,6 +261,8 @@ impl Layer {
             prior: Vec::new(),
             #[cfg(feature = "cuda")]
             prior_min_routes: 0,
+            #[cfg(feature = "hip")]
+            loan: None,
             start,
             by_expert: vec![None; layout.experts],
             layout,
@@ -299,6 +303,44 @@ pub(super) struct RoutedWeights {
     eviction: Eviction,
     profile_placement: bool,
     pub(super) global_order: Option<Vec<(usize, usize)>>,
+}
+
+#[cfg(feature = "hip")]
+impl RoutedWeights {
+    // Only change ownership between MoE batches. The caller fences both
+    // streams before exposing any bytes to the other use.
+    pub(super) fn lend(&mut self, start: *mut c_void, bytes: usize) -> usize {
+        let stride_sum: usize = self.layers.iter().map(|b| b.layout.stride).sum();
+        let per_layer = bytes.checked_div(stride_sum).unwrap_or(0);
+        let mut used = 0;
+        for bank in &mut self.layers {
+            debug_assert!(bank.loan.is_none());
+            let extra = per_layer.min(bank.layout.experts - bank.slots);
+            if extra == 0 || bank.slots == 0 {
+                continue;
+            }
+            bank.loan = Some(start.wrapping_byte_add(used));
+            used += bank.layout.stride * extra;
+            bank.free
+                .extend((bank.slots..bank.slots + extra).rev().map(|slot| (slot, 0)));
+        }
+        used
+    }
+
+    pub(super) fn reclaim(&mut self) {
+        for bank in &mut self.layers {
+            if bank.loan.take().is_none() {
+                continue;
+            }
+            bank.free.retain(|&(slot, _)| slot < bank.slots);
+            bank.oldest.retain(|&(_, slot, _)| slot < bank.slots);
+            for entry in &mut bank.by_expert {
+                if entry.is_some_and(|(slot, _)| slot >= bank.slots) {
+                    *entry = None;
+                }
+            }
+        }
+    }
 }
 
 impl RoutedWeights {
@@ -621,12 +663,17 @@ impl RoutedWeights {
             bank.by_expert[evicted] = None;
             (slot, false, age)
         };
-        let offset = bank.start + slot * bank.layout.stride;
+        let base = self.memory.at(bank.start + slot * bank.layout.stride);
+        #[cfg(feature = "hip")]
+        let base = if slot < bank.slots {
+            base
+        } else {
+            bank.loan
+                .expect("borrowed slot must have a backing buffer")
+                .wrapping_byte_add((slot - bank.slots) * bank.layout.stride)
+        };
         Some(Claim {
-            addresses: bank
-                .layout
-                .offsets
-                .map(|part| self.memory.at(offset + part)),
+            addresses: bank.layout.offsets.map(|part| base.wrapping_byte_add(part)),
             sizes: bank.layout.sizes,
             layer,
             expert,

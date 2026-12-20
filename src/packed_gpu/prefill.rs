@@ -168,7 +168,16 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(feature = "hip")]
+unsafe extern "C" {
+    fn ds_gpu_loan_fence() -> i32;
+}
+
 pub(super) struct PrefillScratch {
+    #[cfg(feature = "hip")]
+    loan_rows: Option<usize>,
+    #[cfg(feature = "hip")]
+    loan_active: bool,
     slots: Buffer,
     scales: Buffer,
     input: Buffer,
@@ -275,12 +284,46 @@ pub(crate) enum SharedExpertEdit<'a> {
 }
 
 impl PackedMatvec {
+    // Single request only. The prefix holds all contribution slots for
+    // short batches, including the shared expert. Long prompts take back
+    // the tail before even the early shared projection can write to it.
+    #[cfg(feature = "hip")]
+    fn resize_loan(&mut self, rows: usize) -> io::Result<()> {
+        let (Some(b), Some(cache)) = (&mut self.prefill, &mut self.routed) else {
+            return Ok(());
+        };
+        let Some(limit) = b.loan_rows else {
+            return Ok(());
+        };
+        let lend = rows <= limit;
+        if lend == b.loan_active {
+            return Ok(());
+        }
+        check("prefill loan ownership fence", unsafe {
+            ds_gpu_loan_fence()
+        })?;
+        if lend {
+            let offset = b.contributions.bytes / b.tokens * limit;
+            let bytes = cache.lend(b.contributions.at(offset), b.contributions.bytes - offset);
+            if bytes == 0 {
+                b.loan_rows = None;
+                return Ok(());
+            }
+        } else {
+            cache.reclaim();
+        }
+        b.loan_active = lend;
+        Ok(())
+    }
+
     pub(crate) fn reserve_prefill(
         &mut self,
         tokens: usize,
         dim: usize,
         q8: bool,
     ) -> io::Result<()> {
+        #[cfg(feature = "hip")]
+        self.resize_loan(usize::MAX)?;
         if tokens == 1 && !q8 {
             self.prefill = None;
             return Ok(());
@@ -293,6 +336,11 @@ impl PackedMatvec {
         let token_values = tokens * dim * size_of::<f32>();
         let hidden = tokens * width * size_of::<f32>();
         self.prefill = Some(PrefillScratch {
+            #[cfg(feature = "hip")]
+            loan_rows: (tokens > 512 && std::env::var("HAYASE_PREFILL_LOAN").as_deref() == Ok("1"))
+                .then_some(512),
+            #[cfg(feature = "hip")]
+            loan_active: false,
             slots: Buffer::new(tokens * routes * size_of::<PrefillUse>())?,
             scales: Buffer::new(tokens * routes * size_of::<f32>())?,
             input: Buffer::new(token_values)?,
@@ -545,6 +593,10 @@ impl PackedMatvec {
         {
             return Err(io::Error::other("invalid prefill MoE batch"));
         }
+        #[cfg(feature = "hip")]
+        self.resize_loan(n)?;
+        #[cfg(feature = "hip")]
+        let batch = self.prefill.as_ref().unwrap();
         let buffers = batch.work_buffers(input);
         let chunk = batch.chunk;
         let dim = batch.dim;
@@ -1869,36 +1921,7 @@ mod tests {
         let input = (0..16384 * 32)
             .map(|i| ((i * 13 % 113) as f32 - 55.) / 127.)
             .collect::<Vec<_>>();
-        let mut run = |input: &[f32]| {
-            let n = input.len() / 32;
-            let uses = (0..7)
-                .flat_map(|slot| {
-                    (0..n).map(move |i| PrefillUse {
-                        token: i as u32,
-                        slot: (i * 7 + slot) as u32,
-                        scale: 0.25,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let experts = (0usize..7)
-                .map(|i| PrefillExpert {
-                    expert: Expert {
-                        sources: ["gate", "up", "down"].map(|name| (name, (i % 6 * 32) as u64)),
-                        routed: i.checked_sub(1).map(|id| (0, id)),
-                        scale: 1.,
-                    },
-                    uses: i * n..(i + 1) * n,
-                })
-                .collect::<Vec<_>>();
-            gpu.sum_prefill_experts(
-                &model,
-                ExpertInputs::Host(input),
-                &uses,
-                &experts,
-                None,
-                None,
-            )
-        };
+        let mut run = |input: &[f32]| run_fixture(&mut gpu, &model, input);
         let full = run(&input)?;
         assert!(full.iter().any(|&v| v != 0.));
         for (part, expected) in input
@@ -1907,6 +1930,71 @@ mod tests {
         {
             assert_eq!(run(part)?, expected);
         }
+        Ok(())
+    }
+
+    fn run_fixture(gpu: &mut PackedMatvec, model: &Gguf, input: &[f32]) -> io::Result<Vec<f32>> {
+        let n = input.len() / 32;
+        let uses = (0..7)
+            .flat_map(|slot| {
+                (0..n).map(move |i| PrefillUse {
+                    token: i as u32,
+                    slot: (i * 7 + slot) as u32,
+                    scale: 0.25,
+                })
+            })
+            .collect::<Vec<_>>();
+        let experts = (0usize..7)
+            .map(|i| PrefillExpert {
+                expert: Expert {
+                    sources: ["gate", "up", "down"].map(|name| (name, (i % 6 * 32) as u64)),
+                    routed: i.checked_sub(1).map(|id| (0, id)),
+                    scale: 1.,
+                },
+                uses: i * n..(i + 1) * n,
+            })
+            .collect::<Vec<_>>();
+        gpu.sum_prefill_experts(
+            model,
+            ExpertInputs::Host(input),
+            &uses,
+            &experts,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn prefill_loan_reclaims_before_wide_batches() -> io::Result<()> {
+        use crate::packed_gpu::{RoutedCacheProfile, RoutedWeights, resident::ALIGNMENT};
+        let model = q8_fixture("loan")?;
+        let mut gpu = PackedMatvec::new(4096, 32, 32)?.with_expert_scratch(32, 4096, 7)?;
+        gpu.reserve_prefill(1024, 32, true)?;
+        let input = (0..1024 * 32)
+            .map(|i| ((i * 13 % 113) as f32 - 55.) / 127.)
+            .collect::<Vec<_>>();
+        let expected = run_fixture(&mut gpu, &model, &input)?;
+        let stride = 3 * (32usize * 34).next_multiple_of(ALIGNMENT);
+        gpu.routed = RoutedWeights::new(
+            &model,
+            &[["gate", "up", "down"]],
+            RoutedCacheProfile::default(),
+            4 * stride,
+        )?;
+        gpu.prefill.as_mut().unwrap().loan_rows = Some(512);
+        for n in [512, 3, 513, 1, 1024, 512] {
+            let actual = run_fixture(&mut gpu, &model, &input[..n * 32])?;
+            assert_eq!(actual, expected[..n * 32]);
+            assert_eq!(
+                gpu.routed.as_ref().unwrap().claimable_slots(0),
+                if n <= 512 { 6 } else { 4 }
+            );
+        }
+        gpu.reserve_prefill(512, 32, true)?;
+        assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), 4);
+        assert_eq!(run_fixture(&mut gpu, &model, &input[..96])?, expected[..96]);
         Ok(())
     }
 

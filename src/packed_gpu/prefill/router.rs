@@ -136,6 +136,8 @@ impl PackedMatvec {
         rows: usize,
         strength: f32,
     ) -> io::Result<()> {
+        #[cfg(feature = "hip")]
+        self.resize_loan(rows)?;
         let b = self.prefill.as_ref().unwrap();
         let buffers = b.work_buffers(self.residual_hidden(0));
         let stride = b.routes * b.dim;

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Experimental R9700 expert cache.** Set `HAYASE_PREFILL_LOAN=1` to reuse idle prefill VRAM for expert weights in batches of up to 512 tokens. Larger batches reclaim the space. This can change generated text and is off by default.
+
 - **DeepSeek on R9700.** Short expert batches can start computing as soon as the gate and up weights arrive from the SSD staging buffer. The final projection still waits for its own weights.
   Shared experts reuse Q5_K weights across two to six positions during speculative verification, reducing repeated reads.
   Hayase combines contiguous expert transfers from RAM and starts computing the first group while the last two experts transfer in larger batches.
