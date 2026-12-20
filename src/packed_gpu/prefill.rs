@@ -246,6 +246,16 @@ struct WorkBuffers {
 }
 
 impl PrefillScratch {
+    // Index scoring can run before the next MoE batch reclaims the tail.
+    // Its output size depends on context length as well as query count.
+    fn index_scratch_bytes(&self) -> usize {
+        #[cfg(feature = "hip")]
+        if self.loan_active {
+            return self.contributions.bytes / self.tokens * self.loan_rows.unwrap();
+        }
+        self.contributions.bytes
+    }
+
     fn work_buffers(&self, input: *const c_void) -> WorkBuffers {
         WorkBuffers {
             input,
@@ -1992,6 +2002,13 @@ mod tests {
                 if n <= 512 { 6 } else { 4 }
             );
         }
+        // Six queries need 144000 floats, crossing the loan at 114688.
+        let bank = crate::packed_gpu::IndexKeys::reserve(24000, false)?;
+        bank.store_batch(&mut gpu, 0, &vec![0.25; 24000 * 128])?;
+        let scores =
+            bank.score_batch(&mut gpu, &vec![0.5; 6 * 4096], &[1.; 6 * 32], 24000.into())?;
+        assert!(scores.iter().all(|&x| x == 512.));
+        assert_eq!(run_fixture(&mut gpu, &model, &input[..96])?, expected[..96]);
         gpu.reserve_prefill(512, 32, true)?;
         assert_eq!(gpu.routed.as_ref().unwrap().claimable_slots(0), 4);
         assert_eq!(run_fixture(&mut gpu, &model, &input[..96])?, expected[..96]);
@@ -3374,7 +3391,7 @@ impl PackedMatvec {
             .ok_or_else(|| io::Error::other("missing index scratch"))?;
         let (query, weights) = (scratch.output.address, scratch.input.address);
         let dst = scratch.contributions.address;
-        let batch = (scratch.contributions.bytes / size_of::<f32>()) / rows;
+        let batch = (scratch.index_scratch_bytes() / size_of::<f32>()) / rows;
         if batch == 0 {
             return Err(io::Error::other("index scores exceed scratch"));
         }
