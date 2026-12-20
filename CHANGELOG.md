@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.1 (2026-12-20)
+
 - **Faster long prompts on GB10.** After 8,192 tokens, Muse-Glimmer shares attention data across four input positions during wide prefill and overlaps memory reads with computation. It still attends to the full history in global layers and uses up to 256 MiB of extra workspace.
 
 - **256K context for Muse-Glimmer on GB10.** Chat and completions now support up to 262,144 tokens across input and output. DFlash-2 retains a bounded history, so its memory use stays nearly constant on long prompts. The image budget remains 8,192 tokens per request. Set `HAYASE_MUSE_MAX_OUTPUT` to cap server responses separately.
