@@ -1,6 +1,8 @@
 #[cfg(feature = "hip")]
 pub(super) mod gemm;
 mod router;
+#[cfg(feature = "hip")]
+mod shared;
 #[cfg(test)]
 use super::ds_gpu_upload;
 #[cfg(feature = "hip")]
@@ -174,6 +176,8 @@ unsafe extern "C" {
 }
 
 pub(super) struct PrefillScratch {
+    #[cfg(feature = "hip")]
+    worker: Option<shared::Worker>,
     #[cfg(feature = "hip")]
     loan_rows: Option<usize>,
     #[cfg(feature = "hip")]
@@ -354,6 +358,12 @@ impl PackedMatvec {
             slots: Buffer::new(tokens * routes * size_of::<PrefillUse>())?,
             scales: Buffer::new(tokens * routes * size_of::<f32>())?,
             input: Buffer::new(token_values)?,
+            #[cfg(feature = "hip")]
+            worker: if q8 && tokens >= 2 {
+                shared::Worker::new(width).ok()
+            } else {
+                None
+            },
             gate: Buffer::new(hidden)?,
             up: Buffer::new(hidden)?,
             contributions: Buffer::new(token_values * routes)?,
@@ -444,7 +454,11 @@ impl PackedMatvec {
 
     pub(crate) fn prefill_bytes(&self) -> usize {
         self.prefill.as_ref().map_or(0, |batch| {
-            batch.slots.bytes
+            #[cfg(feature = "hip")]
+            let side = batch.worker.as_ref().map_or(0, shared::Worker::bytes);
+            #[cfg(feature = "cuda")]
+            let side = 0;
+            side + batch.slots.bytes
                 + batch.scales.bytes
                 + batch.input.bytes
                 + batch.gate.bytes
@@ -815,6 +829,20 @@ impl PackedMatvec {
             self.upload_expert_routes(&buffers, uses, n)?;
             0
         };
+        #[cfg(feature = "hip")]
+        let pending = if verification
+            && next == 0
+            && experts[0].uses == (0..n)
+            && matches!(&edit_shared, Some(SharedExpertEdit::Device(s)) if *s==0.)
+        {
+            let pending = self.start_shared_window(model, &experts[0].expert, buffers, n)?;
+            if pending.is_some() {
+                next = 1;
+            }
+            pending
+        } else {
+            None
+        };
         while next < experts.len() {
             #[cfg(feature = "cuda")]
             if let Some(plan) = &mut direct_plan
@@ -929,6 +957,10 @@ impl PackedMatvec {
                     None => {}
                 }
             }
+        }
+        #[cfg(feature = "hip")]
+        if let Some(pending) = pending {
+            pending.join()?;
         }
         if let Some((slot, rx)) = cpu {
             let values = rx

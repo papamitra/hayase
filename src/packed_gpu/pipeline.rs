@@ -6,10 +6,10 @@ use super::{
     ds_gpu_stream_sync, ds_gpu_upload_async, resident::host_available,
 };
 
-struct CopyStream(*mut c_void);
+pub(super) struct CopyStream(pub(super) *mut c_void);
 
 impl CopyStream {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         let mut stream = std::ptr::null_mut();
         check("create weight copy stream", unsafe {
             ds_gpu_stream_create(&mut stream)

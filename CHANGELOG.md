@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 decode.** DeepSeek can run the resident shared expert alongside routed experts during verification of two to four positions. Detailed kernel profiling and shared-expert output edits use the serial path.
+
 - **R9700 prefill.** DeepSeek processes up to 16 query positions together during attention to reduce kernel launches on long prompts.
 
 ## 0.5.4 (2026-12-20)

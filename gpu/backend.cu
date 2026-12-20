@@ -2371,3 +2371,47 @@ extern "C" int ds_gpu_expert_half(unsigned kind, const uint8_t* weights, _Float1
     return hipGetLastError();
 }
 #endif
+
+#if defined(__HIP__)
+// Inputs and slot destinations are fixed before submission. Only the
+// intermediate activation belongs to the side stream.
+extern "C" int ds_gpu_shared_window(void* stream, void* ready, void* done,
+    const uint8_t* gate, const uint8_t* up, const uint8_t* down, const void* input,
+    float* tmp, float* out, const PrefillExpertUse* uses, unsigned width, unsigned dim,
+    unsigned n, unsigned kind) {
+    if (n < 2 || n > 4 || !width || !dim || (kind != 8 && kind != 13))
+        return hipErrorInvalidValue;
+    auto s = static_cast<hipStream_t>(stream);
+    auto status = hipStreamWaitEvent(s, static_cast<hipEvent_t>(ready), 0);
+    if (status != hipSuccess) return status;
+    if (kind == 8) {
+        auto run = [&](bool is_down, const uint8_t* a, const uint8_t* b,
+                       const ExpertQ8Block* x, float* y, unsigned r, unsigned c) {
+            auto submit = [&](auto kernel, dim3 grid) {
+                kernel<<<grid, Threads, 0, s>>>(a, b, x, y, uses, r, c, n, is_down);
+            };
+            dispatch_prefill_expert<8, 32, 34>(a, b, x, y, uses, r, c, n, is_down, nullptr, 0, submit);
+            return hipGetLastError();
+        };
+        status = run(false, gate, up, static_cast<const ExpertQ8Block*>(input), tmp, width, dim);
+        if (status != hipSuccess) return status;
+        auto* hidden = reinterpret_cast<ExpertQ8Block*>(tmp + 4 * width);
+        const unsigned blocks = width / Q8Width;
+        quantize_expert_q8<true><<<dim3((blocks - 1) / Q8Waves + 1, n), Threads, 0, s>>>(tmp, hidden, blocks);
+        status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        status = run(true, down, nullptr, hidden, out, dim, width);
+    } else {
+        shared_q5k<4, 1, true><<<width, Threads, 0, s>>>(gate, up, static_cast<const float*>(input),
+            tmp, uses, dim, n);
+        status = hipGetLastError();
+        if (status != hipSuccess) return status;
+        const dim3 grid((dim - 1) / WavesPerBlock + 1, (n + 1) / 2);
+        packed_prefill_down_wave32<13, 256, 176><<<grid, Threads, 0, s>>>(
+            down, tmp, out, uses, dim, width, n);
+        status = hipGetLastError();
+    }
+    if (status != hipSuccess) return status;
+    return hipEventRecord(static_cast<hipEvent_t>(done), s);
+}
+#endif
