@@ -1,5 +1,6 @@
 //! One resident GPU session, accessed only by its owning thread.
 use super::{LIMIT, Prefix, Result, Session, Tokenizer, V, chat, encode};
+use crate::models::request_queue::RequestQueue;
 use axum::{
     Json, Router,
     extract::State,
@@ -11,10 +12,9 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{ffi::OsStr, path::Path, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
-const WAITING: usize = 2;
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -52,8 +52,7 @@ struct Api {
     max_output: usize,
     edited: bool,
     bearer: Arc<str>,
-    slot: Arc<Semaphore>,
-    waiting: Arc<Semaphore>,
+    queue: RequestQueue,
     tx: mpsc::Sender<Job>,
 }
 impl Api {
@@ -68,18 +67,9 @@ impl Api {
     }
 }
 async fn health(State(api): State<Api>) -> Json<Value> {
-    let queued = WAITING - api.waiting.available_permits();
     Json(
-        json!({"status":"ok","uncensor":api.edited,"busy":api.slot.available_permits()==0 || queued>0,"queued":queued}),
+        json!({"status":"ok","uncensor":api.edited,"busy":api.queue.busy(),"queued":api.queue.queued()}),
     )
-}
-fn busy(message: &str) -> Response {
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        [("retry-after", "2")],
-        Json(json!({"error":{"type":"rate_limit_error","message":message}})),
-    )
-        .into_response()
 }
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
@@ -120,22 +110,10 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // Only the worker owns the inference permit. A cancelled waiter drops
-    // its queue permit without ever submitting a job to the GPU.
-    let Ok(waiter) = api.waiting.try_acquire() else {
-        return Ok(busy("Inference queue full"));
+    let guard = match api.queue.acquire().await {
+        Ok(guard) => guard,
+        Err(response) => return Ok(response),
     };
-    let guard = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        api.slot.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(guard)) => guard,
-        Ok(Err(_)) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        Err(_) => return Ok(busy("Inference queue timeout")),
-    };
-    drop(waiter);
     let (tx, mut rx) = mpsc::channel(32);
     api.tx
         .send(Job(req, tx, guard))
@@ -423,8 +401,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
         max_output,
         edited: edit_path.is_some(),
         bearer: format!("Bearer {key}").into(),
-        slot: Arc::new(Semaphore::new(1)),
-        waiting: Arc::new(Semaphore::new(WAITING)),
+        queue: RequestQueue::new(),
         tx,
     };
     let app = Router::new()
@@ -473,8 +450,7 @@ fn queue_serializes_requests_and_releases_cancelled_waiters() {
                 max_output: 8,
                 edited: false,
                 bearer: "Bearer test".into(),
-                slot: Arc::new(Semaphore::new(1)),
-                waiting: Arc::new(Semaphore::new(WAITING)),
+                queue: RequestQueue::new(),
                 tx,
             };
             let submit = |id: u64| {
@@ -486,10 +462,10 @@ fn queue_serializes_requests_and_releases_cancelled_waiters() {
                 };
                 tokio::spawn(dispatch(api.clone(), headers, req, false))
             };
-            let running = api.slot.clone().acquire_owned().await.unwrap();
+            let running = api.queue.acquire().await.unwrap();
             let cancelled = submit(1);
             let queued = submit(2);
-            while api.waiting.available_permits() != 0 {
+            while api.queue.queued() != 2 {
                 tokio::task::yield_now().await;
             }
             let full = submit(3).await.unwrap().unwrap();
@@ -497,7 +473,7 @@ fn queue_serializes_requests_and_releases_cancelled_waiters() {
             assert_eq!(full.headers()["retry-after"], "2");
             cancelled.abort();
             assert!(cancelled.await.unwrap_err().is_cancelled());
-            assert_eq!(api.waiting.available_permits(), 1);
+            assert_eq!(api.queue.queued(), 1);
             assert!(rx.try_recv().is_err());
             drop(running);
             let Job(req, reply, guard) = rx.recv().await.unwrap();
@@ -505,7 +481,7 @@ fn queue_serializes_requests_and_releases_cancelled_waiters() {
             reply.send(Ok(json!({}))).await.unwrap();
             assert_eq!(queued.await.unwrap().unwrap().status(), StatusCode::OK);
             drop(guard);
-            assert_eq!(api.waiting.available_permits(), WAITING);
+            assert_eq!(api.queue.queued(), 0);
         });
 }
 
@@ -521,8 +497,7 @@ fn chat_store_dispatch() {
                 max_output: 16384,
                 edited: false,
                 bearer: "Bearer test".into(),
-                slot: Arc::new(Semaphore::new(1)),
-                waiting: Arc::new(Semaphore::new(WAITING)),
+                queue: RequestQueue::new(),
                 tx,
             };
             let mut headers = HeaderMap::new();

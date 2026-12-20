@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- Mistral 5 NanoもMuse-Glimmerと同様に、最大2件の要求を最長60秒まで順番待ちにする。HTTP 429を返す場合は理由と再試行までの待ち時間を通知する。
+
 - Muse-GlimmerでSillyTavernが送る `frequency_penalty: 0`、`presence_penalty: 0`、`n: 1` を受け付けるようにした。ゼロ以外のペナルティと複数応答には未対応。
 
 - R9700でGSQ-1.75の先頭ファイル名が配布時と同じなら、`--config auto` は通常配置のGSQ設定を選ぶ。DSparkの閾値は0.30。入力時に一部の経路を省略するため、生成内容が変わり得る。従来の設定に戻すには `--config configs/r9700.toml` を指定する。

@@ -1,6 +1,7 @@
 //! One resident GPU session, owned by the launch thread. No request logging.
 mod sampling;
 use super::*;
+use crate::models::request_queue::RequestQueue;
 use axum::{
     Json, Router,
     extract::State,
@@ -20,7 +21,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 const MODEL: &str = "hayase-nemochonk-nano-95b-a7b";
 
@@ -28,7 +29,7 @@ struct Api {
     key: String,
     tokenizer: Tekken,
     worker: mpsc::Sender<Job>,
-    slot: Arc<Semaphore>,
+    queue: RequestQueue,
     serial: AtomicU64,
     edited: bool,
 }
@@ -140,7 +141,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 async fn health(State(api): State<Arc<Api>>) -> Json<Value> {
     Json(
-        json!({"status":"ok","model":MODEL,"busy":api.slot.available_permits()==0,"uncensor":api.edited,"context":SERVER_CONTEXT}),
+        json!({"status":"ok","model":MODEL,"busy":api.queue.busy(),"queued":api.queue.queued(),"uncensor":api.edited,"context":SERVER_CONTEXT}),
     )
 }
 async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Response {
@@ -157,9 +158,6 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     if req["model"] != MODEL {
         return error(StatusCode::NOT_FOUND, "Unknown NC model");
     }
-    let Ok(permit) = api.slot.clone().try_acquire_owned() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "NC busy");
-    };
     let settings = match sampling::parse(&req) {
         Ok(value) => value,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -181,6 +179,10 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     if limit == 0 {
         return error(StatusCode::BAD_REQUEST, "No output space");
     }
+    let permit = match api.queue.acquire().await {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
     let (tx, mut rx) = mpsc::channel(128);
     let number = api.serial.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-nc-{number}");
@@ -616,7 +618,7 @@ pub(super) fn serve(
         key: format!("Bearer {key}"),
         tokenizer,
         worker,
-        slot: Arc::new(Semaphore::new(1)),
+        queue: RequestQueue::new(),
         serial: AtomicU64::new(1),
         edited: edits.is_some(),
     });
@@ -650,6 +652,51 @@ pub(super) fn serve(
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires NC_MODEL/tekken.json only"]
+    async fn nc_chat_queue() {
+        let root = std::env::var_os("NC_MODEL").unwrap();
+        let (worker, mut jobs) = mpsc::channel(1);
+        let api = Arc::new(Api {
+            key: "Bearer test".into(),
+            tokenizer: Tekken::load(&Path::new(&root).join("tekken.json")).unwrap(),
+            worker,
+            queue: RequestQueue::new(),
+            serial: AtomicU64::new(1),
+            edited: false,
+        });
+        let submit = |limit| {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer test".parse().unwrap());
+            let req = json!({"model":MODEL,"stream":true,"max_tokens":limit,
+                "messages":[{"role":"user","content":"test"}]});
+            chat(State(api.clone()), headers, Json(req))
+        };
+        let first = submit(1).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let running = jobs.recv().await.unwrap();
+        let mut second = Box::pin(submit(2));
+        let mut third = Box::pin(submit(3));
+        for pending in [&mut second, &mut third] {
+            tokio::select! {
+                biased;
+                _ = pending => panic!("request should wait"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(health(State(api.clone())).await.0["queued"], 2);
+        let full = submit(4).await;
+        assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(full.headers()["retry-after"], "2");
+        drop(second);
+        assert_eq!(api.queue.queued(), 1);
+        assert!(jobs.try_recv().is_err());
+        drop(running);
+        assert_eq!(third.await.status(), StatusCode::OK);
+        assert_eq!(jobs.recv().await.unwrap().limit, 3);
+        assert!(!api.queue.busy());
+    }
+
     #[test]
     #[ignore = "requires GB10 and NC_MODEL"]
     fn nc_chat_resume() -> Result<()> {

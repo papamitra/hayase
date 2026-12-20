@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Mistral 5 Nano now queues up to two requests for up to 60 seconds, like Muse-Glimmer. HTTP 429 responses include a reason and a retry delay.
+
 - Muse-Glimmer now accepts SillyTavern's default `frequency_penalty: 0`, `presence_penalty: 0` and `n: 1`. Nonzero penalties and multiple responses remain unsupported.
 
 - On R9700, `--config auto` selects the standard GSQ preset for the original GSQ-1.75 first-shard filename. It uses a DSpark threshold of 0.30 and can skip prompt routes, which may change output. Use `--config configs/r9700.toml` to restore the previous behavior.
