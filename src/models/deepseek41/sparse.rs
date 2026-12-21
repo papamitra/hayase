@@ -22,7 +22,7 @@ impl Row {
     }
 
     fn select(&mut self, suffix: bool) {
-        let (floor, threshold) = if suffix { (1.18, 0.153) } else { (0.87, 0.26) };
+        let (floor, threshold) = if suffix { (1.18, 0.153) } else { (0.79, 0.29) };
         let mut total = ROUTE_SCALE;
         for _ in 0..TOP_EXPERTS - 3 {
             let mut weakest = 0;
@@ -57,7 +57,7 @@ pub(super) fn prune_prompt(
         let group = &uses[work.uses.clone()];
         let route = work.expert.routed.expect("prompt route");
         debug_assert!(route.1 < EXPERTS);
-        let available = cached(route) || group.iter().any(|u| u.scale >= 0.47);
+        let available = cached(route) || group.iter().any(|u| u.scale >= 0.50);
         for u in group {
             plan[u.token as usize].observe(u.slot as usize % STRIDE - 1, u.scale, available);
         }
