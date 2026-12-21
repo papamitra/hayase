@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 profiling.** `tools/r9700_decode_gaps.py` combines a session timeline with GPU traces to report how much transfer time overlaps inference and how much idle time overlaps SSD waits during generation.
+
 - **R9700 expert placement.** DeepSeek now fills VRAM and RAM at startup using a ranking measured on Flash 1214 UD-IQ2_XXS across six public datasets. This can change generated text. Use `--expert-profile builtin:strata-ds` to restore the previous ranking.
 
 - **R9700 GPU stalls.** Set `HAYASE_PIN_HOST_EXPERTS=1` to reduce [GPU queue evictions](https://github.com/papamitra/hayase/issues/1) when Linux moves expert cache pages. This optional setting requires enough lockable RAM for the caches and may increase startup time. It reserves at least 16 GiB of available RAM when sizing the caches to reduce memory pressure at startup.
