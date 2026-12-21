@@ -23,6 +23,18 @@ def rows(path):
         yield from csv.DictReader(f)
 
 
+def host_spans(lines):
+    """Read only the CLOCK_MONOTONIC intervals from a diagnostic log."""
+    for line in lines:
+        if line.startswith("RDT "):
+            _, name, start, end = line.split()
+            a, b = int(start), int(end)
+            if not 0 <= a <= b:
+                raise ValueError(f"invalid host timestamps for {name}")
+            if a < b:
+                yield a, b, name
+
+
 def eviction_overlap(samples, spans, start, end):
     # KFD increments evicted_ms on resume. Polling delay and ms rounding
     # shift the inferred intervals. Never subtract this estimate from TPS.
@@ -119,6 +131,7 @@ def summarize(spans, start, end, host=()):
     # Count contiguous gaps in the union of kernels, runtime and copies.
     # CPU edges may split a gap into pieces but must not reset its length.
     gpu_gaps = []
+    stage_gaps = Counter()
     gap_ns = wait_ns = 0
     measured_wait = any(kind == "cpu:finish_expert_read" for _, kind, _ in events)
     prev = start
@@ -128,6 +141,12 @@ def summarize(spans, start, end, host=()):
             gap_ns += at - prev
             if stages["finish_expert_read"]:
                 wait_ns += at - prev
+            # Different stages can overlap. Count nested instances of a single
+            # stage only once, even when the host splits a long GPU gap.
+            if at > prev:
+                for name, count in stages.items():
+                    if count:
+                        stage_gaps[name] += at - prev
         if gap_ns and ((busy and at > prev) or at == end):
             gpu_gaps.append((gap_ns, wait_ns))
             gap_ns = wait_ns = 0
@@ -195,6 +214,8 @@ def summarize(spans, start, end, host=()):
                                             if measured_wait else None))
 
     untraced = gap_summary(gpu_gaps)
+    if stage_gaps:
+        untraced["host_overlap_ms"] = {k: v / 1e6 for k, v in stage_gaps.items()}
     untraced["over_1ms"] = gap_summary([(g, w) for g, w in gpu_gaps if g > 1_000_000])
     return dict(gpu_gaps=untraced, window_ms=(end - start) / 1e6, calls=calls, kernel_gaps=kernel_gaps,
                 kernel_without_h2d_ms={k: v / 1e6 for k, v in kernel_only.items() if v},
@@ -240,10 +261,7 @@ def main():
         host = []
         if args.timing:
             with args.timing.open() as f:
-                for line in f:
-                    if line.startswith("RDT "):
-                        _, name, a, b = line.split()
-                        host.append((int(a), int(b), name))
+                host.extend(host_spans(f))
                 f.seek(0)
                 samples = [x["data"]["decode_ns"] for line in f if line.startswith("{")
                            and (x := json.loads(line)).get("event") == "summary"]

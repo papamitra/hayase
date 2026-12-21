@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **R9700 profiling.** `tools/r9700_decode_gaps.py` combines a session timeline with GPU traces to report how much transfer time overlaps inference and how much idle time overlaps SSD waits during generation.
+- **R9700 profiling.** `tools/r9700_decode_gaps.py` combines a session timeline with GPU traces to report how much transfer time overlaps inference and how much idle time overlaps SSD waits during generation. Use `tools/r9700_instrument.py --handoffs` and pass its build's log to `--stages` to separate router readback and waits before and after SSD notification.
 
 - **R9700 expert placement.** DeepSeek now fills VRAM and RAM at startup using a ranking measured on Flash 1214 UD-IQ2_XXS across six public datasets. This can change generated text. Use `--expert-profile builtin:strata-ds` to restore the previous ranking.
 

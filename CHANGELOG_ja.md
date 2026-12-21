@@ -4,7 +4,7 @@
 
 ## 未リリース
 
-- **R9700の性能分析。** `tools/r9700_decode_gaps.py` で会話の時刻記録とGPUのトレースを照合し、生成中に転送と推論が重なった時間や、GPUの空白とSSD待ちが重なった時間を集計できる。
+- **R9700の性能分析。** `tools/r9700_decode_gaps.py` で会話の時刻記録とGPUのトレースを照合し、生成中に転送と推論が重なった時間や、GPUの空白とSSD待ちが重なった時間を集計できる。`tools/r9700_instrument.py --handoffs` で作った計測版のログを `--stages` に渡すと、ルーターの読み戻しやSSDの完了通知前後の待ち時間も区別できる。
 
 - **R9700のexpert初期配置。** DeepSeekの起動時にVRAMとRAMに置くexpertを、Flash 1214 UD-IQ2_XXSで公開データ6種を処理して得た順位で選ぶようにした。生成内容が変わり得る。以前の配置に戻すには `--expert-profile builtin:strata-ds` を指定する。
 
