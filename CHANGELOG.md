@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 GPU stalls.** Set `HAYASE_PIN_HOST_EXPERTS=1` to reduce [GPU queue evictions](https://github.com/papamitra/hayase/issues/1) when Linux moves expert cache pages. This optional setting requires enough lockable RAM for the caches and may increase startup time.
+
 - **DeepSeek on R9700.** The optional `configs/r9700-sparse.toml` preset skips some expert work in long prompts and speculative verification, uses matrix instructions for full attention windows and allows a larger RAM cache. It can change generated text. The default preset is unchanged.
 
 - **R9700 decode.** DeepSeek can run the resident shared expert alongside routed experts during verification of two to four positions. Detailed kernel profiling and shared-expert output edits use the serial path.

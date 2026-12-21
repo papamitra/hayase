@@ -62,8 +62,10 @@ impl Drop for Registration {
 // Populate ordinary pages before HIP registration. Requesting huge pages
 // here can trigger substantial memory compaction during model loading.
 pub(super) struct AnonymousPages {
-    // Unregister before unmapping, also on early exit.
+    // Drop HIP registrations first, then release Linux pins before munmap,
+    // including when HIP registration fails partway through the arena.
     registrations: Vec<Registration>,
+    pins: Option<Box<io_uring::IoUring>>,
     cuts: Vec<usize>,
     mapping: Mapping,
     bytes: usize,
@@ -99,6 +101,7 @@ impl AnonymousPages {
         }
         Ok(Self {
             registrations: Vec::new(),
+            pins: None,
             cuts: Vec::new(),
             mapping,
             bytes,
@@ -108,6 +111,33 @@ impl AnonymousPages {
     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: exclusive access to the writable portion, excluding alignment padding.
         unsafe { std::slice::from_raw_parts_mut(self.mapping.address.as_ptr(), self.bytes) }
+    }
+
+    fn pin_ranges(&self) -> Vec<libc::iovec> {
+        // Keep kernel page arrays small while fitting the 108 GiB cache
+        // in one ring (at most 16,384 buffers). Unlike HIP registration,
+        // these boundaries can fall inside an expert.
+        const CHUNK: usize = 8 << 20;
+        (0..self.mapping.len)
+            .step_by(CHUNK)
+            .map(|offset| libc::iovec {
+                iov_base: self.mapping.address.as_ptr().wrapping_add(offset).cast(),
+                iov_len: CHUNK.min(self.mapping.len - offset),
+            })
+            .collect()
+    }
+
+    // HIP registration alone can leave SVM pages movable. Compaction of
+    // even a small part of this arena can evict the entire GPU queue (#1).
+    // Register the anonymous pages as long-term Linux DMA pins.
+    // The dedicated ring never submits I/O or changes the cache layout.
+    pub(super) fn pin(&mut self) -> io::Result<()> {
+        let ring = Box::new(io_uring::IoUring::new(1)?);
+        // SAFETY: the disjoint buffers cover only the private, writable
+        // mapping. The ring is owned here and drops before that mapping.
+        unsafe { ring.submitter().register_buffers(&self.pin_ranges()) }?;
+        self.pins = Some(ring);
+        Ok(())
     }
 
     // Keep the KFD DMA address tables small enough to avoid high-order
@@ -275,6 +305,24 @@ impl FilePages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_ranges_cover_the_rounded_mapping_without_overlap() {
+        let page = page_size().unwrap();
+        for bytes in [1, 8 << 20, (8 << 20) + 1] {
+            let pages = AnonymousPages::new(bytes).unwrap();
+            let buffers = pages.pin_ranges();
+            let base = pages.mapping.address.as_ptr();
+            let mut next = base;
+            for buffer in buffers {
+                assert_eq!(buffer.iov_base, next.cast());
+                assert!(buffer.iov_len > 0 && buffer.iov_len <= 1 << 30);
+                assert!(buffer.iov_len.is_multiple_of(page));
+                next = next.wrapping_add(buffer.iov_len);
+            }
+            assert_eq!(next, base.wrapping_add(bytes.next_multiple_of(page)));
+        }
+    }
 
     #[test]
     fn registration_cuts_keep_whole_experts_and_pages() {

@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **R9700のGPU停止対策。** `HAYASE_PIN_HOST_EXPERTS=1` で、Linuxがexpertキャッシュのページを移動するときの[GPUキュー退避](https://github.com/papamitra/hayase/issues/1)を抑える。既定は無効。キャッシュ分のRAMを固定できる上限が必要で、起動時間が延びる場合がある。
+
 - **R9700のDeepSeek。** 任意設定 `configs/r9700-sparse.toml` を追加。長文入力と投機検証で一部のexpertを省略し、Attentionの窓が埋まったときは行列命令でスコアを計算する。RAMキャッシュも拡大する。生成内容は変わり得る。既定設定は変更していない。
 
 - **R9700の生成。** DeepSeekで2〜4位置をまとめて検証するとき、VRAM上の共有expertと経路別expertを並列に実行する。カーネルの詳細計測時や共有expertの出力補正時は従来どおり順に実行する。

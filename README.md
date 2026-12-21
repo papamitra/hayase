@@ -77,6 +77,10 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
+If Linux moves expert pages and [the GPU queue stalls](https://github.com/papamitra/hayase/issues/1), try `HAYASE_PIN_HOST_EXPERTS=1` when launching the CLI or server. This asks Linux to pin anonymous expert caches of at least 1 GiB using `io_uring`. It is off by default. Pinned RAM cannot be reclaimed while the cache is in use, and startup may take longer.
+
+Allow enough `RLIMIT_MEMLOCK` for both the main and DSpark caches. For example, the default R9700 preset with DSpark used about 105 GiB of pins in testing with a 112 GiB process limit. Check the limit with `ulimit -l` (KiB in Bash) and actual pins under `VmPin` in `/proc/PID/status`. If pinning fails, Hayase warns and continues with the usual HIP allocation or registration for that cache. File-backed caches are unaffected.
+
 For optional refusal suppression with DeepSeek Flash 1214, use the bundled vector by adding `--uncensor assets/abl/v41-1214-mrfakename.abl` at startup.
 
 Check `GET /health` at `http://127.0.0.1:8091`. Use `HAYASE_API_KEY` as the bearer token for `/v1/models` and `/v1/chat/completions`. Thinking is on by default.

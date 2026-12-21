@@ -300,11 +300,24 @@ impl HostExperts {
                 && let Ok(mut pages) = super::file_pages::AnonymousPages::new(used)
             {
                 pages.split_at_experts(placements.iter().map(|p| p.offset))?;
+                // Pin before preload so Linux need not fault swapped pages
+                // back in under memory pressure after filling the arena.
+                let pin = std::env::var("HAYASE_PIN_HOST_EXPERTS").as_deref() == Ok("1");
+                if pin && let Err(error) = pages.pin() {
+                    eprintln!(
+                        "HAYASE_PIN_HOST_EXPERTS: cannot pin {used} bytes via io_uring ({error}). Check RLIMIT_MEMLOCK. Continuing with HIP registration only."
+                    );
+                }
                 let slots = populate(&placements, pages.as_mut_slice())?;
                 // A failed registration drops the mapping before retrying
                 // with the original HIP allocator and the same placement.
                 if let Ok(memory) = PinnedMemory::register(pages) {
                     break (slots, memory, placements.len());
+                }
+                if pin {
+                    eprintln!(
+                        "HAYASE_PIN_HOST_EXPERTS: HIP registration failed. Using the HIP allocator without Linux pins."
+                    );
                 }
             }
             match PinnedMemory::new(used) {
@@ -644,6 +657,22 @@ mod tests {
         pages.as_mut_slice().copy_from_slice(&test_bytes());
         let host = PinnedMemory::register(pages)?;
         assert_eq!(host.bytes(), 48);
+        check_upload(host)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires R9700 and io_uring fixed buffers"]
+    fn pinned_expert_upload_survives_pageout_request() -> io::Result<()> {
+        let mut pages = super::super::file_pages::AnonymousPages::new(48)?;
+        pages.pin()?;
+        pages.as_mut_slice().copy_from_slice(&test_bytes());
+        let host = PinnedMemory::register(pages)?;
+        // SAFETY: this test owns the entire anonymous page. PAGEOUT asks
+        // Linux to reclaim it without discarding its contents.
+        if unsafe { libc::madvise(host.address, host.bytes(), libc::MADV_PAGEOUT) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         check_upload(host)
     }
 
