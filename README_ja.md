@@ -75,13 +75,15 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
-R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
+R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、メモリ固定が無効のときは空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
 
 R9700の既定設定では、VRAMとRAMへのexpert初期配置に `builtin:hayase-1214` を使う。Flash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理して集計した順位表で、配置によって省略する経路や生成内容が変わり得る。以前の順位表に戻すには `--expert-profile builtin:strata-ds` を指定する。DSparkの低頻度expert表は別設定。
 
 Linuxによるexpertのページ移動で[GPUキューが停止する場合](https://github.com/papamitra/hayase/issues/1)は、CLIまたはサーバーの起動時に `HAYASE_PIN_HOST_EXPERTS=1` を試せる。`io_uring` を使い、1 GiB以上の匿名メモリ上のexpertキャッシュを固定する。既定は無効。固定したRAMはキャッシュの使用中にOSが回収できず、起動時間が延びる場合がある。
 
-`RLIMIT_MEMLOCK` には本体とDSparkの両方のキャッシュが収まる上限が必要。R9700の既定設定とDSparkを使った試験では、検証プロセスの上限を112 GiBにして約105 GiBを固定した。上限は `ulimit -l`（BashではKiB単位）、実際の固定量は `/proc/PID/status` の `VmPin` で確認できる。固定に失敗したキャッシュは警告を出して従来のHIP登録または確保に戻る。ファイルを直接マップしたキャッシュは対象外。
+メモリ固定を指定した場合、実験用設定も含めて、空きRAMから最低16 GiBを差し引いてキャッシュ容量を決める。RAM 128 GBのR9700では、固定上限に余裕があってもキャッシュが大きすぎると起動時に停止した。容量が小さくなるとSSD読み出しが増えたり、経路の選択が変わったりする場合がある。固定してもGPUキューの退避を完全には防げない。
+
+`RLIMIT_MEMLOCK` には本体とDSparkの両方のキャッシュが収まる上限が必要。R9700の既定設定とDSparkを使った試験では、検証プロセスの上限を112 GiBにした。上限は `ulimit -l`（BashではKiB単位）、実際の固定量は `/proc/PID/status` の `VmPin` で確認できる。固定に失敗したキャッシュは警告を出して従来のHIP登録または確保に戻る。ファイルを直接マップしたキャッシュは対象外。
 
 DeepSeek Flash 1214で拒否抑制を使う場合は、起動時に同梱のベクトルを `--uncensor assets/abl/v41-1214-mrfakename.abl` で指定する。
 

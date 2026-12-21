@@ -38,7 +38,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
-To try the experimental R9700 preset, replace `--config auto` with `--config configs/r9700-sparse.toml`. It requires DSpark and a 128 GB host. It requests up to 105 GiB of host expert cache and reserves 9 GiB of available memory when sizing it. Prompt batches of 512 or more tokens may drop up to three of six routed experts per token. Verification windows use a group score and a minimum retained weight. Generated text can change, especially after long prompts. Use `--config auto` to restore the default settings.
+To try the experimental R9700 preset, replace `--config auto` with `--config configs/r9700-sparse.toml`. It requires DSpark and a 128 GB host. It requests up to 105 GiB of host expert cache and leaves 9 GiB available when pinning is off. Prompt batches of 512 or more tokens may drop up to three of six routed experts per token. Verification windows use a group score and a minimum retained weight. Generated text can change, especially after long prompts. Use `--config auto` to restore the default settings.
 
 For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.
 
@@ -85,7 +85,9 @@ to restore the previous ranking. The DSpark cold map is a separate option.
 
 If Linux moves expert pages and [the GPU queue stalls](https://github.com/papamitra/hayase/issues/1), try `HAYASE_PIN_HOST_EXPERTS=1` when launching the CLI or server. This asks Linux to pin anonymous expert caches of at least 1 GiB using `io_uring`. It is off by default. Pinned RAM cannot be reclaimed while the cache is in use, and startup may take longer.
 
-Allow enough `RLIMIT_MEMLOCK` for both the main and DSpark caches. For example, the default R9700 preset with DSpark used about 105 GiB of pins in testing with a 112 GiB process limit. Check the limit with `ulimit -l` (KiB in Bash) and actual pins under `VmPin` in `/proc/PID/status`. If pinning fails, Hayase warns and continues with the usual HIP allocation or registration for that cache. File-backed caches are unaffected.
+With pinning requested, Hayase leaves at least 16 GiB of the available RAM out of the cache budget, including with the experimental preset. On a 128 GB R9700 host, a larger cache stalled startup even with sufficient lockable memory. A smaller cache can increase SSD reads and affect routing decisions. Pinning does not prevent every GPU queue eviction.
+
+Allow enough `RLIMIT_MEMLOCK` for both the main and DSpark caches. We tested the default R9700 preset with DSpark and a 112 GiB limit for the inference process. Check the limit with `ulimit -l` (KiB in Bash) and actual pins under `VmPin` in `/proc/PID/status`. If pinning fails, Hayase warns and continues with the usual HIP allocation or registration for that cache. File-backed caches are unaffected.
 
 For optional refusal suppression with DeepSeek Flash 1214, use the bundled vector by adding `--uncensor assets/abl/v41-1214-mrfakename.abl` at startup.
 

@@ -29,6 +29,15 @@ pub(super) fn host_cache_budget(limit: usize, headroom: Option<usize>) -> usize 
     limit.min(available)
 }
 
+// Long-term DMA pins cannot stay on CMA pages. On the 128 GiB R9700
+// host, about 13 GiB can return to CMA when Linux reclaims file pages,
+// even if CmaFree is small when we sample MemAvailable. Keep another
+// 3 GiB for the driver, page tables and the rest of the system.
+#[cfg(feature = "hip")]
+fn pin_budget(budget: usize, available: usize) -> usize {
+    budget.min(available.saturating_sub(16 << 30))
+}
+
 #[cfg(feature = "hip")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -276,6 +285,18 @@ impl HostExperts {
         pool: Option<&rayon::ThreadPool>,
         #[cfg(feature = "hip")] direct: Option<(&super::aligned::Shards, &[Option<std::fs::File>])>,
     ) -> io::Result<Option<Self>> {
+        #[cfg(feature = "hip")]
+        let pin = std::env::var("HAYASE_PIN_HOST_EXPERTS").as_deref() == Ok("1");
+        #[cfg(feature = "hip")]
+        if pin && budget >= 1 << 30 {
+            let safe = pin_budget(budget, host_available());
+            if safe < budget {
+                eprintln!(
+                    "HAYASE_PIN_HOST_EXPERTS: reducing host expert cache budget from {budget} to {safe} bytes to reserve 16 GiB for the system."
+                );
+                budget = safe;
+            }
+        }
         let populate = |placements: &[Placement], memory: &mut [u8]| {
             populate_cache(
                 model,
@@ -302,7 +323,6 @@ impl HostExperts {
                 pages.split_at_experts(placements.iter().map(|p| p.offset))?;
                 // Pin before preload so Linux need not fault swapped pages
                 // back in under memory pressure after filling the arena.
-                let pin = std::env::var("HAYASE_PIN_HOST_EXPERTS").as_deref() == Ok("1");
                 if pin && let Err(error) = pages.pin() {
                     eprintln!(
                         "HAYASE_PIN_HOST_EXPERTS: cannot pin {used} bytes via io_uring ({error}). Check RLIMIT_MEMLOCK. Continuing with HIP registration only."
@@ -640,6 +660,15 @@ mod tests {
         super::{Buffer, ds_gpu_download, ds_gpu_upload, pipeline::Pipeline},
         *,
     };
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn pin_budget_keeps_headroom_without_raising_existing_limits() {
+        assert_eq!(pin_budget(105 << 30, 115 << 30), 99 << 30);
+        assert_eq!(pin_budget(98 << 30, 115 << 30), 98 << 30);
+        assert_eq!(pin_budget(105 << 30, 150 << 30), 105 << 30);
+        assert_eq!(pin_budget(1 << 30, 15 << 30), 0);
+    }
 
     #[test]
     #[ignore = "requires the configured GPU"]
