@@ -1,0 +1,26 @@
+{
+  "math": [
+    "openai/gsm8k",
+    "740312add88f781978c0658806c59bc2815b9866",
+    "MIT",
+    {
+      "main/train-00000-of-00001.parquet": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d"
+    }
+  ],
+  "summary": [
+    "llm-jp/databricks-dolly-15k-ja",
+    "f8ae87df31fac05429d974264eeb35c453bde737",
+    "CC-BY-SA-3.0",
+    {
+      "databricks-dolly-15k-ja.jsonl": "4af3f1490a2e36d74cecfe44fe1c667c8324256268d9479a279031deb1e638a0"
+    }
+  ],
+  "magpie": [
+    "llm-jp/magpie-sft-v1.0",
+    "4f949e18cfa01d99abe6f92e5629157d69737e6d",
+    "Apache-2.0",
+    {
+      "magpie-sft-v1.0.jsonl": "acdb6e6baa892402581213cd0ee07284edfe7ee7d7ec6229e498ad04f649b558"
+    }
+  ]
+}

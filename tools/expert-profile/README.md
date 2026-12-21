@@ -34,6 +34,33 @@ The public datasets are [LLM-jp coding](https://huggingface.co/datasets/llm-jp/S
 (Apache-2.0, 25%). The writing dataset may contain adult material.
 The [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) is downloaded separately.
 
+## Extend the 1214 profile to general instructions, arithmetic and summaries
+
+Use the 300,000-token run above as the first component. To cover more tasks,
+add seven independent 15,000-token windows and merge the raw route counts.
+The additional samples come from the following public datasets. Revisions
+and SHA-256 checksums are in [general.json](general.json).
+
+| Source | Input selection | Tokens |
+| --- | --- | ---: |
+| [LLM-jp Magpie](https://huggingface.co/datasets/llm-jp/magpie-sft-v1.0) (Apache-2.0) | Japanese instructions and answers | 45,000 |
+| [GSM8K](https://huggingface.co/datasets/openai/gsm8k) (MIT) | English arithmetic, main training split only | 30,000 |
+| [LLM-jp Japanese Dolly](https://huggingface.co/datasets/llm-jp/databricks-dolly-15k-ja) (CC BY-SA 3.0) | Summarization only, with the instruction and context joined by a blank line | 30,000 |
+
+```sh
+python download.py --general
+python prepare.py --general --seed 1214 --tokens 105000 --window 15000
+add=.local/general-1214-105000-15000
+python generate.py "$add" --hayase ../../target/release/hayase --model "$first_shard"
+python convert.py merge "$run/master.json" "$add/master.json" .local/405k.json
+python convert.py export .local/405k.json strp .local/405k.bin
+```
+
+Both runs use full routing with the same model and quantization. Each of the
+405,000 tokens contributes six selections in each of 40 layers. The ranking
+contains only expert IDs and their order. Keep the DSpark cold map separate
+when comparing the initial placement.
+
 ## Sampling and interpretation
 
 Only the messages column is sampled. Conversations are shuffled, concatenated

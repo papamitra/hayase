@@ -6,7 +6,7 @@ import json
 import random
 import re
 
-from download import DATA, SOURCES, STRATA, digest, inputs
+from download import DATA, GENERAL, SOURCES, STRATA, digest, inputs
 
 LANG = {
     "python": ("py", "python", "python3"),
@@ -42,6 +42,41 @@ def records(source, rng):
         yield row if isinstance(row, list) else row.as_py()
 
 
+def general_records(source, rng):
+    path = next(inputs(source))
+    if source == "magpie":
+        # Shuffle offsets instead of decoding hundreds of MB of unused records.
+        with path.open("rb") as f:
+            offsets = []
+            while line := f.readline():
+                offsets.append(f.tell() - len(line))
+            rng.shuffle(offsets)
+            for offset in offsets:
+                f.seek(offset)
+                yield json.loads(f.readline())["conversations"]
+        return
+    if source == "math":
+        import pyarrow.parquet as pq
+
+        rows = pq.read_table(path, columns=["question", "answer"]).to_pylist()
+    elif source == "summary":
+        with path.open() as f:
+            rows = [r for r in map(json.loads, f) if r["category"] == "summarization"]
+    else:
+        raise ValueError(f"unknown source: {source}")
+    rng.shuffle(rows)
+    for row in rows:
+        if source == "math":
+            question, answer = row["question"], row["answer"]
+        else:
+            question = row["instruction"] + "\n\n" + row["context"]
+            answer = row["response"]
+        yield [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ]
+
+
 def strata_records():
     for path in inputs("strata"):
         with path.open() as f:
@@ -54,7 +89,7 @@ def strata_records():
                 yield "strata/" + kind, messages
 
 
-def prepare(dest, seed, tokens, window, strata=False):
+def prepare(dest, seed, tokens, window, strata=False, general=False):
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(next(inputs("tokenizer"))))
@@ -63,26 +98,32 @@ def prepare(dest, seed, tokens, window, strata=False):
     labels = {}
     batches = []
     sample_counts = collections.Counter()
-    quotas = zip(
-        ("coding", "creative", "roleplay"),
-        (
-            tokens * 45 // 100,
-            tokens * 30 // 100,
-            tokens - tokens * 45 // 100 - tokens * 30 // 100,
-        ),
-    )
     if strata:
+        sources = {"tokenizer": SOURCES["tokenizer"], **STRATA}
         quotas = [("strata", None)]
+    elif general:
+        share = tokens * 2 // 7
+        quotas = [("magpie", tokens - 2 * share), ("math", share), ("summary", share)]
+        sources = {"tokenizer": SOURCES["tokenizer"], **GENERAL}
+    else:
+        coding, creative = tokens * 45 // 100, tokens * 30 // 100
+        quotas = [
+            ("coding", coding),
+            ("creative", creative),
+            ("roleplay", tokens - coding - creative),
+        ]
+        sources = SOURCES
     for domain, quota in quotas:
         ids, groups = [], []
-        rows = (
-            strata_records()
-            if strata
-            else (
+        if strata:
+            rows = strata_records()
+        elif general:
+            rows = ((domain, m) for m in general_records(domain, rng))
+        else:
+            rows = (
                 (coding_tag(m) if domain == "coding" else domain, m)
                 for m in records(domain, rng)
             )
-        )
         for tag, messages in rows:
             sample_counts[domain] += 1
             for m in messages:
@@ -133,11 +174,7 @@ def prepare(dest, seed, tokens, window, strata=False):
         "tokens": sum(counts.values()),
         "window": window,
         "samples": sample_counts,
-        "sources": (
-            {"tokenizer": SOURCES["tokenizer"], "strata": STRATA["strata"]}
-            if strata
-            else SOURCES
-        ),
+        "sources": sources,
         "sha256": digest(path),
         "labels": {i: key for key, i in labels.items() if counts[i]},
         "group_tokens": counts,
@@ -159,7 +196,11 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=1214)
     p.add_argument("--tokens", type=int, default=300000)
     p.add_argument("--window", type=int, default=15000)
-    p.add_argument(
+    corpus = p.add_mutually_exclusive_group()
+    corpus.add_argument(
+        "--general", action="store_true", help="Japanese QA, math and summaries"
+    )
+    corpus.add_argument(
         "--strata",
         action="store_true",
         help="all public Strata-DS documents and prompts only",
@@ -169,15 +210,16 @@ if __name__ == "__main__":
         p.error("need at least 40 tokens and windows of at least 4")
     if args.strata and args.tokens != 300000:
         p.error("--strata has a fixed source mix, omit --tokens")
+    name = f"{args.seed}-{args.tokens}-{args.window}"
+    if args.strata:
+        name = f"strata-{args.seed}-{args.window}"
+    elif args.general:
+        name = "general-" + name
     prepare(
-        DATA
-        / (
-            f"strata-{args.seed}-{args.window}"
-            if args.strata
-            else f"{args.seed}-{args.tokens}-{args.window}"
-        ),
+        DATA / name,
         args.seed,
         args.tokens,
         args.window,
-        args.strata,
+        strata=args.strata,
+        general=args.general,
     )

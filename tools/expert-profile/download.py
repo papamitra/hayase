@@ -8,6 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".local"
 SOURCES = json.loads((ROOT / "sources.json").read_text())
+GENERAL = json.loads((ROOT / "general.json").read_text())
+STRATA = json.loads((ROOT / "strata.json").read_text())
 
 
 def digest(path):
@@ -15,11 +17,8 @@ def digest(path):
         return hashlib.file_digest(src, "sha256").hexdigest()
 
 
-STRATA = json.loads((ROOT / "strata.json").read_text())
-
-
 def inputs(group, download=False):
-    repo, rev, _, files = (STRATA if group in STRATA else SOURCES)[group]
+    repo, rev, _, files = (STRATA | GENERAL | SOURCES)[group]
     prefix = "" if group == "tokenizer" else "datasets/"
     for name, sha in files.items():
         path = DATA / group / Path(name).name
@@ -44,10 +43,11 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--strata", action="store_true")
+    corpus = parser.add_mutually_exclusive_group()
+    corpus.add_argument("--strata", action="store_true")
+    corpus.add_argument("--general", action="store_true")
     args = parser.parse_args()
-    for group in (
-        {"tokenizer": SOURCES["tokenizer"], **STRATA} if args.strata else SOURCES
-    ):
+    groups = STRATA if args.strata else GENERAL if args.general else SOURCES
+    for group in {"tokenizer": SOURCES["tokenizer"], **groups}:
         for file in inputs(group, True):
             print(group, file.stat().st_size, "verified", flush=True)

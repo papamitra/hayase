@@ -1,13 +1,16 @@
 """Run with python -m unittest from tools/expert-profile."""
 
+import json
+import random
 import struct
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from compare import compare, ranking
 from convert import E, K, L, cold_map, export, merge, select, strp, validate
-from prepare import coding_tag
+from prepare import coding_tag, general_records
 
 
 def group(tokens):
@@ -124,6 +127,29 @@ class ProfileTest(unittest.TestCase):
             merge(base, base)
         with self.assertRaises(ValueError):
             merge(base, {**extra, "quantization": "other"})
+
+    def test_general_messages(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.jsonl"
+
+            def read(source, rows):
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with patch("prepare.inputs", return_value=iter([path])):
+                    return list(general_records(source, random.Random(1214)))
+
+            summary = dict(
+                category="summarization", instruction="要約", context="文", response="答"
+            )
+            (pair,) = read("summary", [dict(category="open_qa"), summary])
+            self.assertEqual(
+                pair,
+                [
+                    {"role": "user", "content": "要約\n\n文"},
+                    {"role": "assistant", "content": "答"},
+                ],
+            )
+            records = [{"conversations": pair}, {"conversations": pair[:1]}]
+            self.assertCountEqual(read("magpie", records), [pair, pair[:1]])
 
     def test_tags(self):
         def tag(user, answer):
