@@ -2,7 +2,7 @@
 extends = "r9700-quality.toml"
 
 [paths]
-expert_profile = "builtin:strata-ds"
+expert_profile = "builtin:hayase-1214"
 
 [engine]
 prefill_chunk = 16384

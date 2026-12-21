@@ -1002,7 +1002,7 @@ mod tests {
             ]);
             assert_eq!(
                 cfg["paths"]["expert_profile"].as_str(),
-                Some("builtin:strata-ds")
+                Some("builtin:hayase-1214")
             );
             for (group, key) in [
                 ("engine", "sparse_prefill"),
@@ -1547,6 +1547,17 @@ mod tests {
         let cfg = printed(&["--config", preset, "--print-config"]);
         assert_eq!(
             cfg["paths"]["expert_profile"].as_str(),
+            Some("builtin:hayase-1214")
+        );
+        let legacy = printed(&[
+            "--config",
+            preset,
+            "--expert-profile",
+            "builtin:strata-ds",
+            "--print-config",
+        ]);
+        assert_eq!(
+            legacy["paths"]["expert_profile"].as_str(),
             Some("builtin:strata-ds")
         );
         let local = printed(&[

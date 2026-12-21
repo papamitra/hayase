@@ -95,6 +95,10 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 
 pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     let layout = routing_layout(model)?;
+    #[cfg(feature = "hip")]
+    if path == Path::new("builtin:hayase-1214") {
+        return strata_profile(include_bytes!("hayase-1214.bin"), layout);
+    }
     if path == Path::new("builtin:strata-ds") {
         return strata_profile(include_bytes!("strata/expert-profile.bin"), layout);
     }
@@ -277,7 +281,13 @@ mod tests {
 
     #[test]
     fn shipped_ranking_is_complete_and_consistent() {
-        let mut data = include_bytes!("strata/expert-profile.bin").to_vec();
+        check_ranking(include_bytes!("strata/expert-profile.bin"));
+        #[cfg(feature = "hip")]
+        check_ranking(include_bytes!("hayase-1214.bin"));
+    }
+
+    fn check_ranking(bytes: &[u8]) {
+        let mut data = bytes.to_vec();
         let p = strata_profile(&data, 7).unwrap();
         let order = p.cache_profile().global_order.unwrap();
         assert_eq!(order.len(), 15360);

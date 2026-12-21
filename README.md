@@ -77,6 +77,12 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
+The R9700 default uses `builtin:hayase-1214` for initial placement in VRAM and
+RAM. The ranking comes from [405,000 public corpus tokens](tools/expert-profile/README.md)
+processed with Flash 1214 UD-IQ2_XXS. Placement can affect which routes are
+skipped and change generated text. Pass `--expert-profile builtin:strata-ds`
+to restore the previous ranking. The DSpark cold map is a separate option.
+
 If Linux moves expert pages and [the GPU queue stalls](https://github.com/papamitra/hayase/issues/1), try `HAYASE_PIN_HOST_EXPERTS=1` when launching the CLI or server. This asks Linux to pin anonymous expert caches of at least 1 GiB using `io_uring`. It is off by default. Pinned RAM cannot be reclaimed while the cache is in use, and startup may take longer.
 
 Allow enough `RLIMIT_MEMLOCK` for both the main and DSpark caches. For example, the default R9700 preset with DSpark used about 105 GiB of pins in testing with a 112 GiB process limit. Check the limit with `ulimit -l` (KiB in Bash) and actual pins under `VmPin` in `/proc/PID/status`. If pinning fails, Hayase warns and continues with the usual HIP allocation or registration for that cache. File-backed caches are unaffected.

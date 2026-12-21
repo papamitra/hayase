@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 expert placement.** DeepSeek now fills VRAM and RAM at startup using a ranking measured on Flash 1214 UD-IQ2_XXS across six public datasets. This can change generated text. Use `--expert-profile builtin:strata-ds` to restore the previous ranking.
+
 - **R9700 GPU stalls.** Set `HAYASE_PIN_HOST_EXPERTS=1` to reduce [GPU queue evictions](https://github.com/papamitra/hayase/issues/1) when Linux moves expert cache pages. This optional setting requires enough lockable RAM for the caches and may increase startup time.
 
 - **DeepSeek on R9700.** The optional `configs/r9700-sparse.toml` preset skips some expert work in long prompts and speculative verification, uses matrix instructions for full attention windows and allows a larger RAM cache. It can change generated text. The default preset is unchanged.

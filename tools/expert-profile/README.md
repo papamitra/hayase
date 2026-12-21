@@ -61,9 +61,23 @@ Both runs use full routing with the same model and quantization. Each of the
 contains only expert IDs and their order. Keep the DSpark cold map separate
 when comparing the initial placement.
 
+The HIP build embeds [this STRP file](../../src/models/deepseek41/hayase-1214.bin)
+as `builtin:hayase-1214`. The shipped SHA-256 is
+`fac817e79a5562c402a5ef49bc8d16dc26719b5a20dd718350f5074906585554`.
+The input batches have SHA-256 digests
+`ba8f903559b91ee97dae3dfb8ea3019abca5fb3b57ce013158bc332af02be7eb`
+(300k) and `251b06cdd1a27444932bdc862567be2025f0934e205b8a382d9fbdb1b6d76784`
+(105k). The original 300k run used the same 1214 checkpoint and recipe.
+Changes to inference kernels can affect routing when regenerating statistics.
+The collector explicitly uses `builtin:strata-ds` during prefill to keep the
+starting placement independent of the output.
+
 ## Sampling and interpretation
 
-Only the messages column is sampled. Conversations are shuffled, concatenated
+The original three datasets use the messages column. The additional datasets
+use the conversations, question and answer, or instruction, context and
+response fields. The sampler seeds the random generator once per run
+and shuffles each source. Conversations are concatenated
 within each domain and split into independent windows, so a window can start or
 end mid-conversation. Each starts with BOS. Role markers, assistant end-of-thinking
 and EOS count toward the budget. System and user messages count as prompt.
