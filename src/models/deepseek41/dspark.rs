@@ -756,7 +756,7 @@ impl Drafter<'_> {
             .map(|stage| stage.experts.routed.each_ref().map(String::as_str))
             .collect::<Vec<_>>();
         let counts = vec![vec![1; EXPERTS]; STAGES];
-        gpu.load_host_experts(self.context.model, &names, &counts, limit, false)
+        gpu.load_host_experts(self.context.model, &names, &counts, limit, None, false)
     }
 
     pub(super) fn attention_pairs(&self) -> u64 {

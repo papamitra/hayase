@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **DeepSeek on R9700.** The optional `configs/r9700-sparse.toml` preset skips some expert work in long prompts and speculative verification, uses matrix instructions for full attention windows and allows a larger RAM cache. It can change generated text. The default preset is unchanged.
+
 - **R9700 decode.** DeepSeek can run the resident shared expert alongside routed experts during verification of two to four positions. Detailed kernel profiling and shared-expert output edits use the serial path.
 
 - **R9700 prefill.** DeepSeek processes up to 16 query positions together during attention to reduce kernel launches on long prompts.

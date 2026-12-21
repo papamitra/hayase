@@ -1,0 +1,16 @@
+# Experimental R9700 preset for 128 GiB hosts. This changes model outputs.
+# Keep the default ranked policy for ordinary decode. Verification batches
+# use the group score and retained-weight floor instead of rank cutoffs.
+extends = "r9700.toml"
+
+[engine]
+sparse_prefill = true
+adaptive_verification = true
+
+[cache]
+host_expert_mib = 107520
+host_headroom_mib = 9216
+
+[gpu]
+wide_iq_gate = true
+wmma_scores = true

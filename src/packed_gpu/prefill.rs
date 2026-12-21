@@ -643,7 +643,7 @@ impl PackedMatvec {
         } else {
             0
         };
-        if sparse && !masked {
+        if sparse && !masked && !matches!(inputs, ExpertInputs::SharedReady(_)) {
             let bytes = uses.len() * dim * size_of::<f32>();
             batch
                 .contributions

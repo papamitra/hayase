@@ -38,6 +38,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
+To try the experimental R9700 preset, replace `--config auto` with `--config configs/r9700-sparse.toml`. It requires DSpark and a 128 GB host. It requests up to 105 GiB of host expert cache and reserves 9 GiB of available memory when sizing it. Prompt batches of 512 or more tokens may drop up to three of six routed experts per token. Verification windows use a group score and a minimum retained weight. Generated text can change, especially after long prompts. Use `--config auto` to restore the default settings.
+
 For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.
 
 Mistral 5 Nano chat defaults to greedy decoding. For sampling, try `{"temperature":0.8,"top_p":0.95,"seed":42}`. Zero temperature picks the highest score. A truncation filter alone defaults to unit temperature. Other supported fields include `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`.

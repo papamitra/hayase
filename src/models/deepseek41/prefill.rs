@@ -1089,9 +1089,19 @@ impl DeepSeek41<'_> {
             )?
         {
             let names = LayerExperts::new(layer);
-            self.gpu
-                .start_prompt_shared(self.model, &names.expert(None, 1.0), rows, strength)?;
-            let (uses, experts) = prompt_plan(&names, &choices, counts)?;
+            self.gpu.start_prompt_shared(
+                self.model,
+                &names.expert(None, 1.0),
+                rows,
+                strength,
+                self.sparse_prefill,
+            )?;
+            let (mut uses, mut experts) = prompt_plan(&names, &choices, counts)?;
+            if self.sparse_prefill {
+                super::sparse::prune_prompt(rows, &mut uses, &mut experts, |key| {
+                    self.gpu.has_cached_expert(key)
+                });
+            }
             if let Some(stats) = &mut self.routing_stats {
                 for &picks in &choices {
                     stats.record(layer, &Self::weighted_routes(picks)?)?;
@@ -1249,6 +1259,26 @@ impl DeepSeek41<'_> {
             prune_mapped(&mut entries, *rank, map.layer(layer), |id| {
                 self.gpu.has_cached_expert((layer, id))
             });
+        } else if decode_ranked && verification && self.adaptive_verification {
+            use super::sparse::{Location, prune_window};
+            let cold = match filter {
+                Some(VerificationFilter::AfterTail(map)) => Some(map.layer(layer)),
+                _ => None,
+            };
+            prune_window(
+                &mut entries,
+                !(4..LAYERS - 4).contains(&layer),
+                cold,
+                |id| {
+                    if self.gpu.cached_route(layer, id) {
+                        Location::Device
+                    } else if self.gpu.has_cached_expert((layer, id)) {
+                        Location::Host
+                    } else {
+                        Location::Disk
+                    }
+                },
+            );
         } else if decode_ranked {
             prune_ranked_tail(
                 &mut entries,

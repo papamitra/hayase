@@ -135,12 +135,20 @@ impl PackedMatvec {
         shared: &Expert<'_>,
         rows: usize,
         strength: f32,
+        sparse: bool,
     ) -> io::Result<()> {
         #[cfg(feature = "hip")]
         self.resize_loan(rows)?;
         let b = self.prefill.as_ref().unwrap();
         let buffers = b.work_buffers(self.residual_hidden(0));
         let stride = b.routes * b.dim;
+        if sparse {
+            let bytes = rows * stride * size_of::<f32>();
+            b.contributions.require("sparse prefill", bytes)?;
+            check("clear sparse prefill", unsafe {
+                super::ds_gpu_zero(buffers.contributions, bytes)
+            })?;
+        }
         let [input, _] = buffers.q8.unwrap();
         self.pack_expert_q8(buffers.input, input, buffers.dim, rows as u32)?;
         self.run_prefill_expert(model, shared, buffers, rows, rows, 0.)?;

@@ -75,6 +75,8 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
+R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
+
 DeepSeek Flash 1214で拒否抑制を使う場合は、起動時に同梱のベクトルを `--uncensor assets/abl/v41-1214-mrfakename.abl` で指定する。
 
 `http://127.0.0.1:8091/health` で起動を確認できる。`/v1/models` と `/v1/chat/completions` には `HAYASE_API_KEY` をBearerトークンとして指定する。思考モードは既定で有効。

@@ -36,6 +36,7 @@ __device__ inline unsigned index_key(unsigned row, unsigned rows,
     return min(block * 8 + row % 8, visible - gridDim.y + blockIdx.y);
 }
 #include "wmma.h"
+#include "score.h"
 #include "residual-kernel.h"
 
 extern "C" int ds_gpu_remove_projection_directions(float* values, const float* basis,
@@ -729,7 +730,7 @@ struct QueryWindow {
 
 extern "C" int ds_gpu_attention_queries(float* output, const float* queries, const void* values,
     const void* extra, const float* sinks, float* scratch, size_t bytes, unsigned heads,
-    const QueryWindow* windows, unsigned count, float root_width) {
+    const QueryWindow* windows, unsigned count, float root_width, bool matrix_scores) {
     constexpr unsigned waves = AttentionThreads / Q8Width;
 #if defined(__HIP__)
     constexpr unsigned alignment = 2 * waves;
@@ -776,7 +777,10 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
         }();
         bool pairs = share;
         for (unsigned i = 0; i < count; ++i) pairs &= batch.row[i].rows == 128;
-        if (pairs) {
+        if (matrix_scores) {
+            score_matrix<<<dim3(2, 5, count), 128>>>(
+                scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
+        } else if (pairs) {
             score_query_pairs<<<dim3(heads / (4 * waves), tiles, count / 2), 2 * AttentionThreads>>>(
                 scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
         } else {

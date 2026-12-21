@@ -96,6 +96,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("cache.vram_mib", "vram-cache-mib", MIB),
     ("cache.vram_headroom_mib", "vram-headroom-mib", MIB),
     ("cache.adaptive_iq_mib", "adaptive-iq-mib", MIB),
+    (
+        "cache.host_headroom_mib",
+        "host-headroom-mib",
+        Number(9216, 1048576),
+    ),
     ("cache.host_expert_mib", "host-expert-cache-mib", MIB),
     (
         "cache.host_expert_file_pages",
@@ -159,11 +164,14 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.iq_reuse", "iq-reuse", OFF),
     ("gpu.wide_iq_gate", "wide-iq-gate", OFF),
     ("engine.cluster_index", "cluster-index", OFF),
+    ("engine.adaptive_verification", "adaptive-verification", OFF),
+    ("engine.sparse_prefill", "sparse-prefill", OFF),
     ("engine.prompt_skip", "prompt-skip", OFF),
     ("engine.skip_interior", "skip-interior", OFF),
     ("engine.rebuild_upper_cache", "rebuild-upper-cache", OFF),
     ("gpu.wmma_experts", "wmma-experts", OFF),
     ("gpu.wmma_dense", "wmma-dense", OFF),
+    ("gpu.wmma_scores", "wmma-scores", OFF),
     ("gpu.wmma_index", "wmma-index", OFF),
     ("gpu.wmma_attention", "wmma-attention", OFF),
     ("gpu.fp16_index", "fp16-index", OFF),
@@ -530,6 +538,28 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         .unwrap_or("q8")
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
+    if values["engine.adaptive_verification"].as_bool() == Some(true)
+        && (values["engine.ssd_tail_keep"].as_integer() == Some(0)
+            || values["engine.decode_experts"].as_integer() != Some(6)
+            || values.contains_key("speculative.dspark_skip_from")
+            || !values.contains_key("paths.dspark"))
+    {
+        return Err(
+            "adaptive_verification requires DSpark and ranked tail routing with six experts".into(),
+        );
+    }
+    if values["engine.sparse_prefill"].as_bool() == Some(true)
+        && (!q8
+            || values["engine.prefill_experts"].as_integer() != Some(6)
+            || values["engine.disk_keep"].as_integer() != Some(6)
+            || values["engine.prefill_chunk"].as_integer().unwrap_or(0) < 512
+            || values["gpu.router"].as_bool() != Some(true)
+            || values["gpu.residual"].as_bool() != Some(true)
+            || values.contains_key("paths.expert_stats_out")
+            || values.contains_key("engine.max_cold_share"))
+    {
+        return Err("sparse_prefill requires batched Q8, GPU routing and residuals, six routes, and no other prompt filtering or expert statistics".into());
+    }
     if values.contains_key("paths.expert_stats_out")
         && (!q8
             || [
@@ -890,6 +920,29 @@ mod tests {
     }
 
     #[test]
+    fn sparse_prefill_requires_full_prompt_routes() {
+        let args = [
+            "--print-config",
+            "--sparse-prefill",
+            "--prefill-chunk",
+            "8192",
+        ];
+        let config = printed(&args);
+        assert_eq!(config["engine"]["sparse_prefill"].as_bool(), Some(true));
+        for extra in [
+            &["--prefill-experts", "4"][..],
+            &["--disk-keep", "3"],
+            &["--no-gpu-router"],
+            &["--no-gpu-residual"],
+        ] {
+            let mut inputs = args.to_vec();
+            inputs.extend_from_slice(extra);
+            assert!(run(&inputs).is_err());
+        }
+        assert!(run(&["--print-config", "--sparse-prefill"]).is_err());
+    }
+
+    #[test]
     fn wide_iq_gate_requires_expert_wmma() {
         assert!(run(&["--print-config", "--wide-iq-gate", "--no-wmma-experts"]).is_err());
         let cfg = printed(&["--print-config", "--wmma-experts", "--wide-iq-gate"]);
@@ -933,7 +986,50 @@ mod tests {
     }
 
     #[test]
-    fn only_default_r9700_enables_route_history() {
+    fn sparse_preset_is_opt_in_and_uses_the_default_profile() {
+        for (path, enabled) in [
+            ("configs/r9700.toml", false),
+            ("configs/r9700-sparse.toml", true),
+        ] {
+            let cfg = printed(&[
+                "--print-config",
+                "--config",
+                path,
+                "--dspark",
+                "draft.gguf",
+                "--dspark-cold-map",
+                "cold.json",
+            ]);
+            assert_eq!(
+                cfg["paths"]["expert_profile"].as_str(),
+                Some("builtin:strata-ds")
+            );
+            for (group, key) in [
+                ("engine", "sparse_prefill"),
+                ("engine", "adaptive_verification"),
+                ("gpu", "wmma_scores"),
+            ] {
+                assert_eq!(
+                    cfg[group]
+                        .get(key)
+                        .and_then(Value::as_bool)
+                        .unwrap_or_default(),
+                    enabled
+                );
+            }
+            assert_eq!(
+                cfg["cache"]
+                    .get("host_headroom_mib")
+                    .and_then(Value::as_integer),
+                enabled.then_some(9216)
+            );
+        }
+        assert!(run(&["--print-config", "--host-headroom-mib", "1"]).is_err());
+        assert!(run(&["--print-config", "--adaptive-verification"]).is_err());
+    }
+
+    #[test]
+    fn r9700_profiles_enable_route_history() {
         for file in [
             "configs/r9700.toml",
             "configs/r9700-quality.toml",

@@ -542,6 +542,7 @@ pub struct PackedMatvec {
     pub(crate) wide_iq_gate: bool,
     pub(crate) wmma_experts: bool,
     pub(crate) wmma_dense: bool,
+    pub(crate) wmma_scores: bool,
     pub(crate) wmma_index: bool,
     pub(crate) wmma_attention: bool,
     tiled_attention: bool,
@@ -614,6 +615,7 @@ impl PackedMatvec {
             wide_iq_gate: false,
             wmma_experts: false,
             wmma_dense: false,
+            wmma_scores: false,
             wmma_index: false,
             wmma_attention: false,
             tiled_attention: false,
@@ -925,13 +927,14 @@ impl PackedMatvec {
         names: &[[&str; 3]],
         counts: &[Vec<u32>],
         budget: usize,
+        headroom: Option<usize>,
         file_pages: bool,
     ) -> io::Result<()> {
         self.load_host_experts_with_budget(
             model,
             names,
             counts,
-            || host_experts::host_cache_budget(budget),
+            || host_experts::host_cache_budget(budget, headroom),
             file_pages,
         )
     }

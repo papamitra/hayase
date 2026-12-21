@@ -6,6 +6,7 @@ fn main() {
         "gpu/backend.cu",
         "gpu/sampling.h",
         "gpu/wmma.h",
+        "gpu/score.h",
         "gpu/quant-kernel.h",
         "gpu/attention-kernel.h",
         "gpu/tiled-attention-kernel.h",

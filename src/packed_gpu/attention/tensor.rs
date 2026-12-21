@@ -26,6 +26,7 @@ unsafe extern "C" {
         windows: *const QueryWindow,
         count: u32,
         root_width: f32,
+        matrix_scores: bool,
     ) -> i32;
 
     fn ds_gpu_rms_pack_batch(
@@ -431,7 +432,7 @@ impl PackedMatvec {
             };
         }
         let sinks = work.norm.cast::<f32>().wrapping_add(WIDTH);
-        self.launch("compute and merge batched attention tiles", |_| unsafe {
+        self.launch("compute and merge batched attention tiles", |gpu| unsafe {
             ds_gpu_attention_queries(
                 output,
                 queries,
@@ -444,6 +445,7 @@ impl PackedMatvec {
                 windows.as_ptr(),
                 steps.len() as u32,
                 (WIDTH as f32).sqrt(),
+                gpu.wmma_scores,
             )
         })?;
         if let Some(profile) = &mut self.profile {
@@ -710,6 +712,21 @@ mod tests {
     }
 
     fn check_tile_windows(heads: usize, compressed: [u32; MAX_KV_STORE_ROWS]) -> io::Result<()> {
+        compare_tile_windows(heads, compressed, false)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires gfx1201"]
+    fn matrix_scores_match_each_causal_window() -> io::Result<()> {
+        compare_tile_windows(64, [512; MAX_KV_STORE_ROWS], true)
+    }
+
+    fn compare_tile_windows(
+        heads: usize,
+        compressed: [u32; MAX_KV_STORE_ROWS],
+        matrix_scores: bool,
+    ) -> io::Result<()> {
         const B: usize = MAX_KV_STORE_ROWS;
         let n = heads * WIDTH;
         let mut gpu = PackedMatvec::new(4, B * n, B * n)?;
@@ -790,10 +807,18 @@ mod tests {
                     windows.as_ptr(),
                     count as u32,
                     root,
+                    matrix_scores,
                 )
             })?;
             let mut got = vec![0u32; count * n];
             gpu.download_bytes(gpu.output.address, got.as_mut_ptr().cast(), count * n * 4)?;
+            if matrix_scores && matches!(count, 8 | 16) {
+                for (&a, &b) in got.iter().zip(&expected) {
+                    let error = (f32::from_bits(a) - f32::from_bits(b)).abs();
+                    assert!(error < 1e-5, "{count} positions: {error}");
+                }
+                continue;
+            }
             assert!(
                 got == expected[..count * n],
                 "different batch of {count} queries"

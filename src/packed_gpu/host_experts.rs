@@ -14,8 +14,12 @@ use super::{
     routed::{RoutedWeights, ranked_experts},
 };
 
-pub(super) fn host_cache_budget(limit: usize) -> usize {
-    let headroom = if cfg!(feature = "hip") { 14 } else { 32 } << 30;
+pub(super) fn host_cache_budget(limit: usize, headroom: Option<usize>) -> usize {
+    let headroom = if cfg!(feature = "hip") {
+        headroom.unwrap_or(14 << 30)
+    } else {
+        32 << 30
+    };
     let available = host_available().saturating_sub(headroom);
     let limit = if cfg!(feature = "hip") {
         limit.min(108 << 30)

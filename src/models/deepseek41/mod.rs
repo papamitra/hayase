@@ -30,6 +30,7 @@ mod prefix;
 mod residual;
 mod routing_profile;
 mod routing_stats;
+mod sparse;
 mod vision;
 use abl::{Abl1, Output};
 use attention::AttentionHeads;
@@ -509,6 +510,8 @@ pub struct DeepSeek41<'a> {
     fast_verify: bool,
     auto_verify: bool,
     lookahead: Option<prefill::Lookahead>,
+    adaptive_verification: bool,
+    sparse_prefill: bool,
     prompt_skip: bool,
     rebuild_upper_cache: bool,
     verify_times: [prefill::VerifyTimes; 10],
@@ -556,6 +559,7 @@ impl<'a> DeepSeek41<'a> {
         &mut self,
         counts: &[Vec<u32>],
         budget: usize,
+        headroom: Option<usize>,
         file_pages: bool,
     ) -> io::Result<()> {
         let names = expert_tensor_names();
@@ -564,7 +568,7 @@ impl<'a> DeepSeek41<'a> {
             .map(|names| names.each_ref().map(String::as_str))
             .collect::<Vec<_>>();
         self.gpu
-            .load_host_experts(self.model, &names, counts, budget, file_pages)
+            .load_host_experts(self.model, &names, counts, budget, headroom, file_pages)
     }
 
     fn with_cache_budget(
@@ -706,6 +710,8 @@ impl<'a> DeepSeek41<'a> {
             fast_verify: false,
             auto_verify: false,
             lookahead: None,
+            adaptive_verification: false,
+            sparse_prefill: false,
             prompt_skip: false,
             rebuild_upper_cache: false,
             verify_times: Default::default(),

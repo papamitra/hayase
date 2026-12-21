@@ -208,6 +208,7 @@ pub(in crate::models) fn run_session(
     let mut vram_headroom = None;
     let mut adaptive_iq = 0;
     let mut host_cache_limit = 0;
+    let mut host_headroom = None;
     let mut host_expert_file_pages = false;
     let mut cold_map = None;
     let mut cold_count = None;
@@ -261,11 +262,14 @@ pub(in crate::models) fn run_session(
     let mut iq_reuse = false;
     let mut wide_iq_gate = false;
     let mut cluster_index = false;
+    let mut adaptive_verification = false;
+    let mut sparse_prefill = false;
     let mut prompt_skip = false;
     let mut skip_interior = false;
     let mut rebuild_upper_cache = false;
     let mut wmma_experts = false;
     let mut wmma_dense = false;
+    let mut wmma_scores = false;
     let mut wmma_index = false;
     let mut wmma_attention = false;
     let mut fp16_index = false;
@@ -302,6 +306,7 @@ pub(in crate::models) fn run_session(
             || arg == "--vram-cache-mib"
             || arg == "--vram-headroom-mib"
             || arg == "--adaptive-iq-mib"
+            || arg == "--host-headroom-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--host-expert-file-pages"
             || arg == "--dspark-cold-map"
@@ -362,11 +367,14 @@ pub(in crate::models) fn run_session(
             || arg == "--iq-reuse"
             || arg == "--wide-iq-gate"
             || arg == "--cluster-index"
+            || arg == "--adaptive-verification"
+            || arg == "--sparse-prefill"
             || arg == "--prompt-skip"
             || arg == "--skip-interior"
             || arg == "--rebuild-upper-cache"
             || arg == "--wmma-experts"
             || arg == "--wmma-dense"
+            || arg == "--wmma-scores"
             || arg == "--wmma-index"
             || arg == "--wmma-attention"
             || arg == "--fp16-index"
@@ -617,6 +625,10 @@ pub(in crate::models) fn run_session(
             wide_iq_gate = true;
         } else if arg == "--cluster-index" {
             cluster_index = true;
+        } else if arg == "--adaptive-verification" {
+            adaptive_verification = true;
+        } else if arg == "--sparse-prefill" {
+            sparse_prefill = true;
         } else if arg == "--prompt-skip" {
             prompt_skip = true;
         } else if arg == "--skip-interior" {
@@ -627,6 +639,8 @@ pub(in crate::models) fn run_session(
             wmma_experts = true;
         } else if arg == "--wmma-dense" {
             wmma_dense = true;
+        } else if arg == "--wmma-scores" {
+            wmma_scores = true;
         } else if arg == "--wmma-index" {
             wmma_index = true;
         } else if arg == "--wmma-attention" {
@@ -701,6 +715,7 @@ pub(in crate::models) fn run_session(
         } else if arg == "--vram-cache-mib"
             || arg == "--vram-headroom-mib"
             || arg == "--adaptive-iq-mib"
+            || arg == "--host-headroom-mib"
             || arg == "--host-expert-cache-mib"
             || arg == "--dspark-cache-mib"
             || arg == "--dspark-host-cache-mib"
@@ -720,6 +735,11 @@ pub(in crate::models) fn run_session(
                     return Err("--vram-headroom-mib requires at least 256 MiB".into());
                 }
                 vram_headroom = Some(bytes);
+            } else if arg == "--host-headroom-mib" {
+                if mib < 9216 || !cfg!(feature = "hip") {
+                    return Err("--host-headroom-mib requires HIP and at least 9216 MiB".into());
+                }
+                host_headroom = Some(bytes);
             } else if arg == "--dspark-cache-mib" {
                 draft_cache = Some(bytes);
             } else if arg == "--dspark-host-cache-mib" {
@@ -754,7 +774,9 @@ pub(in crate::models) fn run_session(
             );
         }
     }
-    if (wmma_experts || wmma_dense || wmma_attention || wmma_index) && !cfg!(feature = "hip") {
+    if (wmma_experts || wmma_dense || wmma_attention || wmma_scores || wmma_index)
+        && !cfg!(feature = "hip")
+    {
         return Err("WMMA requires gfx1201".into());
     }
     if wave32_matvec == Some(true) && !cfg!(feature = "hip") {
@@ -1187,6 +1209,7 @@ pub(in crate::models) fn run_session(
     engine.gpu.iq_reuse = iq_reuse;
     engine.gpu.wmma_experts = wmma_experts;
     engine.gpu.wmma_dense = wmma_dense;
+    engine.gpu.wmma_scores = wmma_scores;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
     engine.dspark_cold_experts = cold_experts;
@@ -1214,6 +1237,25 @@ pub(in crate::models) fn run_session(
             .ok_or("cluster index requires long context")?
             .enable_clusters();
     }
+    if sparse_prefill
+        && (!cfg!(feature = "hip")
+            || !gpu_router
+            || !gpu_residual
+            || prefill_experts != super::TOP_EXPERTS
+            || expert_mode != ExpertMode::Q8
+            || max_cold_share > 0.0
+            || disk_keep != super::TOP_EXPERTS
+            || prefill_chunk < 512)
+    {
+        return Err(
+            "sparse_prefill requires HIP Q8, GPU residual and router, and full routing".into(),
+        );
+    }
+    if adaptive_verification && !cfg!(feature = "hip") {
+        return Err("adaptive_verification requires HIP".into());
+    }
+    engine.adaptive_verification = adaptive_verification;
+    engine.sparse_prefill = sparse_prefill;
     engine.prompt_skip = prompt_skip;
     engine.rebuild_upper_cache = rebuild_upper_cache;
     if let Some(checkpoint) = &draft_weights {
@@ -1440,6 +1482,7 @@ pub(in crate::models) fn run_session(
         engine.preload_host_experts(
             profile.host_counts(),
             host_cache_limit,
+            host_headroom,
             host_expert_file_pages,
         )?;
     }
@@ -1549,11 +1592,14 @@ pub(in crate::models) fn run_session(
             "iq_reuse": iq_reuse,
             "wide_iq_gate": wide_iq_gate,
             "cluster_index": cluster_index,
+            "adaptive_verification": adaptive_verification,
+            "sparse_prefill": sparse_prefill,
             "prompt_skip": prompt_skip,
             "skip_interior": skip_interior,
             "rebuild_upper_cache": rebuild_upper_cache,
             "wmma_experts": wmma_experts,
             "wmma_dense": wmma_dense,
+            "wmma_scores": wmma_scores,
             "wmma_index": wmma_index,
             "wmma_attention": wmma_attention,
             "fp16_index": fp16_index,
