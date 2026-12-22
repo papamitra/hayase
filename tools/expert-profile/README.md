@@ -54,16 +54,26 @@ add=.local/general-1214-105000-15000
 python generate.py "$add" --hayase ../../target/release/hayase --model "$first_shard"
 python convert.py merge "$run/master.json" "$add/master.json" .local/405k.json
 python convert.py export .local/405k.json strp .local/405k.bin
+python convert.py cold-map .local/405k.json .local/405k-cold.json --below-pct 0.25 \
+    --group coding --group creative --group roleplay --group magpie --group math --group summary
 ```
 
 Both runs use full routing with the same model and quantization. Each of the
 405,000 tokens contributes six selections in each of 40 layers. The ranking
-contains only expert IDs and their order. Keep the DSpark cold map separate
-when comparing the initial placement.
+contains only expert IDs and their order. Derive both files from the master.
+The ranking pools all tokens. The DSpark map weights the six domains equally
+and contains 2,571 layer/expert pairs. To isolate placement in a comparison,
+explicitly pass the same map file or `--dspark-cold-map none` for both runs.
 
 The HIP build embeds [this STRP file](../../src/models/deepseek41/hayase-1214.bin)
 as `builtin:hayase-1214`. The shipped SHA-256 is
 `fac817e79a5562c402a5ef49bc8d16dc26719b5a20dd718350f5074906585554`.
+The [embedded DSpark map](../../src/models/deepseek41/hayase-1214-cold.json)
+has SHA-256 `48ef32a271b317e593b4d2a8b9d182a8e579322954963128c7e386000ee0c653`.
+The R9700 presets resolve `paths.dspark_cold_map = "auto"` to
+`builtin:hayase-1214` for the matching profile with DSpark, ranked routing,
+six decode routes and no explicit rank/count filter. The resolved map
+appears in `--print-config`. An explicit JSON path overrides automatic selection.
 The input batches have SHA-256 digests
 `ba8f903559b91ee97dae3dfb8ea3019abca5fb3b57ce013158bc332af02be7eb`
 (300k) and `251b06cdd1a27444932bdc862567be2025f0934e205b8a382d9fbdb1b6d76784`

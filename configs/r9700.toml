@@ -3,6 +3,8 @@ extends = "r9700-quality.toml"
 
 [paths]
 expert_profile = "builtin:hayase-1214"
+# Match the placement corpus when DSpark uses ranked verification.
+dspark_cold_map = "auto"
 
 [engine]
 prefill_chunk = 16384

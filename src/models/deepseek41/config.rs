@@ -47,6 +47,8 @@ enum Kind {
 }
 use Kind::*;
 const SSD_COVERAGE: &str = "engine.ssd_skip_coverage_pct";
+const COLD_MAP: &str = "paths.dspark_cold_map";
+pub(super) const HAYASE_1214: &str = "builtin:hayase-1214";
 const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
 pub(super) const DEFAULT_TAIL_SKIP_W: f64 = if cfg!(feature = "hip") { 0.02 } else { 0.0 };
 pub(super) const MAX_PREFILL_CHUNK: usize = 16384;
@@ -64,7 +66,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("paths.teacher_dir", "teacher-dir", Text),
     ("paths.stream_json", "stream-json", Text),
     ("paths.uncensor", "uncensor", Text),
-    ("paths.dspark_cold_map", "dspark-cold-map", Text),
+    (COLD_MAP, "dspark-cold-map", Text),
     ("paths.expert_profile", "expert-profile", Text),
     ("paths.expert_stats_out", "expert-stats-out", Text),
     ("paths.expert_profile_out", "expert-profile-out", Text),
@@ -452,10 +454,49 @@ fn fraction(value: &Value) -> f64 {
 }
 
 fn defaults(values: &mut Settings) -> Result<bool> {
+    let rank = values.contains_key("speculative.dspark_skip_from");
+    let count = values.contains_key("speculative.dspark_cold_count");
+    let dspark = values.contains_key("paths.dspark");
+    let ranked = values
+        .get("engine.ssd_tail_keep")
+        .and_then(Value::as_integer)
+        .unwrap_or(0)
+        > 0
+        && values
+            .get("engine.decode_experts")
+            .and_then(Value::as_integer)
+            .unwrap_or(6)
+            == 6;
+    // An inherited auto map follows the selected profile. Explicit maps
+    // still go through validation, even with a conflicting routing policy.
+    match values.get(COLD_MAP).and_then(Value::as_str) {
+        Some("auto")
+            if dspark
+                && ranked
+                && !rank
+                && !count
+                && values.get("paths.expert_profile").and_then(Value::as_str)
+                    == Some(HAYASE_1214) =>
+        {
+            values.insert(COLD_MAP, Value::String(HAYASE_1214.into()));
+        }
+        Some("auto" | "none") => {
+            values.remove(COLD_MAP);
+        }
+        _ => {}
+    }
+    validate_cold_policy(
+        rank,
+        count,
+        values.contains_key("paths.expert_profile"),
+        dspark,
+        values.contains_key(COLD_MAP),
+        ranked,
+    )?;
     // Resolve after inheritance and CLI overrides. The engine and --print-config
     // both receive the selected integer, including when the map is a CLI path.
     if let Some(Value::Table(pair)) = values.get(SSD_COVERAGE) {
-        let field = if values.contains_key("paths.dspark_cold_map") {
+        let field = if values.contains_key(COLD_MAP) {
             "with_cold_map"
         } else {
             "default"
@@ -495,23 +536,6 @@ fn defaults(values: &mut Settings) -> Result<bool> {
             values.entry(key).or_insert(Value::Boolean(default));
         }
     }
-    validate_cold_policy(
-        values.contains_key("speculative.dspark_skip_from"),
-        values.contains_key("speculative.dspark_cold_count"),
-        values.contains_key("paths.expert_profile"),
-        values.contains_key("paths.dspark"),
-        values.contains_key("paths.dspark_cold_map"),
-        values
-            .get("engine.ssd_tail_keep")
-            .and_then(Value::as_integer)
-            .unwrap_or(0)
-            > 0
-            && values
-                .get("engine.decode_experts")
-                .and_then(Value::as_integer)
-                .unwrap_or(6)
-                == 6,
-    )?;
     let adaptive = values["speculative.adaptive_ngram"].as_bool() == Some(true);
     let trigram = values["speculative.trigram_draft"].as_bool() == Some(true);
     if adaptive && trigram {
@@ -792,6 +816,58 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn r9700_auto_map_follows_the_final_dspark_settings() {
+        for preset in ["configs/r9700.toml", "configs/r9700-sparse.toml"] {
+            let base = ["--config", preset, "--dspark", "draft"];
+            let cfg = printed(&[&base[..], &["--print-config"]].concat());
+            assert_eq!(cfg["paths"]["dspark_cold_map"].as_str(), Some(HAYASE_1214));
+            assert_eq!(
+                cfg["engine"]["ssd_skip_coverage_pct"].as_integer(),
+                Some(85)
+            );
+            let Action::Run(args) = run(&[&base[..], &["--model", "m"]].concat()).unwrap() else {
+                panic!()
+            };
+            assert!(
+                args.windows(2)
+                    .any(|a| a[0] == "--dspark-cold-map" && a[1] == HAYASE_1214)
+            );
+        }
+        let base = ["--print-config", "--config", "configs/r9700.toml"];
+        for extra in [
+            &[][..],
+            &["--dspark", "draft", "--dspark-cold-map", "none"],
+            &["--dspark", "draft", "--expert-profile", "builtin:strata-ds"],
+            &["--dspark", "draft", "--decode-experts", "5"],
+            &[
+                "--dspark",
+                "draft",
+                "--dspark-skip-from",
+                "2",
+                "--dspark-cold-count",
+                "64",
+            ],
+        ] {
+            let cfg = printed(&[&base[..], extra].concat());
+            assert!(cfg["paths"].get("dspark_cold_map").is_none());
+            assert_eq!(
+                cfg["engine"]["ssd_skip_coverage_pct"].as_integer(),
+                Some(75)
+            );
+        }
+        let cfg = printed(&[
+            "--dspark-cold-map",
+            "other.json",
+            "--config",
+            "configs/r9700.toml",
+            "--dspark",
+            "draft",
+            "--print-config",
+        ]);
+        assert_eq!(cfg["paths"]["dspark_cold_map"].as_str(), Some("other.json"));
     }
 
     #[test]

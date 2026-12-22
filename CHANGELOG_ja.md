@@ -6,7 +6,7 @@
 
 - **R9700の性能分析。** `tools/r9700_decode_gaps.py` で会話の時刻記録とGPUのトレースを照合し、生成中に転送と推論が重なった時間や、GPUの空白とSSD待ちが重なった時間を集計できる。`tools/r9700_instrument.py --handoffs` で作った計測版のログを `--stages` に渡すと、ルーターの読み戻しやSSDの完了通知前後の待ち時間も区別できる。
 
-- **R9700のexpert初期配置。** DeepSeekの起動時にVRAMとRAMに置くexpertを、Flash 1214 UD-IQ2_XXSで公開データ6種を処理して得た順位で選ぶようにした。生成内容が変わり得る。以前の配置に戻すには `--expert-profile builtin:strata-ds` を指定する。
+- **R9700のexpert初期配置とDSpark検証。** Flash 1214 UD-IQ2_XXSで公開データ6種を処理した同じ集計を、VRAM・RAMへの配置順位と検証時の低頻度経路の除外に使うようにした。生成内容が変わり得る。R9700の設定では `--dspark-cold-map none` で低頻度表だけを無効にできる。`--expert-profile builtin:strata-ds` で以前の配置に戻すと低頻度表の自動選択も解除される。
 
 - **R9700のGPU停止対策。** `HAYASE_PIN_HOST_EXPERTS=1` で、Linuxがexpertキャッシュのページを移動するときの[GPUキュー退避](https://github.com/papamitra/hayase/issues/1)を抑える。既定は無効。キャッシュ分のRAMを固定できる上限が必要で、起動時間が延びる場合がある。固定時は起動中のメモリ逼迫を避けるため、空きRAMから最低16 GiBを差し引いてキャッシュ容量を決める。
 

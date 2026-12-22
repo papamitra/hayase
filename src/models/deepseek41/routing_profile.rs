@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{EXPERTS, LAYERS, expert_tensor_names, invalid};
 use crate::gguf::{Gguf, Value};
+#[cfg(feature = "hip")]
+use crate::models::config::HAYASE_1214;
 use crate::packed_gpu::{ExpertLayerPlacement, RoutedCacheProfile};
 
 const VERSION: u32 = 1;
@@ -96,7 +98,7 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     let layout = routing_layout(model)?;
     #[cfg(feature = "hip")]
-    if path == Path::new("builtin:hayase-1214") {
+    if path == Path::new(HAYASE_1214) {
         return strata_profile(include_bytes!("hayase-1214.bin"), layout);
     }
     if path == Path::new("builtin:strata-ds") {
@@ -155,6 +157,10 @@ pub(super) enum VerificationFilter {
 
 impl ColdExperts {
     pub(super) fn read_map(path: &Path) -> io::Result<Self> {
+        #[cfg(feature = "hip")]
+        if path == Path::new(HAYASE_1214) {
+            return Self::parse_map(include_bytes!("hayase-1214-cold.json"));
+        }
         Self::parse_map(&read_bytes(path)?)
     }
 
@@ -278,6 +284,18 @@ fn cold_map_checks_each_layer() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn shipped_cold_map_matches_the_six_domain_export() {
+        let map = ColdExperts::read_map(Path::new(HAYASE_1214)).unwrap();
+        let sizes = (0..LAYERS)
+            .map(|l| map.layer(l).iter().filter(|&&cold| cold).count())
+            .collect::<Vec<_>>();
+        assert_eq!(sizes.iter().sum::<usize>(), 2571);
+        assert_eq!(sizes.iter().min(), Some(&28));
+        assert_eq!(sizes.iter().max(), Some(&107));
+    }
 
     #[test]
     fn shipped_ranking_is_complete_and_consistent() {

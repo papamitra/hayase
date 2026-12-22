@@ -77,7 +77,9 @@ export HAYASE_CHAT_BACKEND=recipe
 
 R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、メモリ固定が無効のときは空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
 
-R9700の既定設定では、VRAMとRAMへのexpert初期配置に `builtin:hayase-1214` を使う。Flash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理して集計した順位表で、配置によって省略する経路や生成内容が変わり得る。以前の順位表に戻すには `--expert-profile builtin:strata-ds` を指定する。DSparkの低頻度expert表は別設定。
+R9700の通常設定と実験用設定は、expertの初期配置とDSpark検証に `builtin:hayase-1214` を使う。どちらもFlash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理した同じ集計から作成した。VRAMとRAMへの配置は全トークンの選択回数順。検証時の低頻度表には、6分野の選択率を均等に平均して0.25%未満のexpertを載せる。経路の省略によって生成内容が変わり得る。
+
+この設定では `--dspark-cold-map none` で低頻度表だけを無効にできる。外部の表を使うには `--dspark-cold-map /path/to/map.json` を指定する。以前の配置に戻す `--expert-profile builtin:strata-ds` など、別の配置を指定すると低頻度表の自動選択も解除される。
 
 Linuxによるexpertのページ移動で[GPUキューが停止する場合](https://github.com/papamitra/hayase/issues/1)は、CLIまたはサーバーの起動時に `HAYASE_PIN_HOST_EXPERTS=1` を試せる。`io_uring` を使い、1 GiB以上の匿名メモリ上のexpertキャッシュを固定する。既定は無効。固定したRAMはキャッシュの使用中にOSが回収できず、起動時間が延びる場合がある。
 

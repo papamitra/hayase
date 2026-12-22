@@ -77,11 +77,17 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
-The R9700 default uses `builtin:hayase-1214` for initial placement in VRAM and
-RAM. The ranking comes from [405,000 public corpus tokens](tools/expert-profile/README.md)
-processed with Flash 1214 UD-IQ2_XXS. Placement can affect which routes are
-skipped and change generated text. Pass `--expert-profile builtin:strata-ds`
-to restore the previous ranking. The DSpark cold map is a separate option.
+The default and experimental R9700 presets use `builtin:hayase-1214` for
+expert placement and DSpark verification. Both tables come from the same
+[405,000 public corpus tokens](tools/expert-profile/README.md) processed with
+Flash 1214 UD-IQ2_XXS. Initial placement in VRAM and RAM ranks experts by total
+hits. The verification map lists experts with a selection rate below 0.25%
+averaged equally across six domains. Skipping routes can change generated text.
+
+With these presets, pass `--dspark-cold-map none` to disable just the map or
+`--dspark-cold-map /path/to/map.json` to supply your own. Selecting another
+ranking, including the previous `--expert-profile builtin:strata-ds`, also
+turns off automatic map selection.
 
 If Linux moves expert pages and [the GPU queue stalls](https://github.com/papamitra/hayase/issues/1), try `HAYASE_PIN_HOST_EXPERTS=1` when launching the CLI or server. This asks Linux to pin anonymous expert caches of at least 1 GiB using `io_uring`. It is off by default. Pinned RAM cannot be reclaimed while the cache is in use, and startup may take longer.
 

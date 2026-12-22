@@ -13,6 +13,9 @@ model = "weights/first-shard.gguf"
 # R9700 Default uses builtin:hayase-1214. Use builtin:strata-ds for the older ranking.
 # Set a local profile for GB10 or Quality.
 # expert_profile = "weights/expert-profile.json"
+# R9700 Default pairs builtin:hayase-1214 with its DSpark map.
+# Override with a JSON file or disable the map with "none".
+# dspark_cold_map = "none"
 # Default requires DSpark. For a full-routing baseline without it,
 # use extends = "r9700-quality.toml" or "gb10-quality.toml" and omit dspark.
 dspark = "weights/draft.gguf"
