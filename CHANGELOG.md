@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark profiling.** `tools/r9700_draft_cache.py` measures draft expert use and VRAM misses per layer in a disposable build. Replay a second trace to estimate how a proposed allocation would affect misses on different inputs.
+
 - **R9700 DSpark proposals.** The default DeepSeek preset now proposes up to four tokens per step with the same cumulative confidence threshold of 0.35. Use `--dspark-width 3` to restore the previous limit. The experimental sparse preset keeps its three-token limit.
 
 - **R9700 profiling.** `tools/r9700_decode_gaps.py` combines a session timeline with GPU traces to report how much transfer time overlaps inference and how much idle time overlaps SSD waits during generation. Use `tools/r9700_instrument.py --handoffs` and pass its build's log to `--stages` to separate router readback and waits before and after SSD notification.
