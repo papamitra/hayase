@@ -724,11 +724,14 @@ struct Q8MergedBatch {
     unsigned first[MaxQ8Pairs];
 };
 
-// Only batch down projections share activations across adjacent rows on CUDA.
-// Keep the prefill grid and the gate/up register footprint unchanged.
+// Short expert batches can share an activation load across adjacent
+// weight rows independently of the prefill grid.
 template <unsigned Kind, bool Gate>
 constexpr unsigned BatchRows =
-#if !defined(__HIP__)
+#if defined(__HIP__)
+    // Share the activation across two IQ1_S gate/up rows in short batches.
+    Gate && Kind == 19 ? 2u :
+#else
     !Gate && (Kind == 16 || Kind == 19) ? 2u :
 #endif
     ShortIqRows<Kind, Gate>;

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 expert inference.** IQ1_S gate and up projections in short batches now reuse each activation across two weight rows. This speeds up these projections while preserving the order of operations in each dot product.
+
 - **R9700 DSpark profiling.** `tools/r9700_draft_cache.py` measures draft expert use and VRAM misses per layer in a disposable build. Replay a second trace to estimate how a proposed allocation would affect misses on different inputs.
 
 - **R9700 DSpark proposals.** The default DeepSeek preset now proposes up to four tokens per step with the same cumulative confidence threshold of 0.35. Use `--dspark-width 3` to restore the previous limit. The experimental sparse preset keeps its three-token limit.
