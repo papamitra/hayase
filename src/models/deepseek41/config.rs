@@ -820,10 +820,15 @@ mod tests {
 
     #[test]
     fn r9700_auto_map_follows_the_final_dspark_settings() {
-        for preset in ["configs/r9700.toml", "configs/r9700-sparse.toml"] {
+        for (preset, width) in [("configs/r9700.toml", 4), ("configs/r9700-sparse.toml", 3)] {
             let base = ["--config", preset, "--dspark", "draft"];
             let cfg = printed(&[&base[..], &["--print-config"]].concat());
             assert_eq!(cfg["paths"]["dspark_cold_map"].as_str(), Some(HAYASE_1214));
+            let spec = &cfg["speculative"];
+            assert_eq!(spec["dspark_width"].as_integer(), Some(width));
+            assert_eq!(spec["dspark_cumulative"].as_bool(), Some(true));
+            assert_eq!(spec["dspark_confidence"].as_float(), Some(0.35));
+            assert_eq!(cfg["engine"]["host_tail_keep"].as_integer(), Some(5));
             assert_eq!(
                 cfg["engine"]["ssd_skip_coverage_pct"].as_integer(),
                 Some(85)
@@ -887,16 +892,14 @@ mod tests {
             Some(85)
         );
         let mut custom = args.clone();
-        custom.extend(["--ssd-skip-coverage-pct", "60"]);
+        custom.extend(["--ssd-skip-coverage-pct", "60", "--dspark-width", "3"]);
+        let custom = printed(&custom);
         assert_eq!(
-            printed(&custom)["engine"]["ssd_skip_coverage_pct"].as_integer(),
+            custom["engine"]["ssd_skip_coverage_pct"].as_integer(),
             Some(60)
         );
-        assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(3));
-        assert_eq!(
-            cfg["speculative"]["dspark_confidence"].as_float(),
-            Some(0.35)
-        );
+        assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(4));
+        assert_eq!(custom["speculative"]["dspark_width"].as_integer(), Some(3));
         for pair in [
             ["--decode-experts", "5"],
             ["--dspark-skip-from", "2"],

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark proposals.** The default DeepSeek preset now proposes up to four tokens per step with the same cumulative confidence threshold of 0.35. Use `--dspark-width 3` to restore the previous limit. The experimental sparse preset keeps its three-token limit.
+
 - **R9700 profiling.** `tools/r9700_decode_gaps.py` combines a session timeline with GPU traces to report how much transfer time overlaps inference and how much idle time overlaps SSD waits during generation. Use `tools/r9700_instrument.py --handoffs` and pass its build's log to `--stages` to separate router readback and waits before and after SSD notification.
 
 - **R9700 expert placement and DSpark verification.** DeepSeek now uses the same statistics from six public datasets measured on Flash 1214 UD-IQ2_XXS to rank experts for VRAM and RAM and to filter low-frequency routes during verification. This can change generated text. With the R9700 presets, use `--dspark-cold-map none` to disable the map or `--expert-profile builtin:strata-ds` to restore the previous ranking and disable automatic map selection.
