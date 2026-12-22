@@ -2,6 +2,12 @@
 //! Each query sees only its causal window, including when KV writes are grouped.
 use super::*;
 
+enum BatchMode {
+    Full,
+    Residual,
+    KvOnly,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct QueryWindow {
@@ -48,6 +54,33 @@ unsafe extern "C" {
         query_rows: u32,
         kv_rows: u32,
         columns: u32,
+        tokens: u32,
+    ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_hip_normalize_query_kv(
+        low: *const c_void,
+        norm: *const c_void,
+        rank: u32,
+        packed: *mut c_void,
+        keys: *mut c_void,
+        values: *mut c_void,
+        kv: *const c_void,
+        capacity: u32,
+        start: u32,
+        n: u32,
+        phases: *const f32,
+        weights: *const c_void,
+        epsilon: f32,
+    ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_hip_project_pack_q8(
+        kind: u32,
+        weights: *const c_void,
+        packed: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        columns: u32,
+        groups: u32,
         tokens: u32,
     ) -> i32;
     #[cfg(feature = "hip")]
@@ -358,7 +391,12 @@ impl PackedMatvec {
         {
             return Err(io::Error::other("invalid attention residual batch"));
         }
-        let output = self.attention_batch(steps, self.residual_hidden(first), epsilon)?;
+        let output = self.run_attention_batch(
+            steps,
+            self.residual_hidden(first),
+            epsilon,
+            BatchMode::Residual,
+        )?;
         self.remove_residual_directions(output, n, self.residual_width(), strength)?;
         self.expand_residual(first, n, part, output)
     }
@@ -503,7 +541,7 @@ impl PackedMatvec {
         src: *const c_void,
         epsilon: f32,
     ) -> io::Result<*mut c_void> {
-        self.run_attention_batch(steps, src, epsilon, false)
+        self.run_attention_batch(steps, src, epsilon, BatchMode::Full)
     }
 
     /// Populate both KV banks without materializing unused attention outputs.
@@ -516,7 +554,12 @@ impl PackedMatvec {
         if steps.len() > self.residual_rows().saturating_sub(first) {
             return Err(io::Error::other("invalid ordered KV batch"));
         }
-        self.run_attention_batch(steps, self.residual_hidden(first), epsilon, true)?;
+        self.run_attention_batch(
+            steps,
+            self.residual_hidden(first),
+            epsilon,
+            BatchMode::KvOnly,
+        )?;
         Ok(())
     }
 
@@ -525,8 +568,10 @@ impl PackedMatvec {
         steps: &[AttentionStep<'_>],
         src: *const c_void,
         epsilon: f32,
-        kv_only: bool,
+        mode: BatchMode,
     ) -> io::Result<*mut c_void> {
+        let kv_only = matches!(mode, BatchMode::KvOnly);
+        let residual_window = matches!(mode, BatchMode::Residual);
         let n = steps.len();
         let first = steps
             .first()
@@ -576,10 +621,50 @@ impl PackedMatvec {
         } else {
             self.project_query_kv(q, packed, [low, kv], input, n)?;
         }
+        // Prewriting local rows is safe if even the earliest visible row
+        // for the first query survives through the last write in a group.
+        let group = if work.shape.rows > MAX_DIRECT {
+            RING.saturating_sub(work.shape.local_window)
+                .saturating_add(1)
+                .min(MAX_KV_STORE_ROWS)
+        } else {
+            MAX_KV_STORE_ROWS
+        };
+        let short = cfg!(feature = "hip") && residual_window && (2..=5).contains(&n);
+        let stored = short && work.shape.half_kv && n <= group;
         if !kv_only {
-            self.launch("normalize and pack Q8 query batch", |_| unsafe {
-                ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
-            })?;
+            #[cfg(feature = "hip")]
+            if stored {
+                let mut phases = [[[0.; 2]; ROTARY_PAIRS]; MAX_KV_STORE_ROWS];
+                for (phase, step) in phases.iter_mut().zip(steps) {
+                    *phase = *step.forward;
+                }
+                self.launch("normalize Q and store KV", |_| unsafe {
+                    ds_gpu_hip_normalize_query_kv(
+                        low,
+                        q.norm,
+                        q.rank as u32,
+                        packed,
+                        work.local[0],
+                        work.local[1],
+                        kv,
+                        work.shape.rows as u32,
+                        first.position as u32,
+                        n as u32,
+                        phases.as_ptr().cast(),
+                        work.norm,
+                        epsilon,
+                    )
+                })?;
+                if let Some(profile) = &mut self.profile {
+                    profile.stats.attention_rounding.local_kv_fp16_rows += n as u64;
+                }
+            }
+            if !stored {
+                self.launch("normalize and pack Q8 query batch", |_| unsafe {
+                    ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
+                })?;
+            }
             self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
         }
         // Compressed rows never wrap. Each query still sees only the prefix
@@ -606,15 +691,6 @@ impl PackedMatvec {
                 self.write_compressed(work, first, &rows, output)?;
             }
         }
-        // Prewriting local rows is safe if even the earliest visible row
-        // for the first query survives through the last write in a group.
-        let group = if work.shape.rows > MAX_DIRECT {
-            RING.saturating_sub(work.shape.local_window)
-                .saturating_add(1)
-                .min(MAX_KV_STORE_ROWS)
-        } else {
-            MAX_KV_STORE_ROWS
-        };
         // Smaller prefill buffers can fit the original eight queries but
         // not sixteen. Keep tiled scoring instead of falling back to serial.
         #[cfg(feature = "hip")]
@@ -631,17 +707,19 @@ impl PackedMatvec {
         };
         for (batch, chunk) in steps.chunks(group).enumerate() {
             let base = batch * group;
-            let mut phases = [[[0.; 2]; ROTARY_PAIRS]; MAX_KV_STORE_ROWS];
-            for (phase, step) in phases.iter_mut().zip(chunk) {
-                *phase = *step.forward;
+            if !stored {
+                let mut phases = [[[0.; 2]; ROTARY_PAIRS]; MAX_KV_STORE_ROWS];
+                for (phase, step) in phases.iter_mut().zip(chunk) {
+                    *phase = *step.forward;
+                }
+                self.store_local_batch(
+                    work,
+                    chunk[0].position,
+                    &phases[..chunk.len()],
+                    row(kv, base, WIDTH),
+                    epsilon,
+                )?;
             }
-            self.store_local_batch(
-                work,
-                chunk[0].position,
-                &phases[..chunk.len()],
-                row(kv, base, WIDTH),
-                epsilon,
-            )?;
             if kv_only {
                 continue;
             }
@@ -672,9 +750,35 @@ impl PackedMatvec {
         }
         // Queries are dead. Use that allocation for the narrower output of projection A.
         pack(self, attended, query)?;
-        self.tensor_project(o.grouped, packed, queries, o.columns, o.groups, n)?;
-        pack(self, queries, o.grouped.rows)?;
-        self.tensor_project(o.dense, packed, output, o.grouped.rows, 1, n)?;
+        // O_A still reads packed for every group. Keep the new Q8 blocks
+        // in the dead query buffer until O_B consumes them.
+        let direct = short
+            && (o.grouped.rows / o.groups).is_multiple_of(32)
+            && o.columns.is_multiple_of(256)
+            && o.grouped.rows <= query;
+        #[cfg(feature = "hip")]
+        if direct {
+            self.launch("project O_A directly to Q8", |_| unsafe {
+                ds_gpu_hip_project_pack_q8(
+                    o.grouped.kind as u32,
+                    o.grouped.weights,
+                    packed,
+                    queries,
+                    (o.grouped.rows / o.groups) as u32,
+                    o.columns as u32,
+                    o.groups as u32,
+                    n as u32,
+                )
+            })?;
+        }
+        let dense_input = if direct {
+            queries
+        } else {
+            self.tensor_project(o.grouped, packed, queries, o.columns, o.groups, n)?;
+            pack(self, queries, o.grouped.rows)?;
+            packed
+        };
+        self.tensor_project(o.dense, dense_input, output, o.grouped.rows, 1, n)?;
         if let Some(profile) = &mut self.profile {
             let rounded = &mut profile.stats.attention_rounding;
             rounded.q_a_kv_q8_1_pairs += n as u64;
@@ -1335,6 +1439,39 @@ mod tests {
                             false,
                         ),
                     )?;
+                    if (2..=5).contains(&n) && rows.is_multiple_of(32) {
+                        let count = n * rows * GROUPS;
+                        let bytes = count / 32 * 36;
+                        let packed = Buffer::new(bytes)?;
+                        let mut a = vec![0u8; bytes];
+                        let mut b = vec![0u8; bytes];
+                        check(
+                            "pack reference",
+                            ds_gpu_pack_dense_q8(batch.address, packed.address, count as u32),
+                        )?;
+                        check(
+                            "read reference",
+                            ds_gpu_download(a.as_mut_ptr().cast(), packed.address, bytes),
+                        )?;
+                        check(
+                            "project to Q8",
+                            ds_gpu_hip_project_pack_q8(
+                                kind,
+                                weights.address,
+                                x.address,
+                                y.address,
+                                rows as u32,
+                                K as u32,
+                                GROUPS as u32,
+                                n as u32,
+                            ),
+                        )?;
+                        check(
+                            "read packed",
+                            ds_gpu_download(b.as_mut_ptr().cast(), y.address, bytes),
+                        )?;
+                        assert_eq!(a, b, "Q8 output kind={kind} n={n} rows={rows}");
+                    }
                     check(
                         "read wide",
                         ds_gpu_download(wide.as_mut_ptr().cast(), batch.address, n * stride),
@@ -1346,6 +1483,90 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn normalized_query_and_kv_match_separate_operations() -> io::Result<()> {
+        const RANK: usize = 1280;
+        let bytes = (0..5 * RANK)
+            .flat_map(|i| (((i * 97 % 413) as f32 - 200.) / 51.).to_le_bytes())
+            .collect::<Vec<_>>();
+        let low = upload(&bytes)?;
+        let kv = upload(&bytes[WIDTH * 4..])?;
+        let norm = upload(&bytes[..RANK * 4])?;
+        let phases = (0..5 * ROTARY_PAIRS)
+            .flat_map(|i| {
+                let x = i as f32 * 0.03;
+                [x.cos(), x.sin()]
+            })
+            .collect::<Vec<_>>();
+        for n in 2..=5 {
+            let qbytes = n * RANK / 32 * 36;
+            let bank = LOCAL_ROWS * WIDTH * 2;
+            let blank = vec![0u8; qbytes + bank * 2];
+            let a = upload(&blank)?;
+            let b = upload(&blank)?;
+            let mut expected = blank.clone();
+            let mut actual = blank;
+            unsafe {
+                check(
+                    "pack Q",
+                    ds_gpu_rms_pack_batch(
+                        low.address,
+                        norm.address,
+                        RANK as u32,
+                        1e-20,
+                        a.address,
+                        n as u32,
+                    ),
+                )?;
+                check(
+                    "store KV",
+                    ds_gpu_store_normalized_attention_rows(
+                        a.at(qbytes),
+                        a.at(qbytes + bank),
+                        kv.address,
+                        262144,
+                        (RING - 1) as u32,
+                        n as u32,
+                        phases.as_ptr(),
+                        norm.address,
+                        1e-20,
+                        true,
+                    ),
+                )?;
+                check(
+                    "Q and KV",
+                    ds_gpu_hip_normalize_query_kv(
+                        low.address,
+                        norm.address,
+                        RANK as u32,
+                        b.address,
+                        b.at(qbytes),
+                        b.at(qbytes + bank),
+                        kv.address,
+                        262144,
+                        (RING - 1) as u32,
+                        n as u32,
+                        phases.as_ptr(),
+                        norm.address,
+                        1e-20,
+                    ),
+                )?;
+                check(
+                    "read separate",
+                    ds_gpu_download(expected.as_mut_ptr().cast(), a.address, expected.len()),
+                )?;
+                check(
+                    "read fused",
+                    ds_gpu_download(actual.as_mut_ptr().cast(), b.address, actual.len()),
+                )?;
+            }
+            assert!(expected == actual, "normalized Q and KV mismatch for n={n}");
         }
         Ok(())
     }

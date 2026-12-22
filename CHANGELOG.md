@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark attention.** For verification windows of two to five positions, the GPU can normalize queries while updating the FP16 KV cache. The first output projection now writes Q8 blocks directly for the second projection, avoiding a separate packing step.
+
 - **R9700 expert inference.** IQ1_S gate and up projections in short batches now reuse each activation across two weight rows. This speeds up these projections while preserving the order of operations in each dot product.
 
 - **R9700 DSpark profiling.** `tools/r9700_draft_cache.py` measures draft expert use and VRAM misses per layer in a disposable build. Replay a second trace to estimate how a proposed allocation would affect misses on different inputs.

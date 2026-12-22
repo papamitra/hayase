@@ -552,15 +552,53 @@ extern "C" int ds_gpu_query_kv(const void* packed, unsigned query_kind, unsigned
 }
 
 #if defined(__HIP__)
+// Q_A and KV are independent after their shared projection. Interleave
+// workgroups so the two ordered RMS reductions can proceed concurrently.
+__global__ void normalize_query_kv(const float* query, const float* norm, unsigned width,
+    DenseQ8Block* packed, __half* keys, __half* values, const float* kv, unsigned capacity,
+    unsigned start, RotaryBatch phases, const float* weights, float epsilon) {
+    const unsigned row = blockIdx.x / 2;
+    if (blockIdx.x % 2) {
+        store_attention_value<true>(keys, values, kv + row * AttentionWidth, capacity, start + row,
+                                    phases.rows[row], true, weights, epsilon);
+        return;
+    }
+    __shared__ float squares[RmsMaxWidth], scale;
+    query += row * width;
+    packed += row * (width / Q8Width);
+    for (unsigned j = threadIdx.x; j < width; j += AttentionThreads)
+        squares[j] = __fmul_rn(query[j], query[j]);
+    __syncthreads();
+    if (!threadIdx.x) scale = rms_inverse_scale(squares, width, epsilon);
+    __syncthreads();
+    for (unsigned j = threadIdx.x; j < width; j += AttentionThreads) {
+        const float v = __fmul_rn(query[j], __fmul_rn(norm[j], scale));
+        store_dense_q8(v, packed[j / Q8Width], j % Q8Width);
+    }
+}
+
+extern "C" int ds_gpu_hip_normalize_query_kv(const float* query, const float* norm, unsigned width,
+    DenseQ8Block* packed, __half* keys, __half* values, const float* kv, unsigned capacity,
+    unsigned start, unsigned n, const float* rotary, const float* weights, float epsilon) {
+    if (!width || width > RmsMaxWidth || width % Q8Width || !n || n > AttentionStoreRows ||
+        start > capacity || n > capacity - start || !rotary || !weights) return hipErrorInvalidValue;
+    RotaryBatch phases{};
+    std::memcpy(phases.rows, rotary, n * AttentionRotaryWidth * sizeof(float));
+    normalize_query_kv<<<2 * n, AttentionThreads>>>(query, norm, width, packed, keys, values,
+        kv, capacity, start, phases, weights, epsilon);
+    return hipGetLastError();
+}
+
 // Match short verification windows exactly. Large projections have enough
 // rows to keep the GPU occupied while sharing input loads across four rows.
-template <unsigned Kind, unsigned Outputs>
+template <unsigned Kind, unsigned Outputs, bool Pack = false>
 static void short_projection(const uint8_t* weights, const DenseQ8Block* input, float* output,
                              unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
     constexpr unsigned Elements = Kind == 8 ? 32 : 256;
     constexpr unsigned Bytes = Kind == 8 ? 34 : 210;
-    const dim3 grid((rows - 1) / (Outputs * Q8Waves) + 1, groups);
-#define SHORT_WINDOW(n) window_dense_q8<Kind, Elements, Bytes, Outputs, n><<<grid, Threads>>>(weights, input, output, rows, columns, tokens)
+    constexpr unsigned waves = Pack ? Q8Width / Outputs : Q8Waves;
+    const dim3 grid((rows - 1) / (Outputs * waves) + 1, groups);
+#define SHORT_WINDOW(n) window_dense_q8<Kind, Elements, Bytes, Outputs, n, Pack><<<grid, waves * Q8Width>>>(weights, input, output, rows, columns, tokens)
     switch (tokens) {
     case 3: SHORT_WINDOW(3); break;
     case 4: SHORT_WINDOW(4); break;
@@ -569,6 +607,20 @@ static void short_projection(const uint8_t* weights, const DenseQ8Block* input, 
     default: SHORT_WINDOW(2); break;
     }
 #undef SHORT_WINDOW
+}
+
+extern "C" int ds_gpu_hip_project_pack_q8(unsigned kind, const uint8_t* weights,
+    const DenseQ8Block* input, float* output, unsigned rows, unsigned columns, unsigned groups,
+    unsigned tokens) {
+    if (!rows || rows % Q8Width || !columns || columns % 256 || !groups || tokens < 2 || tokens > 5)
+        return hipErrorInvalidValue;
+    if (kind == 8)
+        short_projection<8, 2, true>(weights, input, output, rows, columns, groups, tokens);
+    else if (kind == 14)
+        short_projection<14, 2, true>(weights, input, output, rows, columns, groups, tokens);
+    else
+        return hipErrorInvalidValue;
+    return hipGetLastError();
 }
 
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,

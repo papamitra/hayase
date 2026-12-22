@@ -240,10 +240,14 @@ __global__ void query_kv_window(const DenseQ8Block* input, unsigned query_kind, 
 #if defined(__HIP__)
 // Q8_0 fits four outputs per wave. Q6_K needs more registers to unpack,
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
-template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8, bool Pack = false>
 __global__ void window_dense_q8(const uint8_t* weights, const DenseQ8Block* input,
                                      float* output, unsigned rows, unsigned columns, unsigned tokens) {
-    const unsigned row = Outputs * (blockIdx.x * Q8Waves + threadIdx.x / Q8Width);
+    // For O_A each block owns a complete Q8 group. The launch requires
+    // rows divisible by 32 so every wave reaches the shared barrier.
+    constexpr unsigned Waves = Pack ? Q8Width / Outputs : Q8Waves;
+    __shared__ float tile[Pack ? Tile : 1][Pack ? Q8Width : 1];
+    const unsigned row = Outputs * (blockIdx.x * Waves + threadIdx.x / Q8Width);
     if (row >= rows) return;
     const unsigned lane = threadIdx.x % Q8Width;
     const unsigned group = blockIdx.y;
@@ -273,9 +277,17 @@ __global__ void window_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
             for (unsigned r = 0; r < Outputs; ++r) sums[r][i] += q8_xor(sums[r][i], d);
         }
         if (lane == 0 && i < remaining) {
-            auto* dst = output + (first + i * gridDim.y) * rows + row;
+            auto* dst = Pack ? tile[i] + row % Q8Width : output + (first + i * gridDim.y) * rows + row;
 #pragma unroll
             for (unsigned r = 0; r < Outputs; ++r) dst[r] = sums[r][i];
+        }
+    }
+    if constexpr (Pack) {
+        __syncthreads();
+        const unsigned i = threadIdx.x / Q8Width;
+        if (i < Tile && i < remaining) {
+            const unsigned index = (first + i * gridDim.y) * (rows / Q8Width) + blockIdx.x;
+            store_dense_q8(tile[i][lane], reinterpret_cast<DenseQ8Block*>(output)[index], lane);
         }
     }
 }
