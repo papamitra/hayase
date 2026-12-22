@@ -161,6 +161,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("speculative.cost_draft", "cost-draft", OFF),
     ("speculative.dspark_cumulative", "dspark-cumulative", OFF),
     ("speculative.dspark_gumbel", "dspark-gumbel", OFF),
+    (
+        "speculative.dspark_skip_lone_ssd",
+        "dspark-skip-lone-ssd",
+        OFF,
+    ),
     ("cache.route_history", "route-history", OFF),
     ("io.layer_lookahead", "layer-lookahead", OFF),
     ("gpu.iq_reuse", "iq-reuse", OFF),
@@ -562,14 +567,19 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         .unwrap_or("q8")
         == "q8"
         && values.get("cache.vram_mib").and_then(Value::as_integer) != Some(0);
-    if values["engine.adaptive_verification"].as_bool() == Some(true)
+    let adaptive = values["engine.adaptive_verification"].as_bool() == Some(true);
+    let lone = values["speculative.dspark_skip_lone_ssd"].as_bool() == Some(true);
+    if adaptive && lone {
+        return Err("dspark_skip_lone_ssd conflicts with adaptive_verification".into());
+    }
+    if (adaptive || lone)
         && (values["engine.ssd_tail_keep"].as_integer() == Some(0)
             || values["engine.decode_experts"].as_integer() != Some(6)
             || values.contains_key("speculative.dspark_skip_from")
             || !values.contains_key("paths.dspark"))
     {
         return Err(
-            "adaptive_verification requires DSpark and ranked tail routing with six experts".into(),
+            "adaptive_verification and dspark_skip_lone_ssd require DSpark and ranked tail routing with six experts".into(),
         );
     }
     if values["engine.sparse_prefill"].as_bool() == Some(true)
@@ -816,6 +826,41 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn lone_ssd_filter_needs_ranked_verification_and_is_opt_in() {
+        let defaults = [
+            "--print-config",
+            "--config",
+            "configs/r9700.toml",
+            "--dspark",
+            "draft",
+        ];
+        assert_eq!(
+            printed(&defaults)["speculative"]["dspark_skip_lone_ssd"].as_bool(),
+            Some(false)
+        );
+        let args = [&defaults[..], &["--dspark-skip-lone-ssd"]].concat();
+        assert_eq!(
+            printed(&args)["speculative"]["dspark_skip_lone_ssd"].as_bool(),
+            Some(true)
+        );
+        assert!(run(&[&args[..], &["--adaptive-verification"]].concat()).is_err());
+        assert!(run(&["--print-config", "--dspark-skip-lone-ssd"]).is_err());
+        assert!(
+            run(&[
+                "--print-config",
+                "--dspark",
+                "draft",
+                "--dspark-skip-lone-ssd"
+            ])
+            .is_err()
+        );
+        let Action::Run(argv) = run(&[&args[1..], &["--model", "model"]].concat()).unwrap() else {
+            panic!("expected run")
+        };
+        assert!(argv.iter().any(|a| a == "--dspark-skip-lone-ssd"));
     }
 
     #[test]

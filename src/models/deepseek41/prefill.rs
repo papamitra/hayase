@@ -203,6 +203,38 @@ fn keep_strongest(routes: &mut [(usize, f32); TOP_EXPERTS], keep: usize) {
     }
 }
 
+// After the regular filters, a single remaining disk use costs a whole
+// read. Do not drop a repeated use, a rank-one route or any cached expert.
+// The router scales sum to 1.5 per row before filtering, excluding shared.
+fn prune_lone_ssd(entries: &mut Vec<(usize, PrefillUse)>, cached: impl Fn(usize) -> bool) {
+    const MAX_SCALE: f32 = 325.0 * 0.001;
+    const MIN_RETAINED: f32 = 950.0 * 0.001;
+    let mut candidate = None;
+    for (i, &(key, u)) in entries.iter().enumerate() {
+        if key == 0 || cached(key - 1) {
+            continue;
+        }
+        if candidate.is_some()
+            || u.slot as usize % (TOP_EXPERTS + 1) <= 1
+            || !u.scale.is_finite()
+            || u.scale > MAX_SCALE
+        {
+            return;
+        }
+        candidate = Some((i, u));
+    }
+    if let Some((i, u)) = candidate {
+        let sum: f32 = entries
+            .iter()
+            .filter(|(key, other)| *key != 0 && other.token == u.token)
+            .map(|(_, other)| other.scale)
+            .sum();
+        if sum.is_finite() && sum - u.scale >= MIN_RETAINED {
+            entries.remove(i);
+        }
+    }
+}
+
 fn prune_mapped(
     entries: &mut Vec<(usize, PrefillUse)>,
     skip_from: usize,
@@ -1296,6 +1328,8 @@ impl DeepSeek41<'_> {
             }
             if self.decode_experts < TOP_EXPERTS {
                 cap_ranked_routes(&mut entries, self.decode_experts);
+            } else if verification && self.skip_lone_ssd && (2..=5).contains(&tokens) {
+                prune_lone_ssd(&mut entries, |id| self.gpu.has_cached_expert((layer, id)));
             }
         }
         let (mut uses, mut experts) = expert_plan(&names, entries);
@@ -1335,6 +1369,51 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[test]
+    fn only_one_weak_disk_use_in_a_well_covered_row_can_be_omitted() {
+        let row = |id, slot, scale| {
+            (
+                id,
+                PrefillUse {
+                    token: slot / 7,
+                    slot,
+                    scale,
+                },
+            )
+        };
+        let entries = vec![
+            row(0, 0, 1.0),
+            row(1, 1, 0.7),
+            row(3, 4, 0.65),
+            row(0, 7, 1.0),
+            row(4, 8, 0.64),
+            row(9, 9, 0.31),
+            row(1, 11, 0.36),
+        ];
+        let sig = |v: &[(usize, PrefillUse)]| {
+            v.iter()
+                .map(|(k, u)| (*k, u.token, u.slot, u.scale.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut work = entries.clone();
+        prune_lone_ssd(&mut work, |id| id != 8);
+        assert_eq!(sig(&work), sig(&[&entries[..5], &entries[6..]].concat()));
+        for case in 0..6 {
+            let mut work = entries.clone();
+            match case {
+                0 => work[5].1.slot = 8,
+                1 => work[5].1.scale = 0.33,
+                2 => work[6].1.scale = 0.30,
+                3 => work[2].0 = 9,
+                4 => work[2].0 = 10,
+                _ => work[5].0 = 2,
+            }
+            let before = sig(&work);
+            prune_lone_ssd(&mut work, |id| id != 8 && id != 9);
+            assert_eq!(sig(&work), before, "case {case}");
+        }
+    }
 
     #[test]
     fn cold_map_preserves_shared_cached_and_unlisted_routes() {

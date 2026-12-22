@@ -263,6 +263,7 @@ pub(in crate::models) fn run_session(
     let mut wide_iq_gate = false;
     let mut cluster_index = false;
     let mut adaptive_verification = false;
+    let mut skip_lone_ssd = false;
     let mut sparse_prefill = false;
     let mut prompt_skip = false;
     let mut skip_interior = false;
@@ -358,6 +359,7 @@ pub(in crate::models) fn run_session(
             || arg == "--adaptive-ngram"
             || arg == "--compact-q4"
             || arg == "--dspark-gumbel"
+            || arg == "--dspark-skip-lone-ssd"
             || arg == "--dspark-resident-only"
             || arg == "--auto-verify"
             || arg == "--fast-verify"
@@ -627,6 +629,8 @@ pub(in crate::models) fn run_session(
             cluster_index = true;
         } else if arg == "--adaptive-verification" {
             adaptive_verification = true;
+        } else if arg == "--dspark-skip-lone-ssd" {
+            skip_lone_ssd = true;
         } else if arg == "--sparse-prefill" {
             sparse_prefill = true;
         } else if arg == "--prompt-skip" {
@@ -1255,6 +1259,7 @@ pub(in crate::models) fn run_session(
         return Err("adaptive_verification requires HIP".into());
     }
     engine.adaptive_verification = adaptive_verification;
+    engine.skip_lone_ssd = skip_lone_ssd;
     engine.sparse_prefill = sparse_prefill;
     engine.prompt_skip = prompt_skip;
     engine.rebuild_upper_cache = rebuild_upper_cache;
@@ -1593,6 +1598,7 @@ pub(in crate::models) fn run_session(
             "wide_iq_gate": wide_iq_gate,
             "cluster_index": cluster_index,
             "adaptive_verification": adaptive_verification,
+            "dspark_skip_lone_ssd": skip_lone_ssd,
             "sparse_prefill": sparse_prefill,
             "prompt_skip": prompt_skip,
             "skip_interior": skip_interior,

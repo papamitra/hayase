@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 DSpark verification.** The optional `--dspark-skip-lone-ssd` flag can save an SSD read when only one weak route in a layer needs it. This can change generated text. The default behavior is unchanged.
+
 - **R9700 DSpark attention.** For verification windows of two to five positions, the GPU can normalize queries while updating the FP16 KV cache. The first output projection now writes Q8 blocks directly for the second projection, avoiding a separate packing step.
 
 - **R9700 expert inference.** IQ1_S gate and up projections in short batches now reuse each activation across two weight rows. This speeds up these projections while preserving the order of operations in each dot product.

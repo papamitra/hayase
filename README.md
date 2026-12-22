@@ -89,6 +89,13 @@ With these presets, pass `--dspark-cold-map none` to disable just the map or
 ranking, including the previous `--expert-profile builtin:strata-ds`, also
 turns off automatic map selection.
 
+With the default R9700 preset and DSpark, add `--dspark-skip-lone-ssd`
+to reduce SSD reads during generation. In verification windows of two to
+five positions, a layer can skip its last disk read if only one route
+needs it, that route is weak and ranked below first, and enough weight
+remains at that position. This can change the output. The option is off
+by default and conflicts with adaptive verification in the sparse preset.
+
 If Linux moves expert pages and [the GPU queue stalls](https://github.com/papamitra/hayase/issues/1), try `HAYASE_PIN_HOST_EXPERTS=1` when launching the CLI or server. This asks Linux to pin anonymous expert caches of at least 1 GiB using `io_uring`. It is off by default. Pinned RAM cannot be reclaimed while the cache is in use, and startup may take longer.
 
 With pinning requested, Hayase leaves at least 16 GiB of the available RAM out of the cache budget, including with the experimental preset. On a 128 GB R9700 host, a larger cache stalled startup even with sufficient lockable memory. A smaller cache can increase SSD reads and affect routing decisions. Pinning does not prevent every GPU queue eviction.
