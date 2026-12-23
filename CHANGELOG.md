@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- **R9700 prefill.** Hayase now uses RDNA 4 matrix instructions for Q5_K projections and batches Q5_K Engram projections during long prompts with GSQ-RCO IQ1_M.
+- **R9700 prefill.** Hayase now uses RDNA 4 matrix instructions for Q5_K projections and batches Q5_K Engram projections during long prompts with GSQ-RCO IQ1_M. Large Q5_K shared expert batches use Q8 activations when expert WMMA is enabled. This can change generated text.
 
 - **DeepSeek V4.1 Flash 1214.** The R9700 can now load GSQ-RCO IQ1_M with its separate Engram table via `--ple` or `paths.ple`. The bundled MXFP4 DSpark draft is also supported. Existing checkpoints and configurations work unchanged.
 

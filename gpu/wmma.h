@@ -12,9 +12,11 @@ __device__ inline Float8 mma16(Half8 a, Half8 b, Float8 c) {
 // waves and convert integer products to FP32 at each quantization scale.
 using Packed8 = int __attribute__((ext_vector_type(2)));
 using Dot8 = int __attribute__((ext_vector_type(8)));
-template <unsigned Kind, unsigned Waves, unsigned Tiles = 1>
-__global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* input, float* output,
-                                unsigned rows, unsigned columns) {
+template <unsigned Kind, unsigned Waves, unsigned Tiles = 1, class Block = DenseQ8Block>
+__global__ void matrix_dense_q8(const uint8_t* weights, const Block* input, float* output,
+                                unsigned rows, unsigned columns, const PrefillExpertUse* uses = nullptr,
+                                bool down = false) {
+    constexpr bool Expert = std::is_same_v<Block, ExpertQ8Block>;
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned col = lane % 16, half_wave = lane / 16;
     const unsigned row = blockIdx.x * 16 + col;
@@ -23,8 +25,13 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
     constexpr unsigned Bytes = Kind == 8 ? 34 : (Kind == 13 ? 176 : 210);
     constexpr unsigned Step = Kind == 14 ? 16 : 32;
     weights += (size_t(blockIdx.y) * rows + row) * (columns / Elements) * Bytes;
-    input += (token * gridDim.y + blockIdx.y) * (columns / 32);
-    const unsigned stride = 16 * gridDim.y * (columns / 32);
+    const Block* inputs[Tiles];
+#pragma unroll
+    for (unsigned t = 0; t < Tiles; ++t) {
+        unsigned pos = token + 16 * t;
+        if constexpr (Expert) pos = down ? pos : uses[pos].token;
+        inputs[t] = input + (pos * gridDim.y + blockIdx.y) * (columns / 32);
+    }
     float sum[Tiles][8]{};
     for (unsigned k = wave * Step; k < columns; k += Waves * Step) {
         Dot8 dot[Tiles]{};
@@ -39,7 +46,7 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
             Packed8 b{int(w.first), int(w.second)};
 #pragma unroll
             for (unsigned t = 0; t < Tiles; ++t) {
-                auto x = input[t * stride + index / 32].values + index % 32 / 4;
+                auto x = inputs[t][index / 32].values + index % 32 / 4;
                 Packed8 a{int(x[0]), int(x[1])};
                 // Q5_K subtracts a minimum per 32 values. Sum quantized
                 // activations, not the original samples stored in Q8_1.sum.
@@ -53,7 +60,9 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
         for (unsigned t = 0; t < Tiles; ++t) {
             if constexpr (Kind == 13)
                 totals[t] += __shfl_xor(totals[t], 16, 32);
-            float xs = __half2float(input[t * stride + k / 32].scale);
+            float xs;
+            if constexpr (Expert) xs = inputs[t][k / 32].scale;
+            else xs = __half2float(inputs[t][k / 32].scale);
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
                 float x;
@@ -91,7 +100,9 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
             for (unsigned w = 0; w < Waves; ++w)
                 acc += partial[tile][w][p / 32][p % 32];
             const unsigned t = (blockIdx.z * Tiles + tile) * 16 + (p / 16 % 2) * 8 + p / 32;
-            output[(t * gridDim.y + blockIdx.y) * rows + blockIdx.x * 16 + p % 16] = acc;
+            unsigned dst = t;
+            if constexpr (Expert) dst = down ? uses[t].slot : t;
+            output[(size_t(dst) * gridDim.y + blockIdx.y) * rows + blockIdx.x * 16 + p % 16] = acc;
         }
     }
 }

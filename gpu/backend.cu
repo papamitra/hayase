@@ -1564,6 +1564,13 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
     if (rows == 0 || columns == 0 || tokens == 0 || (down && up != nullptr))
         return RUNTIME(ErrorInvalidValue);
     const auto* input = static_cast<const ExpertQ8Block*>(packed);
+#if defined(__HIP__)
+    if (kind == 13 && wmma && !up && tokens % 64 == 0 && rows % 16 == 0 && columns % 256 == 0) {
+        matrix_dense_q8<13,8,4,ExpertQ8Block><<<dim3(rows / 16, 1, tokens / 64),256>>>(
+            weights, input, output, rows, columns, uses, down);
+        return hipGetLastError();
+    }
+#endif
     auto launch = [&](auto kernel, dim3 grid) {
         kernel<<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
     };

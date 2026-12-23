@@ -1466,6 +1466,16 @@ impl PackedMatvec {
         result
     }
 
+    fn shared_q5_wmma(&self, b: WorkBuffers, count: u32) -> bool {
+        cfg!(feature = "hip")
+            && self.wmma_experts
+            && !self.legacy_expert_q8
+            && b.q8.is_some()
+            && count.is_multiple_of(64)
+            && b.dim.is_multiple_of(256)
+            && b.width.is_multiple_of(256)
+    }
+
     fn run_prefill_matrices(
         &mut self,
         model: &Gguf,
@@ -1527,7 +1537,10 @@ impl PackedMatvec {
             let kind = model.tensor(source.0)?.kind;
             let down = part == 2;
             if let Some([input_q8, hidden_q8]) = q8
-                && supports_q8_expert(kind)
+                && (supports_q8_expert(kind)
+                    || (claim.is_none()
+                        && kind == TensorType::Q5K
+                        && self.shared_q5_wmma(buffers, count)))
             {
                 #[cfg(feature = "hip")]
                 if down
@@ -1626,6 +1639,9 @@ impl PackedMatvec {
             return Ok(false);
         }
         let kind = model.tensor(gate.0)?.kind;
+        if claim.is_none() && kind == TensorType::Q5K && self.shared_q5_wmma(buffers, count) {
+            return Ok(false);
+        }
         let input_q8 = buffers
             .q8
             .filter(|_| supports_q8_expert(kind))
@@ -2874,6 +2890,109 @@ mod tests {
         #[cfg(feature = "cuda")]
         check_shared_q5k::<20>()?;
         check_shared_q5k::<18>()
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires GPU"]
+    fn q5_shared_wmma_routes() -> io::Result<()> {
+        const N: usize = 128;
+        const K: usize = 512;
+        const M: usize = 32;
+        let mut data: Vec<_> = (0..M * K / 256 * 176)
+            .map(|i| (i * 71 + i / 13) as u8)
+            .collect();
+        for b in data.chunks_exact_mut(176) {
+            b[..4].copy_from_slice(&[0, 0x30, 0, 0x34]);
+        }
+        let w = upload(&data)?;
+        let routes: Vec<_> = (0..N)
+            .map(|i| PrefillUse {
+                token: ((i + 1) % N) as u32,
+                slot: (N - 1 - i) as u32,
+                scale: 1.,
+            })
+            .collect();
+        // Each 32-wide block has scale one, so Q8 packing is exact.
+        let x: Vec<f32> = (0..N * K)
+            .map(|i| {
+                if i % 32 == 0 {
+                    127.
+                } else {
+                    ((i * 17) % 249) as f32 - 124.
+                }
+            })
+            .collect();
+        let input = Buffer::new(x.len() * 4)?;
+        let plan = Buffer::new(size_of_val(routes.as_slice()))?;
+        let q = Buffer::new(N * K / 32 * 36)?;
+        let out = Buffer::new(N * M * 4)?;
+        unsafe {
+            check(
+                "inputs",
+                ds_gpu_upload(input.address, x.as_ptr().cast(), input.bytes),
+            )?;
+            check(
+                "routes",
+                ds_gpu_upload(plan.address, routes.as_ptr().cast(), plan.bytes),
+            )?;
+            check(
+                "pack",
+                ds_gpu_quantize_expert_q8_1(input.address, q.address, K as u32, N as u32),
+            )?;
+            for down in [false, true] {
+                let mut expected = vec![0f32; N * M];
+                let mut actual = vec![0f32; N * M];
+                check(
+                    "reference",
+                    ds_gpu_prefill_matvec(
+                        13,
+                        w.address,
+                        input.address,
+                        out.address,
+                        plan.address,
+                        M as u32,
+                        K as u32,
+                        N as u32,
+                        down,
+                        false,
+                    ),
+                )?;
+                check(
+                    "reference result",
+                    ds_gpu_download(expected.as_mut_ptr().cast(), out.address, out.bytes),
+                )?;
+                check("clear", ds_gpu_zero(out.address, out.bytes))?;
+                check(
+                    "shared matrix",
+                    ds_gpu_prefill_expert_q8(
+                        13,
+                        w.address,
+                        std::ptr::null(),
+                        q.address,
+                        out.address,
+                        plan.address,
+                        M as u32,
+                        K as u32,
+                        N as u32,
+                        down,
+                        std::ptr::null_mut(),
+                        0,
+                        true,
+                        false,
+                        false,
+                    ),
+                )?;
+                check(
+                    "result",
+                    ds_gpu_download(actual.as_mut_ptr().cast(), out.address, out.bytes),
+                )?;
+                for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(*a, b, "down={down} at {i}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_shared_q5k<const ROWS: usize>() -> io::Result<()> {
