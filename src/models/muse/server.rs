@@ -15,6 +15,16 @@ use std::{ffi::OsStr, path::Path, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
+const Q8_MODEL: &str = "Muse-Glimmer-1.5-30B-Q8_0";
+
+fn model_id(session: &Session) -> &'static str {
+    if session.head.global.is_null() {
+        Q8_MODEL
+    } else {
+        MODEL
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -49,6 +59,7 @@ type Http<T> = std::result::Result<T, StatusCode>;
 struct Job(Request, mpsc::Sender<Http<Value>>, OwnedSemaphorePermit);
 #[derive(Clone)]
 struct Api {
+    model_id: &'static str,
     max_output: usize,
     edited: bool,
     bearer: Arc<str>,
@@ -74,7 +85,7 @@ async fn health(State(api): State<Api>) -> Json<Value> {
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
     Ok(Json(
-        json!({"object":"list","data":[{"object":"model","id":MODEL,"max_model_len":LIMIT,"max_output_tokens":api.max_output}]}),
+        json!({"object":"list","data":[{"object":"model","id":api.model_id,"max_model_len":LIMIT,"max_output_tokens":api.max_output}]}),
     ))
 }
 async fn complete(
@@ -102,7 +113,10 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
         || chat != req.messages.is_some()
         || chat == req.prompt.is_some()
         || (!chat && req.reasoning_effort.is_some())
-        || req.model.as_deref().is_some_and(|m| m != MODEL)
+        || req
+            .model
+            .as_deref()
+            .is_some_and(|m| m != MODEL && m != api.model_id)
         || req.temperature.is_some_and(|v| !(0.0..=100.).contains(&v))
         || req.top_p.is_some_and(|v| v <= 0. || v > 1.)
         || req.top_k.unwrap_or(0) > V
@@ -239,7 +253,8 @@ fn infer(
         .unwrap_or_default()
         .as_secs();
     let id = format!("cmpl-{:016x}", rand::random::<u64>());
-    let envelope = |choice: Value| json!({"id":id,"created":created,"model":MODEL,"object":if !chat{"text_completion"}else if stream{"chat.completion.chunk"}else{"chat.completion"},"choices":[choice]});
+    let model_name = model_id(model);
+    let envelope = |choice: Value| json!({"id":id,"created":created,"model":model_name,"object":if !chat{"text_completion"}else if stream{"chat.completion.chunk"}else{"chat.completion"},"choices":[choice]});
     let chunk = |key: &str, s: &str, finish: Option<&str>| {
         let mut c = json!({"index":0,"finish_reason":finish});
         if chat {
@@ -398,6 +413,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     }
     let (tx, mut rx) = mpsc::channel(1);
     let api = Api {
+        model_id: model_id(&model),
         max_output,
         edited: edit_path.is_some(),
         bearer: format!("Bearer {key}").into(),
@@ -447,6 +463,7 @@ fn queue_serializes_requests_and_releases_cancelled_waiters() {
         .block_on(async {
             let (tx, mut rx) = mpsc::channel(1);
             let api = Api {
+                model_id: MODEL,
                 max_output: 8,
                 edited: false,
                 bearer: "Bearer test".into(),
@@ -494,6 +511,7 @@ fn chat_store_dispatch() {
         .block_on(async {
             let (tx, mut rx) = mpsc::channel(1);
             let api = Api {
+                model_id: MODEL,
                 max_output: 16384,
                 edited: false,
                 bearer: "Bearer test".into(),

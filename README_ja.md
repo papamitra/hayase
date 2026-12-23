@@ -8,7 +8,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
-| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
+| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
 
 ## ベンチマーク
 
@@ -17,7 +17,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75、通常配置) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
-| GB10・Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
+| GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
 **Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
@@ -57,6 +57,8 @@ export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
 OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。APIキーには `HAYASE_API_KEY` の値を使う。入力と出力は合計262,144トークンまで。このうち画像には合計8,192トークンまで使える。チャットには公式の `chat_template.jinja` が必要。
+
+[UnslothのQ8_0](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)の `Muse-Glimmer-1.5-30B-Q8_0.gguf` を公式ディレクトリに置くと、テキストにはQ8_0を優先する。別の場所に置く場合は `HAYASE_MUSE_Q8_0` にパスを指定する。`off` にするとNVFP4に戻る。画像処理とトークナイザーは公式版を使う。APIのモデル名は `Muse-Glimmer-1.5-30B-Q8_0` になり、従来の名前でもリクエストを受け付ける。
 
 既定はgreedy。サンプリング時は本体だけで生成する。チャットでは `tools` による関数呼び出しと、`image_url` に埋め込んだPNG・JPEGに対応する。思考の強度は `reasoning_effort` で `low`、`medium`、`high`、`xhigh`（既定）から選べる。
 

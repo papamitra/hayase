@@ -1,8 +1,9 @@
-//! Single-sequence text and image inference for Meta Muse-Glimmer-1.5-30B-NVFP4.
+//! Single-sequence text and image inference for Meta Muse-Glimmer 1.5 30B.
 #[cfg(feature = "muse-server")]
 mod chat;
 mod draft;
 mod edit;
+mod q8;
 #[cfg(feature = "muse-server")]
 pub(super) mod server;
 #[cfg(feature = "muse-server")]
@@ -31,6 +32,7 @@ const MAX_BLOCK: usize = 16;
 
 #[repr(C)]
 struct Matrix {
+    // A null global scale denotes Q8_0 codes with one half scale per 32 values.
     w: Ptr,
     scale: Ptr,
     global: Ptr,
@@ -97,6 +99,7 @@ impl Drop for Device {
     }
 }
 struct Loader {
+    q8: Option<q8::Source>,
     shards: Vec<File>,
     tensors: HashMap<String, (usize, u64, Value)>,
     buffers: Vec<Device>,
@@ -157,6 +160,7 @@ impl Loader {
             shards.push(f);
         }
         Ok(Self {
+            q8: None,
             shards,
             tensors,
             buffers: vec![],
@@ -185,6 +189,11 @@ impl Loader {
         Ok(Some(p))
     }
     fn tensor(&mut self, key: &str, dtype: &str, shape: &[usize]) -> Result<Ptr> {
+        if self.q8.is_some() && dtype == "BF16" && shape == [D] {
+            let dst = self.alloc(D * 2)?;
+            self.q8.as_ref().unwrap().norm(key, dst)?;
+            return Ok(dst);
+        }
         let (file, base, m) = self
             .tensors
             .remove(key)
@@ -221,6 +230,10 @@ impl Loader {
         Ok(p)
     }
     fn matrix(&mut self, key: &str, rows: usize, cols: usize) -> Result<Matrix> {
+        if self.q8.is_some() {
+            let dst = self.alloc(rows * cols / 32 * 34)?;
+            return self.q8.as_mut().unwrap().matrix(key, rows, cols, dst);
+        }
         let m = Matrix {
             w: self.tensor(&format!("{key}.weight"), "U8", &[rows, cols / 2])?,
             scale: self.tensor(
@@ -323,11 +336,18 @@ impl Session {
             Ok("wide") | Err(std::env::VarError::NotPresent) => (true, true),
             _ => return Err("HAYASE_MUSE_PREFILL must be fp32, tensor or wide".into()),
         };
-        let mut l = Loader::open(dir)?;
+        let mut l = if let Some(path) = q8::path(dir)? {
+            let mut l = Loader::from_files([])?;
+            l.q8 = Some(q8::Source::open(&path)?);
+            l
+        } else {
+            Loader::open(dir)?
+        };
         let embedding = l.matrix("model.language_model.embed_tokens", V, D)?;
         let layers: Vec<Layer> = (0..52).map(|i| l.layer(i, ctx)).collect::<Result<_>>()?;
         let norm = l.tensor("model.language_model.norm.weight", "BF16", &[D])?;
         let head = l.matrix("lm_head", V, D)?;
+        l.q8 = None;
         let work = l.alloc(unsafe { muse_workspace() })?;
         let wide = if wide && ctx >= 256 {
             let expanded = Wide::load(&mut l, &layers)?;
@@ -464,6 +484,8 @@ pub(super) fn run(args: &mut impl Iterator<Item = OsString>, out: &mut impl Writ
 impl Session {
     fn configure_draft(&mut self, path: Option<&Path>, width: Option<usize>) -> Result<()> {
         if let Some(path) = path {
+            // Q8_0 spends more time streaming the target than expanding the tree.
+            let width = width.or(self.head.global.is_null().then_some(MAX_BLOCK));
             self.draft = Some(draft::Assistant::load(path, self.ctx, width)?);
         } else if width.is_some() {
             return Err("--draft-width requires --assistant".into());

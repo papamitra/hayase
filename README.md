@@ -8,7 +8,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
-| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 | 128 GB unified | CUDA 13 + cuBLAS |
+| NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB unified | CUDA 13 + cuBLAS |
 
 ## Benchmarks
 
@@ -17,7 +17,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, default) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
 | GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
-| GB10 · Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
+| GB10 · Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
 **Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
 
@@ -57,6 +57,8 @@ export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
 Point an OpenAI-compatible client at `http://127.0.0.1:8092/v1` with model `Muse-Glimmer-1.5-30B-NVFP4` and the key in `HAYASE_API_KEY`. Input and output share a 262,144-token limit. Images can occupy up to 8,192 tokens in total. Chat requires the official `chat_template.jinja`.
+
+Hayase prefers [Unsloth Q8_0](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) for text when `Muse-Glimmer-1.5-30B-Q8_0.gguf` is in the official directory. Set `HAYASE_MUSE_Q8_0` to a different file path or to `off` to force NVFP4. Keep the official directory as the `--muse` argument for vision and tokenization. The API reports `Muse-Glimmer-1.5-30B-Q8_0` and also accepts the original model ID in requests.
 
 Decoding defaults to greedy. Sampling uses the main model alone. Chat supports function calling via `tools` and inline PNG and JPEG data URLs via `image_url`. Set `reasoning_effort` to `low`, `medium`, `high` or `xhigh` (default).
 

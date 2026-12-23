@@ -1,3 +1,4 @@
+#include <type_traits>
 #include <cublas_v2.h>
 // Meta Muse-Glimmer 1.5 30B NVFP4 text decoder. Layout and operation order:
 // https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py
@@ -92,6 +93,28 @@ extern "C" int muse_tile(void *w, void *scale, unsigned rows, unsigned cols) {
         static_cast<unsigned long long *>(w), static_cast<__nv_fp8_e4m3 *>(scale), blocks);
     return cudaGetLastError();
 }
+// Q8_0 uses no global multiplier. Each pair of 16-element tiles
+// shares the original FP16 scale. Keep signed codes intact for decode.
+__global__ void tile_q8(const unsigned short *raw, unsigned short *w, half *scales, unsigned blocks, bool rope) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned row = i / blocks;
+    if (rope) row = (row & ~127u) + (row % 128) / 2 + (row % 2) * 64;
+    unsigned b = tile_index(row, i % blocks, blocks);
+    auto p = raw + (i / 2) * 17;
+    if (!(i & 1)) scales[b / 2] = __ushort_as_half(*p);
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        w[b * 8 + j] = p[1 + 8 * (i & 1) + j];
+}
+extern "C" int muse_q8_tile(const unsigned short *raw, unsigned short *w, half *scales,
+                             unsigned rows, unsigned cols, unsigned rope) {
+    if ((rope && rows % 128) || !rows || rows % 8 || !cols || cols % 512) return cudaErrorInvalidValue;
+    tile_q8<<<rows * cols / 4096, 256>>>(raw, w, scales, cols / 16, rope);
+    return cudaGetLastError();
+}
+__device__ float q8_scale(Matrix m, unsigned b) {
+    return __half2float(reinterpret_cast<const half *>(m.scales)[b / 2]);
+}
 __device__ float fp4(unsigned code) {
     constexpr float values[]={0,.5f,1,1.5f,2,3,4,6};
     return (code&8?-1.f:1.f)*values[code&7];
@@ -105,6 +128,10 @@ __global__ void embed(Matrix m,unsigned id,float* x,const unsigned* source=nullp
     unsigned i=blockIdx.x*256+threadIdx.x;
     if(i>=D)return;
     unsigned b=tile_index(id, i/16, D/16);
+    if (!m.global) {
+        x[i] = reinterpret_cast<const signed char *>(m.w)[16 * b + i % 16] * q8_scale(m, b);
+        return;
+    }
     x[i]=fp4(m.w[b]>>(4*(i%16)))*float(m.scales[b])*m.global[0];
 }
 // Put adjacent lanes' float4 loads next to each other for each FP4 quartet.
@@ -131,8 +158,8 @@ template <int Span = 16> __device__ __forceinline__ float fold(float (&v)[32]) {
         return v[0];
 }
 // Keep each row's accumulation order, sharing one activation among R rows.
-template <int N, int B, int R, int OutStride, bool Packed, int Tiles, int Used = N>
-__device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y, unsigned row,
+template <bool Q8, int N, int B, int R, int OutStride, bool Packed, int Tiles, int Used = N>
+__device__ __forceinline__ void project_format(Matrix m, const float *x, float *y, unsigned row,
                                              unsigned weight_offset = 0) {
     static_assert(Used > 0 && Used <= N && Used % 512 == 0);
     const unsigned lane = threadIdx.x % 32;
@@ -141,22 +168,29 @@ __device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y,
     y += B * OutStride * (blockIdx.x % Tiles);
     float acc[R][B] = {};
     for (unsigned i = lane; i < Used / 16; i += 32) {
-        unsigned long long weights[R];
+        using Block = std::conditional_t<Q8, uint4, unsigned long long>;
+        Block weights[R];
         float scale[R], part[R][B] = {};
 #pragma unroll
         for (int k = 0; k < R; k++) {
             const unsigned b = tile_index(weight_offset + row + k, i, N / 16);
-            weights[k] = m.w[b];
-            scale[k] = float(m.scales[b]);
+            weights[k] = reinterpret_cast<const Block *>(m.w)[b];
+            scale[k] = Q8 ? q8_scale(m, b) : float(m.scales[b]);
         }
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             float2 lo[R], hi[R];
 #pragma unroll
             for (int k = 0; k < R; k++) {
-                const unsigned word = weights[k] >> (16 * j);
-                lo[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1));
-                hi[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1));
+                if constexpr (Q8) {
+                    auto q = reinterpret_cast<const signed char *>(&weights[k]) + 4 * j;
+                    lo[k] = make_float2(q[0], q[1]);
+                    hi[k] = make_float2(q[2], q[3]);
+                } else {
+                    const unsigned word = weights[k] >> (16 * j);
+                    lo[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1));
+                    hi[k] = __half22float2(__nv_cvt_fp4x2_to_halfraw2(word >> 8, __NV_E2M1));
+                }
             }
             // On wide prompt tiles, finish two output rows across all inputs
             // before advancing. Each individual accumulator keeps its original order.
@@ -197,7 +231,7 @@ __device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y,
                 v[i] = acc[(i + group) % R][(i + group) / R];
             float z = fold(v);
             unsigned idx = group + lane;
-            y[(idx / R) * OutStride + row + idx % R] = z * m.global[0];
+            y[(idx / R) * OutStride + row + idx % R] = z * (Q8 ? 1.f : m.global[0]);
         }
     } else {
 #pragma unroll
@@ -206,10 +240,19 @@ __device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y,
             for (int r = 0; r < B; r++) {
                 float result = sum(acc[k][r]);
                 if (!lane)
-                    y[r * OutStride + row + k] = result * m.global[0];
+                    y[r * OutStride + row + k] = result * (Q8 ? 1.f : m.global[0]);
             }
         }
     }
+}
+
+template <int N, int B, int R, int OutStride, bool Packed, int Tiles, int Used = N>
+__device__ __forceinline__ void project_tile(Matrix m, const float *x, float *y, unsigned row,
+                                             unsigned weight_offset = 0) {
+    if (m.global)
+        project_format<false, N, B, R, OutStride, Packed, Tiles, Used>(m, x, y, row, weight_offset);
+    else
+        project_format<true, N, B, R, OutStride, Packed, Tiles, Used>(m, x, y, row, weight_offset);
 }
 
 template <int N, int B = 1, int R = 1, int OutStride = sizeof(Temp) / sizeof(float), bool Packed = true,
@@ -782,7 +825,11 @@ __device__ __forceinline__ unsigned scaled_pair(unsigned word, __half2 scale) {
     __half2_raw h = __hmul2(__nv_cvt_fp4x2_to_halfraw2(word, __NV_E2M1), scale);
     return h.x | (unsigned(h.y) << 16);
 }
-template <int N, int B, int Rows, int Cols, int Threads>
+__device__ unsigned q8_pair(const signed char *q, half2 scale) {
+    __half2_raw h = __hmul2(__floats2half2_rn(q[0], q[1]), scale);
+    return h.x | (unsigned(h.y) << 16);
+}
+template <bool Q8, int N, int B, int Rows, int Cols, int Threads>
 __global__ void tensor_project(Matrix m, const float *x, float *y) {
     static_assert(Rows % 16 == 0 && Cols % 8 == 0 && B % Cols == 0 && N % 64 == 0);
     constexpr int S = sizeof(Temp) / 4;
@@ -793,22 +840,33 @@ __global__ void tensor_project(Matrix m, const float *x, float *y) {
     // E2M1 times an E4M3 scale fits exactly in FP16. Only the activations
     // are rounded to FP16; MMA uses FP32 accumulators in a different order.
     for (int i = 0; i < N / 64; i++) {
-        unsigned long long w[Rows / 8];
+        std::conditional_t<Q8, uint4, unsigned long long> w[Rows / 8];
         __half2 scale[Rows / 8];
 #pragma unroll
         for (int a = 0; a < Rows / 8; a++) {
             unsigned b = tile_index(row + a * 8, i * 4 + lane % 4, N / 16);
-            w[a] = m.w[b];
-            scale[a] = __float2half2_rn(float(m.scales[b]));
+            if constexpr (Q8) {
+                w[a] = reinterpret_cast<const uint4 *>(m.w)[b];
+                scale[a] = __float2half2_rn(q8_scale(m, b));
+            } else {
+                w[a] = m.w[b];
+                scale[a] = __float2half2_rn(float(m.scales[b]));
+            }
         }
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             unsigned lo[Rows / 8], hi[Rows / 8];
 #pragma unroll
             for (int a = 0; a < Rows / 8; a++) {
-                unsigned word = w[a] >> (16 * j);
-                lo[a] = scaled_pair(word, scale[a]);
-                hi[a] = scaled_pair(word >> 8, scale[a]);
+                if constexpr (Q8) {
+                    auto q = reinterpret_cast<const signed char *>(&w[a]) + 4 * j;
+                    lo[a] = q8_pair(q, scale[a]);
+                    hi[a] = q8_pair(q + 2, scale[a]);
+                } else {
+                    unsigned word = w[a] >> (16 * j);
+                    lo[a] = scaled_pair(word, scale[a]);
+                    hi[a] = scaled_pair(word >> 8, scale[a]);
+                }
             }
 #pragma unroll
             for (int b = 0; b < Cols / 8; b++) {
@@ -821,7 +879,7 @@ __global__ void tensor_project(Matrix m, const float *x, float *y) {
             }
         }
     }
-    float g = m.global[0];
+    float g = Q8 ? 1.f : m.global[0];
 #pragma unroll
     for (int a = 0; a < Rows / 16; a++)
 #pragma unroll
@@ -838,13 +896,21 @@ struct alignas(256) WideBuffers {
     Temp rows[Wide];
     half inputs[Wide * F];
     alignas(16) unsigned pairs[MaxContext * 256];
-    float zero;
+    float zero, one;
 };
 constexpr size_t per_layer = size_t(D) * (A * 3 + 512 + 3 * F);
 extern "C" size_t muse_wide_size() { return sizeof(WideBuffers) + 52 * per_layer * sizeof(half); }
 __global__ void expand_blocks(Matrix m, half *dst, int blocks) {
     unsigned i = blockIdx.x * 256 + threadIdx.x;
     unsigned b = tile_index(i / blocks, i % blocks, blocks);
+    if (!m.global) {
+        auto q = reinterpret_cast<const signed char *>(m.w) + 16 * b;
+        half2 scale = __float2half2_rn(q8_scale(m, b));
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            reinterpret_cast<unsigned *>(dst)[8 * i + j] = q8_pair(q + 2 * j, scale);
+        return;
+    }
     auto x = m.w[b];
     half2 scale = __float2half2_rn(float(m.scales[b]));
 #pragma unroll
@@ -853,6 +919,8 @@ __global__ void expand_blocks(Matrix m, half *dst, int blocks) {
 }
 extern "C" int muse_expand(const Layer *layers, WideBuffers *wide, cublasHandle_t *handle) {
     auto dst = reinterpret_cast<half *>(wide + 1);
+    const float one = 1.f;
+    if (auto err = cudaMemcpy(&wide->one, &one, sizeof(float), cudaMemcpyHostToDevice)) return err;
     if (auto err = cudaMemsetAsync(&wide->zero, 0, sizeof(float)))
         return err;
     // Keep the matrix order in sync with forward().
@@ -893,13 +961,13 @@ __global__ void wide_swiglu(const Temp *t, half *out) {
 struct WideProduct {
     cublasHandle_t h;
     const half *w;
-    const float *zero;
+    const float *zero, *one;
     int batch;
     bool failed = false;
     void mul(int k, int n, Matrix m, float *x, float *y) {
         if (failed)
             return;
-        if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, batch, k, m.global, w, CUDA_R_16F, k, x,
+        if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, batch, k, m.global ? m.global : one, w, CUDA_R_16F, k, x,
                          CUDA_R_16F, k, zero, y, CUDA_R_32F, sizeof(Temp) / 4, CUBLAS_COMPUTE_32F,
                          CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
             failed = true;
@@ -924,7 +992,10 @@ void prompt_matrix(bool tensor, WideProduct *wide, Matrix m, float *x, float *y)
     if constexpr (B >= 64) {
         if (tensor) {
             static_assert(M % 128 == 0);
-            tensor_project<N, B, 32, 64, 128><<<dim3(M / 128, B / 64), 128>>>(m, x, y);
+            if (m.global)
+                tensor_project<false, N, B, 32, 64, 128><<<dim3(M / 128, B / 64), 128>>>(m, x, y);
+            else
+                tensor_project<true, N, B, 32, 64, 128><<<dim3(M / 128, B / 64), 128>>>(m, x, y);
             return;
         }
     }
@@ -952,11 +1023,13 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
     norm<<<active, 256>>>(t->x, nullptr, t->x, false, false);
     for (int l = 0; l < 52; l++) {
         auto &m = layers[l];
+        // GGUF stores the unit offset in each layer norm already.
+        const bool centered = m.q.global != nullptr;
         bool local = (l % 4) != 3;
         if constexpr (B == Wide) {
-            norm<true><<<active, 256>>>(t->x, m.in, packed, true, false);
+            norm<true><<<active, 256>>>(t->x, m.in, packed, centered, false);
         } else {
-            norm<<<active, 256>>>(t->x, m.in, t->norm, true, false);
+            norm<<<active, 256>>>(t->x, m.in, t->norm, centered, false);
             pack_prompt<D, B>(tensor, t->norm, packed);
         }
         if constexpr (B == 8 || B == 16) {
@@ -1009,11 +1082,11 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             pack_prompt<A, B>(tensor, t->mix, packed);
         prompt_matrix<A, D, B>(tensor, product, m.out, packed, t->tmp);
         if (m.edit) edit_writer<<<active, 256>>>(t, m.edit);
-        norm<<<active,256>>>(t->tmp,m.post,t->x,true,true);
+        norm<<<active,256>>>(t->tmp,m.post,t->x, centered,true);
         if constexpr (B == Wide) {
-            norm<true><<<active, 256>>>(t->x, m.pre, packed, true, false);
+            norm<true><<<active, 256>>>(t->x, m.pre, packed, centered, false);
         } else {
-            norm<<<active, 256>>>(t->x, m.pre, t->norm, true, false);
+            norm<<<active, 256>>>(t->x, m.pre, t->norm, centered, false);
             pack_prompt<D, B>(tensor, t->norm, packed);
         }
         if constexpr (B == 8 || B == 16) {
@@ -1031,7 +1104,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         }
         prompt_matrix<F, D, B>(tensor, product, m.down, packed, t->tmp);
         if (m.edit) edit_writer<<<active, 256>>>(t, m.edit + 2 * D);
-        norm<<<active,256>>>(t->tmp,m.end,t->x,true,true);
+        norm<<<active,256>>>(t->tmp,m.end,t->x, centered,true);
         if (features && l % 12 == 1)
             capture<<<dim3(D / 256, active), 256>>>(t, features, l / 12, pos);
     }
@@ -1064,7 +1137,7 @@ extern "C" int muse_run(Workspace *w, const Matrix *embedding, const Layer *laye
         unsigned count = 1;
         if (wide && tensor && n >= 256) {
             count = min(n, unsigned(Wide));
-            WideProduct product{handle, reinterpret_cast<const half *>(wide + 1), &wide->zero, int(count)};
+            WideProduct product{handle, reinterpret_cast<const half *>(wide + 1), &wide->zero, &wide->one, int(count)};
             forward<Wide>(w, *embedding, layers, ids, pos, features, true, &product, wide, images);
             if (product.failed)
                 return cudaErrorUnknown;
