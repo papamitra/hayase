@@ -20,30 +20,39 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
     const unsigned row = blockIdx.x * 16 + col;
     const unsigned token = blockIdx.z * Tiles * 16 + col;
     constexpr unsigned Elements = Kind == 8 ? 32 : 256;
-    constexpr unsigned Bytes = Kind == 8 ? 34 : 210;
-    constexpr unsigned Step = Kind == 8 ? 32 : 16;
+    constexpr unsigned Bytes = Kind == 8 ? 34 : (Kind == 13 ? 176 : 210);
+    constexpr unsigned Step = Kind == 14 ? 16 : 32;
     weights += (size_t(blockIdx.y) * rows + row) * (columns / Elements) * Bytes;
     input += (token * gridDim.y + blockIdx.y) * (columns / 32);
     const unsigned stride = 16 * gridDim.y * (columns / 32);
     float sum[Tiles][8]{};
     for (unsigned k = wave * Step; k < columns; k += Waves * Step) {
         Dot8 dot[Tiles]{};
-        float scale;
+        float scale, offset = 0;
+        int totals[Tiles]{};
 #pragma unroll
         for (unsigned j = 0; j < Step; j += 16) {
             unsigned index = k + j + half_wave * 8;
             auto w = dense_q8_weight_chunk<Kind, Elements>(weights + index / Elements * Bytes, index);
             scale = w.scale;
+            if constexpr (Kind == 13) offset = w.offset;
             Packed8 b{int(w.first), int(w.second)};
 #pragma unroll
             for (unsigned t = 0; t < Tiles; ++t) {
                 auto x = input[t * stride + index / 32].values + index % 32 / 4;
                 Packed8 a{int(x[0]), int(x[1])};
+                // Q5_K subtracts a minimum per 32 values. Sum quantized
+                // activations, not the original samples stored in Q8_1.sum.
+                if constexpr (Kind == 13)
+                    totals[t] = dot_four_bytes(0x01010101u, x[1],
+                        dot_four_bytes(0x01010101u, x[0], totals[t]));
                 dot[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, dot[t], false);
             }
         }
 #pragma unroll
         for (unsigned t = 0; t < Tiles; ++t) {
+            if constexpr (Kind == 13)
+                totals[t] += __shfl_xor(totals[t], 16, 32);
             float xs = __half2float(input[t * stride + k / 32].scale);
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
@@ -58,7 +67,12 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
                 } else {
                     x = __shfl(xs, half_wave * 8 + i, 32);
                 }
-                sum[t][i] = fmaf(float(dot[t][i]), scale * x, sum[t][i]);
+                if constexpr (Kind == 13) {
+                    int total = __shfl(totals[t], half_wave * 8 + i, 32);
+                    sum[t][i] = fmaf(scale * dot[t][i] - offset * total, x, sum[t][i]);
+                } else {
+                    sum[t][i] = fmaf(float(dot[t][i]), scale * x, sum[t][i]);
+                }
             }
         }
     }

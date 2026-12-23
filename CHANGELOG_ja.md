@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **R9700の入力処理。** Q5_K射影にRDNA 4の行列演算命令を使い、EngramのQ5_K射影も一括処理して、GSQ-RCO IQ1_Mの長文入力を高速化した。
+
 - **DeepSeek V4.1 Flash 1214。** R9700でGSQ-RCO IQ1_Mと別配布のEngramを読み込めるようにした。Engramは `--ple` または `paths.ple` で指定する。付属のMXFP4版DSparkも使える。従来のモデルと設定はそのまま利用できる。
 
 - **R9700のexpertキャッシュ。** 通常設定と実験用設定のどちらでも、DeepSeekの生成中はClassLRUを使い、繰り返し使うexpertをVRAMに残しやすくした。RAMから再読込できるexpertの退避順が変わるため、経路を省略する場合は生成内容が変わり得る。

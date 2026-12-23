@@ -629,6 +629,18 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens, bool wmma) {
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
+    if (wmma && kind == 13 && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0) {
+        const auto grid = [&](unsigned span) { return dim3(rows / 16, groups, tokens / span); };
+        if (tokens % 128 == 0)
+            matrix_dense_q8<13,8,8><<<grid(128),256>>>(weights,x,output,rows,columns);
+        else if (tokens % 64 == 0)
+            matrix_dense_q8<13,8,4><<<grid(64),256>>>(weights,x,output,rows,columns);
+        else if (tokens % 32 == 0)
+            matrix_dense_q8<13,8,2><<<grid(32),256>>>(weights,x,output,rows,columns);
+        else
+            matrix_dense_q8<13,8><<<grid(16),256>>>(weights,x,output,rows,columns);
+        return hipGetLastError();
+    }
     if (wmma && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0 && (kind==8 || kind==14)) {
         // A 512-token batch supplies enough blocks even for 512-row KV.
         // Keep four tiles for short Q8_0 dot products.

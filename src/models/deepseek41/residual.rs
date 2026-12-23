@@ -446,7 +446,7 @@ impl DeepSeek41<'_> {
         inputs: &mut [f32],
         allow_q8_batch: bool,
     ) -> io::Result<()> {
-        use super::{STREAMS, TensorType};
+        use super::STREAMS;
         use rayon::prelude::*;
         use std::collections::HashMap;
         const WIDTH: usize = STREAMS * DIM;
@@ -471,9 +471,8 @@ impl DeepSeek41<'_> {
         let short = false;
         let batched = self.q8_engram
             && (short || allow_q8_batch && n >= 128)
-            && matches!(
+            && crate::packed_gpu::PackedMatvec::supports_engram_batch(
                 self.model.tensor(&name)?.kind,
-                TensorType::Q6K | TensorType::Q8_0
             );
         let batch = (inputs.len() / WIDTH).min(if batched { ENGRAM_BATCH } else { 32 });
         let window = ORDERED_ROWS;

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **R9700 prefill.** Hayase now uses RDNA 4 matrix instructions for Q5_K projections and batches Q5_K Engram projections during long prompts with GSQ-RCO IQ1_M.
+
 - **DeepSeek V4.1 Flash 1214.** The R9700 can now load GSQ-RCO IQ1_M with its separate Engram table via `--ple` or `paths.ple`. The bundled MXFP4 DSpark draft is also supported. Existing checkpoints and configurations work unchanged.
 
 - **R9700 expert caching.** Both R9700 presets now use ClassLRU during DeepSeek generation to keep frequently reused experts in VRAM. This changes which RAM-backed experts are evicted and can change generated text when routes are skipped.

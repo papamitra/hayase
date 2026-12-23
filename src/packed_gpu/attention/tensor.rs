@@ -195,6 +195,11 @@ impl PackedMatvec {
                 .all(|n| n.is_multiple_of(32))
     }
 
+    pub(crate) fn supports_engram_batch(kind: TensorType) -> bool {
+        matches!(kind, TensorType::Q8_0 | TensorType::Q6K)
+            || (cfg!(feature = "hip") && kind == TensorType::Q5K)
+    }
+
     // Before the attention projections start, reuse their scratch to
     // unpack groups of table rows and apply one shared projection.
     pub(crate) fn project_gathered_batch<const N: usize>(
@@ -222,7 +227,7 @@ impl PackedMatvec {
             || (!short && !n.is_multiple_of(8))
             || !output.len().is_multiple_of(n)
             || !columns.is_multiple_of(256)
-            || !matches!(matrix.kind, TensorType::Q8_0 | TensorType::Q6K)
+            || !Self::supports_engram_batch(matrix.kind)
             || self.dense_q8_input_for(matrix.kind).is_none()
         {
             return Err(io::Error::other("invalid gathered batch"));
@@ -940,20 +945,26 @@ mod tests {
     fn q5_projection_matches_scalar_weights() -> io::Result<()> {
         const N: usize = 256;
         const ROWS: usize = 32;
-        let mut data: Vec<u8> = (0..176 * ROWS).map(|i| (i * 71 + i / 13) as u8).collect();
+        const GROUPS: usize = 2;
+        let mut data: Vec<u8> = (0..176 * ROWS * GROUPS)
+            .map(|i| (i * 71 + i / 13) as u8)
+            .collect();
         for b in data.chunks_exact_mut(176) {
             b[..4].copy_from_slice(&[0, 0x38, 0, 0x34]);
         }
         let weights = upload(&data)?;
-        let mut x = vec![0u8; N * 8 * 36];
+        let mut x = vec![0u8; N * GROUPS * 8 * 36];
         for i in 0..N {
-            let pos = (i * 8 + i / 32) * 36;
-            x[pos..pos + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
-            x[pos + 4 + i % 32] = 1;
+            for group in 0..GROUPS {
+                let pos = ((i * GROUPS + group) * 8 + i / 32) * 36;
+                x[pos..pos + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                // Leave the original FP16 sum zero to catch use of the wrong offset.
+                x[pos + 4 + i % 32] = if group == 0 { 1 } else { (-3i8) as u8 };
+            }
         }
         let input = upload(&x)?;
-        let out = Buffer::new(ROWS * N * 4)?;
-        for n in [2, 5, N] {
+        let out = Buffer::new(ROWS * GROUPS * N * 4)?;
+        for n in [2, 5, 16, 32, 64, 128, N] {
             check("Q5_K test projection", unsafe {
                 ds_gpu_hip_batch_q8(
                     TensorType::Q5K as u32,
@@ -962,12 +973,12 @@ mod tests {
                     out.address,
                     ROWS as u32,
                     N as u32,
-                    1,
+                    GROUPS as u32,
                     n as u32,
                     true,
                 )
             })?;
-            let mut result = vec![0f32; n * ROWS];
+            let mut result = vec![0f32; n * GROUPS * ROWS];
             check("download Q5_K projection", unsafe {
                 ds_gpu_download(result.as_mut_ptr().cast(), out.address, result.len() * 4)
             })?;
@@ -985,8 +996,9 @@ mod tests {
                         )
                     };
                     assert_eq!(
-                        result[i * ROWS + row],
-                        f32::from(s) * f32::from(level) * 0.5 - f32::from(m) * 0.25
+                        result[i * GROUPS * ROWS + row],
+                        (f32::from(s) * f32::from(level) * 0.5 - f32::from(m) * 0.25)
+                            * if row < ROWS { 1. } else { -3. }
                     );
                 }
             }
