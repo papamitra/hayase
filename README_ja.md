@@ -6,7 +6,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 | GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
-| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 | NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
 
@@ -14,7 +14,8 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 | GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |
 |---|---:|---:|---:|---:|
-| R9700・DeepSeek V4.1 Flash 1214 | 32K | 992 tok/s | 34.24 tok/s | [0.0723 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 992 tok/s | 34.24 tok/s | [0.0723 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75) | 32K | 1,255.49 tok/s | 47.05 tok/s | 0.2123 nats (`adopt`) |
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
@@ -24,7 +25,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransformers 5.17.0を基準に、短い合成入力4件の計512位置で全語彙を対象に測定した。DeepSeekとは基準も入力も異なるため、KLの値は直接比較できない。
 
-両機とも拒否抑制を無効にした。R9700では別途用意したexpert頻度表を使い、GB10ではgreedyで生成した。
+両機とも拒否抑制を無効にした。UD-IQ2_XXSでは外部のexpert頻度表、GSQ-1.75では内蔵の `builtin:hayase-1214` を使い、GB10ではgreedyで生成した。
 
 ## GB10でMistral 5 Nanoを起動
 
@@ -75,36 +76,27 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
-[ISTA-DASLabのGSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) は本体5ファイルとEngramが別々に配布されている。5ファイルを同じディレクトリに置き、`--model` に先頭ファイルを指定する。上のコマンドに `--ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` を追加する。設定ファイルでは `paths.ple` で指定できる。Engramを含むモデルでは省略する。
+### R9700でGSQ-1.75を使う
+
+[ISTA-DASLabのGSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)（GSQ-1.75）は本体5ファイルと別配布のIQ4_NL Engramを同じディレクトリに置く。上のビルドと環境変数の設定を済ませ、次のコマンドで起動する。`--model` には先頭ファイル、`--ple`（設定では `paths.ple`）にはEngramを指定する。
+
+```sh
+GSQ=/path/to/gsq
+./target/release/hayase-server --config configs/r9700-gsq-resident.toml \
+  --model "$GSQ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf" \
+  --ple "$GSQ/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" \
+  --stream-json /path/to/tokenizer.json \
+  --dspark /path/to/dspark.gguf
+```
 
 `--dspark` には1214用のQ2K-Q4K版か、同じ配布元の `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf` を指定できる。MXFP4版はメモリを多く使う。R9700で試す場合は `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` を追加すると、本体からドラフターへメモリを振り分けられる。
 
-R9700でGSQ-RCO IQ1_Mを使う場合は、最初の分割ファイルを `--model`、別配布のEngram表を `--ple` で指定する。実験用の `--config configs/r9700-gsq.toml` は整数内積の幅を広げ、Attentionのスコア計算にWMMAを使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略するため、生成内容が変わり得る。DSparkの検証とメモリ予算は通常設定と同じ。入力時に6経路を使うには `--config auto` に戻す。
+冒頭のGSQのベンチマークでは上の起動例と同じ設定でUnslothの1214用Q2K-Q4K DSparkを使った。入力処理の速度は32Kトークンの入力10件で測った。生成速度の測定には6ターンの合成会話を使った。途中でサーバーを再起動して計2回測定し、各回で1,920トークンを生成した。平均KLは `adopt` の18問、計2,080位置で評価した。この値から長文の精度は判断できない。
 
-HIPで本体の全expertをVRAMと匿名RAMキャッシュに常駐させるには `--config configs/r9700-gsq-resident.toml` を使う。各層のVRAMに最大32個の交換枠を確保する。`--resident-exchange-slots`（1〜384）で枠を増やすと必要なRAMも増える。全expertが収まらない場合は起動を中止するため、枠を減らすか `configs/r9700-gsq.toml` に戻す。配置の変更により生成内容が変わり得る。この設定はDSparkの閾値を0.30にし、検証時に残すRAM経路を上位4件に絞る。配置だけを変えて従来の検証設定を使うには `--dspark-confidence 0.35 --host-tail-keep 5` を追加する。
-
-R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、メモリ固定が無効のときは空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
-
-R9700の通常設定と実験用設定は、expertの初期配置とDSpark検証に `builtin:hayase-1214` を使う。どちらもFlash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理した同じ集計から作成した。VRAMとRAMへの配置は全トークンの選択回数順。検証時の低頻度表には、6分野の選択率を均等に平均して0.25%未満のexpertを載せる。経路の省略によって生成内容が変わり得る。
-
-両設定とも `--route-history` が有効。生成中にRAMから再読込できるexpertをVRAMから退避すると決まった場合、ClassLRUが最終利用時点と利用頻度からその中のどれを退避するか選ぶ。同じexpertの利用は検証窓ごとに最大1回と数え、本体が処理する128位置を半減期として減衰させる。入力処理とSSDからしか読めないexpertの退避規則は従来どおり。
-
-この設定では `--dspark-cold-map none` で低頻度表だけを無効にできる。外部の表を使うには `--dspark-cold-map /path/to/map.json` を指定する。以前の配置に戻す `--expert-profile builtin:strata-ds` など、別の配置を指定すると低頻度表の自動選択も解除される。
-
-R9700の通常設定でDSparkを使う場合、`--dspark-skip-lone-ssd` で生成中のSSD読み出しを減らせる。2〜5位置の検証で、ある層のSSD読み出しを必要とする経路が1件だけのとき、2位以下で係数が小さく、同じ位置に十分な係数和が残る場合にその経路を省く。生成結果が変わり得る。既定は無効で、実験用設定の適応検証とは併用できない。
-
-Linuxによるexpertのページ移動で[GPUキューが停止する場合](https://github.com/papamitra/hayase/issues/1)は、CLIまたはサーバーの起動時に `HAYASE_PIN_HOST_EXPERTS=1` を試せる。`io_uring` を使い、1 GiB以上の匿名メモリ上のexpertキャッシュを固定する。既定は無効。固定したRAMはキャッシュの使用中にOSが回収できず、起動時間が延びる場合がある。
-
-メモリ固定を指定した場合、実験用設定も含めて、空きRAMから最低16 GiBを差し引いてキャッシュ容量を決める。RAM 128 GBのR9700では、固定上限に余裕があってもキャッシュが大きすぎると起動時に停止した。容量が小さくなるとSSD読み出しが増えたり、経路の選択が変わったりする場合がある。固定してもGPUキューの退避を完全には防げない。
-
-`RLIMIT_MEMLOCK` には本体とDSparkの両方のキャッシュが収まる上限が必要。R9700の既定設定とDSparkを使った試験では、検証プロセスの上限を112 GiBにした。上限は `ulimit -l`（BashではKiB単位）、実際の固定量は `/proc/PID/status` の `VmPin` で確認できる。固定に失敗したキャッシュは警告を出して従来のHIP登録または確保に戻る。ファイルを直接マップしたキャッシュは対象外。
-
-DeepSeek Flash 1214で拒否抑制を使う場合は、起動時に同梱のベクトルを `--uncensor assets/abl/v41-1214-mrfakename.abl` で指定する。
-
-`http://127.0.0.1:8091/health` で起動を確認できる。`/v1/models` と `/v1/chat/completions` には `HAYASE_API_KEY` をBearerトークンとして指定する。思考モードは既定で有効。
+- `configs/r9700-gsq-resident.toml` は本体の全expertをVRAMとRAMに常駐させる。生成中のプロセスの最大RSSは約104.5 GiBだった。各層の交換枠は最大32個。全expertが収まらず起動できない場合は `--resident-exchange-slots`（1〜384）の値を下げるか、`configs/r9700-gsq.toml` に切り替える。DSparkの閾値は0.30で、検証時にはRAM経路を上位4件に絞る。通常の検証設定に戻すには `--dspark-confidence 0.35 --host-tail-keep 5` を追加する。
+- `configs/r9700-gsq.toml` は通常の配置と検証設定を使う。両GSQ設定とも整数内積の幅を広げ、Attentionのスコア計算にWMMAを使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略するため、生成内容が変わり得る。
+- `--config auto` は入力処理で計算する層の全6経路を使う。DSparkの検証時には経路を省略することがある。
 
 ## ライセンス
-
-Hayaseは、推論処理の設計と高速化にあたり、[Abyss](https://github.com/zephel01/Abyss) と [Strata-DS](https://github.com/Jackwwg83/Strata-DS) の実装を参考にしている。
 
 Hayase本体にはMITライセンスを適用する。同梱のggmlコードブックと拒否抑制ベクトルには、それぞれの著作権表示とライセンスを添付している。[Hayase本体](LICENSE) · [ggml](gpu/LICENSE.ggml) · [拒否抑制ベクトル](assets/abl/LICENSE) · [Strata-DS](src/models/deepseek41/strata/LICENSE)
