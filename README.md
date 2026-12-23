@@ -84,6 +84,12 @@ Flash 1214 UD-IQ2_XXS. Initial placement in VRAM and RAM ranks experts by total
 hits. The verification map lists experts with a selection rate below 0.25%
 averaged equally across six domains. Skipping routes can change generated text.
 
+Both R9700 presets enable `--route-history`. During generation, when the cache
+chooses to evict a RAM-backed expert from VRAM, ClassLRU picks among those
+experts using recency and frequency. Each expert counts at most once per
+verification window. Counts decay with a half-life of 128 positions processed
+by the main model. Prefill and eviction of SSD-only experts are unchanged.
+
 With these presets, pass `--dspark-cold-map none` to disable just the map or
 `--dspark-cold-map /path/to/map.json` to supply your own. Selecting another
 ranking, including the previous `--expert-profile builtin:strata-ds`, also

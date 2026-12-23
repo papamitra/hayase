@@ -2057,6 +2057,8 @@ fn generate(
     if let Some(trace) = trace.as_ref().filter(|trace| trace.content) {
         trace.emit("input", json!({"text": text, "token_ids": prompt}))?;
     }
+    #[cfg(feature = "hip")]
+    engine.gpu.set_route_decode(false);
     engine.gpu.read_wait_ns = trace.as_ref().map(|_| 0);
     let prefill_read_bytes = trace.as_mut().and_then(|trace| {
         trace.read_bytes = process_read_bytes();
@@ -2116,6 +2118,8 @@ fn generate(
     }
     let started = trace.as_ref().map(|_| Instant::now());
     let mut token = engine.prefill_chunk_pick(final_chunk)?;
+    #[cfg(feature = "hip")]
+    engine.gpu.set_route_decode(true);
     if final_chunk.len() > super::SLIDING_WINDOW
         && let Some(cache) = prefix.as_mut()
     {

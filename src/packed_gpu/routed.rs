@@ -357,6 +357,11 @@ impl RoutedWeights {
         }
     }
 
+    #[cfg(feature = "hip")]
+    pub(super) fn set_decode(&mut self, decoding: bool) {
+        self.eviction.decoding = decoding;
+    }
+
     pub(super) fn enable_history(&mut self) {
         self.eviction.enable_history(&self.layers);
     }

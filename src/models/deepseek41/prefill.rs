@@ -521,11 +521,15 @@ impl DeepSeek41<'_> {
             ));
         }
         self.validate_tokens(tokens)?;
+        #[cfg(feature = "hip")]
+        self.gpu.set_route_decode(false);
         let mut output = None;
         let mut chunks = tokens.chunks(self.prefill_capacity()).peekable();
         while let Some(chunk) = chunks.next() {
             output = self.prefill_chunk(chunk, chunks.peek().is_none())?;
         }
+        #[cfg(feature = "hip")]
+        self.gpu.set_route_decode(true);
         output.ok_or_else(|| io::Error::other("missing prefill logits"))
     }
 

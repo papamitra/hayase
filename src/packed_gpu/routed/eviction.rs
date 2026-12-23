@@ -3,12 +3,17 @@ use super::{Layer, SlotEntry};
 use crate::packed_gpu::{PrefillExpert, PrefillUse};
 use std::collections::BTreeSet;
 
+#[cfg(feature = "hip")]
+mod class_lru;
+
 const RECENT_WINDOWS: u64 = u8::BITS as u64;
 
 #[derive(Default)]
 pub(super) struct Eviction {
     history: Option<Vec<Heat>>,
     windows: Option<Vec<LayerWindows>>,
+    #[cfg(feature = "hip")]
+    pub(super) decoding: bool,
 }
 
 impl Eviction {
@@ -18,6 +23,8 @@ impl Eviction {
                 layer.tick = 0;
                 layer.scores.fill(0.);
                 layer.last.fill(0);
+                #[cfg(feature = "hip")]
+                layer.class_lru.reset();
             }
         }
         if let Some(windows) = &mut self.windows {
@@ -64,7 +71,7 @@ impl Eviction {
         rows: usize,
     ) -> bool {
         if let Some(history) = &mut self.history {
-            let rows = rows.max(1) as f32;
+            let rows = rows.max(1);
             let mut started = false;
             for work in experts {
                 let Some((layer, id)) = work.expert.routed else {
@@ -73,11 +80,19 @@ impl Eviction {
                 let heat = &mut history[layer];
                 if !started {
                     heat.tick += 1;
+                    #[cfg(feature = "hip")]
+                    if self.decoding {
+                        heat.class_lru.begin_window(rows);
+                    }
                     started = true;
                 }
                 if let Some(group) = uses.get(work.uses.clone()) {
                     let sum: f32 = group.iter().map(|u| u.scale.abs()).sum();
-                    heat.observe(id, sum / rows);
+                    heat.observe(id, sum / rows as f32);
+                    #[cfg(feature = "hip")]
+                    if self.decoding {
+                        heat.class_lru.observe(id);
+                    }
                 }
             }
         }
@@ -103,7 +118,13 @@ impl Eviction {
             let host = &bank.host[..];
             #[cfg(feature = "cuda")]
             let host = &[][..];
-            return history[layer].victim(&bank.oldest, host);
+            let heat = &history[layer];
+            let victim = heat.victim(&bank.oldest, host)?;
+            #[cfg(feature = "hip")]
+            if self.decoding {
+                return Some(heat.class_lru.rerank(victim, &bank.oldest, host));
+            }
+            return Some(victim);
         }
         if let Some(windows) = &self.windows {
             let window = &windows[layer];
@@ -223,6 +244,8 @@ fn host_victim(oldest: &BTreeSet<SlotEntry>, host: &[bool]) -> Option<SlotEntry>
 // MoE-CORE inspired the use of route history for replacement inside each layer.
 // https://arxiv.org/abs/2610.01950
 struct Heat {
+    #[cfg(feature = "hip")]
+    class_lru: class_lru::ClassLru,
     scores: Vec<f32>,
     last: Vec<u64>,
     tick: u64,
@@ -230,6 +253,8 @@ struct Heat {
 impl Heat {
     fn new(n: usize) -> Self {
         Self {
+            #[cfg(feature = "hip")]
+            class_lru: class_lru::ClassLru::new(n),
             scores: vec![0.; n],
             last: vec![0; n],
             tick: 0,
@@ -343,6 +368,41 @@ mod tests {
         assert_eq!(heat.tick, 1);
         assert_eq!(heat.score(0), 0.5);
         assert_eq!(heat.score(1), 0.125);
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn rerank_only_during_decode_with_history() {
+        let mut bank = layer();
+        bank.host = vec![true; 4];
+        let mut policy = Eviction::default();
+        policy.enable_history(std::slice::from_ref(&bank));
+        let work = |id, uses| PrefillExpert {
+            expert: crate::packed_gpu::Expert {
+                sources: [("", 0); 3],
+                routed: Some((0, id)),
+                scale: 1.,
+            },
+            uses,
+        };
+        let uses = [0.1, 0.4, 0.5].map(|scale| PrefillUse {
+            token: 0,
+            slot: 0,
+            scale,
+        });
+        // A short prompt is still a prompt. Its observations should only
+        // affect the original score, not the decode frequency classes.
+        policy.record(&[work(1, 1..2), work(2, 2..3)], &uses, 1);
+        assert_eq!(policy.victim(0, &bank), Some((1, 0, 0)));
+        policy.decoding = true;
+        policy.record(&[work(0, 0..1)], &uses, 1);
+        assert_eq!(policy.victim(0, &bank), Some((2, 1, 1)));
+        policy.decoding = false;
+        assert_eq!(policy.victim(0, &bank), Some((1, 0, 0)));
+        policy.reset_suffix(0);
+        policy.decoding = true;
+        policy.record(&[work(3, 0..1)], &uses, 1);
+        assert_eq!(policy.victim(0, &bank), Some((1, 0, 0)));
     }
 
     #[cfg(feature = "hip")]

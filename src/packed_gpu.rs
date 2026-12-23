@@ -3023,6 +3023,13 @@ impl PackedMatvec {
         }
     }
 
+    #[cfg(feature = "hip")]
+    pub(crate) fn set_route_decode(&mut self, decoding: bool) {
+        if let Some(cache) = &mut self.routed {
+            cache.set_decode(decoding);
+        }
+    }
+
     pub(crate) fn enable_route_history(&mut self) -> io::Result<()> {
         self.routed
             .as_mut()
