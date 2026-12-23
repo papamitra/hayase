@@ -38,6 +38,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
+For GSQ-RCO IQ1_M on R9700, pass the first model shard with `--model` and the separate Engram table with `--ple`. The optional `--config configs/r9700-gsq.toml` uses wider integer dot products and WMMA attention scores. For prompt batches of at least 512 tokens it may skip up to three of six routed experts per token. This can change generated text. It keeps the default DSpark verification and memory budgets. Use `--config auto` for all six prompt routes.
+
 To try the experimental R9700 preset, replace `--config auto` with `--config configs/r9700-sparse.toml`. It requires DSpark and a 128 GB host. It requests up to 105 GiB of host expert cache and leaves 9 GiB available when pinning is off. Prompt batches of 512 or more tokens may drop up to three of six routed experts per token. Verification windows use a group score and a minimum retained weight. Generated text can change, especially after long prompts. Use `--config auto` to restore the default settings.
 
 For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.

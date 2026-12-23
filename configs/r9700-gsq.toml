@@ -1,0 +1,10 @@
+# Experimental GSQ-RCO IQ1_M prefill on R9700. Pass the Engram file via --ple.
+# This can change outputs. Keep the usual DSpark verification and cache budgets.
+extends = "r9700.toml"
+
+[engine]
+sparse_prefill = true
+
+[gpu]
+wide_iq_gate = true
+wmma_scores = true

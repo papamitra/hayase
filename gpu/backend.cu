@@ -400,7 +400,8 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
             input, output, columns, batch);
         return hipGetLastError();
     }
-    if (aligned && (index_tile || (rows == 24 && batch >= 32 && columns % (4 * Threads) == 0))) {
+    const bool router_tile = rows == 384 && columns == 5120 && batch >= 128;
+    if (aligned && (router_tile || index_tile || (rows == 24 && batch >= 32 && columns % (4 * Threads) == 0))) {
         const dim3 tiles(rows / 4, (batch + 3) / 4);
         dense_projection_tile<4><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
             input, output, columns, batch);
@@ -631,9 +632,9 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     auto* x = static_cast<const DenseQ8Block*>(packed);
     if (wmma && kind == 13 && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0) {
         const auto grid = [&](unsigned span) { return dim3(rows / 16, groups, tokens / span); };
-        if (tokens % 128 == 0)
-            matrix_dense_q8<13,8,8><<<grid(128),256>>>(weights,x,output,rows,columns);
-        else if (tokens % 64 == 0)
+        // 64-token tiles use half the shared
+        // memory per block and reduce register pressure on gfx1201.
+        if (tokens % 64 == 0)
             matrix_dense_q8<13,8,4><<<grid(64),256>>>(weights,x,output,rows,columns);
         else if (tokens % 32 == 0)
             matrix_dense_q8<13,8,2><<<grid(32),256>>>(weights,x,output,rows,columns);

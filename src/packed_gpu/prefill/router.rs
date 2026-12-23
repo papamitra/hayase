@@ -27,7 +27,8 @@ impl PackedMatvec {
             return Ok(None);
         };
         let info = model.tensor(name)?;
-        if info.kind != TensorType::F32 || batch.q8.is_none() {
+        let bf16 = cfg!(feature = "hip") && info.kind == TensorType::Bf16;
+        if (!bf16 && info.kind != TensorType::F32) || batch.q8.is_none() || (bf16 && rows > 65535) {
             return Ok(None);
         }
         let width = batch.dim;
@@ -56,6 +57,16 @@ impl PackedMatvec {
             .require("prompt routing", (rows * (2 * K + E) + E + 1) * 4)?;
         let weights = self.weight_address(model, name, 0, bytes, info.row_bytes, false)?;
         self.launch("project prompt router", |_| unsafe {
+            if bf16 {
+                return crate::packed_gpu::ds_gpu_batched_bf16_matvec(
+                    weights,
+                    input,
+                    logits,
+                    E as u32,
+                    width as u32,
+                    rows as u32,
+                );
+            }
             ds_gpu_f32_matvec_batch(weights, input, logits, width as u32, E as u32, rows as u32)
         })?;
         self.launch("group prompt routes", |_| unsafe {
