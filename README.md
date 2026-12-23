@@ -14,7 +14,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
 | GPU and model | Prefill length | Prefill | Decode | Mean KL |
 |---|---:|---:|---:|---:|
-| R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 992 tok/s | 34.24 tok/s | [0.0723 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) (`adopt`) |
 | R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75) | 32K | 1,255.49 tok/s | 47.05 tok/s | 0.2123 nats (`adopt`) |
 | GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10 · Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
@@ -25,7 +25,9 @@ Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-
 
 Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to BF16) to Hayase over the full vocabulary at 512 positions across four short synthetic inputs. The reference and inputs differ from DeepSeek’s, so the KL values are not directly comparable.
 
-Refusal suppression was off on both systems. UD-IQ2_XXS used an external expert frequency map. GSQ-1.75 used the built-in `builtin:hayase-1214` map. GB10 used greedy decoding.
+Both R9700 runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq-resident.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
+
+Refusal suppression was off on both systems. GB10 used greedy decoding.
 
 ## Run Mistral 5 Nano on GB10
 

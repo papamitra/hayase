@@ -14,7 +14,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 | GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |
 |---|---:|---:|---:|---:|
-| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 992 tok/s | 34.24 tok/s | [0.0723 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) (`adopt`) |
 | R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75) | 32K | 1,255.49 tok/s | 47.05 tok/s | 0.2123 nats (`adopt`) |
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
@@ -25,7 +25,9 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransformers 5.17.0を基準に、短い合成入力4件の計512位置で全語彙を対象に測定した。DeepSeekとは基準も入力も異なるため、KLの値は直接比較できない。
 
-両機とも拒否抑制を無効にした。UD-IQ2_XXSでは外部のexpert頻度表、GSQ-1.75では内蔵の `builtin:hayase-1214` を使い、GB10ではgreedyで生成した。
+R9700では両モデルとも内蔵のexpert頻度表 `builtin:hayase-1214` と1214用のQ2K-Q4K版DSparkを使った。UD-IQ2_XXSには `configs/r9700.toml`、GSQ-1.75には `configs/r9700-gsq-resident.toml` を指定した。平均KLはそれぞれ `adopt` の18問、計2,080位置で評価した。
+
+両機とも拒否抑制を無効にした。GB10ではgreedyで生成した。
 
 ## GB10でMistral 5 Nanoを起動
 
