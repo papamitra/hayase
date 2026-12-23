@@ -2091,7 +2091,7 @@ impl PackedMatvec {
         }
     }
 
-    /// Route all residual rows against one shared FP32 gate. Only near ties need their logits on the host.
+    /// Route all residual rows against one shared gate. Only near ties need their logits on the host.
     pub(crate) fn route_residual_window<const EXPERTS: usize, const TOP: usize>(
         &mut self,
         model: &Gguf,
@@ -2162,7 +2162,10 @@ impl PackedMatvec {
             return Ok(false);
         };
         let info = model.tensor(tensor)?;
-        if info.kind != TensorType::F32 {
+        let bf16 = cfg!(feature = "hip")
+            && info.kind == TensorType::Bf16
+            && choices.len() <= u16::MAX as usize;
+        if !bf16 && info.kind != TensorType::F32 {
             return Ok(false);
         }
         let tokens = choices.len();
@@ -2184,6 +2187,16 @@ impl PackedMatvec {
         let bytes = matrix_bytes(info, width, EXPERTS)?;
         let weights = self.weight_address(model, tensor, 0, bytes, info.row_bytes, false)?;
         self.launch("project router window", |gpu| unsafe {
+            if bf16 {
+                return ds_gpu_batched_bf16_matvec(
+                    weights,
+                    input,
+                    gpu.output.address,
+                    EXPERTS as u32,
+                    width as u32,
+                    tokens as u32,
+                );
+            }
             ds_gpu_f32_matvec_batch(
                 weights,
                 input,
@@ -3907,6 +3920,8 @@ mod tests {
             (512, 5120, 4),
             (512, 5120, 33),
             (32, 5120, 17),
+            (384, 5120, 2),
+            (384, 5120, 5),
             (384, 5120, 131),
         ] {
             let weights: Vec<u16> = (0..columns * rows)

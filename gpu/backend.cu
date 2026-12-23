@@ -669,7 +669,13 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
         return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
     if (kind == 13 && columns % 256 == 0) {
-        if (tokens >= 2 && tokens <= 6 && rows % 2 == 0)
+        // Q_B benefits from wider row reuse. The tall K dimension in O_B
+        // instead favors one row per wave for the shortest windows.
+        if (rows == 32768 && columns == 1280 && tokens >= 3 && tokens <= 5)
+            short_projection<13, 4>(weights, x, output, rows, columns, groups, tokens);
+        else if (rows == 5120 && columns == 8192 && (tokens == 2 || tokens == 3))
+            short_projection<13, 1>(weights, x, output, rows, columns, groups, tokens);
+        else if (tokens >= 2 && tokens <= 6 && rows % 2 == 0)
             short_projection<13, 2>(weights, x, output, rows, columns, groups, tokens);
         else if (rows % 2 == 0)
             window_dense_q8<13, 256, 176, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens);
