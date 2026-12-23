@@ -1,25 +1,45 @@
 #pragma once
 
 namespace {
-// Q8_1 uses a half-precision scale and sum, followed by 32 signed bytes.
+// Internal activation layout. HIP stores the sum of the quantized codes
+// for Q5_K minima. CUDA retains the original Q8_1 half-precision sum.
 struct DenseQ8Block {
-    __half scale, sum;
+    __half scale;
+#if defined(__HIP__)
+    int16_t total;
+#else
+    __half sum;
+#endif
     uint32_t values[8];
 };
 static_assert(sizeof(DenseQ8Block) == 36);
 
 __device__ __forceinline__ void store_dense_q8(float value, DenseQ8Block& packed, unsigned lane) {
     float largest = fabsf(value);
+#if !defined(__HIP__)
     float sum = value;
+#endif
     for (unsigned distance = Q8Width / 2; distance; distance /= 2) {
         largest = fmaxf(largest, q8_xor(largest, distance));
+#if !defined(__HIP__)
         sum += q8_xor(sum, distance);
+#endif
     }
     const float scale = q8_1_scale(largest);
-    reinterpret_cast<int8_t*>(packed.values)[lane] = q8_1_value(value, scale);
+    const int8_t code = q8_1_value(value, scale);
+    reinterpret_cast<int8_t*>(packed.values)[lane] = code;
+#if defined(__HIP__)
+    int total = code;
+    for (unsigned distance = Q8Width / 2; distance; distance /= 2)
+        total += q8_xor(total, distance);
+#endif
     if (lane == 0) {
         packed.scale = __float2half_rn(scale);
+#if defined(__HIP__)
+        packed.total = static_cast<int16_t>(total);
+#else
         packed.sum = __float2half_rn(fmaxf(-65504.0f, fminf(65504.0f, sum)));
+#endif
     }
 }
 

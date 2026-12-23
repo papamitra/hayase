@@ -958,8 +958,9 @@ mod tests {
             for group in 0..GROUPS {
                 let pos = ((i * GROUPS + group) * 8 + i / 32) * 36;
                 x[pos..pos + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
-                // Leave the original FP16 sum zero to catch use of the wrong offset.
-                x[pos + 4 + i % 32] = if group == 0 { 1 } else { (-3i8) as u8 };
+                let code = if group == 0 { 1i8 } else { -3 };
+                x[pos + 2..pos + 4].copy_from_slice(&i16::from(code).to_le_bytes());
+                x[pos + 4 + i % 32] = code as u8;
             }
         }
         let input = upload(&x)?;
@@ -1002,6 +1003,36 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn q5_minimum_uses_sum_of_stored_codes() -> io::Result<()> {
+        let values: Vec<_> = (0..256)
+            .flat_map(|i| {
+                let sign = if i / 32 % 2 == 0 { 1.0f32 } else { -1.0 };
+                (sign * (i % 13 + 1) as f32).to_ne_bytes()
+            })
+            .collect();
+        let input = upload(&values)?;
+        let packed = Buffer::new(8 * 36)?;
+        let mut bytes = [0u8; 8 * 36];
+        check("pack dense input", unsafe {
+            ds_gpu_pack_dense_q8(input.address, packed.address, 256)
+        })?;
+        check("read dense input", unsafe {
+            ds_gpu_download(bytes.as_mut_ptr().cast(), packed.address, bytes.len())
+        })?;
+        for block in bytes.chunks_exact(36) {
+            let total = i16::from_le_bytes([block[2], block[3]]);
+            assert!(total.abs() > 255);
+            assert_eq!(
+                total,
+                block[4..].iter().map(|&x| i16::from(x as i8)).sum::<i16>()
+            );
         }
         Ok(())
     }

@@ -48,9 +48,8 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const Block* input, floa
             for (unsigned t = 0; t < Tiles; ++t) {
                 auto x = inputs[t][index / 32].values + index % 32 / 4;
                 Packed8 a{int(x[0]), int(x[1])};
-                // Q5_K subtracts a minimum per 32 values. Sum quantized
-                // activations, not the original samples stored in Q8_1.sum.
-                if constexpr (Kind == 13)
+                // Shared experts have an FP32 scale and no stored sum.
+                if constexpr (Kind == 13 && Expert)
                     totals[t] = dot_four_bytes(0x01010101u, x[1],
                         dot_four_bytes(0x01010101u, x[0], totals[t]));
                 dot[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, dot[t], false);
@@ -58,7 +57,7 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const Block* input, floa
         }
 #pragma unroll
         for (unsigned t = 0; t < Tiles; ++t) {
-            if constexpr (Kind == 13)
+            if constexpr (Kind == 13 && Expert)
                 totals[t] += __shfl_xor(totals[t], 16, 32);
             float xs;
             if constexpr (Expert) xs = inputs[t][k / 32].scale;
@@ -77,7 +76,17 @@ __global__ void matrix_dense_q8(const uint8_t* weights, const Block* input, floa
                     x = __shfl(xs, half_wave * 8 + i, 32);
                 }
                 if constexpr (Kind == 13) {
-                    int total = __shfl(totals[t], half_wave * 8 + i, 32);
+                    int total;
+                    if constexpr (Expert) {
+                        total = __shfl(totals[t], half_wave * 8 + i, 32);
+                    } else {
+                        // Broadcast the scale and signed sum in one 32-bit shuffle.
+                        auto& block = inputs[t][k / 32];
+                        unsigned meta = (unsigned(block.total) << 16) | __half_as_ushort(block.scale);
+                        int pair = __shfl(meta, half_wave * 8 + i, 32);
+                        total = pair >> 16;
+                        x = __half2float(__ushort_as_half(static_cast<unsigned short>(pair)));
+                    }
                     sum[t][i] = fmaf(scale * dot[t][i] - offset * total, x, sum[t][i]);
                 } else {
                     sum[t][i] = fmaf(float(dot[t][i]), scale * x, sum[t][i]);
