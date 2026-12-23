@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.5 (2026-12-24)
+
 - An optional R9700 GSQ preset keeps all main-model experts in VRAM or RAM when capacity permits.
 
 - **R9700 decode.** GSQ-RCO now batches BF16 router projections during verification and tunes Q5_K attention projections for short windows. No configuration change is needed.
