@@ -91,15 +91,40 @@ struct DenseQ8WeightChunk {
     }
 };
 
+// Q5_K adds an independent offset per 32 weights. Keep both integer
+// dot products local to the same eight columns as the Q6_K reduction.
+struct DenseQ5Chunk {
+    uint32_t first, second;
+    float scale, offset;
+
+    __device__ __forceinline__ float accumulate(const DenseQ8Block& x, unsigned i, float sum) const {
+        const unsigned a = x.values[i], b = x.values[i + 1];
+        const int dot = dot_four_bytes(second, b, dot_four_bytes(first, a, 0));
+        const int total = dot_four_bytes(0x01010101u, b, dot_four_bytes(0x01010101u, a, 0));
+        return fmaf(scale * dot - offset * total, __half2float(x.scale), sum);
+    }
+};
+
 template <unsigned Kind, unsigned Elements>
-__device__ __forceinline__ DenseQ8WeightChunk dense_q8_weight_chunk(const uint8_t* block, unsigned column) {
+__device__ __forceinline__ auto dense_q8_weight_chunk(const uint8_t* block, unsigned column) {
     const unsigned col = column % Elements;
     if constexpr (Kind == 8) {
         const auto* values = block + 2 + col;
-        return {le(values, 4), le(values + 4, 4), half_value(block)};
+        return DenseQ8WeightChunk{le(values, 4), le(values + 4, 4), half_value(block)};
+    } else if constexpr (Kind == 13) {
+        const unsigned group = col / 32;
+        const auto sm = get_k_quant_scale(block + 4, group);
+        const auto four = [&](unsigned lane) {
+            const unsigned low = le(block + 48 + (group / 2) * 32 + lane, 4);
+            const unsigned high = le(block + 16 + lane, 4);
+            return ((low >> (4 * (group % 2))) & 0x0f0f0f0fu) |
+                   (((high >> group) & 0x01010101u) << 4);
+        };
+        return DenseQ5Chunk{four(col % 32), four(col % 32 + 4),
+                            half_value(block) * sm.scale, half_value(block + 2) * sm.offset};
     } else {
-        return {q6_four(block, col), q6_four(block, col + 4),
-                half_value(block + 208) * int8_t(block[192 + col / 16])};
+        return DenseQ8WeightChunk{q6_four(block, col), q6_four(block, col + 4),
+                                  half_value(block + 208) * int8_t(block[192 + col / 16])};
     }
 }
 
@@ -258,7 +283,7 @@ __global__ void window_dense_q8(const uint8_t* weights, const DenseQ8Block* inpu
     float sums[Outputs][Tile]{};
     for (unsigned col = lane * 8; col < columns; col += Q8Width * 8) {
         const unsigned offset = (col / Elements) * Bytes;
-        DenseQ8WeightChunk chunks[Outputs];
+        decltype(dense_q8_weight_chunk<Kind, Elements>(w, col)) chunks[Outputs];
 #pragma unroll
         for (unsigned r = 0; r < Outputs; ++r)
             chunks[r] = dense_q8_weight_chunk<Kind, Elements>(w + r * stride + offset, col);

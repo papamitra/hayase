@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- **DeepSeek V4.1 Flash 1214。** R9700でGSQ-RCO IQ1_Mと別配布のEngramを読み込めるようにした。Engramは `--ple` または `paths.ple` で指定する。付属のMXFP4版DSparkも使える。従来のモデルと設定はそのまま利用できる。
+
 - **R9700のexpertキャッシュ。** 通常設定と実験用設定のどちらでも、DeepSeekの生成中はClassLRUを使い、繰り返し使うexpertをVRAMに残しやすくした。RAMから再読込できるexpertの退避順が変わるため、経路を省略する場合は生成内容が変わり得る。
 
 - **R9700のDSpark検証時のSSD読み出し。** `--dspark-skip-lone-ssd` を指定すると、ある層で係数の小さい経路1件だけが必要とするSSD読み出しを省ける。生成内容が変わり得る。既定の動作は変わらない。

@@ -155,6 +155,16 @@ template <unsigned Kind, bool WideGate = false, bool ShortTile = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
     const unsigned slice = group % 4;
+    if constexpr (Kind == 39) {
+        auto pack = [&](unsigned i) {
+            unsigned word = 0;
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                word |= (unsigned(mx_level(block, i + j)) & 255) << (j * 8);
+            return word;
+        };
+        return {pack(group * 8), pack(group * 8 + 4), mx_scale(block[0])};
+    }
     const float base = half_value(block);
     if constexpr (Kind == 8) {
         return {le(block + 2 + group * 8, 4), le(block + 6 + group * 8, 4), base};
@@ -205,27 +215,26 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
 #else
         signs = ksigns_iq2xs[(aux >> (7 * slice)) & 127];
 #endif
-    } else if constexpr (Kind == 19) {
-        const unsigned high = le(block + 34 + chunk * 2, 2);
-        const unsigned code = block[2 + group] | (((high >> (3 * slice)) & 7) << 8);
+    } else if constexpr (Kind == 19 || Kind == 29) {
+        const auto [code, negative, factor] = iq1_group<Kind>(block, group);
 #if defined(__HIP__)
         // Bias each scaled level (-8, 0, 8) by 128. Adding +/-1 to
         // all four bytes cannot carry or borrow across byte boundaries.
-        const unsigned delta = (high & 0x8000) ? -0x01010101u : 0x01010101u;
+        const unsigned delta = negative ? -0x01010101u : 0x01010101u;
         grid = iq1s_grid[code];
         auto unpack = [delta](uint32_t levels) {
             const unsigned scaled = (levels & 0x1f1f1f1fu) << 3;
             return ((scaled ^ 0x80808080u) + delta) ^ 0x80808080u;
         };
-        return {unpack(uint32_t(grid)), unpack(uint32_t(grid >> 32)), base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+        return {unpack(uint32_t(grid)), unpack(uint32_t(grid >> 32)), factor * 0.125f};
 #else
         // Byte lookup inspired by Basalt's packed vector dots:
         // https://github.com/jesdga95/basalt/blob/16917ab4852388d97dd2fe8da85284fef3a2c7f4/src/kernels/cuda/iq_kernels_vecdot.cuh
         // Three signed bytes encode 8*level + offset for levels -1, 0, 1.
         const unsigned idx = iq1s_grid[code].selectors;
-        const unsigned table = (high & 0x8000) ? 0x0007fff7u : 0x000901f9u;
+        const unsigned table = negative ? 0x0007fff7u : 0x000901f9u;
         return {__byte_perm(table, 0, idx), __byte_perm(table, 0, idx >> 16),
-                base * (2 * ((high >> 12) & 7) + 1) * 0.125f};
+                factor * 0.125f};
 #endif
     } else if constexpr (Kind == 22) {
         const unsigned code = block[2 + group] | (((block[66 + chunk] >> (2 * slice)) & 3) << 8);

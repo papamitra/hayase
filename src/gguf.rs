@@ -28,7 +28,9 @@ pub enum TensorType {
     Iq1S = 19,
     Iq4Nl = 20,
     Iq2S = 22,
+    Iq1M = 29,
     Bf16 = 30,
+    MxFp4 = 39,
 }
 
 impl TensorType {
@@ -47,7 +49,9 @@ impl TensorType {
             19 => Self::Iq1S,
             20 => Self::Iq4Nl,
             22 => Self::Iq2S,
+            29 => Self::Iq1M,
             30 => Self::Bf16,
+            39 => Self::MxFp4,
             _ => return Err(invalid(format!("unsupported GGUF tensor type {id}"))),
         })
     }
@@ -62,6 +66,8 @@ impl TensorType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Iq1S => (256, 50),
+            Self::Iq1M => (256, 56),
+            Self::MxFp4 => (32, 17),
             Self::Iq4Nl => (32, 18),
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
@@ -357,6 +363,34 @@ impl Gguf {
         Ok(model)
     }
 
+    #[cfg(feature = "model-deepseek41")]
+    /// Attach a single named tensor stored outside the numbered GGUF shards.
+    /// The main checkpoint remains the sole source of model metadata.
+    pub(crate) fn attach_tensor(&mut self, path: &Path, name: &str) -> io::Result<()> {
+        let mut header = Header::read(path, self.files.len())?;
+        // An external table can retain the original checkpoint's tensor
+        // count, even when its shard number has been reset to zero.
+        let count = header.number("split.count")?.unwrap_or(1);
+        let index = header.number("split.no")?.unwrap_or(0);
+        let total = header.number("split.tensors.count")?;
+        let combined = Some(self.tensors.len() as u64 + 1);
+        let standalone =
+            count == 1 && index == 0 && (matches!(total, None | Some(1)) || total == combined);
+        let last = count == self.files.len() as u64 + 1 && index == count - 1 && total == combined;
+        if !(standalone || last)
+            || header.tensors.len() != 1
+            || !header.tensors.contains_key(name)
+            || self.tensors.contains_key(name)
+        {
+            return Err(invalid(format!(
+                "expected a standalone {name} absent from the main GGUF"
+            )));
+        }
+        self.tensors.append(&mut header.tensors);
+        self.files.push(header.file.into());
+        Ok(())
+    }
+
     pub fn shard_count(&self) -> usize {
         self.files.len()
     }
@@ -460,4 +494,74 @@ impl Gguf {
         }
         Ok((tensor.shard, tensor.offset + start))
     }
+}
+
+#[cfg(all(test, feature = "model-deepseek41", feature = "server"))]
+#[test]
+fn external_tensor_checks_shard_index_and_preserves_main_metadata() -> io::Result<()> {
+    use std::io::Write;
+    let write = |name: &str,
+                 part: u32,
+                 parts: u32,
+                 total: u32,
+                 byte: u8|
+     -> io::Result<tempfile::NamedTempFile> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let mut header = Vec::from(*b"GGUF");
+        header.extend(3u32.to_le_bytes());
+        header.extend(1u64.to_le_bytes());
+        header.extend(3u64.to_le_bytes());
+        for (key, n) in [
+            ("split.no", part),
+            ("split.count", parts),
+            ("split.tensors.count", total),
+        ] {
+            header.extend((key.len() as u64).to_le_bytes());
+            header.extend(key.as_bytes());
+            header.extend(4u32.to_le_bytes());
+            header.extend(n.to_le_bytes());
+        }
+        header.extend((name.len() as u64).to_le_bytes());
+        header.extend(name.as_bytes());
+        header.extend(1u32.to_le_bytes());
+        header.extend(32u64.to_le_bytes());
+        header.extend(20u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        header.resize(header.len().next_multiple_of(32), 0);
+        file.write_all(&header)?;
+        file.write_all(&[byte; 18])?;
+        Ok(file)
+    };
+    let main = write("base", 0, 1, 1, 9)?;
+    for (part, parts, total) in [(1, 2, 2), (0, 1, 1), (0, 1, 2)] {
+        let mut model = Gguf::open(main.path())?;
+        let ple = write("ple", part, parts, total, 13)?;
+        assert!(
+            model
+                .attach_tensor(write("ple", 0, 2, 2, 0)?.path(), "ple")
+                .is_err()
+        );
+        assert!(
+            model
+                .attach_tensor(write("ple", 1, 2, 3, 0)?.path(), "ple")
+                .is_err()
+        );
+        assert!(
+            model
+                .attach_tensor(write("ple", 0, 1, 3, 0)?.path(), "ple")
+                .is_err()
+        );
+        assert!(model.attach_tensor(ple.path(), "wrong").is_err());
+        assert_eq!(model.shard_count(), 1);
+        model.attach_tensor(ple.path(), "ple")?;
+        assert_eq!(model.shard_count(), 2);
+        assert!(model.attach_tensor(ple.path(), "ple").is_err());
+        assert_eq!(model.metadata["split.count"].as_u64(), Some(1));
+        let mut row = [0; 18];
+        model.read_rows("ple", 0, &mut row)?;
+        assert_eq!(row, [13; 18]);
+        model.read_rows("base", 0, &mut row)?;
+        assert_eq!(row, [9; 18]);
+    }
+    Ok(())
 }

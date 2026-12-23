@@ -1443,6 +1443,7 @@ impl PackedMatvec {
 
     pub(crate) fn supports_dense_q8(kind: TensorType) -> bool {
         matches!(kind, TensorType::Q8_0 | TensorType::Q4K | TensorType::Q6K)
+            || (cfg!(feature = "hip") && kind == TensorType::Q5K)
     }
 
     fn project_dense_q8(
@@ -1596,7 +1597,7 @@ impl PackedMatvec {
     fn query_q8_input_for(&self, kind: TensorType) -> Option<&Buffer> {
         self.query_q8_input
             .as_ref()
-            .filter(|_| matches!(kind, TensorType::Q8_0 | TensorType::Q4K | TensorType::Q6K))
+            .filter(|_| Self::supports_dense_q8(kind))
     }
 
     fn query_pair_supports_q8(&self, q_a: ResidentProjection, kv: ResidentProjection) -> bool {
@@ -1955,6 +1956,7 @@ impl PackedMatvec {
 
     pub(crate) fn enqueue_bf16_projection_batch(
         &mut self,
+        model: &Gguf,
         name: &str,
         input: &[f32],
         columns: usize,
@@ -1979,7 +1981,13 @@ impl PackedMatvec {
         let weights = self
             .resident
             .as_ref()
-            .and_then(|resident| resident.bf16_address(name, 0, row_bytes as u64, weight_bytes))
+            .and_then(|resident| {
+                if model.tensors.get(name)?.kind == TensorType::Bf16 {
+                    resident.address(name, 0, row_bytes as u64, weight_bytes)
+                } else {
+                    resident.bf16_address(name, 0, row_bytes as u64, weight_bytes)
+                }
+            })
             .ok_or_else(|| io::Error::other("batched BF16 projection requires resident weights"))?;
         self.input
             .require("batched BF16 projection input", size_of_val(input))?;
@@ -2312,8 +2320,10 @@ impl PackedMatvec {
             return Ok(None);
         }
         Ok(
-            Self::resident_projection(resident, model, name, columns, rows)?
-                .filter(|projection| matches!(projection.kind, TensorType::Q8_0 | TensorType::Q6K)),
+            Self::resident_projection(resident, model, name, columns, rows)?.filter(|projection| {
+                matches!(projection.kind, TensorType::Q8_0 | TensorType::Q6K)
+                    || (cfg!(feature = "hip") && projection.kind == TensorType::Q5K)
+            }),
         )
     }
 

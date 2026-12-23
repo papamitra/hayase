@@ -96,12 +96,53 @@ __device__ __forceinline__ float k_quant_weight(float base, float delta, const u
     return base * scale.scale * value - delta * scale.offset;
 }
 
+// IQ1_M splits the FP16 multiplier across four scale words. Each pair
+// of eight-value codes has its own odd scale and two independent shifts.
+// Layout: https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c#L2614-L2666
+struct Iq1Group {
+    unsigned code;
+    bool negative;
+    float scale;
+};
+
+template <unsigned Kind>
+__device__ __forceinline__ Iq1Group iq1_group(const uint8_t* b, unsigned group) {
+    if constexpr (Kind == 19) {
+        const unsigned high = le(b + 34 + 2 * (group / 4), 2);
+        return {b[2 + group] | (((high >> (3 * (group % 4))) & 7) << 8),
+                bool(high & 0x8000), half_value(b) * (2 * ((high >> 12) & 7) + 1)};
+    } else {
+        const unsigned a = le(b + 48, 4), c = le(b + 52, 4);
+        const unsigned bits = ((a >> 12) & 15) | ((a >> 24) & 0xf0) |
+                              ((c >> 4) & 0xf00) | ((c >> 16) & 0xf000);
+        const unsigned high = b[32 + group / 2] >> (4 * (group % 2));
+        const unsigned word = (group < 16 ? a : c) >> (16 * ((group / 8) % 2));
+        const unsigned scale = (word >> (3 * ((group / 2) % 4))) & 7;
+        return {b[group] | ((high & 7) << 8), bool(high & 8),
+                __half2float(__ushort_as_half(bits)) * (2 * scale + 1)};
+    }
+}
+
+// GGML MXFP4 stores 32 E2M1 values with one E8M0 exponent.
+// Use twice the magnitude in the byte dot and halve the scale.
+__device__ __forceinline__ float mx_scale(unsigned exponent) {
+    return __uint_as_float(exponent < 2 ? (0x00200000u << exponent) : ((exponent - 1) << 23));
+}
+
+__device__ __forceinline__ int mx_level(const uint8_t* b, unsigned i) {
+    const unsigned nibble = b[1 + (i % 16)] >> (4 * (i / 16));
+    constexpr int magnitude[] = {0, 1, 2, 3, 4, 6, 8, 12};
+    const int value = magnitude[nibble & 7];
+    return nibble & 8 ? -value : value;
+}
+
 // Offsets follow ggml-common.h; one thread decodes just the scalar it consumes.
 template <unsigned Kind>
 __device__ float unpack(const uint8_t* b, unsigned i) {
     if constexpr (Kind == 0) return __uint_as_float(le(b, 4));
     if constexpr (Kind == 1) return half_value(b);
     if constexpr (Kind == 30) return __uint_as_float(le(b, 2) << 16);
+    if constexpr (Kind == 39) return mx_scale(b[0]) * mx_level(b, i);
     if constexpr (Kind == 8) return half_value(b) * int8_t(b[2 + i]);
 
     if constexpr (Kind == 20) {
@@ -157,16 +198,15 @@ __device__ float unpack(const uint8_t* b, unsigned i) {
         const auto magnitude = (grid >> (8 * (element % 4))) & 255;
         return scale * magnitude * (((signs >> element) & 1) ? -1.0f : 1.0f);
     }
-    if constexpr (Kind == 19) {
-        const auto high = le(b + 34 + 2 * group, 2);
-        const auto code = b[2 + i / 8] | (((high >> (3 * sub)) & 7) << 8);
+    if constexpr (Kind == 19 || Kind == 29) {
+        const auto [code, negative, scale] = iq1_group<Kind>(b, i / 8);
 #if defined(__HIP__)
         const auto level = int8_t(iq1s_grid[code] >> (element * 8));
 #else
         const int level = int((iq1s_grid[code].selectors >> (element * 4)) & 3) - 1;
 #endif
-        const float shift = (high & 0x8000) ? -0.125f : 0.125f;
-        return half_value(b) * (2 * ((high >> 12) & 7) + 1) * (level + shift);
+        const float shift = negative ? -0.125f : 0.125f;
+        return scale * (level + shift);
     }
     if constexpr (Kind == 22) {
         const auto code = b[2 + i / 8] | (((b[66 + group] >> (2 * sub)) & 3) << 8);

@@ -279,12 +279,12 @@ __global__ void ordered_gate32(const ExpertWeightGroup* __restrict__ weights,
     finish_ordered_expert<false, 32>(partial, output, uses, rows, row, first, tokens);
 }
 
-// IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS and IQ2_S per 16.
+// IQ2_XXS and IQ3_XXS use one scale per 32; IQ2_XS, IQ2_S and IQ1_M per 16.
 template <unsigned Kind, unsigned Bytes, bool Fused, unsigned Waves, unsigned Tiles = 1>
 __global__ void matrix_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
                               float* out, const PrefillExpertUse* uses, unsigned rows, unsigned columns,
                               unsigned tokens, bool down) {
-    constexpr unsigned Step = Kind == 17 || Kind == 22 ? 16 : 32;
+    constexpr unsigned Step = Kind == 17 || Kind == 22 || Kind == 29 ? 16 : 32;
     constexpr unsigned Block = Kind == 8 ? 32 : 256;
     // Adjacent gate/up accumulators share inputs. All token tiles
     // reuse each decoded weight without changing the K reduction.

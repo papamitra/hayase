@@ -321,7 +321,7 @@ extern "C" int ds_gpu_event_elapsed(float* ms, void* start, void* stop) {
 
 #define QUANT_TYPES(M) \
     M(0, 1, 4); M(1, 1, 2); M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(13, 256, 176); M(14, 256, 210); \
-    M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82); M(30, 1, 2)
+    M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82); M(29, 256, 56); M(30, 1, 2); M(39, 32, 17)
 
 #if defined(__HIP__)
 // Plasm OPT-SPEC-04: keep draft projections queued behind the output head.
@@ -595,7 +595,7 @@ template <unsigned Kind, unsigned Outputs, bool Pack = false>
 static void short_projection(const uint8_t* weights, const DenseQ8Block* input, float* output,
                              unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
     constexpr unsigned Elements = Kind == 8 ? 32 : 256;
-    constexpr unsigned Bytes = Kind == 8 ? 34 : 210;
+    constexpr unsigned Bytes = Kind == 8 ? 34 : (Kind == 13 ? 176 : 210);
     constexpr unsigned waves = Pack ? Q8Width / Outputs : Q8Waves;
     const dim3 grid((rows - 1) / (Outputs * waves) + 1, groups);
 #define SHORT_WINDOW(n) window_dense_q8<Kind, Elements, Bytes, Outputs, n, Pack><<<grid, waves * Q8Width>>>(weights, input, output, rows, columns, tokens)
@@ -616,6 +616,8 @@ extern "C" int ds_gpu_hip_project_pack_q8(unsigned kind, const uint8_t* weights,
         return hipErrorInvalidValue;
     if (kind == 8)
         short_projection<8, 2, true>(weights, input, output, rows, columns, groups, tokens);
+    else if (kind == 13)
+        short_projection<13, 2, true>(weights, input, output, rows, columns, groups, tokens);
     else if (kind == 14)
         short_projection<14, 2, true>(weights, input, output, rows, columns, groups, tokens);
     else
@@ -653,6 +655,15 @@ extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const 
     const auto grid = [&](unsigned outputs) {
         return dim3((rows - 1) / (outputs * Q8Waves) + 1, groups, (tokens + 7) / 8);
     };
+    if (kind == 13 && columns % 256 == 0) {
+        if (tokens >= 2 && tokens <= 6 && rows % 2 == 0)
+            short_projection<13, 2>(weights, x, output, rows, columns, groups, tokens);
+        else if (rows % 2 == 0)
+            window_dense_q8<13, 256, 176, 2><<<grid(2), Threads>>>(weights, x, output, rows, columns, tokens);
+        else
+            window_dense_q8<13, 256, 176, 1><<<grid(1), Threads>>>(weights, x, output, rows, columns, tokens);
+        return hipGetLastError();
+    }
     if (tokens <= 6 && rows % 4 == 0 && columns % 256 == 0 && (kind == 8 || kind == 14)) {
         const bool wide = tokens >= 3 && rows >= 5120;
         if (kind == 8) {
@@ -1094,6 +1105,8 @@ static int launch_grouped_dense_q8(unsigned kind, const uint8_t* weights, const 
         grouped_dense_q8<8, 32, 34, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
     else if (kind == 12 && columns % 256 == 0)
         grouped_dense_q8<12, 256, 144, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
+    else if (kind == 13 && columns % 256 == 0)
+        grouped_dense_q8<13, 256, 176, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
     else if (kind == 14 && columns % 256 == 0)
         grouped_dense_q8<14, 256, 210, false, SharedWeights><<<grid, Threads>>>(weights, input, output, rows, columns);
     else
@@ -1133,6 +1146,8 @@ extern "C" int ds_gpu_two_input_dense_q8(unsigned kind, const uint8_t* weights, 
         two_input_dense_q8<8, 32, 34><<<grid, Threads>>>(weights, input, first, second, rows, columns);
     else if (kind == 12 && columns % 256 == 0)
         two_input_dense_q8<12, 256, 144><<<grid, Threads>>>(weights, input, first, second, rows, columns);
+    else if (kind == 13 && columns % 256 == 0)
+        two_input_dense_q8<13, 256, 176><<<grid, Threads>>>(weights, input, first, second, rows, columns);
     else if (kind == 14 && columns % 256 == 0)
         two_input_dense_q8<14, 256, 210><<<grid, Threads>>>(weights, input, first, second, rows, columns);
     else
@@ -1151,6 +1166,9 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
     else if (kind == 12 && columns % 256 == 0)
         grouped_dense_q8<12, 256, 144, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
             second_weights, second, second_rows);
+    else if (kind == 13 && columns % 256 == 0)
+        grouped_dense_q8<13, 256, 176, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
+            second_weights, second, second_rows);
     else if (kind == 14 && columns % 256 == 0)
         grouped_dense_q8<14, 256, 210, true><<<grid, Threads>>>(first_weights, input, first, first_rows, columns,
             second_weights, second, second_rows);
@@ -1160,7 +1178,7 @@ extern "C" int ds_gpu_dense_q8_pair(unsigned kind, const uint8_t* first_weights,
 }
 
 #define Q8_EXPERT_TYPES(M) \
-    M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82)
+    M(8, 32, 34); M(10, 256, 84); M(12, 256, 144); M(16, 256, 66); M(17, 256, 74); M(18, 256, 98); M(19, 256, 50); M(22, 256, 82); M(29, 256, 56); M(39, 32, 17)
 
 template <unsigned Tile, typename Submit>
 static void short_q8_expert(unsigned blocks, unsigned tokens, bool fused, Submit submit) {
@@ -1212,10 +1230,10 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
             return;
         }
     }
-    if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
-        // Large IQ2_XS and IQ2_S batches use eight-element dots instead
+    if constexpr (Kind == 8 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22 || Kind == 29) {
+        // Large IQ2_XS, IQ2_S and IQ1_M batches use eight-element dots instead
         // of the 16-element dots used for short batches.
-        constexpr bool fine = Kind == 17 || Kind == 22;
+        constexpr bool fine = Kind == 17 || Kind == 22 || Kind == 29;
         const unsigned limit = fine ? (up ? 48 : 128) : 128;
         // Large fused gates normally use the expanded 8-element dot product.
         // Switching to 32-element integer dots changes FP32 rounding.
@@ -1337,7 +1355,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         }
 #endif
     }
-    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
+    if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22 || Kind == 29) {
 #if defined(__HIP__)
         const uint64_t groups = uint64_t(rows) * (columns / 8);
         // The idle up buffer is available after activation or for a fused gate.
@@ -1423,7 +1441,7 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
                     return;
                 }
             }
-            if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22) {
+            if constexpr (Kind == 16 || Kind == 17 || Kind == 18 || Kind == 19 || Kind == 22 || Kind == 29) {
                 if (Kind == 18 && down && !up && tokens >= 7 && tokens <= 8) {
                     submit(packed_iq_rows<Kind, Bytes, false, 8, false, true>, x);
                     return;
@@ -1571,7 +1589,7 @@ static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const
 #else
     constexpr bool merge_iq1 = Kind == 19;
 #endif
-    if constexpr (merge_iq1 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22) {
+    if constexpr (merge_iq1 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22 || Kind == 29) {
         // Only adjacent pairs of the same expert can share the unpack. Preserve
         // the hidden row numbers and the per-token output slots chosen by Rust.
         Q8MergedBatch batch{};
@@ -2417,7 +2435,7 @@ extern "C" int ds_gpu_expert_half(unsigned kind, const uint8_t* weights, _Float1
     case id: expand_half_matrix<id,elements,bytes><<<n/256,256>>>(weights,temp,n); break
     switch(kind){
         EXPAND(16,256,66); EXPAND(17,256,74); EXPAND(18,256,98);
-        EXPAND(19,256,50); EXPAND(22,256,82);
+        EXPAND(19,256,50); EXPAND(22,256,82); EXPAND(29,256,56);
         default: return hipErrorInvalidValue;
     }
 #undef EXPAND

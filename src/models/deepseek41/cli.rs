@@ -277,6 +277,7 @@ pub(in crate::models) fn run_session(
     let mut cpu_expert = false;
     let mut auto_expert_gemm = false;
     let mut ngram_draft = None;
+    let mut ple_path = None;
     let mut draft_path = None;
     let mut draft_cache = None;
     let mut draft_host_cache = None;
@@ -383,6 +384,7 @@ pub(in crate::models) fn run_session(
             || arg == "--cpu-expert"
             || arg == "--auto-expert-gemm"
             || arg == "--ngram-draft"
+            || arg == "--ple"
             || arg == "--dspark"
             || arg == "--dspark-cache-mib"
             || arg == "--dspark-host-cache-mib"
@@ -665,6 +667,14 @@ pub(in crate::models) fn run_session(
             if width > 8 {
                 return Err("--ngram-draft requires an integer from 0 to 8".into());
             }
+        } else if arg == "--ple" {
+            if ple_path.is_some() {
+                return Err("duplicate --ple".into());
+            }
+            ple_path = Some(
+                args.next()
+                    .ok_or("--ple requires a standalone Engram GGUF")?,
+            );
         } else if arg == "--dspark" {
             if draft_path.is_some() {
                 return Err("pass --dspark only once".into());
@@ -1029,7 +1039,10 @@ pub(in crate::models) fn run_session(
         detail: profile,
     });
     let opened = trace.as_ref().map(|_| Instant::now());
-    let model = Gguf::open(Path::new(&path))?;
+    let mut model = Gguf::open(Path::new(&path))?;
+    if let Some(path) = ple_path {
+        model.attach_tensor(Path::new(&path), "per_layer_token_embd.weight")?;
+    }
     let model_open_ns = opened.map(|started| started.elapsed().as_nanos() as u64);
     if let Some(trace) = &trace {
         trace.emit(

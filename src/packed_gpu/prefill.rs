@@ -229,10 +229,10 @@ impl ExpertQ8Scratch {
 }
 
 fn supports_q8_expert(kind: TensorType) -> bool {
-    use TensorType::{Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, Q2K, Q4K, Q8_0};
+    use TensorType::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, MxFp4, Q2K, Q4K, Q8_0};
     matches!(
         kind,
-        Iq1S | Iq2S | Iq2Xs | Iq2Xxs | Iq3Xxs | Q2K | Q4K | Q8_0
+        Iq1M | Iq1S | Iq2S | Iq2Xs | Iq2Xxs | Iq3Xxs | MxFp4 | Q2K | Q4K | Q8_0
     )
 }
 
@@ -2647,8 +2647,52 @@ mod tests {
         check_iq_selectors(TensorType::Iq2Xs, &weights)
     }
 
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn iq1_m_groups_match_host_scales_and_grid() -> io::Result<()> {
+        let mut weights = vec![0u8; 256 * 56];
+        for (row, b) in weights.chunks_exact_mut(56).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (row * 73 + j * 29 + row / 11) as u8;
+            }
+            // All four fragments of the FP16 base and all 16 local
+            // scales are exercised, including the last byte in the block.
+            for j in 0..4 {
+                b[49 + j * 2] = (b[49 + j * 2] & 15) | (((0x3a87u16 >> (4 * j)) as u8 & 15) << 4);
+            }
+        }
+        for start in (0..256).step_by(8) {
+            check_iq_group(TensorType::Iq1M, &weights, start)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn mxfp4_pairs_match_e2m1_levels_and_shared_exponent() -> io::Result<()> {
+        let mut weights = Vec::new();
+        for row in 0..16 {
+            for block in 0..8 {
+                weights.push(121 + row + block);
+                for lane in 0..16 {
+                    let code = (row + lane) % 16;
+                    weights.push(code | ((15 - code) << 4));
+                }
+            }
+        }
+        for start in (0..256).step_by(8) {
+            check_iq_group(TensorType::MxFp4, &weights, start)?;
+        }
+        Ok(())
+    }
+
     fn check_iq_selectors(kind: TensorType, weights: &[u8]) -> io::Result<()> {
-        let stride = kind.block().1 as usize;
+        check_iq_group(kind, weights, 0)
+    }
+
+    fn check_iq_group(kind: TensorType, weights: &[u8], start: usize) -> io::Result<()> {
+        let (elements, bytes) = kind.block();
+        let stride = (256 / elements * bytes) as usize;
         let rows_count = weights.len() / stride;
         // Eight one-hot activations expose each signed byte before reduction.
         let mut codes = [[0u8; 8 * 36]; 8];
@@ -2658,8 +2702,9 @@ mod tests {
             scale: 1.,
         });
         for (i, row) in codes.iter_mut().enumerate() {
-            row[..4].copy_from_slice(&1f32.to_le_bytes());
-            row[4 + i] = 1;
+            let chunk = (start / 32) * 36;
+            row[chunk..chunk + 4].copy_from_slice(&1f32.to_le_bytes());
+            row[chunk + 4 + start % 32 + i] = 1;
         }
         let matrix = upload(weights)?;
         let input = upload(codes.as_flattened())?;
@@ -2702,9 +2747,19 @@ mod tests {
         }
         for (i, rows) in values.chunks_exact(rows_count).enumerate() {
             let mut x = [0.; 256];
-            x[i] = 1.;
+            x[start + i] = 1.;
             for (row, block) in weights.chunks_exact(stride).enumerate() {
-                let expected = crate::packed_gpu::cpu_expert::dot(kind, block, &x);
+                let expected = if kind == TensorType::MxFp4 {
+                    const LEVELS: [f32; 16] = [
+                        0., 0.5, 1., 1.5, 2., 3., 4., 6., 0., -0.5, -1., -1.5, -2., -3., -4., -6.,
+                    ];
+                    let pos = start + i;
+                    let code = (row + pos % 16) % 16;
+                    let level = LEVELS[if pos % 32 < 16 { code } else { 15 - code }];
+                    level * 2f32.powi(row as i32 + (pos / 32) as i32 - 6)
+                } else {
+                    crate::packed_gpu::cpu_expert::dot(kind, block, &x)
+                };
                 assert_eq!(rows[row], expected, "row {row}, lane {i}");
             }
         }

@@ -75,6 +75,10 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
+[ISTA-DASLabのGSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) は本体5ファイルとEngramが別々に配布されている。5ファイルを同じディレクトリに置き、`--model` に先頭ファイルを指定する。上のコマンドに `--ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` を追加する。設定ファイルでは `paths.ple` で指定できる。Engramを含むモデルでは省略する。
+
+`--dspark` には1214用のQ2K-Q4K版か、同じ配布元の `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf` を指定できる。MXFP4版はメモリを多く使う。R9700で試す場合は `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` を追加すると、本体からドラフターへメモリを振り分けられる。
+
 R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、メモリ固定が無効のときは空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
 
 R9700の通常設定と実験用設定は、expertの初期配置とDSpark検証に `builtin:hayase-1214` を使う。どちらもFlash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理した同じ集計から作成した。VRAMとRAMへの配置は全トークンの選択回数順。検証時の低頻度表には、6分野の選択率を均等に平均して0.25%未満のexpertを載せる。経路の省略によって生成内容が変わり得る。

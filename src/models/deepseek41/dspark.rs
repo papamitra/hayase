@@ -120,22 +120,71 @@ impl DeepSeek41<'_> {
     }
 }
 
+mod upstream;
+
+fn capture_layers(layers: &[Value], upstream: bool) -> io::Result<[usize; STAGES]> {
+    if layers.len() != STAGES {
+        return Err(invalid("DSpark needs three capture layers"));
+    }
+    let mut result = [0; STAGES];
+    // llama.cpp records the next layer's input. Hayase captures the
+    // preceding layer's output. See https://github.com/ggml-org/llama.cpp/blob/master/conversion/deepseek.py
+    for (out, value) in result.iter_mut().zip(layers) {
+        *out = value
+            .as_u64()
+            .and_then(|id| id.checked_sub(u64::from(upstream)))
+            .filter(|&layer| layer < (LAYERS - 1) as u64)
+            .ok_or_else(|| invalid("DSpark capture layer outside target"))? as usize;
+    }
+    if !result.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(invalid("DSpark capture layers must be strictly increasing"));
+    }
+    Ok(result)
+}
+
+#[test]
+fn dflash_layers_select_the_same_hidden_states() {
+    let ids = |values: [u64; 3]| values.map(Value::Unsigned);
+    assert_eq!(
+        capture_layers(&ids([37, 38, 39]), true).unwrap(),
+        capture_layers(&ids([36, 37, 38]), false).unwrap()
+    );
+    for invalid in [[0, 1, 2], [37, 38, 38], [37, 38, 40]] {
+        assert!(capture_layers(&ids(invalid), true).is_err());
+    }
+}
+
 impl DraftCheckpoint {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let model = Gguf::open(path)?;
-        if model
+        let mut model = Gguf::open(path)?;
+        let arch = model
             .metadata
             .get("general.architecture")
             .and_then(Value::as_str)
-            != Some(ARCH)
-        {
-            return Err(invalid("expected a DeepSeek V4.1 DSpark draft GGUF"));
-        }
-        let meta = |key: &str| model.metadata.get(&format!("{ARCH}.{key}"));
+            .filter(|&arch| matches!(arch, ARCH | "dflash"))
+            .ok_or_else(|| invalid("expected a DeepSeek V4.1 DSpark draft GGUF"))?;
+        let upstream = arch == "dflash";
+        let meta = |key: &str| model.metadata.get(&format!("{arch}.{key}"));
+        let specific: &[(&str, usize)] = if upstream {
+            &[
+                ("block_size", BLOCK),
+                ("expert_gating_func", 4),
+                ("feed_forward_length", WIDTH),
+            ]
+        } else {
+            &[
+                ("vocab_size", VOCAB),
+                ("hash_layer_count", 0),
+                ("dflash.block_size", BLOCK),
+                ("dflash.head_hc_enabled", 0),
+                ("dflash.dspark.enabled", 1),
+                ("dflash.dspark.markov_rank", MARKOV),
+                ("dflash.dspark.confidence_dim", DIM + MARKOV),
+            ]
+        };
         for (key, required) in [
             ("block_count", STAGES),
             ("embedding_length", DIM),
-            ("vocab_size", VOCAB),
             ("attention.head_count", HEADS),
             ("attention.head_count_kv", 1),
             ("attention.key_length", HEAD_DIM),
@@ -149,15 +198,12 @@ impl DraftCheckpoint {
             ("expert_used_count", TOP),
             ("expert_shared_count", 1),
             ("expert_feed_forward_length", WIDTH),
-            ("hash_layer_count", 0),
             ("hyper_connection.count", STREAMS),
             ("hyper_connection.sinkhorn_iterations", 20),
-            ("dflash.block_size", BLOCK),
-            ("dflash.head_hc_enabled", 0),
-            ("dflash.dspark.enabled", 1),
-            ("dflash.dspark.markov_rank", MARKOV),
-            ("dflash.dspark.confidence_dim", DIM + MARKOV),
-        ] {
+        ]
+        .into_iter()
+        .chain(specific.iter().copied())
+        {
             if meta(key).and_then(Value::as_u64) != Some(required as u64) {
                 return Err(invalid(format!("unsupported DSpark setting {key}")));
             }
@@ -171,40 +217,48 @@ impl DraftCheckpoint {
             ("rope.freq_base", 10000.0),
             ("hyper_connection.epsilon", MIX_EPS),
             ("expert_weights_scale", 1.5),
-            ("swiglu_clamp_exp", 10.0),
         ] {
-            if let Some(value) = meta(key)
-                && !matches!(value, Value::Float(actual) if *actual as f32 == expected)
-            {
-                return Err(invalid(format!("unsupported DSpark setting {key}")));
+            match meta(key) {
+                Some(Value::Float(value)) if *value as f32 == expected => (),
+                None if !upstream => (),
+                _ => return Err(invalid(format!("unsupported DSpark setting {key}"))),
             }
         }
-        if meta("expert_gating_func").and_then(Value::as_str) != Some("sqrtsoftplus") {
-            return Err(invalid("unsupported DSpark expert gating function"));
-        }
-        let mask_token = meta("dflash.mask_token_id")
+
+        let (mask, layers) = if upstream {
+            (
+                model.metadata.get("tokenizer.ggml.mask_token_id"),
+                meta("target_layers"),
+            )
+        } else {
+            if meta("expert_gating_func").and_then(Value::as_str) != Some("sqrtsoftplus") {
+                return Err(invalid("unsupported DSpark expert gating function"));
+            }
+            if !matches!(meta("swiglu_clamp_exp"), None | Some(Value::Float(10.))) {
+                return Err(invalid("unsupported DSpark setting swiglu_clamp_exp"));
+            }
+            (
+                meta("dflash.mask_token_id"),
+                meta("dflash.capture_layer_ids"),
+            )
+        };
+        let mask_token = mask
             .and_then(Value::as_u64)
             .filter(|&id| id < VOCAB as u64)
             .ok_or_else(|| invalid("invalid DSpark mask token"))? as u32;
-        let Some(Value::Array(captures)) = meta("dflash.capture_layer_ids") else {
+        let Some(Value::Array(layers)) = layers else {
             return Err(invalid("missing DSpark capture layers"));
         };
-        let mut capture_layers = [0; STAGES];
-        if captures.len() != STAGES {
-            return Err(invalid("DSpark needs three capture layers"));
+        let capture_layers = capture_layers(layers, upstream)?;
+        if upstream {
+            upstream::normalize(&mut model)?;
         }
-        for (out, value) in capture_layers.iter_mut().zip(captures) {
-            *out = value
-                .as_u64()
-                .filter(|&layer| layer < (LAYERS - 1) as u64)
-                .ok_or_else(|| invalid("DSpark capture layer outside target"))?
-                as usize;
-        }
-        if !capture_layers.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(invalid("DSpark capture layers must be strictly increasing"));
-        }
-
-        use TensorType::{F16, F32, Q2K, Q4K, Q8_0};
+        use TensorType::{Bf16, F16, F32, MxFp4, Q2K, Q4K, Q8_0};
+        let projections: &[TensorType] = if upstream { &[Bf16] } else { &[Q4K, Q8_0] };
+        let experts: &[TensorType] = if upstream { &[MxFp4] } else { &[Q2K] };
+        let mix: &[TensorType] = if upstream { &[F32] } else { &[F16] };
+        let markov: &[TensorType] = if upstream { &[Bf16] } else { &[F16] };
+        let confidence: &[TensorType] = if upstream { &[F32] } else { &[F16] };
         for stage in 0..STAGES {
             for (name, columns, rows) in [
                 ("attn_q_a.weight", DIM, QUERY_RANK),
@@ -220,7 +274,7 @@ impl DraftCheckpoint {
                 ("ffn_up_shexp.weight", DIM, WIDTH),
                 ("ffn_down_shexp.weight", WIDTH, DIM),
             ] {
-                check_tensor(&model, &block(stage, name), &[columns, rows], &[Q4K, Q8_0])?;
+                check_tensor(&model, &block(stage, name), &[columns, rows], projections)?;
             }
             for (name, width) in [
                 ("attn_q_a_norm.weight", QUERY_RANK),
@@ -243,7 +297,7 @@ impl DraftCheckpoint {
                     &model,
                     &block(stage, &format!("hc_{part}_fn.weight")),
                     &[STREAMS * DIM, MIX_SIZE],
-                    &[F16],
+                    mix,
                 )?;
                 check_tensor(
                     &model,
@@ -267,7 +321,7 @@ impl DraftCheckpoint {
                     &model,
                     &block(stage, name),
                     &[columns, rows, EXPERTS],
-                    &[Q2K],
+                    experts,
                 )?;
             }
         }
@@ -275,20 +329,22 @@ impl DraftCheckpoint {
             &model,
             CONTEXT_PROJECTION,
             &[STAGES * DIM, DIM],
-            &[Q4K, Q8_0],
+            projections,
         )?;
         check_tensor(&model, CONTEXT_NORM, &[DIM], &[F32])?;
         check_tensor(&model, "output_norm.weight", &[DIM], &[F32])?;
         for name in [MARKOV_INPUT, MARKOV_OUTPUT] {
-            check_tensor(&model, name, &[MARKOV, VOCAB], &[F16])?;
+            check_tensor(&model, name, &[MARKOV, VOCAB], markov)?;
         }
         check_tensor(
             &model,
             "dflash.dspark.confidence.weight",
             &[DIM + MARKOV],
-            &[F16],
+            confidence,
         )?;
-        check_tensor(&model, "dflash.dspark.confidence.bias", &[1], &[F32])?;
+        if !upstream {
+            check_tensor(&model, "dflash.dspark.confidence.bias", &[1], &[F32])?;
+        }
         Ok(Self {
             model,
             capture_layers,
@@ -347,7 +403,15 @@ impl DraftCheckpoint {
         context.gpu.reserve_router_window(BLOCK)?;
         let head_norm = context.vector("output_norm.weight", DIM)?;
         let confidence = context.vector("dflash.dspark.confidence.weight", DIM + MARKOV)?;
-        let confidence_bias = context.vector("dflash.dspark.confidence.bias", 1)?[0];
+        let confidence_bias = if self
+            .model
+            .tensors
+            .contains_key("dflash.dspark.confidence.bias")
+        {
+            context.vector("dflash.dspark.confidence.bias", 1)?[0]
+        } else {
+            0.
+        };
         Ok(Drafter {
             heat: None,
             rows: DraftRows::new(),
@@ -388,9 +452,15 @@ impl DraftCheckpoint {
             .chain(dense.iter().map(AsRef::as_ref))
             .collect::<Vec<_>>();
         let bytes = names.iter().try_fold(0_usize, |bytes, name| {
-            Ok::<_, io::Error>(
-                bytes.next_multiple_of(256) + self.model.tensor(name)?.bytes as usize,
-            )
+            let tensor = self.model.tensor(name)?;
+            // The resident weight cache rounds FP32 mixing weights to BF16.
+            let rounded = tensor.kind == TensorType::F32 && name.ends_with("_fn.weight");
+            let size = if rounded {
+                tensor.bytes / 2
+            } else {
+                tensor.bytes
+            };
+            Ok::<_, io::Error>(bytes.next_multiple_of(256) + size as usize)
         })?;
         let max_matrix = self.model.tensor(routed[0][0])?.bytes as usize / EXPERTS;
         let input_values = (BLOCK * DIM * STREAMS).max(HEADS * HEAD_DIM);
@@ -555,23 +625,41 @@ impl ContextProjector<'_> {
             return Err(invalid("invalid DSpark context block"));
         }
         let hidden = &mut self.hidden[..tokens * DIM];
-        self.gpu.pack_dense_q8_rows(features)?;
-        self.gpu
-            .enqueue_shared_dense_q8(self.model, CONTEXT_PROJECTION, width, DIM, tokens)?;
+        let native = self.model.tensor(CONTEXT_PROJECTION)?.kind == TensorType::Bf16;
+        if native {
+            self.gpu.enqueue_bf16_projection_batch(
+                self.model,
+                CONTEXT_PROJECTION,
+                features,
+                width,
+                DIM,
+            )?;
+        } else {
+            self.gpu.pack_dense_q8_rows(features)?;
+            self.gpu
+                .enqueue_shared_dense_q8(self.model, CONTEXT_PROJECTION, width, DIM, tokens)?;
+        }
         self.gpu.download(hidden)?;
         for row in hidden.chunks_exact_mut(DIM) {
             apply_rms(&self.norm, row);
         }
         // Each stage uses the same normalized rows. Leave its KV projections on the GPU.
-        self.gpu.pack_dense_q8_rows(hidden)?;
+        if !native {
+            self.gpu.pack_dense_q8_rows(hidden)?;
+        }
         let mut phases = [Default::default(); COMMIT_ROWS];
         for (index, phase) in phases[..tokens].iter_mut().enumerate() {
             *phase =
                 super::rotary_sin_cos(start + index, false, false).map(|(sin, cos)| [sin, cos]);
         }
         for (stage, matrix) in self.matrices.iter().enumerate() {
-            self.gpu
-                .enqueue_shared_dense_q8(self.model, matrix, DIM, HEAD_DIM, tokens)?;
+            if native {
+                self.gpu
+                    .enqueue_bf16_projection_batch(self.model, matrix, hidden, DIM, HEAD_DIM)?;
+            } else {
+                self.gpu
+                    .enqueue_shared_dense_q8(self.model, matrix, DIM, HEAD_DIM, tokens)?;
+            }
             self.gpu
                 .commit_projected_attention_rows(stage, start, &phases[..tokens], NORM_EPS)?;
         }
@@ -895,6 +983,7 @@ impl Drafter<'_> {
         let mut candidates = Vec::with_capacity(count);
         let mut score = 1.0;
         let mut markov = [0.0; MARKOV];
+        let bf16_markov = self.context.model.tensor(MARKOV_INPUT)?.kind == TensorType::Bf16;
         let mut packed_markov = [0; MARKOV * size_of::<u16>()];
         let mut projected = 0..0;
         // Keep unnormalized rows for confidence when the output head runs ahead.
@@ -903,12 +992,17 @@ impl Drafter<'_> {
             if !projected.contains(&index) {
                 rows.collapse_into(index, &mut hidden[index]);
             }
-            // Confidence already uses this FP16 row on the host.
+            // Confidence already uses this Markov row on the host.
             self.context
                 .model
                 .read_rows(MARKOV_INPUT, u64::from(previous), &mut packed_markov)?;
             for (value, bytes) in markov.iter_mut().zip(packed_markov.as_chunks::<2>().0) {
-                *value = decode_f16(u16::from_le_bytes(*bytes));
+                let bits = u16::from_le_bytes(*bytes);
+                *value = if bf16_markov {
+                    f32::from_bits(u32::from(bits) << 16)
+                } else {
+                    decode_f16(bits)
+                };
             }
             self.host_markov_rows += 1;
             let confidence = sigmoid(
@@ -1166,6 +1260,7 @@ fn prepare_rows<const N: usize>(
         .map_err(|_| invalid("invalid DSpark row count"))?;
     let streams = rows.streams.first_chunk::<N>().expect("draft block fits");
     context.gpu.enqueue_bf16_projection_batch(
+        context.model,
         &parameters.matrix,
         streams.as_flattened(),
         STREAMS * DIM,

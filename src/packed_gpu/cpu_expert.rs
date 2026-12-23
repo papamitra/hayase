@@ -5,7 +5,7 @@ use rayon::prelude::*;
 include!(concat!(env!("OUT_DIR"), "/codebooks.rs"));
 
 pub(super) fn supported(k: TensorType) -> bool {
-    matches!(k, Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq1S)
+    matches!(k, Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq1S | Iq1M)
 }
 pub(super) fn dot(k: TensorType, bytes: &[u8], x: &[f32]) -> f32 {
     let mut result = 0.;
@@ -13,7 +13,11 @@ pub(super) fn dot(k: TensorType, bytes: &[u8], x: &[f32]) -> f32 {
         .chunks_exact(k.block().1 as usize)
         .zip(x.chunks_exact(256))
     {
-        let d = decode_f16(u16::from_le_bytes([b[0], b[1]]));
+        let d = if k == Iq1M {
+            decode_f16((0..4).fold(0, |bits, j| bits | u16::from(b[49 + 2 * j] >> 4) << (4 * j)))
+        } else {
+            decode_f16(u16::from_le_bytes([b[0], b[1]]))
+        };
         let word = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
         let mut sum = 0.;
         for (i, part) in x.chunks_exact(8).enumerate() {
@@ -53,6 +57,17 @@ pub(super) fn dot(k: TensorType, bytes: &[u8], x: &[f32]) -> f32 {
                         b[34 + i],
                         (0.5 + ((b[74 + g] >> (4 * (s / 2))) & 15) as f32) * 0.25,
                         0.,
+                    )
+                }
+                Iq1M => {
+                    let hi = usize::from(b[32 + i / 2] >> (4 * (i % 2)));
+                    let code = usize::from(b[i]) | ((hi & 7) << 8);
+                    let scale = word(48 + 2 * (i / 8)) >> (3 * ((i / 2) % 4));
+                    (
+                        IQ1S_GRID[code],
+                        0,
+                        (2 * (scale & 7) + 1) as f32,
+                        if hi & 8 == 0 { 0.125 } else { -0.125 },
                     )
                 }
                 Iq1S => {

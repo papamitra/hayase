@@ -843,11 +843,11 @@ impl<'a> DeepSeek41<'a> {
     }
 
     pub fn with_wave32_matvec(mut self) -> io::Result<Self> {
-        use TensorType::{Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, Q2K, Q5K, Q6K, Q8_0};
+        use TensorType::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, Q2K, Q5K, Q6K, Q8_0};
         self.gpu.enable_wave32_matvec(&[
             Wave32Matvec {
                 shape: (WIDTH as u32, DIM as u32),
-                kinds: &[Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, Q2K, Q5K, Q6K, Q8_0],
+                kinds: &[Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3Xxs, Q2K, Q5K, Q6K, Q8_0],
             },
             Wave32Matvec {
                 shape: (DIM as u32, VOCAB as u32),

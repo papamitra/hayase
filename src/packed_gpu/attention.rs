@@ -203,10 +203,6 @@ enum AttentionPairInput<'a> {
     Residual(usize),
 }
 
-fn two_input_q8(kind: TensorType) -> bool {
-    matches!(kind, TensorType::Q8_0 | TensorType::Q4K | TensorType::Q6K)
-}
-
 struct PairScratch {
     #[cfg(feature = "cuda")]
     tensor_prefill: bool,
@@ -1139,7 +1135,7 @@ impl PackedMatvec {
             self.project_attention_pair(q_a, input, low_rank, width, 1)?;
             self.project_attention_pair(kv, input, kvs, width, 1)?;
         }
-        if self.query_q8_input_for(q_b.kind).is_some() && two_input_q8(q_b.kind) {
+        if self.query_q8_input_for(q_b.kind).is_some() {
             let packed = self.attention_pair_scratch()?.q8_pair(rank)?;
             for (row, packed) in low_rank.into_iter().zip(packed) {
                 self.launch("normalize and pack paired Q8_1 queries", |_| unsafe {
@@ -1215,7 +1211,7 @@ impl PackedMatvec {
             self.project_attention_pair(matrix, input, output, columns, groups)?;
             return Ok(false);
         }
-        if two_input_q8(matrix.kind) {
+        if Self::supports_dense_q8(matrix.kind) {
             let width = columns * groups;
             let packed = self.attention_pair_scratch()?.q8_pair(width)?;
             for (input, packed) in input.into_iter().zip(packed) {
@@ -1905,6 +1901,8 @@ mod tests {
         for (kind, block_bytes, blocks, scale_offset) in [
             (TensorType::Q8_0, 34, COLUMNS / 32, 0),
             (TensorType::Q4K, 144, COLUMNS / 256, 0),
+            #[cfg(feature = "hip")]
+            (TensorType::Q5K, 176, COLUMNS / 256, 0),
             (TensorType::Q6K, 210, COLUMNS / 256, 208),
         ] {
             let mut data: Vec<u8> = (0..OUTPUTS * blocks * block_bytes)
@@ -1912,7 +1910,7 @@ mod tests {
                 .collect();
             for block in data.chunks_exact_mut(block_bytes) {
                 block[scale_offset..scale_offset + 2].copy_from_slice(&0x2890_u16.to_le_bytes());
-                if kind == TensorType::Q4K {
+                if matches!(kind, TensorType::Q4K | TensorType::Q5K) {
                     block[2..4].copy_from_slice(&0x2290_u16.to_le_bytes());
                 }
             }

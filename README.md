@@ -77,6 +77,10 @@ export HAYASE_CHAT_BACKEND=recipe
   --dspark /path/to/dspark.gguf
 ```
 
+[ISTA-DASLab GSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) ships as five model shards and a separate Engram table. Keep the five shards together, pass the first to `--model`, and add `--ple /path/to/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` to the command above. The corresponding configuration key is `paths.ple`. Omit this option when the checkpoint already includes Engram.
+
+For `--dspark`, use the 1214 Q2K-Q4K draft or the accompanying `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`. The MXFP4 draft uses more memory. On the R9700, add `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` to shift memory from the target to the drafter.
+
 The default and experimental R9700 presets use `builtin:hayase-1214` for
 expert placement and DSpark verification. Both tables come from the same
 [405,000 public corpus tokens](tools/expert-profile/README.md) processed with

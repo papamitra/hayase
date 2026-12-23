@@ -166,8 +166,11 @@ impl PackedMatvec {
         #[cfg(feature = "hip")]
         let supported = tokens > 0
             && matrices.iter().all(|m| {
-                matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K) && m.rows.is_multiple_of(64)
+                matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K | TensorType::Q5K)
+                    && m.rows.is_multiple_of(64)
             })
+            && q.q_a.kind != TensorType::Q5K
+            && q.kv.kind != TensorType::Q5K
             && o.grouped.rows.is_multiple_of(64 * o.groups);
         #[cfg(feature = "cuda")]
         let supported = if (1..=pair.exact_capacity()).contains(&tokens) {
@@ -927,6 +930,66 @@ mod tests {
                 got == expected[..count * n],
                 "different batch of {count} queries"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires GPU"]
+    fn q5_projection_matches_scalar_weights() -> io::Result<()> {
+        const N: usize = 256;
+        const ROWS: usize = 32;
+        let mut data: Vec<u8> = (0..176 * ROWS).map(|i| (i * 71 + i / 13) as u8).collect();
+        for b in data.chunks_exact_mut(176) {
+            b[..4].copy_from_slice(&[0, 0x38, 0, 0x34]);
+        }
+        let weights = upload(&data)?;
+        let mut x = vec![0u8; N * 8 * 36];
+        for i in 0..N {
+            let pos = (i * 8 + i / 32) * 36;
+            x[pos..pos + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            x[pos + 4 + i % 32] = 1;
+        }
+        let input = upload(&x)?;
+        let out = Buffer::new(ROWS * N * 4)?;
+        for n in [2, 5, N] {
+            check("Q5_K test projection", unsafe {
+                ds_gpu_hip_batch_q8(
+                    TensorType::Q5K as u32,
+                    weights.address,
+                    input.address,
+                    out.address,
+                    ROWS as u32,
+                    N as u32,
+                    1,
+                    n as u32,
+                    true,
+                )
+            })?;
+            let mut result = vec![0f32; n * ROWS];
+            check("download Q5_K projection", unsafe {
+                ds_gpu_download(result.as_mut_ptr().cast(), out.address, result.len() * 4)
+            })?;
+            for (row, b) in data.chunks_exact(176).enumerate() {
+                for i in 0..n {
+                    let g = i / 32;
+                    let q = (b[48 + g / 2 * 32 + i % 32] >> (4 * (g % 2))) & 15;
+                    let level = q | (((b[16 + i % 32] >> g) & 1) << 4);
+                    let (s, m) = if g < 4 {
+                        (b[4 + g] & 63, b[8 + g] & 63)
+                    } else {
+                        (
+                            (b[8 + g] & 15) | ((b[g] >> 6) << 4),
+                            (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4),
+                        )
+                    };
+                    assert_eq!(
+                        result[i * ROWS + row],
+                        f32::from(s) * f32::from(level) * 0.5 - f32::from(m) * 0.25
+                    );
+                }
+            }
         }
         Ok(())
     }
