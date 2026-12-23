@@ -208,6 +208,7 @@ pub(in crate::models) fn run_session(
     let mut vram_headroom = None;
     let mut adaptive_iq = 0;
     let mut host_cache_limit = 0;
+    let mut resident_exchange_slots = None;
     let mut host_headroom = None;
     let mut host_expert_file_pages = false;
     let mut cold_map = None;
@@ -309,6 +310,7 @@ pub(in crate::models) fn run_session(
             || arg == "--vram-headroom-mib"
             || arg == "--adaptive-iq-mib"
             || arg == "--host-headroom-mib"
+            || arg == "--resident-exchange-slots"
             || arg == "--host-expert-cache-mib"
             || arg == "--host-expert-file-pages"
             || arg == "--dspark-cold-map"
@@ -705,6 +707,13 @@ pub(in crate::models) fn run_session(
                             arg.to_string_lossy()
                         )
                     })?,
+            );
+        } else if arg == "--resident-exchange-slots" {
+            resident_exchange_slots = Some(
+                args.next()
+                    .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                    .filter(|n| (1..=EXPERTS).contains(n))
+                    .ok_or("invalid --resident-exchange-slots")?,
             );
         } else if arg == "--dspark-width" {
             max_draft_width = Some(
@@ -1148,6 +1157,18 @@ pub(in crate::models) fn run_session(
     let mut cache_profile = placements
         .as_ref()
         .map_or_else(Default::default, routing_profile::Profile::cache_profile);
+    if resident_exchange_slots.is_some()
+        && (!cfg!(feature = "hip")
+            || cache_profile.global_order.is_none()
+            || cache_profile.placement.is_some()
+            || host_cache_limit == 0
+            || host_expert_file_pages
+            || !direct_expert_reads
+            || warm_expert_cache)
+    {
+        return Err("--resident-exchange-slots requires HIP, a global expert profile, direct reads and an anonymous host cache without warm preload".into());
+    }
+    cache_profile.resident_exchange_slots = resident_exchange_slots;
     cache_profile.warm = warm_expert_cache;
     #[cfg(feature = "cuda")]
     if warm_expert_cache && draft_weights.is_some() {
@@ -1503,6 +1524,12 @@ pub(in crate::models) fn run_session(
             host_headroom,
             host_expert_file_pages,
         )?;
+    }
+    if resident_exchange_slots.is_some() {
+        let loaded = engine.gpu.preloaded_experts() + engine.gpu.preloaded_host_experts();
+        if loaded != LAYERS * EXPERTS {
+            return Err(format!("only {loaded} experts fit in VRAM and RAM; reduce --resident-exchange-slots or omit it").into());
+        }
     }
     if adaptive_iq > 0 {
         let profile = placements

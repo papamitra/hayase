@@ -81,6 +81,8 @@ export HAYASE_CHAT_BACKEND=recipe
 
 R9700でGSQ-RCO IQ1_Mを使う場合は、最初の分割ファイルを `--model`、別配布のEngram表を `--ple` で指定する。実験用の `--config configs/r9700-gsq.toml` は整数内積の幅を広げ、Attentionのスコア計算にWMMAを使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略するため、生成内容が変わり得る。DSparkの検証とメモリ予算は通常設定と同じ。入力時に6経路を使うには `--config auto` に戻す。
 
+HIPで本体の全expertをVRAMと匿名RAMキャッシュに常駐させるには `--config configs/r9700-gsq-resident.toml` を使う。各層のVRAMに最大32個の交換枠を確保する。`--resident-exchange-slots`（1〜384）で枠を増やすと必要なRAMも増える。全expertが収まらない場合は起動を中止するため、枠を減らすか `configs/r9700-gsq.toml` に戻す。配置の変更により生成内容が変わり得る。この設定はDSparkの閾値を0.30にし、検証時に残すRAM経路を上位4件に絞る。配置だけを変えて従来の検証設定を使うには `--dspark-confidence 0.35 --host-tail-keep 5` を追加する。
+
 R9700の実験用設定を試すには、上の `--config auto` を `--config configs/r9700-sparse.toml` に置き換える。DSparkとRAM 128 GBを想定し、メモリ固定が無効のときは空きRAMから9 GiBを引いた範囲で最大105 GiBをexpertキャッシュに使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略する。投機検証では同じexpertへの経路をまとめて評価し、残す重みの合計に下限を設ける。特に長い入力では生成内容が変わり得る。既定設定に戻すには `--config auto` を使う。
 
 R9700の通常設定と実験用設定は、expertの初期配置とDSpark検証に `builtin:hayase-1214` を使う。どちらもFlash 1214 UD-IQ2_XXSで[公開コーパス40.5万トークン](tools/expert-profile/README.md)を処理した同じ集計から作成した。VRAMとRAMへの配置は全トークンの選択回数順。検証時の低頻度表には、6分野の選択率を均等に平均して0.25%未満のexpertを載せる。経路の省略によって生成内容が変わり得る。

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- An optional R9700 GSQ preset keeps all main-model experts in VRAM or RAM when capacity permits.
+
 - **R9700 decode.** GSQ-RCO now batches BF16 router projections during verification and tunes Q5_K attention projections for short windows. No configuration change is needed.
 
 - **GSQ-RCO on R9700.** Long prompts now batch BF16 routing and use smaller Q5_K tiles. Hayase computes the Q5_K offset correction sum once per input block. The optional `configs/r9700-gsq.toml` also enables approximate prefill and can change generated text.

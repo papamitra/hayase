@@ -104,6 +104,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "host-headroom-mib",
         Number(9216, 1048576),
     ),
+    (
+        "cache.resident_exchange_slots",
+        "resident-exchange-slots",
+        Number(1, 384),
+    ),
     ("cache.host_expert_mib", "host-expert-cache-mib", MIB),
     (
         "cache.host_expert_file_pages",
@@ -1551,6 +1556,30 @@ mod tests {
         assert_eq!(cfg["cache"]["vram_mib"].as_integer(), Some(24640));
         for size in ["0", "129", "8193", "12288", "32768"] {
             assert!(run(&["--print-config", "--prefill-chunk", size]).is_err());
+        }
+    }
+
+    #[test]
+    fn resident_exchange_slots_are_opt_in_and_bounded() {
+        let normal = printed(&["--print-config", "--config", "configs/r9700.toml"]);
+        assert!(normal["cache"].get("resident_exchange_slots").is_none());
+        let cfg = printed(&[
+            "--print-config",
+            "--config",
+            "configs/r9700-gsq-resident.toml",
+        ]);
+        assert_eq!(
+            cfg["cache"]["resident_exchange_slots"].as_integer(),
+            Some(32)
+        );
+        assert_eq!(cfg["engine"]["sparse_prefill"].as_bool(), Some(true));
+        assert_eq!(cfg["engine"]["host_tail_keep"].as_integer(), Some(4));
+        assert_eq!(
+            cfg["speculative"]["dspark_confidence"].as_float(),
+            Some(0.30)
+        );
+        for bad in ["0", "385", "-1"] {
+            assert!(run(&["--print-config", "--resident-exchange-slots", bad]).is_err());
         }
     }
 

@@ -35,6 +35,8 @@ pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) counts: Option<&'a [Vec<u32>]>,
     pub(crate) placement: Option<&'a [ExpertLayerPlacement]>,
     pub(crate) warm: bool,
+    /// Reserve replaceable VRAM slots for RAM-backed experts in each layer.
+    pub(crate) resident_exchange_slots: Option<usize>,
     /// Initial (layer, expert) order across the whole model, hottest first.
     pub(crate) global_order: Option<&'a [(usize, usize)]>,
     #[cfg(feature = "cuda")]
@@ -507,7 +509,18 @@ impl RoutedWeights {
             return Ok(());
         }
         for (i, names) in names.iter().enumerate() {
-            let mut experts = if let Some(placement) = placement {
+            let mut experts = if let Some(exchange) = profile.resident_exchange_slots {
+                let slots = self.layers[i].slots;
+                if exchange == 0 || slots == 0 || placement.is_some() {
+                    return Err(io::Error::other(
+                        "full residency needs replaceable slots and no explicit placement",
+                    ));
+                }
+                let counts = counts.ok_or_else(|| io::Error::other("missing residency ranking"))?;
+                let mut ids = ranked_experts(&counts[i]);
+                ids.truncate(slots.saturating_sub(exchange));
+                ids
+            } else if let Some(placement) = placement {
                 placement[i].pinned_experts.clone()
             } else {
                 let fixed = if self.global_order.is_some() {
@@ -524,7 +537,8 @@ impl RoutedWeights {
             let fixed = experts.len();
             if unranked {
                 experts.extend(0..self.layers[i].layout.experts);
-            } else if (profile.warm || self.global_order.is_some())
+            } else if profile.resident_exchange_slots.is_none()
+                && (profile.warm || self.global_order.is_some())
                 && let Some(counts) = counts
             {
                 let mut extra = ranked_experts(&counts[i]);
