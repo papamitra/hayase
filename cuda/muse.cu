@@ -289,11 +289,27 @@ __global__ void project_pair(Matrix up, Matrix mul, const float *x, Temp *t) {
         blockIdx.y ? mul : up, x, blockIdx.y ? t->mul : t->up, row);
 }
 
+// Keep eight output rows per warp, but only four verification tokens
+// live at once for the long Q8_0 down projection. Preserve the FP32 sum order.
+__global__ void q8_down16(Matrix m, const float *x, float *y) {
+    unsigned row = ((blockIdx.x / 4) * 4 + threadIdx.x / 32) * 8;
+    project_format<true, F, 4, 8, sizeof(Temp) / 4, true, 4>(m, x, y, row);
+}
+
+__global__ void q8_pair16(Matrix up, Matrix mul, const float *x, Temp *t) {
+    unsigned row = ((blockIdx.x / 2) * 4 + threadIdx.x / 32) * 4;
+    project_format<true, D, 8, 4, sizeof(Temp) / 4, true, 2>(
+        blockIdx.y ? mul : up, x, blockIdx.y ? t->mul : t->up, row);
+}
+
 template <int N, int M, int B> void project_rows(Matrix m, const float *x, float *y) {
     // Share input loads across rows. The longer down projection benefits
     // from more independent accumulators per warp on GB10.
     if constexpr (B == 16 && N == F) {
-        project<N, 8, 4, sizeof(Temp) / 4, true, 2><<<M / 16 * 2, 128>>>(m, x, y);
+        if (!m.global)
+            q8_down16<<<M / 32 * 4, 128>>>(m, x, y);
+        else
+            project<N, 8, 4, sizeof(Temp) / 4, true, 2><<<M / 16 * 2, 128>>>(m, x, y);
     } else if constexpr (B == 8 && (M == A || N == A)) {
         project<N, 8, 4><<<M / 8, 64>>>(m, x, y);
     } else if constexpr (B >= 16) {
@@ -1090,8 +1106,12 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
             pack_prompt<D, B>(tensor, t->norm, packed);
         }
         if constexpr (B == 8 || B == 16) {
-            constexpr int threads = B == 8 ? 256 : 128;
-            project_pair<B / 8, B / 2><<<dim3(F / (threads / 8), 2), threads>>>(m.up, m.mul, packed, t);
+            if (B == 16 && !m.up.global) {
+                q8_pair16<<<dim3(F / 16 * 2, 2), 128>>>(m.up, m.mul, packed, t);
+            } else {
+                constexpr int threads = B == 8 ? 256 : 128;
+                project_pair<B / 8, B / 2><<<dim3(F / (threads / 8), 2), threads>>>(m.up, m.mul, packed, t);
+            }
         } else {
             prompt_matrix<D, F, B>(tensor, product, m.up, packed, t->up);
             prompt_matrix<D, F, B>(tensor, product, m.mul, packed, t->mul);

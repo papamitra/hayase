@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available.
+- Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available. Q8_0 uses dedicated CUDA kernels for faster verification of 16-token draft blocks.
 
 - Mistral 5 Nano now queues up to two requests for up to 60 seconds, like Muse-Glimmer. HTTP 429 responses include a reason and a retry delay.
 
