@@ -114,6 +114,7 @@ impl Session {
         let bytes = std::mem::size_of_val(data);
         let ptr = self._loader.alloc(bytes)?;
         ok(unsafe { cudaMemcpy(ptr, data.as_ptr().cast(), bytes, 1) })?;
+        self.graphs = super::draft::Graphs::default();
         for (i, layer) in self.layers.iter_mut().enumerate() {
             layer.edit = unsafe { ptr.byte_add(i * 2 * STRIDE * 4) };
         }

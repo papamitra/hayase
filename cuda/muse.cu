@@ -383,11 +383,12 @@ __global__ void norm(const float *x, const __nv_bfloat16 *w, float *y, bool cent
 // Physical slots follow allocation order. Positions and the visible
 // attention history instead follow the path from the root to each node.
 struct Tree {
-    unsigned depth[Batch], parent[Batch], path[Batch][Batch], selected[Batch], count;
+    unsigned depth[Batch], parent[Batch], path[Batch][Batch], selected[Batch], count, position;
 };
 // The ring keeps the earliest window alive until the whole batch has read it.
 template <bool Branched>
 __global__ void qk(Temp *rows, float *cache, unsigned pos, bool rope, const Tree *tree) {
+    if constexpr (Branched) pos = tree->position;
     auto &row = rows[blockIdx.y];
     unsigned slot = pos + blockIdx.y;
     pos += Branched ? tree->depth[blockIdx.y] : blockIdx.y;
@@ -547,7 +548,8 @@ extern "C" size_t muse_workspace(){return sizeof(Workspace);}
 
 // DFlash-2 pools target residuals after layers 1, 13, 25, 37 and 49.
 // https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/blob/main/config.json
-__global__ void capture(const Temp *t, float *dst, int tap, unsigned pos) {
+__global__ void capture(const Temp *t, float *dst, int tap, unsigned pos, const Tree *tree) {
+    if (tree) pos = tree->position;
     unsigned i = blockIdx.x * 256 + threadIdx.x;
     dst[(((pos + blockIdx.y) % Ring) * 5 + tap) * D + i] = t[blockIdx.y].x[i];
 }
@@ -604,6 +606,7 @@ template <int W, bool Branched = false, bool Draft = false, bool Grouped = false
 __global__ void tensor_attention(Temp *t, const float *kv, unsigned pos, bool local, half *out,
                                  const Tree *tree = nullptr, float *scratch = nullptr, const uint4 *tiles = nullptr,
                                  unsigned active = 0) {
+    if constexpr (Branched) pos = tree->position;
     static_assert(W == 4 || W == 32);
     unsigned lane = threadIdx.x % 32, w = blockIdx.z * 4 + threadIdx.x / 32, r = lane / 4, c = lane % 4 * 2;
     // Let four warps in a CTA visit the same history tile for adjacent queries.
@@ -1126,7 +1129,7 @@ static void forward(Workspace *work, const Matrix &embedding, const Layer *layer
         if (m.edit) edit_writer<<<active, 256>>>(t, m.edit + 2 * D);
         norm<<<active,256>>>(t->tmp,m.end,t->x, centered,true);
         if (features && l % 12 == 1)
-            capture<<<dim3(D / 256, active), 256>>>(t, features, l / 12, pos);
+            capture<<<dim3(D / 256, active), 256>>>(t, features, l / 12, pos, Branched ? &work->tree : nullptr);
     }
 }
 

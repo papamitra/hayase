@@ -4,7 +4,7 @@
 
 ## 未リリース
 
-- GB10のMuse-Glimmerで、公式ディレクトリにUnslothのQ8_0があればテキスト部分に優先して使う。`HAYASE_MUSE_Q8_0=off` でNVFP4に戻せる。公式の画像処理とDFlash-2は引き続き使える。Q8_0では専用のCUDAカーネルで投機デコードの16トークン分の検証を高速化した。
+- GB10のMuse-Glimmerで、公式ディレクトリにUnslothのQ8_0があればテキスト部分に優先して使う。`HAYASE_MUSE_Q8_0=off` でNVFP4に戻せる。公式の画像処理とDFlash-2は引き続き使える。Q8_0ではDFlash-2の候補選択を見直し、専用カーネルとCUDA Graphで16トークン分の検証を高速化した。
 
 - Mistral 5 NanoもMuse-Glimmerと同様に、最大2件の要求を最長60秒まで順番待ちにする。HTTP 429を返す場合は理由と再試行までの待ち時間を通知する。
 

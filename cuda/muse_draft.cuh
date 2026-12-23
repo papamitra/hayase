@@ -219,10 +219,13 @@ template <int B> void head_ids(Workspace *w, Matrix head, const BF *weight, unsi
 // log probabilities plus a small per-edge bonus. This counteracts the
 // tendency for shallow alternatives to crowd out longer continuations.
 __global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor, unsigned n,
-                       const BF *pred, const BF *succ, Tree *tree) {
+                       const BF *pred, const BF *succ, Tree *tree, unsigned pos, float bonus) {
     const unsigned lane = threadIdx.x % 32, k = threadIdx.x / 32;
     __shared__ float score[K], frontier[Batch * K], path_score[Batch];
     if (!threadIdx.x) {
+        // Verification graphs read the current position from this session's
+        // tree rather than reusing the scalar recorded during capture.
+        tree->position = pos;
         ids[0] = anchor;
         tree->depth[0] = tree->path[0][0] = 0;
         path_score[0] = 0;
@@ -250,7 +253,7 @@ __global__ void branch(Temp *t, const Best *top, unsigned *ids, unsigned anchor,
                 hi = fmaxf(hi, __shfl_xor_sync(~0u, hi, s));
             float z = logf(sum(expf(x - hi)));
             if (lane < K)
-                frontier[node * K + lane] = path_score[node] + (x - hi) - z + 0.2f;
+                frontier[node * K + lane] = path_score[node] + (x - hi) - z + bonus;
             __syncwarp();
             Best best = {-CUDART_INF_F, V};
             for (unsigned i = lane; i < (node + 1) * K; i += 32)
@@ -301,7 +304,8 @@ struct Caches {
 };
 // One thread owns a fixed feature/channel through the entire copy. The
 // source indices are strictly increasing, so this compaction is in-place.
-__global__ void compact(Caches kv, float *features, const Tree *tree, unsigned pos) {
+__global__ void compact(Caches kv, float *features, const Tree *tree) {
+    const unsigned pos = tree->position;
     const int layer = blockIdx.x;
     const bool cache = layer < 52, local = !cache || layer % 4 != 3;
     auto data = reinterpret_cast<float4 *>(cache ? kv.layer[layer] : features + (layer - 52) * 512);
@@ -355,25 +359,69 @@ void propose(Workspace *w, Matrix embedding, Matrix head, const Weights &weights
         rescore<<<dim3(Stripes * K / 8, B), 256>>>(head, t, partial);
     shortlist<true><<<dim3(1, B), 256>>>(nullptr, partial, w->partial);
     selector_hidden<<<dim3(32, B), 256>>>(weights.projection, t);
-    branch<<<1, K * 32>>>(t, w->partial, w->draft, anchor, B, weights.pred, weights.succ, &w->tree);
+    // Q8_0 favors unadjusted path probabilities. Keep NVFP4's depth bonus.
+    branch<<<1, K * 32>>>(t, w->partial, w->draft, anchor, B, weights.pred, weights.succ,
+                          &w->tree, pos, head.global ? 0.2f : 0.f);
 }
 template <int B>
-void run(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const BF *norm,
-         const Weights &weights, const Block *blocks, float *features, unsigned pos, unsigned anchor, bool tensor) {
-    propose<B>(w, embedding, head, weights, blocks, pos, anchor);
+void verify(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const BF *norm,
+            float *features, unsigned pos, bool tensor) {
     forward<B, true>(w, embedding, layers, nullptr, pos, features, tensor);
     head_ids<B>(w, head, norm, w->ids);
     follow<<<1, 1>>>(&w->tree, w->ids, w->draft, B);
     Caches kv;
     for (int i = 0; i < 52; i++)
         kv.layer[i] = layers[i].kv;
-    compact<<<52 + Features / 512, 128>>>(kv, features, &w->tree, pos);
+    compact<<<52 + Features / 512, 128>>>(kv, features, &w->tree);
+}
+
+// Owned by the Rust session. Full attention changes its launch geometry at 8K.
+struct Graphs {
+    cudaGraphExec_t exec[2];
+    unsigned disabled;
+};
+
+template <int B>
+cudaError_t run(Workspace *w, Matrix embedding, Matrix head, const Layer *layers, const BF *norm,
+                const Weights &weights, const Block *blocks, float *features, unsigned pos,
+                unsigned anchor, bool tensor, Graphs *graphs) {
+    propose<B>(w, embedding, head, weights, blocks, pos, anchor);
+    auto launch = [&] { verify<B>(w, embedding, head, layers, norm, features, pos, tensor); };
+    if constexpr (B == 16) {
+        if (graphs && !graphs->disabled && !head.global && tensor) {
+            if (auto err = cudaGetLastError()) return err;
+            auto &exec = graphs->exec[pos >= 8192];
+            if (!exec) {
+                cudaGraph_t graph = nullptr;
+                auto err = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
+                if (err == cudaSuccess) {
+                    launch();
+                    err = cudaStreamEndCapture(cudaStreamPerThread, &graph);
+                    if (err == cudaSuccess)
+                        err = cudaGraphInstantiate(&exec, graph, 0);
+                    if (graph) cudaGraphDestroy(graph);
+                }
+                if (err != cudaSuccess) {
+                    // Capture has not executed the target. Retry eagerly on this
+                    // session only. Never repeat a potentially submitted launch.
+                    graphs->disabled = 1;
+                    cudaGetLastError();
+                }
+            }
+            if (!graphs->disabled) return cudaGraphLaunch(exec, cudaStreamPerThread);
+        }
+    }
+    launch();
+    return cudaGetLastError();
 }
 } // namespace mgdraft
+extern "C" void muse_graph_destroy(cudaGraphExec_t exec) {
+    cudaGraphExecDestroy(exec);
+}
 extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *head, const Layer *layers,
                           const __nv_bfloat16 *norm, const mgdraft::Weights *weights,
                           const mgdraft::Block *blocks, float *features, unsigned prev, unsigned pos,
-                          unsigned anchor, unsigned width, unsigned tensor, unsigned *out) {
+                          unsigned anchor, unsigned width, unsigned tensor, mgdraft::Graphs *graphs, unsigned *out) {
     using namespace mgdraft;
     unsigned start = std::max(prev, pos > Window ? pos - Window : 0u);
     while (start < pos) {
@@ -395,7 +443,8 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
             context<8>(w, *weights, blocks, features, start, n);
         start += n;
     }
-#define RUN(B) run<B>(w, *embedding, *head, layers, norm, *weights, blocks, features, pos, anchor, tensor != 0)
+    cudaError_t status;
+#define RUN(B) status = run<B>(w, *embedding, *head, layers, norm, *weights, blocks, features, pos, anchor, tensor != 0, graphs)
     if (width == 16)
         RUN(16);
     else if (width == 12)
@@ -409,8 +458,7 @@ extern "C" int muse_draft(Workspace *w, const Matrix *embedding, const Matrix *h
     else
         return cudaErrorInvalidValue;
 #undef RUN
-    if (auto e = cudaGetLastError())
-        return e;
+    if (status != cudaSuccess) return status;
     return cudaMemcpy(out, w->ids, width * sizeof(unsigned), cudaMemcpyDeviceToHost);
 }
 

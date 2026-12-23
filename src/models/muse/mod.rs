@@ -311,6 +311,8 @@ impl Drop for Wide {
     }
 }
 struct Session {
+    // Release captured nodes before any buffers they reference.
+    graphs: draft::Graphs,
     wide: Option<Wide>,
     images: Ptr,
     image_count: u32,
@@ -359,6 +361,7 @@ impl Session {
             None
         };
         Ok(Self {
+            graphs: draft::Graphs::default(),
             _loader: l,
             images: null_mut(),
             image_count: 0,
@@ -486,7 +489,9 @@ impl Session {
         if let Some(path) = path {
             // Q8_0 spends more time streaming the target than expanding the tree.
             let width = width.or(self.head.global.is_null().then_some(MAX_BLOCK));
-            self.draft = Some(draft::Assistant::load(path, self.ctx, width)?);
+            let assistant = draft::Assistant::load(path, self.ctx, width)?;
+            self.graphs = draft::Graphs::default();
+            self.draft = Some(assistant);
         } else if width.is_some() {
             return Err("--draft-width requires --assistant".into());
         }
@@ -816,6 +821,38 @@ mod tests {
             continued.len() - 1
         );
         assert!(complete(&mut m, &continued, 5, true, &mut prefix)? == expected[20..]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "GB10, MUSE_MODEL, MUSE_ASSISTANT and HAYASE_MUSE_Q8_0"]
+    fn muse_q8_graph_boundary() -> Result<()> {
+        let root = std::env::var_os("MUSE_MODEL").ok_or("MUSE_MODEL")?;
+        let path = std::env::var_os("MUSE_ASSISTANT").ok_or("MUSE_ASSISTANT")?;
+        let dir = Path::new(&root);
+        let t = Tokenizer::from_file(dir.join("tokenizer.json"))?;
+        let text = encode(
+            &t,
+            "観測所で時刻と気温を記録する。Write a parser for the following records.\n",
+        )?;
+        let mut ids = vec![text[0]];
+        ids.extend(text[1..].iter().copied().cycle().take(8187));
+        let mut m = Session::load(dir, 8320)?;
+        assert!(m.head.global.is_null() && m.tensor_prefill);
+        m.configure_draft(Some(Path::new(&path)), None)?;
+        // Force the same eager verification path used after a capture failure.
+        m.graphs.disabled = 1;
+        let expected = generate(&mut m, &ids, 64, true)?;
+        assert!(expected.len() >= 48 && m.graphs.exec.iter().all(|g| g.is_null()));
+        m.graphs.disabled = 0;
+        for _ in 0..2 {
+            let result = generate(&mut m, &ids, 64, true)?;
+            assert!(result == expected, "verification changed across 8K");
+            assert!(m.graphs.exec.iter().all(|g| !g.is_null()));
+        }
+        m.configure_draft(Some(Path::new(&path)), None)?;
+        assert!(m.graphs.exec.iter().all(|g| g.is_null()));
+        assert!(generate(&mut m, &ids, 64, true)? == expected);
         Ok(())
     }
 

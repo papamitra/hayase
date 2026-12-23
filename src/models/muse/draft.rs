@@ -38,7 +38,24 @@ pub(super) struct Assistant {
     pub(super) features: Ptr,
     pub(super) width: Option<usize>,
 }
+// Graph nodes hold pointers to this session's work, edit and draft buffers.
+#[derive(Default)]
+#[repr(C)]
+pub(super) struct Graphs {
+    pub(super) exec: [Ptr; 2],
+    pub(super) disabled: u32,
+}
+impl Drop for Graphs {
+    fn drop(&mut self) {
+        for exec in self.exec {
+            if !exec.is_null() {
+                unsafe { muse_graph_destroy(exec) };
+            }
+        }
+    }
+}
 unsafe extern "C" {
+    fn muse_graph_destroy(exec: Ptr);
     fn muse_draft(
         w: Ptr,
         embedding: &Matrix,
@@ -53,6 +70,7 @@ unsafe extern "C" {
         anchor: u32,
         width: u32,
         tensor: u32,
+        graphs: &mut Graphs,
         out: *mut u32,
     ) -> i32;
 }
@@ -173,6 +191,7 @@ impl Session {
                 anchor,
                 width as u32,
                 u32::from(self.tensor_prefill),
+                &mut self.graphs,
                 out.as_mut_ptr(),
             )
         })?;
