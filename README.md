@@ -15,7 +15,8 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | GPU and model | Prefill length | Prefill | Decode | Mean KL |
 |---|---:|---:|---:|---:|
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) (`adopt`) |
-| R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75) | 32K | 1,255.49 tok/s | 47.05 tok/s | 0.2123 nats (`adopt`) |
+| R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, default) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats (`adopt`) |
+| R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, resident) | 32K | 1,255.49 tok/s | 47.05 tok/s | 0.2123 nats (`adopt`) |
 | GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10 · Muse-Glimmer 1.5 30B | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
@@ -25,7 +26,7 @@ Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-
 
 Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to BF16) to Hayase over the full vocabulary at 512 positions across four short synthetic inputs. The reference and inputs differ from DeepSeek’s, so the KL values are not directly comparable.
 
-Both R9700 runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq-resident.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
+All R9700 runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq.toml` or `configs/r9700-gsq-resident.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
 
 Refusal suppression was off on both systems. GB10 used greedy decoding.
 
@@ -84,7 +85,7 @@ Place all five [ISTA-DASLab GSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/De
 
 ```sh
 GSQ=/path/to/gsq
-./target/release/hayase-server --config configs/r9700-gsq-resident.toml \
+./target/release/hayase-server --config auto \
   --model "$GSQ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf" \
   --ple "$GSQ/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" \
   --stream-json /path/to/tokenizer.json \
@@ -93,11 +94,12 @@ GSQ=/path/to/gsq
 
 For `--dspark`, use the 1214 Q2K-Q4K draft or the accompanying `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`. The MXFP4 draft uses more memory. On the R9700, add `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` to shift memory from the target to the drafter.
 
-The GSQ benchmark above used the resident preset and Unsloth’s 1214 Q2K-Q4K DSpark draft. We measured ten 32K prompts and two six-turn synthetic conversations (1,920 generated tokens each), restarting the server between conversations. Mean KL covers 2,080 positions across 18 `adopt` prompts. It does not measure long-context accuracy.
+Both GSQ benchmarks used Unsloth’s 1214 Q2K-Q4K DSpark draft. We measured ten 32K prompts and two six-turn synthetic conversations (1,920 generated tokens each), restarting the server between conversations. Mean KL covers 2,080 positions across 18 `adopt` prompts. It does not measure long-context accuracy.
 
-- `configs/r9700-gsq-resident.toml` keeps all main-model experts in VRAM and RAM. Peak process RSS during generation was about 104.5 GiB. Each layer reserves up to 32 replaceable VRAM slots. If startup fails because the experts do not fit, lower `--resident-exchange-slots` (1–384) or switch to the next preset. DSpark uses a confidence threshold of 0.30 and keeps up to four host routes during verification. Add `--dspark-confidence 0.35 --host-tail-keep 5` to restore the default verification settings.
-- `configs/r9700-gsq.toml` uses default placement and verification. Both GSQ presets use wider integer dot products and WMMA attention scores. For prompt batches of at least 512 tokens, they may skip up to three of six routes per token. This can change generated text.
-- `--config auto` keeps all six routes in computed prompt layers. DSpark verification can still skip routes.
+- `--config auto` selects `configs/r9700-gsq.toml` when the first shard has the filename shown above. If you rename it, pass `--config configs/r9700-gsq.toml` explicitly. This preset uses standard placement, a DSpark threshold of 0.30 and up to five host routes during verification.
+- `configs/r9700-gsq-resident.toml` keeps all main-model experts in VRAM and RAM. Peak process RSS during generation was about 104.5 GiB. Each layer reserves up to 32 replaceable VRAM slots. If startup fails because the experts do not fit, lower `--resident-exchange-slots` (1–384) or switch to the default GSQ preset. DSpark uses a confidence threshold of 0.30 and keeps up to four host routes during verification.
+
+Both GSQ presets use wider integer dot products and WMMA attention scores. For prompt batches of at least 512 tokens, they may skip up to three of six routes per token. This can change generated text. Use `--config configs/r9700.toml` to restore the previous `auto` behavior with all six routes in computed prompt layers. DSpark verification can still skip routes.
 
 ## License
 

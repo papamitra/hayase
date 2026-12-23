@@ -6,6 +6,3 @@ resident_exchange_slots = 32
 
 [engine]
 host_tail_keep = 4
-
-[speculative]
-dspark_confidence = 0.30

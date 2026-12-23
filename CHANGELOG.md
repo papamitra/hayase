@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- On R9700, `--config auto` selects the standard GSQ preset for the original GSQ-1.75 first-shard filename. It uses a DSpark threshold of 0.30 and can skip prompt routes, which may change output. Use `--config configs/r9700.toml` to restore the previous behavior.
+
 ## 0.5.5 (2026-12-24)
 
 - An optional R9700 GSQ preset keeps all main-model experts in VRAM or RAM when capacity permits.

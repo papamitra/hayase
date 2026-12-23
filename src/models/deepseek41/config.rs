@@ -319,6 +319,7 @@ pub(super) fn resolve(args: Vec<OsString>) -> Result<Action> {
 
 pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
     let mut values = Settings::new();
+    let mut configs = Vec::new();
     let mut overrides = Settings::new();
     let mut print = false;
     let mut command = "--ds41-batch".to_string();
@@ -341,15 +342,7 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
                 break;
             }
             "--print-config" => print = true,
-            "--config" => {
-                let name = next(&mut args, flag)?;
-                let path = if name == "auto" {
-                    Path::new("configs").join(machine_file()?)
-                } else {
-                    name.into()
-                };
-                load(&path, 0, &mut values)?;
-            }
+            "--config" => configs.push(next(&mut args, flag)?),
             "--ds41" | "--ds41-text" | "--ds41-batch" => {
                 command = flag.to_owned();
                 set(
@@ -396,6 +389,31 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
                 set(&mut overrides, key, kind, value)?;
             }
         }
+    }
+    // Resolve after parsing so --model can appear on either side of --config.
+    // Match only the published first shard: sparse prefill changes outputs.
+    for name in configs {
+        let path = if name == "auto" {
+            let model = overrides
+                .get("paths.model")
+                .or_else(|| values.get("paths.model"));
+            let shard = model
+                .and_then(Value::as_str)
+                .and_then(|s| Path::new(s).file_name());
+            let preset = if cfg!(feature = "hip")
+                && shard
+                    == Some(std::ffi::OsStr::new(
+                        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf",
+                    )) {
+                "r9700-gsq.toml"
+            } else {
+                machine_file()?
+            };
+            Path::new("configs").join(preset)
+        } else {
+            name.into()
+        };
+        load(&path, 0, &mut values)?;
     }
     // A shared preset can request server sampling. Batch inference is greedy.
     // Keep explicit CLI overrides so invalid flags still reach validation.
@@ -1557,6 +1575,61 @@ mod tests {
         for size in ["0", "129", "8193", "12288", "32768"] {
             assert!(run(&["--print-config", "--prefill-chunk", size]).is_err());
         }
+    }
+
+    #[test]
+    fn gsq_preset_keeps_standard_placement() {
+        let cfg = printed(&["--config", "configs/r9700-gsq.toml", "--print-config"]);
+        assert!(cfg["cache"].get("resident_exchange_slots").is_none());
+        assert_eq!(cfg["engine"]["host_tail_keep"].as_integer(), Some(5));
+        assert_eq!(cfg["engine"]["sparse_prefill"].as_bool(), Some(true));
+        assert_eq!(
+            cfg["speculative"]["dspark_confidence"].as_float(),
+            Some(0.30)
+        );
+    }
+
+    #[cfg(any(feature = "hip", feature = "cuda"))]
+    #[test]
+    fn gsq_auto_matches_only_the_hip_first_shard_and_keeps_overrides() {
+        let model = "/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf";
+        let preset = if cfg!(feature = "hip") {
+            "configs/r9700-gsq.toml"
+        } else {
+            "configs/gb10.toml"
+        };
+        let expected = printed(&["--config", preset, "--model", model, "--print-config"]);
+        assert_eq!(
+            printed(&["--config", "auto", "--model", model, "--print-config"]),
+            expected
+        );
+        assert_eq!(
+            printed(&["--model", model, "--config", "auto", "--print-config"]),
+            expected
+        );
+        let custom = printed(&[
+            "--dspark-confidence",
+            "0.35",
+            "--config",
+            "auto",
+            "--model",
+            model,
+            "--print-config",
+        ]);
+        assert_eq!(
+            custom["speculative"]["dspark_confidence"].as_float(),
+            Some(0.35)
+        );
+        let other = "/models/GSQ-RCO-IQ1_M/UD-IQ2_XXS.gguf";
+        let normal = if cfg!(feature = "hip") {
+            "configs/r9700.toml"
+        } else {
+            "configs/gb10.toml"
+        };
+        assert_eq!(
+            printed(&["--config", "auto", "--model", other, "--print-config"]),
+            printed(&["--config", normal, "--model", other, "--print-config"])
+        );
     }
 
     #[test]
