@@ -1673,12 +1673,12 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
         }
     }
 }
-// One expert, up to four routes. Decode each weight pair only once.
+// One expert, up to eight routes. Decode each weight pair only once.
 // Skip zero activation pairs separately per route, in original dot order.
 template<bool Compact>
-__global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
+__global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
     Fp4Table fp4;
-    constexpr int T=4;
+    constexpr int T=8;
     auto tab=s->idx_rank+n;
     int g=blockIdx.y/(16/T);
     if(g>=*tab)return;
@@ -1705,24 +1705,28 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
             buf.scales[(tile*8+v)*32+lane]=packed;
         }
     }
-    unsigned ids[T];
+
     float acc[T][4]={};
-    float2 v[T][2];
-    #pragma unroll
-    for(int t=0;t<T;t++){
-        unsigned id=ids[t]=s->idx_rank[(desc>>13)+first+(first+t<len?t:0)];
-        auto a=(const float2*)(s[id/10].hidden+(id%10)*4096);
-        v[t][0]=a[col*32+lane];
-        v[t][1]=a[1024+col*32+lane];
-    }
     __syncthreads();
-    #pragma unroll
+    // Load one half at a time so eight routes fit in the register budget.
+    #pragma unroll 1
     for(int h=0;h<2;h++){
-        unsigned active=0, masks[T];
+        float2 v[T];
         #pragma unroll
-        for(int t=0;t<T;t++) active|=masks[t]=__ballot_sync(~0u,v[t][h].x!=0||v[t][h].y!=0);
+        for(int t=0;t<T;t++){
+            unsigned id=s->idx_rank[(desc>>13)+first+(first+t<len?t:0)];
+            auto a=(const float2*)(s[id/10].hidden+(id%10)*4096);
+            v[t]=a[h*1024+col*32+lane];
+        }
+        // One bit per route in this lane. Broadcast the selected lane's
+        // mask so the whole warp skips the same zero pairs.
+        unsigned bits=0;
+        #pragma unroll
+        for(int t=0;t<T;t++) bits|=unsigned(v[t].x!=0||v[t].y!=0)<<t;
+        unsigned active=__ballot_sync(~0u,bits!=0);
         for(unsigned m=active;m;m&=m-1){
             unsigned j=__ffs(m)-1,i=(h*32+j)*32+col;
+            unsigned live=__shfl_sync(~0u,bits,j);
             unsigned pair=w[i*192],sc=Compact?buf.scales[i/16*32+lane]:w[Payload/4+i/16*192];
             float2 p[4];
             float scale[4];
@@ -1736,8 +1740,8 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
             }
             #pragma unroll
             for(int t=0;t<T;t++){
-                if( !(masks[t]&(1u<<j)))continue;
-                float2 x={__shfl_sync(~0u,v[t][h].x,j),__shfl_sync(~0u,v[t][h].y,j)};
+                if(!(live&(1u<<t)))continue;
+                float2 x={__shfl_sync(~0u,v[t].x,j),__shfl_sync(~0u,v[t].y,j)};
                 #pragma unroll
                 for(int k=0;k<4;k++)
                     acc[t][k]=fmaf(fmaf(p[k].y,x.y,__fmul_rn(p[k].x,x.x)),scale[k],acc[t][k]);
@@ -1761,8 +1765,9 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
         float sum=nc::fold(dot);
         #pragma unroll
         for(int r=0;r<2;r++){
+            unsigned id=s->idx_rank[(desc>>13)+first+(first+t+r<len?t+r:0)];
             if(lane/16==r && lane%4==0 && first+t+r<len)
-                s[ids[t+r]/10].parts[ids[t+r]%10*768+blockIdx.x*128+col*4+(lane/4)%4]=sum;
+                s[id/10].parts[id%10*768+blockIdx.x*128+col*4+(lane/4)%4]=sum;
         }
     }
 }
@@ -1787,7 +1792,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         dim3 grid(256,512+10*width/16);
         if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
-        grid=dim3(6,4*grid.y);
+        grid=dim3(6,2*grid.y);
         if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,s,width*10);
         else grouped_down<false><<<grid,1024>>>(f->second,s,width*10);
         reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
