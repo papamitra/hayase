@@ -92,7 +92,7 @@ unsafe extern "C" {
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn nc_clear_branch(s: Ptr) -> i32;
-    fn nc_start(table: Ptr, token: Ptr, streams: Ptr) -> i32;
+    fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
     fn nc_encode11(src: Ptr, dst: Ptr, tiles: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
@@ -631,13 +631,12 @@ impl Session {
     }
     fn enqueue_batch(&self, width: usize, pos: u32, cancelled: &dyn Fn() -> bool) -> Result<()> {
         unsafe {
-            for j in 0..width {
-                ok(nc_start(
-                    self.model.embedding,
-                    self.token.0.byte_add(j * 4),
-                    self.streams.0.byte_add(j * 9216 * 4),
-                ))?;
-            }
+            ok(nc_start(
+                self.model.embedding,
+                self.token.0,
+                self.streams.0,
+                width as u32,
+            ))?;
             for stage in &self.model.stages {
                 // A wide tile lasts several seconds. Stop queuing layers on disconnect.
                 if width >= 256 && cancelled() {
@@ -739,7 +738,7 @@ impl Session {
         // Descriptors live on the host. All tensor addresses point to retained
         // device allocations; the next input ID stays on the same stream.
         unsafe {
-            ok(nc_start(m.embedding, self.token.0, r))?;
+            ok(nc_start(m.embedding, self.token.0, r, 1))?;
             for stage in &m.stages {
                 if let Some(f) = &stage.feed
                     && !f.router.is_null()

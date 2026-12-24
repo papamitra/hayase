@@ -927,7 +927,10 @@ extern "C" int nc_encode11(const unsigned short* src,unsigned* dst,int tiles,uns
 template<int Streams>
 __global__ void embed(const B* table,const unsigned* token,float* streams) {
     token+=blockIdx.y;
-    streams+=blockIdx.y*(sizeof(Scratch)/sizeof(float));
+    // The target writes three contiguous residual streams per token.
+    // MTP instead writes into the x field of each token's scratch page.
+    constexpr int stride=Streams==3?9216:sizeof(Scratch)/sizeof(float);
+    streams+=blockIdx.y*stride;
     const unsigned* w=reinterpret_cast<const unsigned*>(table);
     int tile=blockIdx.x,l=threadIdx.x;
     float values[8];
@@ -1146,8 +1149,8 @@ extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,
 }
 extern "C" size_t nc_temp_bytes() { return sizeof(nc::Scratch); }
 extern "C" size_t nc_history_bytes() { return sizeof(nc::History); }
-extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams) {
-    nc::embed<3><<<12,32>>>(table,token,streams);
+extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams,unsigned width) {
+    nc::embed<3><<<dim3(12,width),32>>>(table,token,streams);
     return cudaGetLastError();
 }
 namespace nc {
