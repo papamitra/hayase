@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 // Single sequence. Up to 2048 keys the sparse indexer selects the entire prefix.
 namespace nc {
 using B = __nv_bfloat16;
@@ -1195,8 +1197,28 @@ constexpr int output=gate+1536/128;
 constexpr int input=output+3072/128;
 static_assert(input+3<=256);
 }
+
+// Read once: staging and projection must always agree on the packed layout.
+bool tensor_prefill(){
+    static const bool enabled=[] {
+        const char* v=std::getenv("HAYASE_NC_TENSOR_PREFILL");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return enabled;
+}
+// A lane reads four consecutive pairs, one for each 8-row panel of a
+// 32-row tile. Use the same layout for the BF16 weights and rounded inputs.
+template<int K> __device__ int tensor_offset(int row,int k){
+    return (row/32*(K/8)+k/8)*256+(row%8*4+k%8/2)*8+row%32/8*2+k%2;
+}
+__device__ __forceinline__ void mma_bf16(float* o,const unsigned a[2],const unsigned b[2],const unsigned x[2]){
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, "
+        "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
+        : "r"(a[0]),"r"(b[0]),"r"(a[1]),"r"(b[1]),"r"(x[0]),"r"(x[1]));
+}
 template<int N,int K=3072,bool Centered=false,bool Eleven=false>
-__global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr){
+__global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr,bool tc=false){
     constexpr int rows=page_rows<K>;
     static_assert(N%rows==0 && rows*K/2<=262144);
     int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
@@ -1208,6 +1230,15 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
         #pragma unroll
         for(int k=0;k<8;k++)v[k]=uncenter(v[k],off,k);
     }
+    if(tc){
+        auto out=reinterpret_cast<unsigned short*>(pages[row/rows].logits);
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            int k=j*256+lane+i*32;
+            out[tensor_offset<K>(row%rows,k)]=__float_as_uint(v[i])>>16;
+        }
+        return;
+    }
     // Pack the same BF16 pair from four adjacent rows into one uint4.
     // The projection still visits each row's columns in their original order.
     static_assert(rows%4==0);
@@ -1216,7 +1247,16 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
     #pragma unroll
     for(int u=0;u<4;u++)out[u*128]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
 }
-__global__ void stage_input(const float* x,Scratch* pages){
+__global__ void stage_input(const float* x,Scratch* pages,bool tc=false){
+    if(tc){
+        int t=blockIdx.x*4,j=blockIdx.y,k=threadIdx.x;
+        auto out=reinterpret_cast<B*>(pages[j/4].logits);
+        #pragma unroll
+        for(int q=0;q<4;q++){
+            out[tensor_offset<1024>(t+q,j%4*256+k)]=__float2bfloat16(x[(t+q)*(sizeof(Scratch)/4)+j*256+k]);
+        }
+        return;
+    }
     // Interleave four tokens so each lane can load their inputs as one float4.
     int t=blockIdx.x*4,j=blockIdx.y,k=threadIdx.x;
     auto dst=reinterpret_cast<float4*>(pages[j/4].logits)+(j%4)*16384+t*64+k;
@@ -1283,26 +1323,73 @@ __global__ void project_tile(const Scratch* pages,const Scratch* inputs,float* y
         y[(start+b+lane/16)*stride+base+lane%16]=Sigmoid?sigmoid(sum):sum;
     }
 }
+
+// One block covers 32 rows and the full 256-token prompt tile.
+template<int N,int K,bool Sigmoid,int T>
+__global__ void mma_vec(const Scratch* w,const Scratch*x,float*y){
+    int row=blockIdx.x*32,t=blockIdx.y*T*4+threadIdx.x/32*T,l=threadIdx.x%32;
+    const unsigned* a=reinterpret_cast<const unsigned*>(w[row/page_rows<K>].logits)+row%page_rows<K>*K/2+l*4;
+    float acc[2][T/8][4]={};
+    #pragma unroll 1
+    for(int page=0;page<(K+1023)/1024;page++){
+        const unsigned* b=reinterpret_cast<const unsigned*>(x[page].logits)+t*512+l*4;
+        #pragma unroll 4
+        for(int k=0;k<min(1024,K-page*1024);k+=16){
+            unsigned av[4][2],bv[T/8][2];
+            #pragma unroll
+            for(int u=0;u<2;u++){
+                uint4 aw=*reinterpret_cast<const uint4*>(a+page*16384+k*16+128*u);
+                #pragma unroll
+                for(int r=0;r<4;r++)av[r][u]=reinterpret_cast<unsigned*>(&aw)[r];
+                #pragma unroll
+                for(int h=0;h<T/32;h++){
+                    uint4 bw=*reinterpret_cast<const uint4*>(b+16384*h+k*16+128*u);
+                    #pragma unroll
+                    for(int r=0;r<4;r++)bv[h*4+r][u]=reinterpret_cast<unsigned*>(&bw)[r];
+                }
+            }
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                #pragma unroll
+                for(int j=0;j<T/8;j++){
+                    auto o=acc[i][j];
+                    mma_bf16(o,av[2*i],av[2*i+1],bv[j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<2;i++)
+        for(int j=0;j<T/8;j++)
+            for(int q=0;q<4;q++){
+                float v=acc[i][j][q];
+                y[(t+j*8+l%4*2+q%2)*(sizeof(Scratch)/4)+row+16*i+l/4+q/2*8]=Sigmoid?sigmoid(v):v;
+            }
+}
 template<int N,int K=3072,bool Sigmoid=false>
 void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
+    if(tensor_prefill()){
+        mma_vec<N,K,Sigmoid,64><<<dim3(N/32,1),128>>>(pages,inputs,y);
+        return;
+    }
     constexpr int warps=K==1536?4:8;
     project_tile<N,K,Sigmoid,warps><<<N*2/warps,warps*32>>>(pages,inputs,y);
 }
 template<int Hidden>
 void prepare_feed(const Feed* f,Scratch* pages){
-    expand_projection<Hidden,3072,false,true><<<Hidden,384>>>((const unsigned*)f->in,pages);
+    expand_projection<Hidden,3072,false,true><<<Hidden,384>>>((const unsigned*)f->in,pages,nullptr,nc::tensor_prefill());
     expand_projection<3072,Hidden,true,true><<<dim3(3072,Hidden/4096),512>>>(
-        (const unsigned*)f->out,pages+Hidden/128,f->offsets);
+        (const unsigned*)f->out,pages+Hidden/128,f->offsets,nc::tensor_prefill());
 }
 template<int Hidden>
 void wide_feed(Scratch* s,Scratch* pages){
     constexpr int weights=Hidden/128+3072/page_rows<Hidden>;
     static_assert(weights+Hidden/1024<=256);
     auto input=pages+weights;
-    stage_input<<<dim3(64,12),256>>>(s->x,input);
+    stage_input<<<dim3(64,12),256>>>(s->x,input,nc::tensor_prefill());
     wide_projection<Hidden>(pages,input,s->ffn);
     activate<sizeof(Scratch)/4><<<dim3(Hidden/256,256),256>>>(s->ffn);
-    stage_input<<<dim3(64,Hidden/256),256>>>(s->ffn,input);
+    stage_input<<<dim3(64,Hidden/256),256>>>(s->ffn,input,nc::tensor_prefill());
     wide_projection<3072,Hidden>(pages+Hidden/128,input,s->update);
 }
 template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
@@ -1337,7 +1424,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
         } else {
             if constexpr(Batch==256){
-                stage_input<<<dim3(64,12),256>>>(s->x,pages+recurrent_pages::input);
+                stage_input<<<dim3(64,12),256>>>(s->x,pages+recurrent_pages::input,nc::tensor_prefill());
                 wide_projection<9216>(pages+recurrent_pages::key,pages+recurrent_pages::input,s->k);
                 wide_projection<4608>(pages+recurrent_pages::value,pages+recurrent_pages::input,s->v);
                 wide_projection<3072>(pages+recurrent_pages::query,pages+recurrent_pages::input,s->q);
@@ -1359,7 +1446,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
         if constexpr(Batch==256){
-            stage_input<<<dim3(64,6),256>>>(s->attention,pages+recurrent_pages::input);
+            stage_input<<<dim3(64,6),256>>>(s->attention,pages+recurrent_pages::input,nc::tensor_prefill());
             wide_projection<3072,1536>(pages+recurrent_pages::output,pages+recurrent_pages::input,s->update);
         } else batch_mv<Batch,3072,1536>(m->o,s->attention,s->update);
     } else {
@@ -1786,6 +1873,91 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
         }
     }
 }
+// After routing, only page zero contains live route descriptors. Store
+// up to 32 groups per free page, 16 tokens x 768 BF16 elements each.
+__device__ unsigned pair_bf(float a,float b){
+    auto h=__floats2bfloat162_rn(a,b);
+    return *reinterpret_cast<unsigned*>(&h);
+}
+__global__ void stage_expert(nc::Scratch* s,int count){
+    auto tab=s->idx_rank+count;
+    int g=blockIdx.y;
+    if(g>=*tab)return;
+    unsigned desc=tab[1+g],len=1+((desc>>9)&15);
+    unsigned t=threadIdx.x/32,l=threadIdx.x%32;
+    unsigned route=s->idx_rank[(desc>>13)+(t<len?t:0)];
+    auto in=reinterpret_cast<const float2*>(s[route/10].narrow);
+    auto out=reinterpret_cast<unsigned*>(s[1+g/32].logits)+(g%32)*6144;
+    int k=blockIdx.x*32+l;
+    float2 v=in[k];
+    out[(k/4)*64+t/8*32+t%8*4+k%4]=pair_bf(v.x,v.y);
+}
+// Each warp restores FP4 weights for 32 rows and applies them to the
+// same 16 routes. Write the original transposed layout for grouped_down.
+template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,int count){
+    auto tab=s->idx_rank+count;
+    unsigned g=blockIdx.y;
+    if(g>=*tab)return;
+    unsigned desc=tab[1+g],len=1+((desc>>9)&15);
+    auto matrix=bank+(desc&511)*CompactBytes;
+    int l=threadIdx.x%32, row=(blockIdx.x*4+threadIdx.x/32)*16*R;
+    auto inputs=reinterpret_cast<const unsigned*>(s[1+g/32].logits)+(g%32)*6144+l;
+    float acc[R][2][4]={};
+    Fp4Table fp4;
+    #pragma unroll 1
+    for(int b=0;b<3;b++){
+        unsigned q[R*2];
+        #pragma unroll
+        for(int r=0;r<2*R;r++)q[r]=reinterpret_cast<const unsigned*>(matrix+Payload)[(row+r*8+l/4)*3+b];
+        #pragma unroll 1
+        for(int u=0;u<4;u++){
+            unsigned word[2*R][2];
+            #pragma unroll
+            for(int r=0;r<2*R;r++){
+                #pragma unroll
+                for(int h=0;h<2;h++)word[r][h]=reinterpret_cast<const unsigned*>(matrix)[(row+r*8+l/4)*96+b*32+u*8+h*4+l%4];
+            }
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                unsigned av[2*R][2];
+                #pragma unroll
+                for(int r=0;r<2*R;r++){
+                    unsigned e=(q[r]>>24)+((q[r]>>(j*6+u/2*3))&7);
+                    float scale=__uint_as_float(max(e<<23,0x00400000u));
+                    #pragma unroll
+                    for(int h=0;h<2;h++){
+                        auto v=fp4.decode(word[r][h]>>(8*j));
+                        av[r][h]=pair_bf(v.x*scale,v.y*scale);
+                    }
+                }
+                #pragma unroll
+                for(int i=0;i<R;i++){
+                    #pragma unroll
+                    for(int z=0;z<2;z++){
+                        auto o=acc[i][z];
+                        auto x=inputs+(b*32+j*8+u*2)*64+z*32;
+                        unsigned input[2]={x[0],x[64]};
+                        nc::mma_bf16(o,av[2*i],av[2*i+1],input);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int z=0;z<2;z++)
+    for(int k=0;k<4;k++){
+        int t=z*8+l%4*2+k%2;
+        if(t<len){
+            unsigned id=s->idx_rank[(desc>>13)+t];
+            for(int i=0;i<R;i++){
+                float v=16.f*tanhf(fmaxf(0.f,acc[i][z][k])/16.f);
+                int r=row+i*16+l/4+k/2*8;
+                int p=r/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
+                s[id/10].hidden[id%10*4096+d*2+r%2]=v*v;
+            }
+        }
+    }
+}
 int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                nc::Scratch* s,float* r,float* memory,unsigned pos,int width) {
     using namespace nc;
@@ -1795,17 +1967,20 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         constexpr int down=512/128, input=down+768/128;
-        expand_projection<512><<<512,384>>>((const unsigned*)f->router,s);
-        expand_projection<768><<<768,384>>>((const unsigned*)f->down,s+down);
+        expand_projection<512><<<512,384>>>((const unsigned*)f->router,s,nullptr,nc::tensor_prefill());
+        expand_projection<768><<<768,384>>>((const unsigned*)f->down,s+down,nullptr,nc::tensor_prefill());
         for(int i=0;i<width;i+=tile) {
-            stage_input<<<dim3(64,12),256>>>(s[i].skip,s+input);
+            stage_input<<<dim3(64,12),256>>>(s[i].skip,s+input,nc::tensor_prefill());
             wide_projection<512,3072,true>(s,s+input,s[i].scores);
             wide_projection<768>(s+down,s+input,s[i].narrow);
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
         group_routes<<<1,512>>>(s,width*10);
         dim3 grid(256,512+10*width/16);
-        if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
+        if(tensor_prefill() && f->compact_in){
+            stage_expert<<<dim3(12,grid.y),512>>>(s,width*10);
+            expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,s,width*10);
+        }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
         grid=dim3(6,2*grid.y);
         if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,s,width*10);
@@ -1813,19 +1988,19 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
         norm<step><<<dim3(1,width),256>>>(s->narrow,f->norm);
         constexpr int up_input=3072/128;
-        expand_projection<3072,768><<<3072,96>>>((const unsigned*)f->up,s);
+        expand_projection<3072,768><<<3072,96>>>((const unsigned*)f->up,s,nullptr,nc::tensor_prefill());
         for(int i=0;i<width;i+=tile){
-            stage_input<<<dim3(64,3),256>>>(s[i].narrow,s+up_input);
+            stage_input<<<dim3(64,3),256>>>(s[i].narrow,s+up_input,nc::tensor_prefill());
             wide_projection<3072,768>(s,s+up_input,s[i].extra);
         }
     }
     // group_routes uses the first scratch page until grouped_down finishes.
     if(m && m->cq){
-        expand_projection<9216,3072,false,true><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
-        expand_projection<4608,3072,false,true><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
-        expand_projection<3072,3072,false,true><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
-        expand_projection<1536,3072,false,true><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
-        expand_projection<3072,1536><<<3072,192>>>((const unsigned*)m->o,s+recurrent_pages::output);
+        expand_projection<9216,3072,false,true><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key,nullptr,nc::tensor_prefill());
+        expand_projection<4608,3072,false,true><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value,nullptr,nc::tensor_prefill());
+        expand_projection<3072,3072,false,true><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query,nullptr,nc::tensor_prefill());
+        expand_projection<1536,3072,false,true><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate,nullptr,nc::tensor_prefill());
+        expand_projection<3072,1536><<<3072,192>>>((const unsigned*)m->o,s+recurrent_pages::output,nullptr,nc::tensor_prefill());
     }
     // Finish the mixer before its scratch pages become feed weights.
     if(m)for(int i=0;i<width;i+=tile)
