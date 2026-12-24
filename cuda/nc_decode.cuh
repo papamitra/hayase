@@ -1037,7 +1037,7 @@ constexpr int query=value+4608/128;
 constexpr int gate=query+3072/128;
 constexpr int output=gate+1536/128;
 constexpr int input=output+3072/128;
-static_assert(input+3<=512);
+static_assert(input+3<=256);
 }
 template<int N,int K=3072,bool Centered=false>
 __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr){
@@ -1140,7 +1140,7 @@ void prepare_feed(const Feed* f,Scratch* pages){
 template<int Hidden>
 void wide_feed(Scratch* s,Scratch* pages){
     constexpr int weights=Hidden/128+3072/page_rows<Hidden>;
-    static_assert(weights+Hidden/1024<=512);
+    static_assert(weights+Hidden/1024<=256);
     auto input=pages+weights;
     stage_input<<<dim3(64,12),256>>>(s->x,input);
     wide_projection<Hidden>(pages,input,s->ffn);
@@ -1625,7 +1625,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     using namespace nc;
     constexpr int step=sizeof(Scratch)/4;
     constexpr int tile=256;
-    if(width<512 || width%tile)return cudaErrorInvalidValue;
+    if(width<tile || width>4096 || width%tile)return cudaErrorInvalidValue;
     if(f && f->router) {
         read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         constexpr int down=512/128, input=down+768/128;
@@ -1674,8 +1674,8 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 }
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
+    if(width>=256 && width<=4096)return wide_stage(m,f,e,s,r,memory,pos,width);
     switch(width) {
-    case 4096: case 2048: case 1024: case 512: return wide_stage(m,f,e,s,r,memory,pos,width);
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);
     case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);

@@ -758,7 +758,7 @@ mod tests {
         };
         // A full tile must predict exactly as if the last token were
         // processed separately, including the next MTP verification steps.
-        for n in [4, 16, 32, 512, 4096] {
+        for n in [4, 16, 32, 256, 512, 768, 3840, 4096] {
             let ids: Vec<_> = a.iter().copied().cycle().take(n).collect();
             let full = run(&ids, None)?;
             let split = run(&ids, SPLIT_LAST)?;

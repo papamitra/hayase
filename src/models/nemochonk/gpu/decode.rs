@@ -525,7 +525,8 @@ impl Session {
     }
     fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
-        if !(matches!(width, 4 | 16 | 32 | 512 | 1024 | 2048 | 4096)
+        if !(matches!(width, 4 | 16 | 32)
+            || ((256..=4096).contains(&width) && width.is_multiple_of(256))
             || (width >= 2 && width <= self.model.depth + 1))
             || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
@@ -608,7 +609,7 @@ impl Session {
             }
             for stage in &self.model.stages {
                 // A wide tile lasts several seconds. Stop queuing layers on disconnect.
-                if width >= 512 && cancelled() {
+                if width >= 256 && cancelled() {
                     return Err("cancelled".into());
                 }
                 ok(nc_prompt_stage(
@@ -640,7 +641,9 @@ impl Session {
         predict: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
-        for width in [4096, 2048, 1024, 512, 32, 16, 4] {
+        // Share expert grouping and weight expansion across all complete
+        // 256-token tiles, even when the prompt is just short of a power of two.
+        for width in (1..=16).rev().map(|n| n * 256).chain([32, 16, 4]) {
             if width > self.token.1 / 4 {
                 continue;
             }
