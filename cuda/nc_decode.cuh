@@ -1500,7 +1500,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
             for(int r=0;r<R;r++){
                 v[r]=fp4.decode(word[r]>>(8*j));
                 unsigned e=Compact?(q[r]>>24)+((q[r]>>(j*6+lane/16*3))&7):matrix[Payload+(row+r)*24+i/16];
-                factors[r]=__uint_as_float(e?e<<23:0x00400000u);
+                factors[r]=__uint_as_float(max(e<<23,0x00400000u));
             }
             #pragma unroll
             for(int k=0;k<16;k++) {
