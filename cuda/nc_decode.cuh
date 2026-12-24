@@ -1576,7 +1576,9 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
             for(int k=0;k<4;k++){
                 p[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
                 unsigned e=(sc>>(8*k))&255;
-                scale[k]=__uint_as_float(e?e<<23:0x00400000u);
+                // E8M0 code 0 maps to 2^-127, half the smallest normal FP32.
+                // All other codes already exceed this floor after the shift.
+                scale[k]=__uint_as_float(max(0x00400000u,e<<23));
             }
             #pragma unroll
             for(int t=0;t<T;t++){
