@@ -136,8 +136,8 @@ struct Model {
 // the allocation size, then upload directly into its final device layout.
 enum DecodeCopy {
     Head,
-    Input,
-    Output,
+    Q4,
+    Q8,
 }
 struct Loader {
     low_bit: bool,
@@ -301,7 +301,7 @@ impl Loader {
         })
     }
     fn packed11(&mut self, key: &str, rows: usize, low: &mut Ptr) -> Result<Ptr> {
-        self.packed11_matrix(key, [rows, 3072], null_mut(), DecodeCopy::Input, low)
+        self.packed11_matrix(key, [rows, 3072], null_mut(), DecodeCopy::Q4, low)
     }
     fn packed11_matrix(
         &mut self,
@@ -323,8 +323,8 @@ impl Loader {
         if self.low_bit {
             let words = match kind {
                 DecodeCopy::Head => 20,
-                DecodeCopy::Input => 36,
-                DecodeCopy::Output => 66,
+                DecodeCopy::Q4 => 36,
+                DecodeCopy::Q8 => 66,
             };
             *low = self.alloc(tiles * words * 4)?;
         }
@@ -343,8 +343,8 @@ impl Loader {
             ok(unsafe {
                 match kind {
                     DecodeCopy::Head => nc_two(raw.0, *low),
-                    DecodeCopy::Input => nc_four(raw.0, *low, tiles.try_into()?),
-                    DecodeCopy::Output => nc_pack8(raw.0, *low, (tiles * 2).try_into()?),
+                    DecodeCopy::Q4 => nc_four(raw.0, *low, tiles.try_into()?),
+                    DecodeCopy::Q8 => nc_pack8(raw.0, *low, (tiles * 2).try_into()?),
                 }
             })?;
         }
@@ -423,12 +423,18 @@ impl Loader {
         let mut f = Feed {
             offsets,
             residual: self.connection(&format!("{p}.ffn"))?,
-            input: self.packed11(&format!("{p}.{name}.w1.weight"), width, &mut low_in)?,
+            input: self.packed11_matrix(
+                &format!("{p}.{name}.w1.weight"),
+                [width, 3072],
+                null_mut(),
+                DecodeCopy::Q8,
+                &mut low_in,
+            )?,
             output: self.packed11_matrix(
                 &format!("{p}.{name}.w2.weight"),
                 [3072, width],
                 offsets,
-                DecodeCopy::Output,
+                if moe { DecodeCopy::Q8 } else { DecodeCopy::Q4 },
                 &mut low_out,
             )?,
             low_in,

@@ -982,8 +982,8 @@ struct Projections {
     const B *k,*v,*gate,*beta,*decay;
     Scratch* state;
 };
-// Optional decode copies. W1 and recurrent inputs use signed Q4 per 64
-// weights. Keep W2 at Q8 per 128 because its errors enter the residual.
+// Optional decode copies use Q4 per 64 weights or Q8 per 128.
+// FFN precision is selected per matrix shape at load time.
 __global__ void quant8(const B* w,unsigned* out,int tiles){
     unsigned t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
     if(t>=tiles)return;
@@ -1005,7 +1005,7 @@ extern "C" int nc_pack8(const B* raw,unsigned* out,int tiles){
     quant8<<<(tiles+3)/4,128>>>(raw,out,tiles);
     return cudaGetLastError();
 }
-template<int Batch,int K>
+template<int Batch,int N,int K>
 __global__ void eight(const unsigned* w,const float* x,float* y){
     constexpr int stride=sizeof(Scratch)/4;
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
@@ -1014,7 +1014,7 @@ __global__ void eight(const unsigned* w,const float* x,float* y){
     for(int t=0;t<K/128;t++){
         int b=row*(K/128)+t;
         unsigned word=w[b*32+l];
-        float scale=__uint_as_float(w[3072*(K/4)+b]);
+        float scale=__uint_as_float(w[N*(K/4)+b]);
         float tmp[Batch]={};
         #pragma unroll
         for(int i=0;i<4;i++){
@@ -1761,12 +1761,12 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         if constexpr(Batch==256)wide_feed<4096>(s,pages);
         else {
             if constexpr(Batch<=3){
-                if(f->low_in)four<Batch,false,4096,3072><<<1024,128>>>(f->low_in,s->x,s->ffn);
+                if(f->low_in)eight<Batch,4096,3072><<<1024,128>>>(f->low_in,s->x,s->ffn);
                 else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             }else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(16,Batch),256>>>(s->ffn);
             if constexpr(Batch<=3){
-                if(f->low_in)eight<Batch,4096><<<768,128>>>(f->low_out,s->ffn,s->update);
+                if(f->low_in)eight<Batch,3072,4096><<<768,128>>>(f->low_out,s->ffn,s->update);
                 else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
             }else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }
@@ -1778,12 +1778,12 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         if constexpr(Batch==256)wide_feed<12288>(s,pages);
         else {
             if constexpr(Batch<=3){
-                if(f->low_in)four<Batch,false,12288,3072><<<3072,128>>>(f->low_in,s->x,s->ffn);
+                if(f->low_in)eight<Batch,12288,3072><<<3072,128>>>(f->low_in,s->x,s->ffn);
                 else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             }else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(48,Batch),256>>>(s->ffn);
             if constexpr(Batch<=3){
-                if(f->low_in)eight<Batch,12288><<<768,128>>>(f->low_out,s->ffn,s->update);
+                if(f->low_in)four<Batch,false,3072,12288><<<768,128>>>(f->low_out,s->ffn,s->update);
                 else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
             }else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }
