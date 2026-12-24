@@ -94,6 +94,7 @@ unsafe extern "C" {
     fn nc_clear_branch(s: Ptr) -> i32;
     fn nc_start(table: Ptr, token: Ptr, streams: Ptr) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
+    fn nc_encode11(src: Ptr, dst: Ptr, n: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
     fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
     fn nc_finish(read: Ptr, norm: Ptr, head: Ptr, s: Ptr, streams: Ptr, token: Ptr) -> i32;
@@ -286,22 +287,49 @@ impl Loader {
             write: self.bf(&format!("{p}_connection.writer.write_logit"), &[3])?,
         })
     }
+    fn recurrent_input(&mut self, key: &str, rows: usize) -> Result<Ptr> {
+        let tiles = rows * 12;
+        // 88 words of payload, two of metadata, at most 40 for exceptions.
+        // The tail starts after two counters padded to a 32-byte boundary.
+        let worst = (tiles * 130 + 8) * 4;
+        let shape = [rows, 3072];
+        if !self.upload {
+            self.copy(key, "BF16", &shape, null_mut(), 0)?;
+            return self.alloc(worst);
+        }
+        self.bf(key, &shape)?;
+        let raw = self.buffers.pop().ok_or("missing recurrent input buffer")?;
+        self.bytes -= raw.1;
+        let staging = Buffer::new(worst)?;
+        let mut result = [0u32; 2];
+        ok(unsafe { nc_encode11(raw.0, staging.0, rows.try_into()?, result.as_mut_ptr()) })?;
+        if result[1] != 0 || result[0] as usize > tiles * 40 {
+            return Err(format!("invalid recurrent input packing for {key}").into());
+        }
+        drop(raw);
+        let size = (tiles * 90 + 8 + result[0] as usize) * 4;
+        let dst = self.alloc(size)?;
+        ok(unsafe { super::cudaMemcpy(dst, staging.0, size, 3) })?;
+        Ok(dst)
+    }
     fn mixer(&mut self, p: &str, gdp: bool) -> Result<Mixer> {
         let p = format!("{p}.attention");
+        let mut input = |name: &str, recurrent_rows, attention_rows| {
+            let key = format!("{p}.{name}.weight");
+            if gdp {
+                self.recurrent_input(&key, recurrent_rows)
+            } else {
+                self.packed(&key, &[attention_rows, 3072])
+            }
+        };
+        let q = input("wq", 3072, 4096)?;
+        let k = input("wk", 9216, 256)?;
+        let v = input("wv", 4608, 256)?;
         let mut m = Mixer {
             residual: self.connection(&p)?,
-            q: self.packed(
-                &format!("{p}.wq.weight"),
-                &[if gdp { 3072 } else { 4096 }, 3072],
-            )?,
-            k: self.packed(
-                &format!("{p}.wk.weight"),
-                &[if gdp { 9216 } else { 256 }, 3072],
-            )?,
-            v: self.packed(
-                &format!("{p}.wv.weight"),
-                &[if gdp { 4608 } else { 256 }, 3072],
-            )?,
+            q,
+            k,
+            v,
             o: self.packed(
                 &format!("{p}.wo.weight"),
                 &[3072, if gdp { 1536 } else { 4096 }],
@@ -312,9 +340,9 @@ impl Loader {
             m.cq = self.bf(&format!("{p}.q_conv1d.weight"), &[3072, 4])?;
             m.ck = self.bf(&format!("{p}.k_conv1d.weight"), &[9216, 4])?;
             m.cv = self.bf(&format!("{p}.v_conv1d.weight"), &[4608, 4])?;
-            m.gate = self.packed(&format!("{p}.wo_gate.weight"), &[1536, 3072])?;
-            m.beta = self.packed(&format!("{p}.w_beta.weight"), &[72, 3072])?;
-            m.decay = self.packed(&format!("{p}.w_decay.weight"), &[24, 3072])?;
+            m.gate = self.recurrent_input(&format!("{p}.wo_gate.weight"), 1536)?;
+            m.beta = self.recurrent_input(&format!("{p}.w_beta.weight"), 72)?;
+            m.decay = self.recurrent_input(&format!("{p}.w_decay.weight"), 24)?;
             m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
             m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
             m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
@@ -1100,6 +1128,33 @@ mod tests {
                 assert_eq!(got.as_slice(), expected);
             }
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires GB10"]
+    fn nc_recurrent_roundtrip() -> Result<()> {
+        // Include all BF16 patterns, both signs of zero, exponent extremes,
+        // and the transition from inline exception indices to a bitmap.
+        let mut words: Vec<_> = (0..=u16::MAX).collect();
+        for start in 0..256 {
+            for count in 0..=8 {
+                let mut tile = [0x3c00u16; 256];
+                for k in 0..count {
+                    tile[(start + k * 37) % 256] = 0xb800;
+                }
+                words.extend(tile);
+            }
+        }
+        words.resize(words.len().next_multiple_of(3072), 0);
+        let data: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let src = Buffer::new(data.len())?;
+        src.put(0, &data)?;
+        let tiles = words.len() / 256;
+        let dst = Buffer::new((tiles * 130 + 8) * 4)?;
+        let mut result = [0; 2];
+        ok(unsafe { nc_encode11(src.0, dst.0, (tiles / 12).try_into()?, result.as_mut_ptr()) })?;
+        assert_eq!(result[1], 0);
+        assert!(result[0] as usize <= tiles * 40);
         Ok(())
     }
     #[test]

@@ -783,6 +783,126 @@ __device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* fl
     decode_tile(w+b*96+l,w,flags[b],l,v);
 }
 
+// Recurrent input weights only. Each warp reads four 256-value tiles
+// from eleven planes of 32 words. Each lane packs 8 BF16 values per tile
+// into 88 bits (sign, 3 exponent bits, mantissa). The two words per tile
+// following the planes hold a base and up to seven exception indices.
+// Bit 7 switches to an optional tail offset, relative to the matrix start.
+__global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
+    int l=threadIdx.x%32,g=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    if(g>=tiles/4)return;
+    unsigned words[11]={};
+    for(int j=0;j<4;j++){
+        int t=g*4+j;
+        unsigned v[8];
+        for(int k=0;k<8;k++)v[k]=src[t*256+k*32+l];
+        unsigned hi=0,lo=255;
+        for(unsigned f:v){
+            unsigned e=(f>>7)&255;
+            hi=max(e,hi);lo=min(e,lo);
+        }
+        hi=__reduce_max_sync(~0u,hi);lo=__reduce_min_sync(~0u,lo);
+        // Eight successive exponents fit. The preceding eight use a correction
+        // bit. A zero base marks a raw high plane for all other exponent ranges.
+        unsigned base=hi<15||hi>134||lo<hi-15?0:hi-7;
+        unsigned mask=0,ex=0;
+        for(int k=0;k<8;k++){
+            unsigned b=v[k];
+            if(base)mask|=unsigned(((b>>7)&255)<base)<<k;
+            else{mask|=((b>>14)&1)<<k;ex|=((b>>10)&15)<<(4*k);}
+            unsigned u=((b-(base<<7))&1023)|((b>>15)<<10);
+            int off=88*j+11*k;
+            words[off/32]|=u<<(off%32);
+            if(off%32>21)words[off/32+1]|=u>>(32-off%32);
+        }
+        int n=__reduce_add_sync(~0u,__popc(mask));
+        unsigned long long tag=base;
+        if(!base||n>7){
+            unsigned off=0;
+            if(!l)off=atomicAdd(dst+tiles*90,base?8:40)+tiles*90+8;
+            off=__shfl_sync(~0u,off,0);
+            if(off+(base?8:40)>tiles*130+8)return;
+            if(!base)dst[off+l]=ex;
+            reinterpret_cast<unsigned char*>(dst+off+(base?0:32))[l]=mask;
+            tag|=128ull|((unsigned long long)off<<32);
+        }else if(n==0)tag|=128;
+        else{
+            // Repeat the last exception to fill unused slots (mask uses OR).
+            unsigned ix=0;
+            for(int m=1;m<=7;m++){
+                if(m<=n){
+                    unsigned lane=__ffs(__ballot_sync(~0u,mask!=0))-1;
+                    ix=lane+32*(__ffs(__shfl_sync(~0u,mask,lane))-1);
+                    if(l==lane)mask&=mask-1;
+                }
+                tag|=(unsigned long long)ix<<(8*m);
+            }
+        }
+        if(!l)reinterpret_cast<unsigned long long*>(dst+tiles*88)[t]=tag;
+    }
+    for(int i=0;i<11;i++)dst[g*352+i*32+l]=words[i];
+}
+struct Block11 { unsigned a,b,c,d; uint2 tag; };
+__device__ __forceinline__ Block11 load11(const unsigned* w,int tiles,int t,int l) {
+    int i=t%4;
+    auto p=w+(t/4)*352+(i*88/32)*32+l;
+    return {p[0],p[32],p[64],i==1||i==2?p[96]:0,
+        reinterpret_cast<const uint2*>(w+tiles*88)[t]};
+}
+__device__ __forceinline__ void decode11(const unsigned* w,int i,int l,Block11 tile,float (&v)[8]) {
+    unsigned base=tile.tag.x&127,patch[2]={tile.tag.x,tile.tag.y};
+    unsigned A=tile.a,C=tile.b,D=tile.c,D4=tile.d;
+    unsigned mask=0;
+    #pragma unroll
+    for(int m=1;m<=7;m++){
+        unsigned ix=patch[m/4]>>(8*(m%4));
+        if((ix&31)==l)mask|=1u<<((ix>>5)&7);
+    }
+    unsigned ex=0;
+    if(patch[0]&128){
+        mask=0;
+        if(patch[1]) {
+            if(base)mask=reinterpret_cast<const unsigned char*>(w+patch[1])[l];
+            else {
+                const auto *ptr=w+patch[1];
+                ex=ptr[l]; mask=reinterpret_cast<const unsigned char*>(ptr+32)[l];
+            }
+        }
+    }
+
+    unsigned raw[5]={A,C,D,D4,0};
+    #pragma unroll
+    for(int k=0;k<8;k++){
+        int off=i*88%32+k*11;
+        unsigned u=__funnelshift_r(raw[off/32],raw[off/32+1],off%32);
+        unsigned val=(u&1023)+((base-((mask>>k&1)<<3))<<7);
+        if(!base)val=(u&1023)|((ex>>(4*k)&15)<<10)|((mask>>k&1)<<14);
+        v[k]=__uint_as_float((val<<16)|((u&1024)<<21));
+    }
+}
+__device__ __forceinline__ void unpack11(const unsigned* w,int tiles,int t,int l,float (&v)[8]){
+    decode11(w,t%4,l,load11(w,tiles,t,l),v);
+}
+// Verify the actual decoder against the BF16 source before releasing it.
+__global__ void check11(const unsigned short* src,unsigned* dst,int tiles){
+    int t=blockIdx.x,l=threadIdx.x;
+    float v[8];
+    unpack11(dst,tiles,t,l,v);
+    for(int k=0;k<8;k++){
+        unsigned b=src[t*256+k*32+l];
+        if((b<<16)!=__float_as_uint(v[k]))atomicAdd(dst+tiles*90+1,1u);
+    }
+}
+extern "C" int nc_encode11(const unsigned short* src,unsigned* dst,int n,unsigned* result){
+    int tiles=n*12;
+    if(auto err=cudaMemset(dst+tiles*90,0,8))return err;
+    pack11<<<(tiles+15)/16,128>>>(src,dst,tiles);
+    if(auto err=cudaGetLastError())return err;
+    check11<<<tiles,32>>>(src,dst,tiles);
+    if(auto err=cudaGetLastError())return err;
+    return cudaMemcpy(result,dst+tiles*90,8,cudaMemcpyDeviceToHost);
+}
+
 template<int Streams>
 __global__ void embed(const B* table,const unsigned* token,float* streams) {
     const unsigned* w=reinterpret_cast<const unsigned*>(table);
@@ -818,7 +938,7 @@ struct Projections {
     const B *k,*v,*gate,*beta,*decay;
     Scratch* state;
 };
-template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single>
+template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single,bool Eleven=Fuse==ProjectionGroup::GDP>
 __global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr,Projections group={}) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
@@ -828,7 +948,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     // Each activation feeds all four rows, keeping the original lane dot order.
     if constexpr(Batch>=32 && N>=256 && !Selected && Fuse==ProjectionGroup::Single) {
         constexpr int T=16;
-        const unsigned* flags=w+N*K/8*3;
+        const unsigned* flags=Eleven?nullptr:w+N*K/8*3;
         constexpr int warps=Batch/T;
         // Keep adjacent 32-token tiles on the same subset of output rows.
         constexpr int chunk=N%1024==0?256:64;
@@ -842,7 +962,8 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
             float v[4][8];
             #pragma unroll
             for(int r=0;r<4;r++){
-                unpack_tile(w,flags,(base+r)*(K/256)+j,l,v[r]);
+                if constexpr(Eleven)unpack11(w,N*(K/256),(base+r)*(K/256)+j,l,v[r]);
+                else unpack_tile(w,flags,(base+r)*(K/256)+j,l,v[r]);
                 if constexpr(Centered){
                     auto off=reinterpret_cast<const uint2*>(offsets)[j*32+l];
                     #pragma unroll
@@ -887,7 +1008,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
             else if(row>=4096)project(4096,256,group.k,r->k);
         }
     }
-    const unsigned* flags=w+count*K/8*3;
+    const unsigned* flags=Eleven?nullptr:w+count*K/8*3;
     int dest=row;
     if constexpr(Selected) row=ids[row];
     constexpr bool bulk=N==262144 && Batch<=3;
@@ -923,7 +1044,27 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     float sums[Batch]={};
     // Issue loads for the next group before unpacking this one. Resolve
     // exception addresses early, without changing the FP32 accumulation order.
-    if constexpr(Batch<=3 && K%1024==0 && !bulk) {
+    if constexpr(Eleven && Batch<=3){
+        static_assert(K==3072);
+        Block11 tiles[4];
+        #pragma unroll
+        for(int i=0;i<4;i++)tiles[i]=load11(w,count*12,row*12+i,l);
+        #pragma unroll 1
+        for(int j=0;j<12;j+=4){
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                auto a=tiles[i];
+                if(j<8)tiles[i]=load11(w,count*12,row*12+j+4+i,l);
+                float v[8];
+                decode11(w,i,l,a,v);
+                #pragma unroll
+                for(int k=0;k<8;k++){
+                    #pragma unroll
+                    for(int t=0;t<Batch;t++)sums[t]=fmaf(v[k],x[t*stride+(j+i)*256+k*32+l],sums[t]);
+                }
+            }
+        }
+    }else if constexpr(Batch<=3 && K%1024==0 && !bulk) {
         constexpr int P=4,T=K/256;
         unsigned a[P],c[P],d[P],tag[P],extra[P];
         auto fetch=[&](int i,int j){
@@ -960,6 +1101,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
             if constexpr(bulk && Batch==3)
                 decode_tile(rows[warp]+j*96+l,w,__shfl_sync(~0u,metadata,j),l,v);
             else if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
+            else if constexpr(Eleven) unpack11(w,count*(K/256),b,l,v);
             else unpack_tile(w,flags,b,l,v);
             auto off=bias(j);
             #pragma unroll
@@ -1018,11 +1160,11 @@ template<int Batch> constexpr int dense_grid(int outputs) {
 }
 // Share each BF16 weight across consecutive prompt tokens. Each lane accumulates
 // the identical FP32 FMA chain and warp reduction as the single-token kernel.
-template<int Batch,int N,int K> void batch_mv(const B* w,const float* x,float* y) {
+template<int Batch,int N,int K,bool Eleven=false> void batch_mv(const B* w,const float* x,float* y) {
     if constexpr(Batch>=32 && N<256) {
         // Short projections need more than a handful of thread blocks.
-        packed_dense<4,N,K><<<dim3(N/4,Batch/4),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
-    } else packed_dense<Batch,N,K><<<dense_grid<Batch>(N),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+        packed_dense<4,N,K,false,false,false,ProjectionGroup::Single,Eleven><<<dim3(N/4,Batch/4),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
+    } else packed_dense<Batch,N,K,false,false,false,ProjectionGroup::Single,Eleven><<<dense_grid<Batch>(N),128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
 namespace nc {
@@ -1039,13 +1181,14 @@ constexpr int output=gate+1536/128;
 constexpr int input=output+3072/128;
 static_assert(input+3<=256);
 }
-template<int N,int K=3072,bool Centered=false>
+template<int N,int K=3072,bool Centered=false,bool Eleven=false>
 __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr){
     constexpr int rows=page_rows<K>;
     static_assert(N%rows==0 && rows*K/2<=262144);
     int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
     float v[8];
-    unpack_tile(w,w+N*K/8*3,row*(K/256)+j,lane,v);
+    if constexpr(Eleven)unpack11(w,N*(K/256),row*(K/256)+j,lane,v);
+    else unpack_tile(w,w+N*K/8*3,row*(K/256)+j,lane,v);
     if constexpr(Centered){
         auto off=reinterpret_cast<const uint2*>(offsets)[j*32+lane];
         #pragma unroll
@@ -1186,13 +1329,13 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
                 wide_projection<3072>(pages+recurrent_pages::query,pages+recurrent_pages::input,s->q);
                 wide_projection<1536>(pages+recurrent_pages::gate,pages+recurrent_pages::input,s->gate);
             } else {
-                batch_mv<Batch,3072,3072>(m->q,s->x,s->q);
-                batch_mv<Batch,9216,3072>(m->k,s->x,s->k);
-                batch_mv<Batch,4608,3072>(m->v,s->x,s->v);
-                batch_mv<Batch,1536,3072>(m->gate,s->x,s->gate);
+                batch_mv<Batch,3072,3072,true>(m->q,s->x,s->q);
+                batch_mv<Batch,9216,3072,true>(m->k,s->x,s->k);
+                batch_mv<Batch,4608,3072,true>(m->v,s->x,s->v);
+                batch_mv<Batch,1536,3072,true>(m->gate,s->x,s->gate);
             }
-            batch_mv<Batch,72,3072>(m->beta,s->x,s->beta);
-            batch_mv<Batch,24,3072>(m->decay,s->x,s->decay);
+            batch_mv<Batch,72,3072,true>(m->beta,s->x,s->beta);
+            batch_mv<Batch,24,3072,true>(m->decay,s->x,s->decay);
         }
         conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
         if constexpr(Batch>=32)prompt_delta<Batch,2><<<192,128>>>(s,m->a,m->bias,h);
@@ -1658,10 +1801,10 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     }
     // group_routes uses the first scratch page until grouped_down finishes.
     if(m && m->cq){
-        expand_projection<9216><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
-        expand_projection<4608><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
-        expand_projection<3072><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
-        expand_projection<1536><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
+        expand_projection<9216,3072,false,true><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key);
+        expand_projection<4608,3072,false,true><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value);
+        expand_projection<3072,3072,false,true><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query);
+        expand_projection<1536,3072,false,true><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate);
         expand_projection<3072,1536><<<3072,192>>>((const unsigned*)m->o,s+recurrent_pages::output);
     }
     // Finish the mixer before its scratch pages become feed weights.
