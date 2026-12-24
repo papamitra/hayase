@@ -382,7 +382,7 @@ fn nc_shared_decode_rows() {
 // recurrent state, activations, cache effects and transaction granularity.
 #[cfg(test)]
 impl Session {
-    pub(super) fn report_weight_reads(&self, emitted: usize, seconds: f64) {
+    pub(super) fn report_weight_reads(&self, emitted: usize, seconds: f64, skipped: Option<u64>) {
         let model = &self.model;
         let size = |p: Ptr| {
             if p.is_null() {
@@ -435,6 +435,13 @@ impl Session {
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
+            if let Some(skipped) = skipped {
+                let saved = skipped as f64 / 1e9 / emitted as f64;
+                eprintln!(
+                    "instrumented run, skipped expert payload GB/token={saved:.5} logical matrix GB/token after skipping={:.5}",
+                    per(bytes) - saved
+                );
+            }
             // attention_dot reads each key once for sixteen heads.
             // attend<2,2048> shares each value between two of the sixteen heads.
             let kv = self.attention_rows[0] * 512 * 4;

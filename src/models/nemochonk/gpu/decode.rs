@@ -955,6 +955,19 @@ mod tests {
         assert!(src.words()? == words);
         Ok(())
     }
+    // Select the instrumented kernels before CUDA graph capture. Read
+    // cumulative counts around generation to exclude the prompt itself.
+    fn weight_snapshot(trace: bool, enabled: bool) -> Result<u64> {
+        unsafe extern "C" {
+            fn nc_down_counter(value: *mut u64, enabled: i32) -> i32;
+        }
+        let mut value = 0;
+        if trace {
+            ok(unsafe { nc_down_counter(&mut value, i32::from(enabled)) })?;
+        }
+        Ok(value)
+    }
+
     #[test]
     #[ignore = "GB10 synthetic long prompt, requires NC_MODEL"]
     fn nc_long_bench() -> Result<()> {
@@ -1000,12 +1013,18 @@ mod tests {
             .fold(0xcbf29ce484222325, hash);
         let mut first = None;
         let mut out = 0u64;
+        let trace = std::env::var_os("NC_WEIGHT_TRAFFIC").is_some();
+        let before = weight_snapshot(trace, true)?;
         let generated = engine.generate_chat(128, false, None, |id| {
             first.get_or_insert_with(Instant::now);
             out = hash(out, id);
             Ok(())
         })?;
         let dt = first.unwrap().elapsed().as_secs_f64();
+        if trace {
+            let skipped = weight_snapshot(true, false)? - before;
+            engine.report_weight_reads(generated.saturating_sub(1), dt, Some(skipped));
+        }
         eprintln!(
             "n={n} ttft={ttft:.3} pp={:.2} logits={bits:x} generated={generated} decode={:.2} hash={out:x} accepted={}/{}",
             n as f64 / ttft,
@@ -1284,19 +1303,9 @@ mod tests {
         )?)?;
         let t = Tekken::load(&root.join("tekken.json"))?;
         let mut loader = Loader::open(root)?;
-        unsafe extern "C" {
-            fn nc_down_counter(value: *mut u64, enabled: i32) -> i32;
-        }
         let trace = std::env::var_os("NC_WEIGHT_TRAFFIC").is_some();
-        let snapshot = |enabled: bool| -> Result<u64> {
-            let mut value = 0;
-            if trace {
-                ok(unsafe { nc_down_counter(&mut value, i32::from(enabled)) })?;
-            }
-            Ok(value)
-        };
         let mut skipped = 0;
-        snapshot(true)?;
+        weight_snapshot(trace, true)?;
         let ds = std::env::var_os("NC_DS_BENCH").is_some();
         if ds {
             loader.context = 9216;
@@ -1362,7 +1371,7 @@ mod tests {
             let start = Instant::now();
             let ids = encode(&text)?;
             engine.prompt(&ids)?;
-            let before = snapshot(true)?;
+            let before = weight_snapshot(trace, true)?;
             let mut first = None;
             let mut output = Vec::with_capacity(limit);
             let emitted = engine.generate(limit, |id| {
@@ -1376,7 +1385,7 @@ mod tests {
                 Ok(())
             })?;
             let end = Instant::now();
-            skipped += snapshot(true)? - before;
+            skipped += weight_snapshot(trace, true)? - before;
             if compare {
                 turns.push((ids.clone(), limit, output));
             }
@@ -1394,14 +1403,8 @@ mod tests {
                 engine.step(None, false)?;
             }
         }
-        snapshot(false)?;
-        if trace {
-            eprintln!(
-                "instrumented run, skipped expert payload GB/token={:.5}",
-                skipped as f64 / 1e9 / (total - 6) as f64
-            );
-        }
-        engine.report_weight_reads(total - 6, duration.as_secs_f64());
+        weight_snapshot(trace, false)?;
+        engine.report_weight_reads(total - 6, duration.as_secs_f64(), trace.then_some(skipped));
         eprintln!("accepted={} proposed={}", engine.accepted, engine.proposed);
         eprintln!(
             "total={total} decode_s={:.6} tps={:.3}",
