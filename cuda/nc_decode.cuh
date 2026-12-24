@@ -14,7 +14,10 @@ struct alignas(128) Scratch {
     };
     unsigned partial[256];
     unsigned position, sibling; // Last verification row may share the previous row's parent.
-    float idx_q[512],idx_k[128],idx_input[3072],idx_w[4];
+    // Recurrent layers never use the sparse attention indexer.
+    struct Factors { float forget, query, key[3], beta[3]; };
+    union { float idx_q[512]; Factors factors[24]; };
+    float idx_k[128],idx_input[3072],idx_w[4];
     unsigned selected[2048];
 };
 
@@ -142,52 +145,58 @@ template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc
         prev=next;
     }
 }
-// Adjacent value channels share the same keys, query and decay.
-// Keep each channel's recurrence and dot products in their original order.
-template<int Batch,int Channels>
-__global__ void prompt_delta(Scratch* s,const B* a,const B* bias,History* h){
-    int base=(blockIdx.x*4+threadIdx.x/32)*Channels,head=base/64,lane=threadIdx.x%32;
-    float state[Channels][4];
-    for(int c=0;c<Channels;c++)
-        for(int i=0;i<4;i++)state[c][i]=h->state[(base+c)*128+i*32+lane];
-    #pragma unroll 1
-    for(int j=0;j<Batch;j++){
+__global__ void delta_factors(Scratch* s,const B* a,const B* bias){
+    unsigned head=blockIdx.x,j=blockIdx.y,step=threadIdx.x/32,lane=threadIdx.x%32;
+    auto& f=s[j].factors[head];
+    auto v=step==3?s[j].q+head*128:s[j].k+(head*3+step)*128;
+    float ss=0;
+    for(int i=0;i<4;i++){
+        float x=v[lane+32*i];
+        ss+=x*x;
+    }
+    ss=warp_sum(ss);
+    if(lane)return;
+    if(step==3){
         float z=s[j].decay[head]+__bfloat162float(bias[head]);
         float dt=fmaxf(z,0.f)+log1pf(expf(-fabsf(z)));
         float forget=expf(-expf(__bfloat162float(a[head]))*dt);
-        for(int c=0;c<Channels;c++)
-            for(int i=0;i<4;i++)state[c][i]*=forget;
+        f.forget=forget;
+        f.query=rsqrtf(128.f*(ss+1e-6f));
+    } else {
+        f.key[step]=rsqrtf(ss+1e-6f);
+        f.beta[step]=sigmoid(s[j].beta[head*3+step]);
+    }
+}
+// One warp per value channel. Only the factors are shared across the 64
+// channels of a head. Preserve the state update order and lane reduction.
+template<int Batch>
+__global__ void prompt_delta(Scratch* s,History* h){
+    int channel=blockIdx.x*4+threadIdx.x/32,head=channel/64,lane=threadIdx.x%32;
+    float state[4];
+    for(int i=0;i<4;i++)state[i]=h->state[channel*128+i*32+lane];
+    #pragma unroll 1
+    for(int j=0;j<Batch;j++){
+        const auto& f=s[j].factors[head];
+        for(int i=0;i<4;i++)state[i]*=f.forget;
         #pragma unroll
         for(int step=0;step<3;step++){
             int b=head*3+step;
-            float key[4],ss=0,dot[Channels]={};
+            float key[4],dot=0;
             for(int i=0;i<4;i++){
                 key[i]=s[j].k[b*128+lane+32*i];
-                ss+=key[i]*key[i];
-                for(int c=0;c<Channels;c++)dot[c]+=state[c][i]*key[i];
+                dot+=state[i]*key[i];
             }
-            float inv=rsqrtf(warp_all(ss)+1e-6f);
-            float beta=sigmoid(s[j].beta[b]);
-            for(int c=0;c<Channels;c++){
-                float change=(s[j].v[b*64+base%64+c]-warp_all(dot[c])*inv)*beta*inv;
-                for(int i=0;i<4;i++)state[c][i]+=change*key[i];
-            }
+            float inv=f.key[step];
+            float change=(s[j].v[b*64+channel%64]-warp_all(dot)*inv)*f.beta[step]*inv;
+            for(int i=0;i<4;i++)state[i]+=change*key[i];
         }
-        float ss=0,dot[Channels]={};
-        for(int i=0;i<4;i++){
-            float u=s[j].q[head*128+lane+32*i];
-            ss+=u*u;
-            for(int c=0;c<Channels;c++)dot[c]+=u*state[c][i];
-        }
-        float inv=rsqrtf(128.f*(warp_all(ss)+1e-6f));
-        for(int c=0;c<Channels;c++){
-            float result=warp_all(dot[c])*inv;
-            float gate=s[j].gate[base+c];
-            if(!lane)s[j].attention[base+c]=result*gate*sigmoid(gate);
-        }
+        float dot=0;
+        for(int i=0;i<4;i++)dot+=s[j].q[head*128+lane+32*i]*state[i];
+        float result=warp_all(dot)*f.query;
+        float gate=s[j].gate[channel];
+        if(!lane)s[j].attention[channel]=result*gate*sigmoid(gate);
     }
-    for(int c=0;c<Channels;c++)
-        for(int i=0;i<4;i++)h->state[(base+c)*128+i*32+lane]=state[c][i];
+    for(int i=0;i<4;i++)h->state[channel*128+i*32+lane]=state[i];
 }
 template<int Batch> __global__ void delta_scan(Scratch* s,const B* a,const B* bias,History* h) {
     const History* prev=h;
@@ -628,7 +637,12 @@ __global__ void argmax(const float* logits,unsigned* token,const unsigned* parti
 
 namespace nc {
 // MTP uses a single residual and plain RMSNorm rather than wide residuals.
-__global__ void plain_norm(const float* x,const B* scale,float* y) {
+__global__ void plain_norm(const float* x,const B* scale,float* y,const float* previous=nullptr) {
+    constexpr int stride=sizeof(Scratch)/sizeof(float);
+    // MTP pairs token j with hidden state j-1, including the tile boundary.
+    if(previous)x=blockIdx.x?x+(blockIdx.x-1)*stride:previous;
+    else x+=blockIdx.x*stride;
+    y+=blockIdx.x*stride;
     float ss=0;
     for(int i=threadIdx.x;i<3072;i+=256) ss+=x[i]*x[i];
     float inv=rsqrtf(block_sum(ss)/3072.f+1e-5f);
@@ -912,6 +926,8 @@ extern "C" int nc_encode11(const unsigned short* src,unsigned* dst,int tiles,uns
 
 template<int Streams>
 __global__ void embed(const B* table,const unsigned* token,float* streams) {
+    token+=blockIdx.y;
+    streams+=blockIdx.y*(sizeof(Scratch)/sizeof(float));
     const unsigned* w=reinterpret_cast<const unsigned*>(table);
     int tile=blockIdx.x,l=threadIdx.x;
     float values[8];
@@ -1320,7 +1336,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             batch_mv<Batch,24,3072,true>(m->decay,s->x,s->decay);
         }
         conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
-        if constexpr(Batch>=32)prompt_delta<Batch,2><<<192,128>>>(s,m->a,m->bias,h);
+        if constexpr(Batch>=32){
+            delta_factors<<<dim3(24,Batch),128>>>(s,m->a,m->bias);
+            prompt_delta<Batch><<<384,128>>>(s,h);
+        }
         else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
         if constexpr(Batch==256){
@@ -1872,7 +1891,7 @@ constexpr unsigned DraftRows=Context+Groups+Prefix;
 static_assert(DraftRows%1024==0 && DraftRows<=262144);
 extern "C" unsigned nc_draft_rows() { return DraftRows; }
 __global__ void recent(unsigned* list,unsigned pos,const unsigned* id) {
-    list[pos%Context]=*id;
+    list[(pos+threadIdx.x)%Context]=id[threadIdx.x];
 }
 __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
     unsigned t=blockIdx.x*256+threadIdx.x;
@@ -1957,15 +1976,12 @@ extern "C" int nc_mtp_prompt32(const nc::Mtp* m,const nc::B* embed,const unsigne
     using namespace nc;
     if(!pos || pos>262144-32) return cudaErrorInvalidValue;
     read_streams<<<32,256>>>(streams,read,norm,s->skip);
-    for(int j=0;j<32;j++) {
-        recent<<<1,1>>>(m->list,pos+j,ids+j);
-        nc::embed<1><<<12,32>>>(embed,ids+j,s[j].x);
-        plain_norm<<<1,256>>>(s[j].x,m->norm_e,s[j].ffn);
-        plain_norm<<<1,256>>>(j?s[j-1].skip:m->last,m->norm_h,s[j].ffn+3072);
-    }
+    recent<<<1,32>>>(m->list,pos,ids);
+    nc::embed<1><<<dim3(12,32),32>>>(embed,ids,s->x);
+    plain_norm<<<32,256>>>(s->x,m->norm_e,s->ffn);
+    plain_norm<<<32,256>>>(s->skip,m->norm_h,s->ffn+3072,m->last);
     batch_mv<32,3072,6144>(m->linear,s->ffn,s->update);
-    for(int j=0;j<32;j++)
-        plain_norm<<<1,256>>>(s[j].update,m->mixer.residual.scale,s[j].x);
+    plain_norm<<<32,256>>>(s->update,m->mixer.residual.scale,s->x);
     batch_mv<32,256,3072>(m->mixer.k,s->x,s->k);
     batch_mv<32,256,3072>(m->mixer.v,s->x,s->v);
     if(m->mixer.keys) index_keys<32>(&m->mixer,s,pos-1);
