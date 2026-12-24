@@ -89,6 +89,33 @@ extern "C" int nc_shrink_scales(const unsigned char* bank,unsigned char* dst) {
     shrink_scales<<<dim3(384,512),256>>>(bank,dst);
     return cudaGetLastError();
 }
+// Every half warp stores all 16 E2M1 values, including both signed zeros.
+// Call from converged warps only. The source lanes come from the low nibbles.
+struct Fp4Table {
+    float value;
+    __device__ Fp4Table() :
+        value(__half22float2(__nv_cvt_fp4x2_to_halfraw2(threadIdx.x&15,__NV_E2M1)).x) {}
+    __device__ __forceinline__ float2 decode(unsigned pair) const {
+        return make_float2(__shfl_sync(~0u,value,pair&15),
+                           __shfl_sync(~0u,value,(pair>>4)&15));
+    }
+};
+// Exercise each packed byte in every lane, including both signs of zero.
+__global__ void check_fp4_table(unsigned* result) {
+    Fp4Table fp4;
+    unsigned mismatches=0;
+    for(unsigned pair=0;pair<256;pair++) {
+        float2 actual=fp4.decode(pair);
+        float2 expected=__half22float2(__nv_cvt_fp4x2_to_halfraw2(pair,__NV_E2M1));
+        mismatches+=(__float_as_uint(actual.x)!=__float_as_uint(expected.x) ||
+                     __float_as_uint(actual.y)!=__float_as_uint(expected.y));
+    }
+    result[threadIdx.x]=mismatches;
+}
+extern "C" int nc_check_fp4_table(unsigned* result) {
+    check_fp4_table<<<1,32>>>(result);
+    return cudaGetLastError();
+}
 // Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
 template<int Rows, int Cols, int Stride=0,bool Compact=false>
 __global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
@@ -105,6 +132,7 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
     const unsigned char* matrix = bank + size_t(ids[slot]) * (Compact?CompactBytes:RawBytes);
     const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/(Compact?64:32));
     if constexpr (Cols == 4096) x += slot*Cols;
+    Fp4Table table;
     float sum = 0;
     // Issue the next weight and scale loads before decoding the current
     // group. Keep the working set small enough to retain SM occupancy.
@@ -134,7 +162,7 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
                 int i=base+j*32;
                 unsigned pair=(word>>(8*j))&255;
                 // E2M1 values are exactly representable in half. Preserve the FP32 dot order.
-                float2 v = __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1));
+                float2 v = table.decode(pair);
                 float2 a = reinterpret_cast<const float2*>(x)[i];
                 float dot = fmaf(v.y,a.y,__fmul_rn(v.x,a.x));
                 unsigned e = Compact ? lo+((scales>>(j*6))&7) : scale[i/16];

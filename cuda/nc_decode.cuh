@@ -1265,6 +1265,7 @@ extern "C" int nc_down_counter(unsigned long long* value,int enabled) {
 }
 template<int Stride,bool Compact,bool Trace=false>
 __global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
+    Fp4Table fp4;
     unsigned index=blockIdx.y;
     int t=index/10,slot=index%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
@@ -1300,7 +1301,7 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
         unsigned pair=w[i*192],sc=Compact?0:s[i/16*192];
         #pragma unroll
         for(int k=0;k<4;k++){
-            auto p=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
+            auto p=fp4.decode(pair>>(8*k));
             unsigned e=(sc>>(8*k))&255;
             if constexpr(Compact){
                 unsigned code=scales[i/128*128+k*32+lane];
@@ -1471,6 +1472,7 @@ __global__ void group_routes(nc::Scratch* s,int count) {
 // Keep lane pairing, FMA order and warp reduction identical to project().
 template<bool Compact>
 __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count) {
+    Fp4Table fp4;
     const unsigned* table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
     unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&15);
@@ -1496,7 +1498,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
             float factors[R];
             #pragma unroll
             for(int r=0;r<R;r++){
-                v[r]=__half22float2(__nv_cvt_fp4x2_to_halfraw2((word[r]>>(8*j))&255,__NV_E2M1));
+                v[r]=fp4.decode(word[r]>>(8*j));
                 unsigned e=Compact?(q[r]>>24)+((q[r]>>(j*6+lane/16*3))&7):matrix[Payload+(row+r)*24+i/16];
                 factors[r]=__uint_as_float(e?e<<23:0x00400000u);
             }
@@ -1532,6 +1534,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
 // Skip zero activation pairs separately per route, in original dot order.
 template<bool Compact>
 __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
+    Fp4Table fp4;
     constexpr int T=4;
     auto tab=s->idx_rank+n;
     int g=blockIdx.y/(16/T);
@@ -1582,7 +1585,7 @@ __global__ void grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
             float scale[4];
             #pragma unroll
             for(int k=0;k<4;k++){
-                p[k]=__half22float2(__nv_cvt_fp4x2_to_halfraw2((pair>>(8*k))&255,__NV_E2M1));
+                p[k]=fp4.decode(pair>>(8*k));
                 unsigned e=(sc>>(8*k))&255;
                 // E8M0 code 0 maps to 2^-127, half the smallest normal FP32.
                 // All other codes already exceed this floor after the shift.

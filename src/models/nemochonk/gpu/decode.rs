@@ -1068,6 +1068,17 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "requires GB10"]
+    fn nc_fp4_table() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_check_fp4_table(result: Ptr) -> i32;
+        }
+        let result = Buffer::new(32 * 4)?;
+        ok(unsafe { nc_check_fp4_table(result.0) })?;
+        assert_eq!(result.words()?, [0; 32]);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires GB10"]
     fn nc_index_selection() -> Result<()> {
         unsafe extern "C" {
             fn nc_check_topk(s: Ptr, keys: *const u32, count: u32, result: *mut u32) -> i32;
