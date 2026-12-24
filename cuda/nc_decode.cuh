@@ -499,56 +499,45 @@ __global__ void save_batch(float* cache,const Scratch* s,unsigned pos) {
     cache[row*512+256+i]=s->v[i];
 }
 // The vocabulary scratch is idle until the output projection.
-// Reuse one key across several queries. Each head retains its own
-// accumulation chain and the same warp reduction as the single-head path.
-template<int Heads>
-__global__ void attention_dot(const float* cache,Scratch* s,unsigned pos) {
-    s+=blockIdx.z;
-    unsigned sibling=gridDim.z==3 && blockIdx.z==2 && s->sibling;
-    unsigned count=(pos==~0u?s->position:pos+blockIdx.z)+1-sibling;
-    unsigned j=blockIdx.x*8+threadIdx.x/32;
-    if(j>=count)return;
-    unsigned key=(count>2048 || sibling)?s->selected[j]:j;
-    unsigned lane=threadIdx.x%32,head=blockIdx.y*Heads;
-    float dot[Heads]={};
-    #pragma unroll
-    for(unsigned d=lane;d<256;d+=32) {
-        float k=cache[key*512+d];
-        #pragma unroll
-        for(int h=0;h<Heads;h++)dot[h]+=s->q[(head+h)*256+d]*k;
-    }
-    #pragma unroll
-    for(int h=0;h<Heads;h++) {
-        float val=warp_sum(dot[h]);
-        if(!lane)s->logits[(head+h)*2048+j]=val/16.f;
-    }
-}
 // Coarse Semantic Blocks for Efficient Training-Free Sparse Attention,
 // https://arxiv.org/abs/2611.04313 section 3.4. Borrow only KV-outer scheduling:
 // blockIdx.y spans 16 entries in each query's time-ordered selection. Adjacent
 // blockIdx.x queries may hit the same keys in L2, but need not select the same
 // positions. No clustering or change to top-2048, reduction or softmax order.
-// One warp computes two keys x 16 heads, reusing the query for both keys.
-__global__ void prompt_dot(const float* cache,Scratch* s,unsigned pos){
-    s+=blockIdx.x;
-    unsigned count=pos+blockIdx.x+1;
-    unsigned j=blockIdx.y*16+threadIdx.x/32*2,lane=threadIdx.x%32;
+// A warp shares the query across four keys, and each key across all 16
+// heads. Fold two keys at a time, preserving each lane's FP32 dot order.
+__global__ void attention_dot(const float* cache,Scratch* s,unsigned pos){
+    constexpr int P=4;
+    unsigned row=blockIdx.x;
+    s+=row;
+    unsigned sibling=gridDim.x==3 && row==2 && s->sibling;
+    unsigned count=(pos==~0u?s->position:pos+row)+1-sibling;
+    unsigned j=(blockIdx.y*4+threadIdx.x/32)*P,lane=threadIdx.x%32;
     if(j>=count)return;
-    unsigned a=count>2048?s->selected[j]:j;
-    unsigned b=count>2048?s->selected[j+1]:min(j+1,count-1);
-    float dot[32]={};
+    unsigned ids[P];
+    #pragma unroll
+    for(int k=0;k<P;k++){
+        unsigned index=min(j+k,count-1);
+        ids[k]=count>2048||sibling?s->selected[index]:index;
+    }
+    float dot[P/2][32]={};
     #pragma unroll
     for(int d=0;d<256;d+=32){
-        float x=cache[a*512+d+lane],y=cache[b*512+d+lane];
+        float x[P];
+        #pragma unroll
+        for(int k=0;k<P;k++)x[k]=cache[ids[k]*512+d+lane];
         #pragma unroll
         for(int h=0;h<16;h++){
             float q=s->q[h*256+d+lane];
-            dot[h]+=q*x;
-            dot[16+h]+=q*y;
+            #pragma unroll
+            for(int k=0;k<P;k++)dot[k/2][16*(k%2)+h]+=q*x[k];
         }
     }
-    float sum=fold(dot);
-    if(j+lane/16<count)s->logits[(lane%16)*2048+j+lane/16]=sum/16.f;
+    #pragma unroll
+    for(int k=0;k<P/2;k++){
+        float sum=fold(dot[k]);
+        if(j+2*k+lane/16<count)s->logits[(lane%16)*2048+j+2*k+lane/16]=sum/16.f;
+    }
 }
 // Share each selected value across heads. Keep softmax normalization over
 // the complete selection and stage only the current slice of its scores.
@@ -1352,9 +1341,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         }
         save_batch<<<Batch,256>>>(memory,s,pos);
         unsigned tiles=current?256u:min(256u,(pos+Batch+7)/8);
-        if constexpr(Batch>=32)
-            prompt_dot<<<dim3(Batch,(tiles+1)/2),256>>>(memory,s,pos);
-        else attention_dot<8><<<dim3(tiles,2,Batch),256>>>(memory,s,pos);
+        attention_dot<<<dim3(Batch,(tiles+1)/2),128>>>(memory,s,pos);
         if constexpr(Batch>=32)attend<8,512><<<dim3(2,Batch),256>>>(memory,s,pos);
         else attend<2,2048><<<dim3(8,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);

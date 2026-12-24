@@ -435,13 +435,13 @@ impl Session {
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
         if emitted > 0 && seconds > 0.0 {
-            // attention_dot<8> reads each key twice for sixteen heads.
+            // attention_dot reads each key once for sixteen heads.
             // attend<2,2048> shares each value between two of the sixteen heads.
             let kv = self.attention_rows[0] * 512 * 4;
             eprintln!(
                 "attention logical GB/token KV_once_per_query={:.4} KV_grouped_reads={:.4} index_keys_min={:.4} index_keys_max={:.4} index_matrices_upper_bound={:.4}",
                 per(kv),
-                per(kv / 2 * (2 + 8)),
+                per(kv / 2 * (1 + 8)),
                 per(self.attention_rows[1] * 113 * 4),
                 per(self.attention_rows[1] * KEY_ROW_BYTES),
                 per(index_weights)
