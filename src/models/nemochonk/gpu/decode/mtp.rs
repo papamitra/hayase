@@ -42,6 +42,7 @@ unsafe extern "C" {
         read: Ptr,
         norm: Ptr,
         head: Ptr,
+        screen: Ptr,
         s: Ptr,
         streams: Ptr,
         ids: Ptr,
@@ -122,6 +123,7 @@ impl Session {
                 self.model.read,
                 self.model.norm,
                 self.model.head,
+                self.model.screen,
                 self.scratch.0,
                 self.streams.0,
                 self.token.0,
@@ -384,6 +386,9 @@ fn nc_shared_decode_rows() {
 impl Session {
     pub(super) fn report_weight_reads(&self, emitted: usize, seconds: f64, skipped: Option<u64>) {
         let model = &self.model;
+        if !model.screen.is_null() {
+            return;
+        }
         let size = |p: Ptr| {
             if p.is_null() {
                 0

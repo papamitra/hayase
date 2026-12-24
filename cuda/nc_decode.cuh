@@ -678,6 +678,7 @@ struct Mixer {
     const B *cq,*ck,*cv,*gate,*beta,*decay,*a,*bias,*norm;
     const B *iq,*ik,*iw,*iqw,*iqb,*ikw,*ikb;
     float* keys;
+    const unsigned* low[6];
 };
 struct Feed {
     Connection residual;
@@ -688,6 +689,7 @@ struct Feed {
     const unsigned char *first,*second;
     unsigned compact_in,compact_out;
     const unsigned char* offsets;
+    const unsigned *low_in,*low_out;
 };
 // W2 columns span different exponents. Bias each column before packing.
 // Addition/subtraction wraps modulo 2^16, including signed zero and subnormals.
@@ -980,6 +982,121 @@ struct Projections {
     const B *k,*v,*gate,*beta,*decay;
     Scratch* state;
 };
+// Optional decode copies. W1 and recurrent inputs use signed Q4 per 64
+// weights. Keep W2 at Q8 per 128 because its errors enter the residual.
+__global__ void quant8(const B* w,unsigned* out,int tiles){
+    unsigned t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    if(t>=tiles)return;
+    float v[4];unsigned m=0;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        v[i]=__bfloat162float(w[t*128+i*32+l]);
+        m=max(m,__float_as_uint(fabsf(v[i])));
+    }
+    float a=__uint_as_float(__reduce_max_sync(~0u,m));
+    float scale=a/127.f,f=a?127.f/a:0.f;
+    unsigned u=0;
+    #pragma unroll
+    for(int i=0;i<4;i++)u|=(__float2int_rn(v[i]*f)&255u)<<(i*8);
+    out[t*32+l]=u;
+    if(l==0)out[tiles*32+t]=__float_as_uint(scale);
+}
+extern "C" int nc_pack8(const B* raw,unsigned* out,int tiles){
+    quant8<<<(tiles+3)/4,128>>>(raw,out,tiles);
+    return cudaGetLastError();
+}
+template<int Batch,int K>
+__global__ void eight(const unsigned* w,const float* x,float* y){
+    constexpr int stride=sizeof(Scratch)/4;
+    int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    float sum[Batch]={};
+    #pragma unroll 6
+    for(int t=0;t<K/128;t++){
+        int b=row*(K/128)+t;
+        unsigned word=w[b*32+l];
+        float scale=__uint_as_float(w[3072*(K/4)+b]);
+        float tmp[Batch]={};
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            float v=float((int(word<<(24-8*i)))>>24);
+            #pragma unroll
+            for(int j=0;j<Batch;j++)tmp[j]=fmaf(x[j*stride+t*128+i*32+l],v,tmp[j]);
+        }
+        #pragma unroll
+        for(int j=0;j<Batch;j++)sum[j]=fmaf(tmp[j],scale,sum[j]);
+    }
+    for(int i=0;i<Batch;i++){
+        float v=warp_sum(sum[i]); if(!l)y[i*stride+row]=v;
+    }
+}
+
+__global__ void quant4(const B* w,unsigned* out,int tiles){
+    int t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    if(t>=tiles)return;
+    unsigned word=0;
+    for(int k=0;k<4;k++){
+        float a=__bfloat162float(w[t*256+k*64+l]),b=__bfloat162float(w[t*256+k*64+l+32]);
+        float m=__uint_as_float(__reduce_max_sync(~0u,__float_as_uint(fmaxf(fabsf(a),fabsf(b)))));
+        auto quant=[](float v){return min(7,max(-8,__float2int_rn(v)));};
+        float best=0.f,scale=0.f;
+        unsigned bits=0;
+        for(int i=0;i<12;i++){
+            float inv=m?((6.75f+(i/2)*0.5f)*(i%2?-1.f:1.f))/m:0.f;
+            int x=quant(a*inv),y=quant(b*inv);
+            float corr=warp_sum(a*x+b*y);
+            float sq=warp_sum(float(x*x+y*y));
+            float gain=sq?corr*corr/sq:0;
+            if(__shfl_sync(~0u,gain,0)>best){
+                best=__shfl_sync(~0u,gain,0);
+                scale=corr/sq;
+                bits=(x&15)|((y&15)<<4);
+            }
+        }
+        if(l==0)out[tiles*32+t*4+k]=__float_as_uint(scale);
+        word|=bits<<(8*k);
+    }
+    out[t*32+l]=word;
+}
+extern "C" int nc_four(const B* raw,unsigned* temp,int tiles){
+    quant4<<<(tiles+3)/4,128>>>(raw,temp,tiles);
+    return cudaGetLastError();
+}
+template<int Batch,bool GDP=false,int N=262144,int K=3072>
+__global__ void four(const unsigned* w,const float* x,float* y,Projections group={}){
+    constexpr int stride=sizeof(Scratch)/4;
+    int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32,count=GDP?3072:N;
+    if constexpr(GDP){
+        auto* r=group.state;
+        auto project=[&](int start,int n,const B* weights,float* dst) {
+            count=n;row-=start;w=reinterpret_cast<const unsigned*>(weights);y=dst;
+        };
+        if(row>=18504)project(18504,24,group.decay,r->decay);
+        else if(row>=18432)project(18432,72,group.beta,r->beta);
+        else if(row>=16896)project(16896,1536,group.gate,r->gate);
+        else if(row>=12288)project(12288,4608,group.v,r->v);
+        else if(row>=3072)project(3072,9216,group.k,r->k);
+    }
+    float sum[Batch]={};
+    #pragma unroll 3
+    for(int t=0;t<K/256;t++){
+        int b=row*(K/256)+t;
+        unsigned word=w[b*32+l];
+        float4 scales=reinterpret_cast<const float4*>(w+count*(K/8))[b];
+        #pragma unroll
+        for(int k=0;k<4;k++){
+            float scale=reinterpret_cast<float*>(&scales)[k];
+            float a=float(int(word<<(28-k*8))>>28),v=float(int(word<<(24-k*8))>>28);
+            #pragma unroll
+            for(int j=0;j<Batch;j++){
+                auto vec=x+j*stride+t*256+k*64+l;
+                sum[j]=fmaf(fmaf(vec[32],v,vec[0]*a),scale,sum[j]);
+            }
+        }
+    }
+    for(int i=0;i<Batch;i++){
+        float v=warp_sum(sum[i]); if(!l)y[i*stride+row]=v;
+    }
+}
 template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single,bool Eleven=Centered||Fuse==ProjectionGroup::GDP>
 __global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr,Projections group={}) {
     static_assert(K%256==0 && N%4==0);
@@ -1420,7 +1537,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
     if (m->cq) {
         auto* h=reinterpret_cast<History*>(memory);
         if constexpr(Batch<=3) {
-            packed_dense<Batch,3072,3072,false,false,false,ProjectionGroup::GDP><<<18528/4,128>>>(
+            if(m->low[0]){
+                auto q=[&](int i){return reinterpret_cast<const B*>(m->low[i]);};
+                four<Batch,true><<<18528/4,128>>>(m->low[0],s->x,s->q,{q(1),q(2),q(3),q(4),q(5),s});
+            }else packed_dense<Batch,3072,3072,false,false,false,ProjectionGroup::GDP><<<18528/4,128>>>(
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
         } else {
             if constexpr(Batch==256){
@@ -1640,9 +1760,15 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         }
         if constexpr(Batch==256)wide_feed<4096>(s,pages);
         else {
-            batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
+            if constexpr(Batch<=3){
+                if(f->low_in)four<Batch,false,4096,3072><<<1024,128>>>(f->low_in,s->x,s->ffn);
+                else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
+            }else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(16,Batch),256>>>(s->ffn);
-            packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+            if constexpr(Batch<=3){
+                if(f->low_in)eight<Batch,4096><<<768,128>>>(f->low_out,s->ffn,s->update);
+                else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+            }else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }
         if(branch.stream) {
             if(auto e=cudaStreamWaitEvent(cudaStreamPerThread,branch.done))return e;
@@ -1651,9 +1777,15 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
     } else {
         if constexpr(Batch==256)wide_feed<12288>(s,pages);
         else {
-            batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
+            if constexpr(Batch<=3){
+                if(f->low_in)four<Batch,false,12288,3072><<<3072,128>>>(f->low_in,s->x,s->ffn);
+                else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
+            }else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(48,Batch),256>>>(s->ffn);
-            packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+            if constexpr(Batch<=3){
+                if(f->low_in)eight<Batch,12288><<<768,128>>>(f->low_out,s->ffn,s->update);
+                else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
+            }else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
@@ -2025,10 +2157,89 @@ extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Ed
     default: return cudaErrorInvalidValue;
     }
 }
-extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,
+// Q2 screens all tokens. Rescore one winner per ID modulo 4096 with
+// original weights, reusing dead attention and FFN scratch after the layer.
+namespace nc {
+template<int Rows> __global__ void shortlist_head(Scratch* s){
+    s+=blockIdx.y;
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    float best=s->logits[i];
+    unsigned id=i;
+    #pragma unroll 4
+    for(int j=i+Rows;j<262144;j+=Rows){
+        float value=s->logits[j];
+        if(value>best){best=value;id=j;}
+    }
+    reinterpret_cast<unsigned*>(s->k)[i]=id;
+}
+__global__ void patch_head(Scratch* s){
+    s+=blockIdx.y;
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    s->logits[reinterpret_cast<unsigned*>(s->k)[i]]=s->ffn[i];
+}
+template<int N,int Rows> void rerank_head(const B* head,Scratch* s){
+    dim3 grid(Rows/256,N);
+    shortlist_head<Rows><<<grid,256>>>(s);
+    for(int t=0;t<N;t++)
+        packed_dense<1,262144,3072,false,true,false,ProjectionGroup::Single,true><<<Rows/4,128>>>((const unsigned*)head,s[t].x,s[t].ffn,reinterpret_cast<unsigned*>(s[t].k));
+    patch_head<<<grid,256>>>(s);
+}
+__global__ void make_two(const B* raw,unsigned* dst){
+    int row=blockIdx.x,l=threadIdx.x%32,b=threadIdx.x/32;
+    unsigned u=0;
+    for(int k=0;k<8;k++){
+        auto p=raw+row*3072+b*512+k*64+l;
+        float x=__bfloat162float(p[0]),y=__bfloat162float(p[32]);
+        float scale=__shfl_sync(~0u,warp_sum(fabsf(x)+fabsf(y)),0)*(.62f/64.f);
+        float best=0;
+        int a=0,c=0;
+        for(int r=0;r<3;r++){
+            int i=(x>0?1:-1)*(fabsf(x)>2*scale?3:1);
+            int j=(y>0?1:-1)*(fabsf(y)>2*scale?3:1);
+            float xy=__shfl_sync(~0u,warp_sum(x*i+y*j),0),xx=__shfl_sync(~0u,warp_sum(float(i*i+j*j)),0);
+            scale=xy/xx;
+            if(xy*scale>=best){best=xy*scale;a=i;c=j;if(!l)dst[262144*192+row*48+b*8+k]=__float_as_uint(scale);}
+        }
+        u|=unsigned(((a+3)/2)|((c+3)*2))<<(4*k);
+    }
+    dst[row*192+b*32+l]=u;
+}
+extern "C" int nc_two(const B* raw,unsigned* dst){
+    make_two<<<262144,192>>>(raw,dst);
+    return cudaGetLastError();
+}
+template<int Batch> __global__ void head_screen(const unsigned* w,const float* x,float* y){
+    constexpr int stride=sizeof(Scratch)/4;
+    int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    float sum[Batch]={};
+    #pragma unroll 2
+    for(int t=0;t<6;t++){
+        unsigned word=w[row*192+t*32+l];
+        auto sc=reinterpret_cast<const float*>(w+262144*192+row*48+t*8);
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            float a=float(int((word>>(4*k))&3)*2-3),v=float(int((word>>(4*k+2))&3)*2-3);
+            #pragma unroll
+            for(int j=0;j<Batch;j++){
+                auto vec=x+j*stride+t*512+k*64+l;
+                sum[j]=fmaf(fmaf(vec[32],v,vec[0]*a),sc[k],sum[j]);
+            }
+        }
+    }
+    for(int i=0;i<Batch;i++){
+        float v=warp_sum(sum[i]); if(!l)y[i*stride+row]=v;
+    }
+}
+template<int N> void approx_head(const B* head,const unsigned* head2,Scratch* s){
+    head_screen<N><<<65536,128>>>(head2,s->x,s->logits);
+    rerank_head<N,4096>(head,s);
+}
+}
+extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,const unsigned* screen,
                           nc::Scratch* s,float* streams,unsigned* token) {
     nc::read_streams<<<1,256>>>(streams,read,scale,s->x);
-    nc::batch_mv<1,262144,3072,true>(head,s->x,s->logits);
+    if(screen)nc::approx_head<1>(head,screen,s);
+    else nc::batch_mv<1,262144,3072,true>(head,s->x,s->logits);
     nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
     nc::argmax<true><<<1,256>>>(s->logits,token,s->partial);
     return cudaGetLastError();
@@ -2155,7 +2366,8 @@ void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scr
     plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
     mv<3072,6144>(m->linear,s->ffn,m->draft);
 }
-template<int N> void verify_logits(const B* head,Scratch* s) {
+template<int N> void verify_logits(const B* head,const unsigned* screen,Scratch* s) {
+    if(screen)return approx_head<N>(head,screen,s);
     batch_mv<N,262144,3072,true>(head,s->x,s->logits);
 }
 }
@@ -2225,12 +2437,12 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
     }
     return cudaGetLastError();
 }
-extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,
+extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,const unsigned* screen,
                               nc::Scratch* s,float* streams,unsigned* ids,unsigned width) {
     if(width<2 || width>3) return cudaErrorInvalidValue;
     nc::read_streams<<<width,256>>>(streams,read,norm,s->x);
-    if(width==2) nc::verify_logits<2>(head,s);
-    else nc::verify_logits<3>(head,s);
+    if(width==2) nc::verify_logits<2>(head,screen,s);
+    else nc::verify_logits<3>(head,screen,s);
     for(unsigned i=0;i<width;i++){
         nc::argmax<false><<<256,256>>>(s[i].logits,s[i].partial,nullptr);
         nc::argmax<true><<<1,256>>>(s[i].logits,ids+i,s[i].partial);

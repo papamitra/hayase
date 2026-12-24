@@ -39,6 +39,7 @@ struct Mixer {
     ikw: Ptr,
     ikb: Ptr,
     keys: Ptr,
+    low: [Ptr; 6],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -58,6 +59,8 @@ struct Feed {
     compact_in: u32,
     compact_out: u32,
     offsets: Ptr,
+    low_in: Ptr,
+    low_out: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -97,7 +100,18 @@ unsafe extern "C" {
     fn nc_encode11(src: Ptr, dst: Ptr, tiles: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
     fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
-    fn nc_finish(read: Ptr, norm: Ptr, head: Ptr, s: Ptr, streams: Ptr, token: Ptr) -> i32;
+    fn nc_pack8(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
+    fn nc_four(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
+    fn nc_two(raw: Ptr, dst: Ptr) -> i32;
+    fn nc_finish(
+        read: Ptr,
+        norm: Ptr,
+        head: Ptr,
+        screen: Ptr,
+        s: Ptr,
+        streams: Ptr,
+        token: Ptr,
+    ) -> i32;
 }
 struct Stage {
     mixer: Option<Mixer>,
@@ -114,12 +128,19 @@ struct Model {
     read: Ptr,
     norm: Ptr,
     head: Ptr,
+    screen: Ptr,
     _buffers: Vec<Buffer>,
 }
 
 // Bind the same typed plan twice. First validate every extent and compute
 // the allocation size, then upload directly into its final device layout.
+enum DecodeCopy {
+    Head,
+    Input,
+    Output,
+}
 struct Loader {
+    low_bit: bool,
     context: usize,
     depth: usize,
     shards: Vec<Shard>,
@@ -133,6 +154,7 @@ impl Loader {
             .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
             .collect::<Result<_>>()?;
         Ok(Self {
+            low_bit: std::env::var("HAYASE_NC_LOW_BIT_DECODE").as_deref() == Ok("1"),
             shards,
             buffers: vec![],
             bytes: 0,
@@ -278,10 +300,17 @@ impl Loader {
             write: self.bf(&format!("{p}_connection.writer.write_logit"), &[3])?,
         })
     }
-    fn packed11(&mut self, key: &str, rows: usize) -> Result<Ptr> {
-        self.packed11_matrix(key, [rows, 3072], null_mut())
+    fn packed11(&mut self, key: &str, rows: usize, low: &mut Ptr) -> Result<Ptr> {
+        self.packed11_matrix(key, [rows, 3072], null_mut(), DecodeCopy::Input, low)
     }
-    fn packed11_matrix(&mut self, key: &str, shape: [usize; 2], offsets: Ptr) -> Result<Ptr> {
+    fn packed11_matrix(
+        &mut self,
+        key: &str,
+        shape: [usize; 2],
+        offsets: Ptr,
+        kind: DecodeCopy,
+        low: &mut Ptr,
+    ) -> Result<Ptr> {
         if !offsets.is_null() && !matches!(shape, [3072, 4096 | 12288]) {
             return Err("unexpected W2 size".into());
         }
@@ -289,6 +318,16 @@ impl Loader {
             return Err("unsupported 11-bit matrix width".into());
         }
         let tiles = shape[0] * shape[1] / 256;
+        // Keep the original packed matrix for prefill and draft prediction.
+        // Include the decode copy in both the dry plan and the real upload.
+        if self.low_bit {
+            let words = match kind {
+                DecodeCopy::Head => 20,
+                DecodeCopy::Input => 36,
+                DecodeCopy::Output => 66,
+            };
+            *low = self.alloc(tiles * words * 4)?;
+        }
         // 88 words of payload, two of metadata, at most 40 for exceptions.
         // The tail starts after two counters padded to a 32-byte boundary.
         let worst = (tiles * 130 + 8) * 4;
@@ -300,6 +339,15 @@ impl Loader {
         self.bf(key, &shape)?;
         let raw = self.buffers.pop().ok_or("missing BF16 input buffer")?;
         self.bytes -= raw.1;
+        if self.low_bit {
+            ok(unsafe {
+                match kind {
+                    DecodeCopy::Head => nc_two(raw.0, *low),
+                    DecodeCopy::Input => nc_four(raw.0, *low, tiles.try_into()?),
+                    DecodeCopy::Output => nc_pack8(raw.0, *low, (tiles * 2).try_into()?),
+                }
+            })?;
+        }
         if !offsets.is_null() {
             ok(unsafe { nc_center_columns(raw.0, offsets, shape[1] as u32) })?;
         }
@@ -317,19 +365,21 @@ impl Loader {
     }
     fn mixer(&mut self, p: &str, gdp: bool) -> Result<Mixer> {
         let p = format!("{p}.attention");
-        let mut input = |name: &str, recurrent_rows, attention_rows| {
+        let mut low = [null_mut(); 6];
+        let mut input = |i: usize, name: &str, recurrent_rows, attention_rows| {
             let key = format!("{p}.{name}.weight");
             if gdp {
-                self.packed11(&key, recurrent_rows)
+                self.packed11(&key, recurrent_rows, &mut low[i])
             } else {
                 self.packed(&key, &[attention_rows, 3072])
             }
         };
-        let q = input("wq", 3072, 4096)?;
-        let k = input("wk", 9216, 256)?;
-        let v = input("wv", 4608, 256)?;
+        let q = input(0, "wq", 3072, 4096)?;
+        let k = input(1, "wk", 9216, 256)?;
+        let v = input(2, "wv", 4608, 256)?;
         let mut m = Mixer {
             residual: self.connection(&p)?,
+            low,
             q,
             k,
             v,
@@ -343,9 +393,9 @@ impl Loader {
             m.cq = self.bf(&format!("{p}.q_conv1d.weight"), &[3072, 4])?;
             m.ck = self.bf(&format!("{p}.k_conv1d.weight"), &[9216, 4])?;
             m.cv = self.bf(&format!("{p}.v_conv1d.weight"), &[4608, 4])?;
-            m.gate = self.packed11(&format!("{p}.wo_gate.weight"), 1536)?;
-            m.beta = self.packed11(&format!("{p}.w_beta.weight"), 72)?;
-            m.decay = self.packed11(&format!("{p}.w_decay.weight"), 24)?;
+            m.gate = self.packed11(&format!("{p}.wo_gate.weight"), 1536, &mut m.low[3])?;
+            m.beta = self.packed11(&format!("{p}.w_beta.weight"), 72, &mut m.low[4])?;
+            m.decay = self.packed11(&format!("{p}.w_decay.weight"), 24, &mut m.low[5])?;
             m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
             m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
             m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
@@ -369,15 +419,20 @@ impl Loader {
             ("ffn.ffn", 12288)
         };
         let offsets = self.alloc(width)?;
+        let (mut low_in, mut low_out) = (null_mut(), null_mut());
         let mut f = Feed {
             offsets,
             residual: self.connection(&format!("{p}.ffn"))?,
-            input: self.packed11(&format!("{p}.{name}.w1.weight"), width)?,
+            input: self.packed11(&format!("{p}.{name}.w1.weight"), width, &mut low_in)?,
             output: self.packed11_matrix(
                 &format!("{p}.{name}.w2.weight"),
                 [3072, width],
                 offsets,
+                DecodeCopy::Output,
+                &mut low_out,
             )?,
+            low_in,
+            low_out,
             ..Feed::default()
         };
         if moe {
@@ -444,6 +499,7 @@ impl Loader {
             }
             stages.push(stage);
         }
+        let mut screen = null_mut();
         Ok(Model {
             context: self.context,
             depth: self.depth,
@@ -452,7 +508,14 @@ impl Loader {
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
             norm: self.bf("norm.weight", &[3072])?,
-            head: self.packed11("output.weight", 262144)?,
+            head: self.packed11_matrix(
+                "output.weight",
+                [262144, 3072],
+                null_mut(),
+                DecodeCopy::Head,
+                &mut screen,
+            )?,
+            screen,
             _buffers: std::mem::take(&mut self.buffers),
         })
     }
@@ -692,6 +755,7 @@ impl Session {
                             m.read,
                             m.norm,
                             m.head,
+                            null_mut(),
                             self.scratch.0,
                             self.streams.0.byte_add((width - 1) * 9216 * 4),
                             self.token.0,
@@ -753,7 +817,15 @@ impl Session {
                 }
             }
             if predict {
-                ok(nc_finish(m.read, m.norm, m.head, s, r, self.token.0))?;
+                ok(nc_finish(
+                    m.read,
+                    m.norm,
+                    m.head,
+                    m.screen,
+                    s,
+                    r,
+                    self.token.0,
+                ))?;
             }
         }
         Ok(())
@@ -1504,6 +1576,7 @@ mod tests {
                             m.read,
                             m.norm,
                             m.head,
+                            null_mut(),
                             engine.scratch.0,
                             engine.streams.0.byte_add(i % width * 9216 * 4),
                             engine.token.0,
@@ -1589,6 +1662,7 @@ mod tests {
         let steps = [0, 1, 7, 8, 31, 255, 256, 2047];
         assert_eq!(reference.len(), steps.len() * 9216 * 4);
         let mut l = Loader {
+            low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],
             upload: true,
@@ -1647,6 +1721,7 @@ mod tests {
         let reference = std::fs::read(std::env::var_os("NC_REFERENCE").ok_or("NC_REFERENCE")?)?;
         assert_eq!(reference.len(), 6 * 3 * 9216 * 4);
         let mut l = Loader {
+            low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],
             upload: true,

@@ -5,6 +5,7 @@
 ## Unreleased
 
 - Set `HAYASE_NC_TENSOR_PREFILL=1` before launch to speed up long prompts on GB10 with Mistral 5 Nano. This option rounds activations to BF16 for Tensor Core operations and can change generated text. It is off by default.
+- Set `HAYASE_NC_LOW_BIT_DECODE=1` to speed up generation on GB10 with Mistral 5 Nano. This keeps extra low-bit copies of selected weights in memory and can change generated text. It is off by default.
 
 - On GB10, Mistral 5 Nano processes long prompts faster by batching token embeddings, keeping the last token in a full batch, and reusing inputs and expert weights. Attention heads share reads from the key and value caches. Recurrent layers share normalization factors across channels, and MTP prepares prompt tokens in batches. Prompt processing and generation reuse decoded FP4 values while preserving bitwise results.
 - Mistral 5 Nano uses less memory for recurrent, feed-forward, and vocabulary weights. The loader verifies that every weight is preserved. Decoding compressed weights now takes less time during generation. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
