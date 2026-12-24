@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- Mistral 5 Nano processes prompts that exactly fill a batch without splitting off the last token, reducing time to first token on GB10.
+- Mistral 5 Nano processes prompts that exactly fill a batch without splitting off the last token, reducing time to first token on GB10. Long prompts also benefit from more efficient weight reads.
 
 - Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available. Q8_0 improves DFlash-2 candidate selection and uses dedicated kernels and CUDA Graphs to verify 16-token blocks faster.
 

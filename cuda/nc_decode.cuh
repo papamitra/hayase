@@ -1051,9 +1051,13 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
         #pragma unroll
         for(int k=0;k<8;k++)v[k]=uncenter(v[k],off,k);
     }
-    auto out=reinterpret_cast<unsigned*>(pages[row/rows].logits)+(row%rows)*(K/2)+j*128+lane;
+    // Pack the same BF16 pair from four adjacent rows into one uint4.
+    // The projection still visits each row's columns in their original order.
+    static_assert(rows%4==0);
+    auto out=reinterpret_cast<unsigned*>(pages[row/rows].logits)
+             +(row%rows/4)*(K*2)+(j*128+lane)*4+row%4;
     #pragma unroll
-    for(int u=0;u<4;u++)out[u*32]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
+    for(int u=0;u<4;u++)out[u*128]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
 }
 __global__ void stage_input(const float* x,Scratch* pages){
     // Interleave four tokens so each lane can load their inputs as one float4.
@@ -1071,7 +1075,7 @@ __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float
     int lane=threadIdx.x%32,warp=blockIdx.x*4+threadIdx.x/32;
     int local=warp%(chunk*32),base=(warp/(chunk*32)*chunk+local/4%chunk)*16;
     int start=local/(chunk*4)*32+local%4*8;
-    auto w=reinterpret_cast<const unsigned*>(pages[base/page_rows<K>].logits)+(base%page_rows<K>)*(K/2)+lane;
+    auto w=reinterpret_cast<const uint4*>(pages[base/page_rows<K>].logits)+(base%page_rows<K>/4)*(K/2)+lane;
     float sums[16][8]={};
     // Each input page holds four consecutive 256-column tiles.
     #pragma unroll 1
@@ -1082,12 +1086,16 @@ __global__ void wide_projection(const Scratch* pages,const Scratch* inputs,float
             if constexpr(K%1024)if(j>=K/256)break;
             float v[16][8];
             #pragma unroll
-            for(int r=0;r<16;r++){
+            for(int r=0;r<16;r+=4){
                 #pragma unroll
                 for(int u=0;u<4;u++){
-                    unsigned pair=w[r*(K/2)+j*128+u*32];
-                    v[r][u*2]=__uint_as_float(pair<<16);
-                    v[r][u*2+1]=__uint_as_float(pair&0xffff0000);
+                    uint4 four=w[r/4*(K/2)+j*128+u*32];
+                    #pragma unroll
+                    for(int h=0;h<4;h++){
+                        unsigned pair=reinterpret_cast<unsigned*>(&four)[h];
+                        v[r+h][u*2]=__uint_as_float(pair<<16);
+                        v[r+h][u*2+1]=__uint_as_float(pair&0xffff0000);
+                    }
                 }
             }
             auto x=reinterpret_cast<const float4*>(inputs[page].logits)+part*16384+start*64+lane;
