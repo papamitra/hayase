@@ -1958,9 +1958,11 @@ __global__ void map_token(unsigned* ids,unsigned i,const unsigned* list) {
     ids[i]=ids[3+i]=list[ids[i]];
 }
 void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s) {
+    // On the second draft h aliases x, the normalized output of the first.
+    // Consume it before the embedding overwrites x.
+    plain_norm<<<1,256>>>(h,m->norm_h,s->ffn+3072);
     nc::embed<1><<<12,32>>>(embed,id,s->x);
     plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
-    plain_norm<<<1,256>>>(h,m->norm_h,s->ffn+3072);
     mv<3072,6144>(m->linear,s->ffn,m->draft);
 }
 template<int N> void verify_logits(const B* head,Scratch* s) {
@@ -2017,7 +2019,7 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
     recent<<<1,1>>>(m->list,pos+1,ids);
     shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);
     for(unsigned i=0;i<depth;i++) {
-        mtp_input(m,embed,ids+i,i?m->draft:m->last,s);
+        mtp_input(m,embed,ids+i,i?s->x:m->last,s);
         plain_norm<<<1,256>>>(m->draft,m->feed.scale,s->skip);
         if(int err=mixer<1>(&m->mixer,&no_edit,s,m->draft,m->cache,pos+i)) return err;
         if(int err=feed<1>(&m->feed,&no_edit,s,m->draft)) return err;
