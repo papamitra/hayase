@@ -783,7 +783,7 @@ __device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* fl
     decode_tile(w+b*96+l,w,flags[b],l,v);
 }
 
-// Recurrent input weights only. Each warp reads four 256-value tiles
+// Recurrent inputs and output vocabulary. Each warp reads four 256-value tiles
 // from eleven planes of 32 words. Each lane packs 8 BF16 values per tile
 // into 88 bits (sign, 3 exponent bits, mantissa). The two words per tile
 // following the planes hold a base and up to seven exception indices.
@@ -1011,32 +1011,6 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     const unsigned* flags=Eleven?nullptr:w+count*K/8*3;
     int dest=row;
     if constexpr(Selected) row=ids[row];
-    constexpr bool bulk=N==262144 && Batch<=3;
-    __shared__ __align__(128) unsigned rows[4][bulk ? K/256*96 : 1];
-    __shared__ unsigned long long barriers[4];
-    int warp=threadIdx.x/32;
-    // Fetch all twelve tile descriptors before waiting on the TMA row.
-    unsigned metadata=0;
-    if constexpr(bulk && Batch==3) {
-        static_assert(K==3072);
-        if(l<12)metadata=flags[row*12+l];
-    }
-    if constexpr(bulk) {
-        unsigned bar=__cvta_generic_to_shared(barriers+warp);
-        constexpr unsigned bytes=K/256*384;
-        if(!l) {
-            unsigned addr=__cvta_generic_to_shared(rows[warp]);
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1; fence.proxy.async.shared::cta;"
-                         :: "r"(bar) : "memory");
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(bar),"r"(bytes) : "memory");
-            asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                         :: "r"(addr),"l"(w+row*(K/256*96)),"r"(bytes),"r"(bar) : "memory");
-        }
-        __syncwarp();
-        asm volatile("{ .reg .pred p; wait_row: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0; @!p bra wait_row; }"
-                     :: "r"(bar) : "memory");
-    }
     auto bias=[&](int tile) {
         if constexpr(Centered) return reinterpret_cast<const uint2*>(offsets)[tile*32+l];
         else return uint2{};
@@ -1064,7 +1038,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
                 }
             }
         }
-    }else if constexpr(Batch<=3 && K%1024==0 && !bulk) {
+    }else if constexpr(Batch<=3 && K%1024==0) {
         constexpr int P=4,T=K/256;
         unsigned a[P],c[P],d[P],tag[P],extra[P];
         auto fetch=[&](int i,int j){
@@ -1098,10 +1072,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
         for(int j=0;j<K/256;j++) {
             int b=row*(K/256)+j;
             float v[8];
-            if constexpr(bulk && Batch==3)
-                decode_tile(rows[warp]+j*96+l,w,__shfl_sync(~0u,metadata,j),l,v);
-            else if constexpr(bulk) decode_tile(rows[warp]+j*96+l,w,flags[b],l,v);
-            else if constexpr(Eleven) unpack11(w,count*(K/256),b,l,v);
+            if constexpr(Eleven) unpack11(w,count*(K/256),b,l,v);
             else unpack_tile(w,flags,b,l,v);
             auto off=bias(j);
             #pragma unroll
@@ -1838,7 +1809,7 @@ extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Ed
 extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,
                           nc::Scratch* s,float* streams,unsigned* token) {
     nc::read_streams<<<1,256>>>(streams,read,scale,s->x);
-    nc::mv<262144,3072>(head,s->x,s->logits);
+    nc::batch_mv<1,262144,3072,true>(head,s->x,s->logits);
     nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
     nc::argmax<true><<<1,256>>>(s->logits,token,s->partial);
     return cudaGetLastError();
@@ -1966,7 +1937,7 @@ void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scr
     mv<3072,6144>(m->linear,s->ffn,m->draft);
 }
 template<int N> void verify_logits(const B* head,Scratch* s) {
-    batch_mv<N,262144,3072>(head,s->x,s->logits);
+    batch_mv<N,262144,3072,true>(head,s->x,s->logits);
 }
 }
 // Prompt states are already known. Pair each embedding with the preceding
@@ -2024,7 +1995,7 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
         if(int err=mixer<1>(&m->mixer,&no_edit,s,m->draft,m->cache,pos+i)) return err;
         if(int err=feed<1>(&m->feed,&no_edit,s,m->draft)) return err;
         plain_norm<<<1,256>>>(m->draft,m->norm,s->x);
-        packed_dense<1,262144,3072,false,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
+        packed_dense<1,262144,3072,false,true,false,ProjectionGroup::Single,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
         if(auto err=cudaMemsetAsync(s->partial+rows/1024,0,4*(256-rows/1024))) return err;
         nc::argmax<false><<<rows/1024,256>>>(s->logits,s->partial,nullptr);
         nc::argmax<true><<<1,256>>>(s->logits,ids+i+1,s->partial);

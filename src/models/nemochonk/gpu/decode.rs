@@ -287,7 +287,7 @@ impl Loader {
             write: self.bf(&format!("{p}_connection.writer.write_logit"), &[3])?,
         })
     }
-    fn recurrent_input(&mut self, key: &str, rows: usize) -> Result<Ptr> {
+    fn packed11(&mut self, key: &str, rows: usize) -> Result<Ptr> {
         let tiles = rows * 12;
         // 88 words of payload, two of metadata, at most 40 for exceptions.
         // The tail starts after two counters padded to a 32-byte boundary.
@@ -298,13 +298,13 @@ impl Loader {
             return self.alloc(worst);
         }
         self.bf(key, &shape)?;
-        let raw = self.buffers.pop().ok_or("missing recurrent input buffer")?;
+        let raw = self.buffers.pop().ok_or("missing BF16 input buffer")?;
         self.bytes -= raw.1;
         let staging = Buffer::new(worst)?;
         let mut result = [0u32; 2];
         ok(unsafe { nc_encode11(raw.0, staging.0, rows.try_into()?, result.as_mut_ptr()) })?;
         if result[1] != 0 || result[0] as usize > tiles * 40 {
-            return Err(format!("invalid recurrent input packing for {key}").into());
+            return Err(format!("invalid 11-bit packing for {key}").into());
         }
         drop(raw);
         let size = (tiles * 90 + 8 + result[0] as usize) * 4;
@@ -317,7 +317,7 @@ impl Loader {
         let mut input = |name: &str, recurrent_rows, attention_rows| {
             let key = format!("{p}.{name}.weight");
             if gdp {
-                self.recurrent_input(&key, recurrent_rows)
+                self.packed11(&key, recurrent_rows)
             } else {
                 self.packed(&key, &[attention_rows, 3072])
             }
@@ -340,9 +340,9 @@ impl Loader {
             m.cq = self.bf(&format!("{p}.q_conv1d.weight"), &[3072, 4])?;
             m.ck = self.bf(&format!("{p}.k_conv1d.weight"), &[9216, 4])?;
             m.cv = self.bf(&format!("{p}.v_conv1d.weight"), &[4608, 4])?;
-            m.gate = self.recurrent_input(&format!("{p}.wo_gate.weight"), 1536)?;
-            m.beta = self.recurrent_input(&format!("{p}.w_beta.weight"), 72)?;
-            m.decay = self.recurrent_input(&format!("{p}.w_decay.weight"), 24)?;
+            m.gate = self.packed11(&format!("{p}.wo_gate.weight"), 1536)?;
+            m.beta = self.packed11(&format!("{p}.w_beta.weight"), 72)?;
+            m.decay = self.packed11(&format!("{p}.w_decay.weight"), 24)?;
             m.a = self.bf(&format!("{p}.decay.A_log"), &[24])?;
             m.bias = self.bf(&format!("{p}.decay.dt_bias"), &[24])?;
             m.norm = self.bf(&format!("{p}.o_norm.weight"), &[1536])?;
@@ -449,7 +449,7 @@ impl Loader {
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
             norm: self.bf("norm.weight", &[3072])?,
-            head: self.packed("output.weight", &[262144, 3072])?,
+            head: self.packed11("output.weight", 262144)?,
             _buffers: std::mem::take(&mut self.buffers),
         })
     }
