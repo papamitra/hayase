@@ -550,49 +550,67 @@ __global__ void prompt_dot(const float* cache,Scratch* s,unsigned pos){
     float sum=fold(dot);
     if(j+lane/16<count)s->logits[(lane%16)*2048+j+lane/16]=sum/16.f;
 }
-template<int Heads>
+// Share each selected value across heads. Keep softmax normalization over
+// the complete selection and stage only the current slice of its scores.
+// Chunk boundaries never split the accumulator or change the key order.
+template<int Heads,int Chunk>
 __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
+    static_assert(Chunk%256==0 && 2048%Chunk==0);
     s+=blockIdx.y;
     unsigned sibling=gridDim.y==3 && blockIdx.y==2 && s->sibling;
     unsigned count=(pos==~0u?s->position:pos+blockIdx.y)+1-sibling;
     const unsigned* selected=(count>2048 || sibling)?s->selected:nullptr;
     count=min(count,2048u);
-
-    float* y=s->attention;
-    // Each query head keeps its own softmax and FP32 sum. A single
-    // selected value row feeds all heads in the block in the same order.
-    __shared__ unsigned keys[2048];
-    __shared__ float scores[Heads][2048];
+    __shared__ unsigned keys[Chunk];
+    __shared__ float scores[Heads][Chunk];
     __shared__ float partial[8];
     unsigned i=threadIdx.x, head=blockIdx.x*Heads;
-    float denom[Heads],out[Heads]={};
-    for(unsigned j=i;j<count;j+=256)keys[j]=selected?selected[j]:j;
+    float denom[Heads],out[Heads]={},prob[Heads][8];
     #pragma unroll
     for(int h=0;h<Heads;h++){
         const float* raw=s->logits+(head+h)*2048;
         float maxval=-CUDART_INF_F;
-        for(unsigned j=i;j<count;j+=256)maxval=fmaxf(maxval,raw[j]);
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            float x=i+j*256<count?raw[i+j*256]:-CUDART_INF_F;
+            prob[h][j]=x;
+            maxval=fmaxf(maxval,x);
+        }
         for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(~0u,maxval,d));
         if(i%32==0) partial[i/32]=maxval;
         __syncthreads();
         for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
         float sum=0;
-        for(unsigned j=i;j<count;j+=256) {
-            float p=expf(raw[j]-maxval);
-            scores[h][j]=p;sum+=p;
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            float p=expf(prob[h][j]-maxval);
+            prob[h][j]=p;
+            if(i+j*256<count) sum+=p;
         }
         denom[h]=block_sum(sum);
         if(h+1<Heads)__syncthreads();
     }
-    #pragma unroll 16
-    for(unsigned j=0;j<count;++j) {
-        float value=cache[keys[j]*512+256+i];
+    #pragma unroll
+    for(int base=0;base<2048;base+=Chunk){
+        if(base>=count)break;
+        if(base)__syncthreads();
         #pragma unroll
-        for(int h=0;h<Heads;h++)out[h]+=scores[h][j]*value;
+        for(int j=0;j<Chunk;j+=256){
+            if(base+j+i<count)keys[j+i]=selected?selected[base+j+i]:base+j+i;
+            #pragma unroll
+            for(int h=0;h<Heads;h++) scores[h][j+i]=prob[h][(base+j)/256];
+        }
+        __syncthreads();
+        unsigned end=min(count-base,unsigned(Chunk));
+        #pragma unroll 16
+        for(unsigned j=0;j<end;j++){
+            float v=cache[keys[j]*512+256+i];
+            #pragma unroll
+            for(int h=0;h<Heads;h++)out[h]+=scores[h][j]*v;
+        }
     }
-    for(int h=0;h<Heads;h++)y[(head+h)*256+i]=out[h]/denom[h];
+    for(int h=0;h<Heads;h++)s->attention[(head+h)*256+i]=out[h]/denom[h];
 }
-
 template<bool Final>
 __global__ void argmax(const float* logits,unsigned* token,const unsigned* partial) {
     __shared__ float best[256];
@@ -1337,8 +1355,8 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         if constexpr(Batch>=32)
             prompt_dot<<<dim3(Batch,(tiles+1)/2),256>>>(memory,s,pos);
         else attention_dot<8><<<dim3(tiles,2,Batch),256>>>(memory,s,pos);
-        constexpr int value_heads=Batch>=32?2:1;
-        attend<value_heads><<<dim3(16/value_heads,Batch),256>>>(memory,s,pos);
+        if constexpr(Batch>=32)attend<8,512><<<dim3(2,Batch),256>>>(memory,s,pos);
+        else attend<2,2048><<<dim3(8,Batch),256>>>(memory,s,pos);
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
