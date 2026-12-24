@@ -724,9 +724,14 @@ mod tests {
         engine.graphs = Some([None, None]);
         let mut checkpoints = Checkpoints::new(&engine);
         assert_eq!(checkpoints.recent.len(), 2);
+        const SPLIT_LAST: Option<usize> = Some(usize::MAX);
         let mut run = |ids: &[u32], expected: Option<usize>| -> Result<_> {
             let start = std::time::Instant::now();
-            if let Some(hit) = expected {
+            if expected == SPLIT_LAST {
+                engine.reset_chat()?;
+                engine.prompt_until(&ids[..ids.len() - 1], false, || false)?;
+                engine.step(ids.last().copied(), true)?;
+            } else if let Some(hit) = expected {
                 let n = checkpoints.prepare(&mut engine, ids, boundary, &[], || false)?;
                 assert_eq!(n, hit);
             } else {
@@ -751,6 +756,14 @@ mod tests {
                 output,
             ))
         };
+        // A full tile must predict exactly as if the last token were
+        // processed separately, including the next MTP verification steps.
+        for n in [4, 16, 32, 512, 4096] {
+            let ids: Vec<_> = a.iter().copied().cycle().take(n).collect();
+            let full = run(&ids, None)?;
+            let split = run(&ids, SPLIT_LAST)?;
+            assert!(full == split, "prompt length {n}");
+        }
         let cold = run(&a, None)?;
         let cold_b = run(&b, None)?;
         assert!(cold == run(&a, Some(0))?);

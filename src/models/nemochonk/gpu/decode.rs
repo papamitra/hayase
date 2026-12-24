@@ -644,12 +644,27 @@ impl Session {
             if width > self.token.1 / 4 {
                 continue;
             }
-            while ids.len() >= width + usize::from(predict) {
+            while ids.len() >= width {
                 if cancelled() {
                     return Err("cancelled".into());
                 }
                 self.prompt_batch(&ids[..width], &cancelled)?;
                 ids = &ids[width..];
+                if predict && ids.is_empty() {
+                    // The batch already updated the recurrent and MTP state. Project
+                    // the last residual directly instead of splitting off a token.
+                    let m = &self.model;
+                    return ok(unsafe {
+                        nc_finish(
+                            m.read,
+                            m.norm,
+                            m.head,
+                            self.scratch.0,
+                            self.streams.0.byte_add((width - 1) * 9216 * 4),
+                            self.token.0,
+                        )
+                    });
+                }
             }
         }
         for (i, id) in ids.iter().enumerate() {
