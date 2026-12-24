@@ -94,7 +94,7 @@ unsafe extern "C" {
     fn nc_clear_branch(s: Ptr) -> i32;
     fn nc_start(table: Ptr, token: Ptr, streams: Ptr) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
-    fn nc_encode11(src: Ptr, dst: Ptr, n: i32, result: *mut u32) -> i32;
+    fn nc_encode11(src: Ptr, dst: Ptr, tiles: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
     fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
     fn nc_finish(read: Ptr, norm: Ptr, head: Ptr, s: Ptr, streams: Ptr, token: Ptr) -> i32;
@@ -198,21 +198,12 @@ impl Loader {
         Ok(dst)
     }
     fn packed(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
-        self.packed_columns(key, shape, null_mut())
-    }
-    fn packed_columns(&mut self, key: &str, shape: &[usize], offsets: Ptr) -> Result<Ptr> {
         let count = shape.iter().product::<usize>();
         let size = 2 * count + 4 * (count / 256 + 1);
         let dst = self.alloc(size)?;
         self.copy(key, "BF16", shape, dst, 0)?;
         if !self.upload {
             return Ok(dst);
-        }
-        if !offsets.is_null() {
-            if !matches!(shape, [3072, 4096 | 12288]) {
-                return Err("unexpected W2 size".into());
-            }
-            ok(unsafe { nc_center_columns(dst, offsets, shape[1] as u32) })?;
         }
         let staging = self.buffers.pop().unwrap();
         self.bytes -= size;
@@ -288,11 +279,20 @@ impl Loader {
         })
     }
     fn packed11(&mut self, key: &str, rows: usize) -> Result<Ptr> {
-        let tiles = rows * 12;
+        self.packed11_matrix(key, [rows, 3072], null_mut())
+    }
+    fn packed11_matrix(&mut self, key: &str, shape: [usize; 2], offsets: Ptr) -> Result<Ptr> {
+        if !offsets.is_null() && !matches!(shape, [3072, 4096 | 12288]) {
+            return Err("unexpected W2 size".into());
+        }
+        if shape[1] % 1024 != 0 {
+            return Err("unsupported 11-bit matrix width".into());
+        }
+        let tiles = shape[0] * shape[1] / 256;
         // 88 words of payload, two of metadata, at most 40 for exceptions.
         // The tail starts after two counters padded to a 32-byte boundary.
         let worst = (tiles * 130 + 8) * 4;
-        let shape = [rows, 3072];
+
         if !self.upload {
             self.copy(key, "BF16", &shape, null_mut(), 0)?;
             return self.alloc(worst);
@@ -300,9 +300,12 @@ impl Loader {
         self.bf(key, &shape)?;
         let raw = self.buffers.pop().ok_or("missing BF16 input buffer")?;
         self.bytes -= raw.1;
+        if !offsets.is_null() {
+            ok(unsafe { nc_center_columns(raw.0, offsets, shape[1] as u32) })?;
+        }
         let staging = Buffer::new(worst)?;
         let mut result = [0u32; 2];
-        ok(unsafe { nc_encode11(raw.0, staging.0, rows.try_into()?, result.as_mut_ptr()) })?;
+        ok(unsafe { nc_encode11(raw.0, staging.0, tiles.try_into()?, result.as_mut_ptr()) })?;
         if result[1] != 0 || result[0] as usize > tiles * 40 {
             return Err(format!("invalid 11-bit packing for {key}").into());
         }
@@ -369,10 +372,10 @@ impl Loader {
         let mut f = Feed {
             offsets,
             residual: self.connection(&format!("{p}.ffn"))?,
-            input: self.packed(&format!("{p}.{name}.w1.weight"), &[width, 3072])?,
-            output: self.packed_columns(
+            input: self.packed11(&format!("{p}.{name}.w1.weight"), width)?,
+            output: self.packed11_matrix(
                 &format!("{p}.{name}.w2.weight"),
-                &[3072, width],
+                [3072, width],
                 offsets,
             )?,
             ..Feed::default()
@@ -1152,7 +1155,7 @@ mod tests {
         let tiles = words.len() / 256;
         let dst = Buffer::new((tiles * 130 + 8) * 4)?;
         let mut result = [0; 2];
-        ok(unsafe { nc_encode11(src.0, dst.0, (tiles / 12).try_into()?, result.as_mut_ptr()) })?;
+        ok(unsafe { nc_encode11(src.0, dst.0, tiles.try_into()?, result.as_mut_ptr()) })?;
         assert_eq!(result[1], 0);
         assert!(result[0] as usize <= tiles * 40);
         Ok(())
@@ -1205,8 +1208,12 @@ mod tests {
         data.put(0, &bytes)?;
         let offsets = Buffer::new(width)?;
         ok(unsafe { nc_center_columns(data.0, offsets.0, width as u32) })?;
-        let packed = Loader::compact(&data, count)?;
-        assert!(packed.1 < bytes.len());
+        let tiles = count / 256;
+        let packed = Buffer::new((tiles * 130 + 8) * 4)?;
+        let mut result = [0; 2];
+        ok(unsafe { nc_encode11(data.0, packed.0, tiles.try_into()?, result.as_mut_ptr()) })?;
+        assert_eq!(result[1], 0);
+        assert!((tiles * 90 + 8 + result[0] as usize) * 4 < bytes.len());
         let out = Buffer::new(count * 4)?;
         ok(unsafe { nc_unpack_test(packed.0, out.0, count as i32, offsets.0, width as i32) })?;
         for (i, word) in out.words()?.into_iter().enumerate() {

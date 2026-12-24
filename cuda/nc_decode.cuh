@@ -783,7 +783,7 @@ __device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* fl
     decode_tile(w+b*96+l,w,flags[b],l,v);
 }
 
-// Recurrent inputs and output vocabulary. Each warp reads four 256-value tiles
+// Recurrent inputs, FFN projections and output vocabulary. Each warp reads four 256-value tiles
 // from eleven planes of 32 words. Each lane packs 8 BF16 values per tile
 // into 88 bits (sign, 3 exponent bits, mantissa). The two words per tile
 // following the planes hold a base and up to seven exception indices.
@@ -893,8 +893,8 @@ __global__ void check11(const unsigned short* src,unsigned* dst,int tiles){
         if((b<<16)!=__float_as_uint(v[k]))atomicAdd(dst+tiles*90+1,1u);
     }
 }
-extern "C" int nc_encode11(const unsigned short* src,unsigned* dst,int n,unsigned* result){
-    int tiles=n*12;
+extern "C" int nc_encode11(const unsigned short* src,unsigned* dst,int tiles,unsigned* result){
+    if(tiles<=0 || tiles%4)return cudaErrorInvalidValue;
     if(auto err=cudaMemset(dst+tiles*90,0,8))return err;
     pack11<<<(tiles+15)/16,128>>>(src,dst,tiles);
     if(auto err=cudaGetLastError())return err;
@@ -921,7 +921,8 @@ __device__ __forceinline__ float uncenter(float v,uint2 offsets,int k) {
 __global__ void unpack_test(const unsigned* data,unsigned* out,int count,const uint2* offsets,int width) {
     int tile=blockIdx.x,lane=threadIdx.x;
     float v[8];
-    unpack_tile(data,data+count/8*3,tile,lane,v);
+    if(offsets)unpack11(data,count/256,tile,lane,v);
+    else unpack_tile(data,data+count/8*3,tile,lane,v);
     for(int j=0;j<8;j++){
         if(offsets) v[j]=uncenter(v[j],offsets[(tile%(width/256))*32+lane],j);
         out[tile*256+j*32+lane]=__float_as_uint(v[j]);
@@ -938,7 +939,7 @@ struct Projections {
     const B *k,*v,*gate,*beta,*decay;
     Scratch* state;
 };
-template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single,bool Eleven=Fuse==ProjectionGroup::GDP>
+template<int Batch,int N,int K,bool Sigmoid=false,bool Selected=false,bool Centered=false,ProjectionGroup Fuse=ProjectionGroup::Single,bool Eleven=Centered||Fuse==ProjectionGroup::GDP>
 __global__ void packed_dense(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr,const unsigned char* offsets=nullptr,Projections group={}) {
     static_assert(K%256==0 && N%4==0);
     constexpr int stride=sizeof(Scratch)/sizeof(float);
@@ -1019,20 +1020,23 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     // Issue loads for the next group before unpacking this one. Resolve
     // exception addresses early, without changing the FP32 accumulation order.
     if constexpr(Eleven && Batch<=3){
-        static_assert(K==3072);
+        static_assert(K%1024==0);
+        constexpr int T=K/256;
         Block11 tiles[4];
         #pragma unroll
-        for(int i=0;i<4;i++)tiles[i]=load11(w,count*12,row*12+i,l);
+        for(int i=0;i<4;i++)tiles[i]=load11(w,count*T,row*T+i,l);
         #pragma unroll 1
-        for(int j=0;j<12;j+=4){
+        for(int j=0;j<T;j+=4){
             #pragma unroll
             for(int i=0;i<4;i++){
                 auto a=tiles[i];
-                if(j<8)tiles[i]=load11(w,count*12,row*12+j+4+i,l);
+                if(j+4<T)tiles[i]=load11(w,count*T,row*T+j+4+i,l);
                 float v[8];
                 decode11(w,i,l,a,v);
+                auto off=bias(j+i);
                 #pragma unroll
                 for(int k=0;k<8;k++){
+                    if constexpr(Centered) v[k]=uncenter(v[k],off,k);
                     #pragma unroll
                     for(int t=0;t<Batch;t++)sums[t]=fmaf(v[k],x[t*stride+(j+i)*256+k*32+l],sums[t]);
                 }
@@ -1247,8 +1251,8 @@ void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
 }
 template<int Hidden>
 void prepare_feed(const Feed* f,Scratch* pages){
-    expand_projection<Hidden><<<Hidden,384>>>((const unsigned*)f->in,pages);
-    expand_projection<3072,Hidden,true><<<dim3(3072,Hidden/4096),512>>>(
+    expand_projection<Hidden,3072,false,true><<<Hidden,384>>>((const unsigned*)f->in,pages);
+    expand_projection<3072,Hidden,true,true><<<dim3(3072,Hidden/4096),512>>>(
         (const unsigned*)f->out,pages+Hidden/128,f->offsets);
 }
 template<int Hidden>
@@ -1509,7 +1513,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         }
         if constexpr(Batch==256)wide_feed<4096>(s,pages);
         else {
-            batch_mv<Batch,4096,3072>(f->in,s->x,s->ffn);
+            batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(16,Batch),256>>>(s->ffn);
             packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }
@@ -1520,7 +1524,7 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
     } else {
         if constexpr(Batch==256)wide_feed<12288>(s,pages);
         else {
-            batch_mv<Batch,12288,3072>(f->in,s->x,s->ffn);
+            batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(48,Batch),256>>>(s->ffn);
             packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
         }

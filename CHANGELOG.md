@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- On GB10, Mistral 5 Nano groups prompt tokens in multiples of 256 and keeps the last token in a full batch. This reduces time to first token, especially for prompts just below a batch boundary. For long prompts, GPU threads reuse input data across output rows and share expert weights across more tokens. Both prompt processing and generation reuse decoded FP4 values to reduce latency while preserving bitwise results. Recurrent input and vocabulary output weights now use less memory and are checked bit for bit against the original BF16 weights at load time. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
+- On GB10, Mistral 5 Nano groups prompt tokens in multiples of 256 and keeps the last token in a full batch. This reduces time to first token, especially for prompts just below a batch boundary. For long prompts, GPU threads reuse input data across output rows and share expert weights across more tokens. Both prompt processing and generation reuse decoded FP4 values to reduce latency while preserving bitwise results. Lossless packing reduces memory use for recurrent inputs, feed-forward layers, and the vocabulary output. The loader checks that the packed values round-trip exactly. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
 
 - Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available. Q8_0 improves DFlash-2 candidate selection and uses dedicated kernels and CUDA Graphs to verify 16-token blocks faster.
 
