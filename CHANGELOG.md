@@ -5,7 +5,7 @@
 ## Unreleased
 
 - On GB10, Mistral 5 Nano processes long prompts faster by batching token embeddings, keeping the last token in a full batch, and reusing inputs and expert weights. Attention heads share reads from the key and value caches. Recurrent layers share normalization factors across channels, and MTP prepares prompt tokens in batches. Prompt processing and generation reuse decoded FP4 values while preserving bitwise results.
-- Mistral 5 Nano uses less memory for recurrent, feed-forward, and vocabulary weights. The loader verifies lossless packing. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
+- Mistral 5 Nano uses less memory for recurrent, feed-forward, and vocabulary weights. The loader verifies that every weight is preserved. Decoding compressed weights now takes less time during generation. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
 
 - Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available. Q8_0 improves DFlash-2 candidate selection and uses dedicated kernels and CUDA Graphs to verify 16-token blocks faster.
 

@@ -807,8 +807,10 @@ __device__ __forceinline__ void unpack_tile(const unsigned* w,const unsigned* fl
 // Recurrent inputs, FFN projections and output vocabulary. Each warp reads four 256-value tiles
 // from eleven planes of 32 words. Each lane packs 8 BF16 values per tile
 // into 88 bits (sign, 3 exponent bits, mantissa). The two words per tile
-// following the planes hold a base and up to seven exception indices.
-// Bit 7 switches to an optional tail offset, relative to the matrix start.
+// following the planes encode one of three lossless correction formats:
+// 0xxxxxxx: base, eight 3-bit positions in lane order, 32-bit lane mask.
+// 1xxxxxxx (nonzero base): base and seven explicit byte indices.
+// 10000000: base in the next byte and a tail offset in the second word.
 __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
     int l=threadIdx.x%32,g=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     if(g>=tiles/4)return;
@@ -838,17 +840,19 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
         }
         int n=__reduce_add_sync(~0u,__popc(mask));
         unsigned long long tag=base;
-        if(!base||n>7){
+        unsigned active=__ballot_sync(~0u,mask!=0);
+        bool collision=__popc(active)!=n;
+        if(!base||n>8||(n==8&&collision)){
             unsigned off=0;
             if(!l)off=atomicAdd(dst+tiles*90,base?8:40)+tiles*90+8;
             off=__shfl_sync(~0u,off,0);
             if(off+(base?8:40)>tiles*130+8)return;
             if(!base)dst[off+l]=ex;
             reinterpret_cast<unsigned char*>(dst+off+(base?0:32))[l]=mask;
-            tag|=128ull|((unsigned long long)off<<32);
-        }else if(n==0)tag|=128;
-        else{
-            // Repeat the last exception to fill unused slots (mask uses OR).
+            tag=128ull|(base<<8)|((unsigned long long)off<<32);
+        }else if(collision){
+            // Repeat the last index for unused slots. The decoder ORs them.
+            tag|=128;
             unsigned ix=0;
             for(int m=1;m<=7;m++){
                 if(m<=n){
@@ -858,6 +862,11 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
                 }
                 tag|=(unsigned long long)ix<<(8*m);
             }
+        }else{
+            unsigned rank=__popc(active&((1u<<l)-1));
+            unsigned pack=mask?unsigned(__ffs(mask)-1)<<(3*rank):0;
+            tag|=(unsigned long long)active<<32;
+            tag|=__reduce_or_sync(~0u,pack)<<8;
         }
         if(!l)reinterpret_cast<unsigned long long*>(dst+tiles*88)[t]=tag;
     }
@@ -873,16 +882,20 @@ __device__ __forceinline__ Block11 load11(const unsigned* w,int tiles,int t,int 
 __device__ __forceinline__ void decode11(const unsigned* w,int i,int l,Block11 tile,float (&v)[8]) {
     unsigned base=tile.tag.x&127,patch[2]={tile.tag.x,tile.tag.y};
     unsigned A=tile.a,C=tile.b,D=tile.c,D4=tile.d;
-    unsigned mask=0;
-    #pragma unroll
-    for(int m=1;m<=7;m++){
-        unsigned ix=patch[m/4]>>(8*(m%4));
-        if((ix&31)==l)mask|=1u<<((ix>>5)&7);
-    }
+    unsigned active=tile.tag.y;
+    unsigned rank=__popc(active&((1u<<l)-1));
+    unsigned mask=((active>>l)&1u)<<((tile.tag.x>>(8+3*min(rank,7u)))&7);
     unsigned ex=0;
     if(patch[0]&128){
         mask=0;
-        if(patch[1]) {
+        if(base){
+            #pragma unroll
+            for(int m=1;m<=7;m++){
+                unsigned ix=patch[m/4]>>(8*(m%4));
+                if((ix&31)==l)mask|=1u<<((ix>>5)&7);
+            }
+        }else{
+            base=patch[0]>>8;
             if(base)mask=reinterpret_cast<const unsigned char*>(w+patch[1])[l];
             else {
                 const auto *ptr=w+patch[1];

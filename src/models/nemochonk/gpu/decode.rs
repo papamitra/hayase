@@ -1155,13 +1155,19 @@ mod tests {
     #[ignore = "requires GB10"]
     fn nc_recurrent_roundtrip() -> Result<()> {
         // Include all BF16 patterns, both signs of zero, exponent extremes,
-        // and the transition from inline exception indices to a bitmap.
+        // and the inline and external exceptions with and without lane collisions.
         let mut words: Vec<_> = (0..=u16::MAX).collect();
         for start in 0..256 {
-            for count in 0..=8 {
+            for count in 0..=9 {
                 let mut tile = [0x3c00u16; 256];
                 for k in 0..count {
                     tile[(start + k * 37) % 256] = 0xb800;
+                }
+                words.extend(tile);
+                // Stride 32 puts the first eight corrections in one lane.
+                let mut tile = [0x3c00u16; 256];
+                for k in 0..count {
+                    tile[(start + k * 32 + k / 8) % 256] = 0xb800;
                 }
                 words.extend(tile);
             }
