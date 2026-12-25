@@ -386,9 +386,6 @@ fn nc_shared_decode_rows() {
 impl Session {
     pub(super) fn report_weight_reads(&self, emitted: usize, seconds: f64, skipped: Option<u64>) {
         let model = &self.model;
-        if !model.screen.is_null() {
-            return;
-        }
         let size = |p: Ptr| {
             if p.is_null() {
                 0
@@ -397,12 +394,21 @@ impl Session {
             }
         };
         let mixer = |m: &Mixer| {
+            if !m.low[0].is_null() {
+                return size(m.o) + m.low.iter().copied().map(size).sum::<usize>();
+            }
             [m.q, m.k, m.v, m.o, m.gate, m.beta, m.decay]
                 .map(size)
                 .iter()
                 .sum::<usize>()
         };
         let feed = |f: &Feed| {
+            if !f.low_in.is_null() {
+                return [f.low_in, f.low_out, f.router, f.down, f.up]
+                    .map(size)
+                    .iter()
+                    .sum::<usize>();
+            }
             [f.input, f.output, f.router, f.down, f.up, f.offsets]
                 .map(size)
                 .iter()
@@ -435,7 +441,14 @@ impl Session {
             draft += (size(m.linear) + size(m.mixer.k) + size(m.mixer.v)) * primes;
         }
         // The selected subset uses the mean encoded row size as an estimate.
-        let head = size(model.head) * calls
+        // Screening shares the Q2 matrix across the batch. Reranking reads
+        // a separate set of original rows for every verified position.
+        let target_head = if model.screen.is_null() {
+            size(model.head) * calls
+        } else {
+            size(model.screen) * calls + size(model.head) * 4096 / 262144 * positions
+        };
+        let head = target_head
             + size(model.head) * unsafe { nc_draft_rows() } as usize / 262144 * draft_steps;
         let bytes = fixed + experts + head + draft;
         let per = |n: usize| n as f64 / 1e9 / emitted as f64;
