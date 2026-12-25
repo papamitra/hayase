@@ -1319,7 +1319,7 @@ static_assert(input+3<=256);
 bool tensor_prefill(){
     static const bool enabled=[] {
         const char* v=std::getenv("HAYASE_NC_TENSOR_PREFILL");
-        return v && std::strcmp(v,"1")==0;
+        return !v || std::strcmp(v,"1")==0;
     }();
     return enabled;
 }

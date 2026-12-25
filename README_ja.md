@@ -16,10 +16,10 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 |---|---:|---:|---:|---:|
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75、通常配置) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
-| GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
+| GB10・Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
-**Mistral 5 Nanoの既定設定では、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
+Mistral 5 Nanoは既定で入力処理にBF16を使い、生成時に一部の重みを低ビット化して使う。生成内容は従来の設定と異なることがある。
 
 入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
 
@@ -39,7 +39,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
 
-入力処理を速めるには `HAYASE_NC_TENSOR_PREFILL=1`、生成を速めるには `HAYASE_NC_LOW_BIT_DECODE=1` を起動前に設定する。どちらも既定では無効で、生成内容が変わることがある。後者は低ビット化した重みを別に保持するため、追加のメモリが必要になる。
+従来の計算方法に戻すには、起動前に `HAYASE_NC_TENSOR_PREFILL=0` と `HAYASE_NC_LOW_BIT_DECODE=0` を設定する。個別に無効にすることもできる。後者を無効にすると、メモリ使用量が約2.1 GiB減る。
 
 Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
 

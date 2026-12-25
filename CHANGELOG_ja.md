@@ -6,8 +6,7 @@
 
 ## 0.5.6 (2026-12-25)
 
-- GB10のMistral 5 Nanoで長い入力の処理と生成を高速化し、重みのメモリ使用量を減らした。既定では重みの精度を維持する。
-- Mistral 5 Nanoで、入力処理にBF16を使う `HAYASE_NC_TENSOR_PREFILL=1` と、生成時に一部の重みを低ビット化して使う `HAYASE_NC_LOW_BIT_DECODE=1` を追加した。どちらも既定では無効で、有効にすると生成内容が変わることがある。後者は追加のメモリを使う。
+- GB10のMistral 5 Nanoで、入力処理にBF16、生成に一部の重みの低ビット版を使うようにした。長い入力の処理と生成が速くなる一方、生成内容が変わることがある。低ビット版の保持には約2.1 GiBのメモリを追加で使う。従来の計算方法に戻すには `HAYASE_NC_TENSOR_PREFILL=0` と `HAYASE_NC_LOW_BIT_DECODE=0` を設定する。
 - GB10のMuse-GlimmerでUnslothのQ8_0に対応し、DFlash-2による生成を最適化した。公式モデルと同じディレクトリにQ8_0があると優先して使う。NVFP4を使うには `HAYASE_MUSE_Q8_0=off` を指定する。
 - Mistral 5 NanoもMuse-Glimmerと同様に最大2件のリクエストを最長60秒間待機させる。HTTP 429の応答には理由と再試行までの待ち時間を含める。
 - Muse-GlimmerでSillyTavernの既定値 `frequency_penalty: 0`、`presence_penalty: 0`、`n: 1` を受け付けるようにした。ゼロ以外のペナルティと複数応答には未対応。

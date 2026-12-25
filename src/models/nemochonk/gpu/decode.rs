@@ -154,7 +154,7 @@ impl Loader {
             .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
             .collect::<Result<_>>()?;
         Ok(Self {
-            low_bit: std::env::var("HAYASE_NC_LOW_BIT_DECODE").as_deref() == Ok("1"),
+            low_bit: std::env::var_os("HAYASE_NC_LOW_BIT_DECODE").is_none_or(|v| v == "1"),
             shards,
             buffers: vec![],
             bytes: 0,
@@ -1633,6 +1633,8 @@ mod tests {
             .map(f32::from_le_bytes)
             .collect();
         let mut loader = Loader::open(Path::new(&path))?;
+        // Compare the original weights against the unquantized CPU reference.
+        loader.low_bit = false;
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
         engine.step(Some(1), true)?;

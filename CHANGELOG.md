@@ -6,8 +6,7 @@
 
 ## 0.5.6 (2026-12-25)
 
-- Mistral 5 Nano on GB10 processes long prompts and generates text faster while using less memory for weights. The default settings preserve weight precision.
-- Mistral 5 Nano supports BF16 prompt processing with `HAYASE_NC_TENSOR_PREFILL=1` and lower-bit copies of selected weights during generation with `HAYASE_NC_LOW_BIT_DECODE=1`. Both options are off by default and can change the output. The second option uses extra memory.
+- Mistral 5 Nano on GB10 now defaults to BF16 prompt processing and lower-bit copies of selected weights for generation. These changes speed up long prompts and generation and can change the output. The extra copies use about 2.1 GiB of memory. Set `HAYASE_NC_TENSOR_PREFILL=0` and `HAYASE_NC_LOW_BIT_DECODE=0` to restore the previous settings.
 - Muse-Glimmer on GB10 supports Unsloth Q8_0 and optimizes DFlash-2 generation for it. Hayase prefers Q8_0 when present in the official model directory. Set `HAYASE_MUSE_Q8_0=off` to use NVFP4.
 - Mistral 5 Nano now queues up to two requests for up to 60 seconds, like Muse-Glimmer. HTTP 429 responses include a reason and a retry delay.
 - Muse-Glimmer accepts SillyTavern's defaults of `frequency_penalty: 0`, `presence_penalty: 0` and `n: 1`. Nonzero penalties and multiple responses remain unsupported.

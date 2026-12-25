@@ -16,10 +16,10 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 |---|---:|---:|---:|---:|
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, default) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
-| GB10 · Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
+| GB10 · Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10 · Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
-**By default, Hayase preserves the original precision of Mistral 5 Nano’s weights without further quantization.**
+By default, Mistral 5 Nano uses BF16 for prompt processing and lower-bit copies of selected weights for generation. These settings can change the output.
 
 Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer decode uses DFlash-2 over two synthetic conversations of 1,920 generated tokens each.
 
@@ -39,7 +39,7 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
 
-For faster prompt processing, set `HAYASE_NC_TENSOR_PREFILL=1` before launch. For faster generation, set `HAYASE_NC_LOW_BIT_DECODE=1`. Both options are off by default and can change the output. The second option uses extra memory for lower-bit copies of selected weights.
+To restore the previous settings, set `HAYASE_NC_TENSOR_PREFILL=0` and `HAYASE_NC_LOW_BIT_DECODE=0` before launch. You can disable either option independently. Disabling the second saves about 2.1 GiB of memory.
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
