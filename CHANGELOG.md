@@ -4,21 +4,17 @@
 
 ## Unreleased
 
-- Set `HAYASE_NC_TENSOR_PREFILL=1` before launch to speed up long prompts on GB10 with Mistral 5 Nano. This option rounds activations to BF16 for Tensor Core operations and can change generated text. It is off by default.
-- Set `HAYASE_NC_LOW_BIT_DECODE=1` to speed up generation on GB10 with Mistral 5 Nano. This keeps extra low-bit copies of selected weights in memory and can change generated text. It is off by default.
+## 0.5.6 (2026-12-25)
 
-- On GB10, Mistral 5 Nano processes long prompts faster by batching token embeddings, keeping the last token in a full batch, and reusing inputs and expert weights. Attention heads share reads from the key and value caches. Recurrent layers share normalization factors across channels, and MTP prepares prompt tokens in batches. Prompt processing and generation reuse decoded FP4 values while preserving bitwise results.
-- Mistral 5 Nano uses less memory for recurrent, feed-forward, and vocabulary weights. The loader verifies that every weight is preserved. Decoding compressed weights now takes less time during generation. The second speculative prediction reuses the first prediction’s normalized state to improve acceptance.
-
-- Muse-Glimmer on GB10 now prefers Unsloth Q8_0 text weights when present in the official directory. Set `HAYASE_MUSE_Q8_0=off` to force NVFP4. The official vision encoder and DFlash-2 assistant remain available. Q8_0 improves DFlash-2 candidate selection and uses dedicated kernels and CUDA Graphs to verify 16-token blocks faster.
-
+- Mistral 5 Nano on GB10 processes long prompts and generates text faster while using less memory for weights. The default settings preserve weight precision.
+- Mistral 5 Nano supports BF16 prompt processing with `HAYASE_NC_TENSOR_PREFILL=1` and lower-bit copies of selected weights during generation with `HAYASE_NC_LOW_BIT_DECODE=1`. Both options are off by default and can change the output. The second option uses extra memory.
+- Muse-Glimmer on GB10 supports Unsloth Q8_0 and optimizes DFlash-2 generation for it. Hayase prefers Q8_0 when present in the official model directory. Set `HAYASE_MUSE_Q8_0=off` to use NVFP4.
 - Mistral 5 Nano now queues up to two requests for up to 60 seconds, like Muse-Glimmer. HTTP 429 responses include a reason and a retry delay.
-
-- Muse-Glimmer now accepts SillyTavern's default `frequency_penalty: 0`, `presence_penalty: 0` and `n: 1`. Nonzero penalties and multiple responses remain unsupported.
-
-- On R9700, `--config auto` selects the standard GSQ preset for the original GSQ-1.75 first-shard filename. It uses a DSpark threshold of 0.30 and can skip prompt routes, which may change output. Use `--config configs/r9700.toml` to restore the previous behavior.
+- Muse-Glimmer accepts SillyTavern's defaults of `frequency_penalty: 0`, `presence_penalty: 0` and `n: 1`. Nonzero penalties and multiple responses remain unsupported.
 
 ## 0.5.5 (2026-12-24)
+
+- On R9700, `--config auto` selects the standard GSQ preset for the original GSQ-1.75 first-shard filename. It uses a DSpark threshold of 0.30 and can skip prompt routes, which may change output. Use `--config configs/r9700.toml` to restore the previous behavior.
 
 - An optional R9700 GSQ preset keeps all main-model experts in VRAM or RAM when capacity permits.
 

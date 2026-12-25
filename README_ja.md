@@ -19,7 +19,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | GB10・Mistral 5 Nano | 32K | 608.3 tok/s | 45.26 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
-**Mistral 5 Nanoでは、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
+**Mistral 5 Nanoの既定設定では、公式モデルの重みを追加で量子化せず、元の精度を維持する。**
 
 入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
 
@@ -38,6 +38,8 @@ cargo build --locked --release --features nc-server --bin hayase-server --target
 export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
+
+入力処理を速めるには `HAYASE_NC_TENSOR_PREFILL=1`、生成を速めるには `HAYASE_NC_LOW_BIT_DECODE=1` を起動前に設定する。どちらも既定では無効で、生成内容が変わることがある。後者は低ビット化した重みを別に保持するため、追加のメモリが必要になる。
 
 Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
 
