@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Mistral 5 Nano on GB10 now reuses expert weights across up to 32 routes during prefill, slightly reducing processing time for long prompts.
+
 ## 0.5.7 (2026-12-25)
 
 - On R9700, `--config auto` selects a dedicated preset for DeepSeek V4.1 Flash 1214 UD-IQ1_S when the first shard retains its original filename. The preset keeps all experts in VRAM and RAM and increases the DSpark verification width to 5. Sparse prefill can change the output. If memory is insufficient, use `--config configs/r9700.toml`.

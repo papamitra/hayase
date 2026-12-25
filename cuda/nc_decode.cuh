@@ -1813,6 +1813,11 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 }
 // Group routes without changing the slot that receives each result.
 // The indexer only needs idx_rank after the expert projections finish.
+// Page zero has 262144 words. At count <= 40960 both tables fit after
+// the route IDs. wide_stage supplies count in multiples of 16.
+__device__ unsigned* paired_lengths(unsigned* table,int count){
+    return table+1+512+count/16;
+}
 __global__ void group_routes(nc::Scratch* s,int count) {
     __shared__ unsigned offsets[512];
     int t=threadIdx.x;
@@ -1837,8 +1842,11 @@ __global__ void group_routes(nc::Scratch* s,int count) {
     unsigned* table=s->idx_rank+count;
     if(sum>start) {
         unsigned base=atomicAdd(&groups,(sum-start+15)/16);
-        for(unsigned j=start;j<sum;j+=16)
-            table[1+base++]=(j<<13)|((min(sum-j,16u)-1)<<9)|t;
+        // Mark pairs separately so the down projection keeps its 16-route layout.
+        for(unsigned j=start;j<sum;j+=16,++base){
+            table[1+base]=(j<<13)|((min(sum-j,16u)-1)<<9)|t;
+            paired_lengths(table,count)[base]=((j-start)&16)?0:min(sum-j,32u);
+        }
     }
     for(int i=t;i<count;i+=512)
         s->idx_rank[atomicSub(offsets+s[i/10].ids[i%10],1u)-1]=i;
@@ -2025,16 +2033,20 @@ __global__ void stage_expert(nc::Scratch* s,int count){
     out[(k/4)*64+t/8*32+t%8*4+k%4]=pair_bf(v.x,v.y);
 }
 // Each warp restores FP4 weights for 32 rows and applies them to the
-// same 16 routes. Write the original transposed layout for grouped_down.
+// two adjacent groups of up to 16 routes. Inspired by spark.cu's
+// weight-stationary W1 prefill (src/model.cu, fa5e35d). Keep the original
+// per-route MMA order and transposed layout for grouped_down.
 template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,int count){
     auto tab=s->idx_rank+count;
     unsigned g=blockIdx.y;
     if(g>=*tab)return;
-    unsigned desc=tab[1+g],len=1+((desc>>9)&15);
+    unsigned desc=tab[1+g],len=paired_lengths(tab,count)[g];
+    if(!len)return;
     auto matrix=bank+(desc&511)*CompactBytes;
     int l=threadIdx.x%32, row=(blockIdx.x*4+threadIdx.x/32)*16*R;
     auto inputs=reinterpret_cast<const unsigned*>(s[1+g/32].logits)+(g%32)*6144+l;
-    float acc[R][2][4]={};
+    auto extra=reinterpret_cast<const unsigned*>(s[1+(g+1)/32].logits)+((g+1)%32)*6144+l;
+    float acc[R][4][4]={};
     Fp4Table fp4;
     #pragma unroll 1
     for(int b=0;b<3;b++){
@@ -2065,9 +2077,10 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
                 #pragma unroll
                 for(int i=0;i<R;i++){
                     #pragma unroll
-                    for(int z=0;z<2;z++){
+                    for(int z=0;z<4;z++){
                         auto o=acc[i][z];
-                        auto x=inputs+(b*32+j*8+u*2)*64+z*32;
+                        if(z>=2 && len<=16)continue;
+                        auto x=(z<2?inputs:extra)+(b*32+j*8+u*2)*64+(z%2)*32;
                         unsigned input[2]={x[0],x[64]};
                         nc::mma_bf16(o,av[2*i],av[2*i+1],input);
                     }
@@ -2076,7 +2089,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
         }
     }
     #pragma unroll
-    for(int z=0;z<2;z++)
+    for(int z=0;z<4;z++)
     for(int k=0;k<4;k++){
         int t=z*8+l%4*2+k%2;
         if(t<len){
