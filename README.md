@@ -6,7 +6,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 
 | GPU | Primary model | Memory | Build |
 |---|---|---|---|
-| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / UD-IQ1_S / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 | NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB unified | CUDA 13 + cuBLAS |
 
@@ -81,6 +81,8 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
+
+For UD-IQ1_S, pass the path to `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` as `--model` above. With that filename, `--config auto` selects `configs/r9700-ud-iq1-s.toml` to keep all experts in VRAM and RAM. If memory is insufficient, use `--config configs/r9700.toml`.
 
 ### Run GSQ-1.75 on R9700
 

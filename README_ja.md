@@ -6,7 +6,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 
 | GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
-| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / UD-IQ1_S / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 | NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
 
@@ -81,6 +81,8 @@ export HAYASE_CHAT_BACKEND=recipe
   --stream-json /path/to/tokenizer.json \
   --dspark /path/to/dspark.gguf
 ```
+
+UD-IQ1_Sでは、上のコマンドの `--model` に `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` のパスを指定する。`--config auto` が全expertをVRAMとRAMに配置する `configs/r9700-ud-iq1-s.toml` を選ぶ。メモリが足りない場合は `--config configs/r9700.toml` に切り替える。
 
 ### R9700でGSQ-1.75を使う
 

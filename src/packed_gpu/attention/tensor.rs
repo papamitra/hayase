@@ -512,9 +512,7 @@ impl PackedMatvec {
         let joint = if cfg!(feature = "hip") {
             // The joint kernel only handles Q8_0 and Q6_K. Project Q5_K
             // matrices separately using the same packed activations.
-            (2..=6).contains(&n)
-                && q.q_a.kind != TensorType::Q5K
-                && q.kv.kind != TensorType::Q5K
+            (2..=6).contains(&n) && q.q_a.kind != TensorType::Q5K && q.kv.kind != TensorType::Q5K
         } else {
             matches!(n, 2 | 5 | 6)
         };

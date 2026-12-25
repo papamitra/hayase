@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.5.7 (2026-12-25)
+
+- On R9700, `--config auto` selects a dedicated preset for DeepSeek V4.1 Flash 1214 UD-IQ1_S when the first shard retains its original filename. The preset keeps all experts in VRAM and RAM and increases the DSpark verification width to 5. Sparse prefill can change the output. If memory is insufficient, use `--config configs/r9700.toml`.
+
 ## 0.5.6 (2026-12-25)
 
 - Mistral 5 Nano on GB10 now defaults to BF16 prompt processing and lower-bit copies of selected weights for generation. These changes speed up long prompts and generation and can change the output. The extra copies use about 2.1 GiB of memory. Set `HAYASE_NC_TENSOR_PREFILL=0` and `HAYASE_NC_LOW_BIT_DECODE=0` to restore the previous settings.
