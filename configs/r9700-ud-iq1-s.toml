@@ -1,0 +1,8 @@
+extends = "r9700-gsq.toml"
+[cache]
+resident_exchange_slots = 32
+[engine]
+host_tail_keep = 4
+[speculative]
+dspark_width = 5
+dspark_confidence = 0.25

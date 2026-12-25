@@ -119,6 +119,7 @@ unsafe extern "C" {
         rows: u32,
         columns: u32,
         down: bool,
+        wide_iq_gate: bool,
     ) -> i32;
     fn ds_gpu_prefill_matvec(
         kind: u32,
@@ -1229,7 +1230,7 @@ impl PackedMatvec {
                         }
                     }
                 }
-                self.launch("apply batched resident Q8 gate and up", |_| unsafe {
+                self.launch("apply batched resident Q8 gate and up", |gpu| unsafe {
                     ds_gpu_batched_expert_q8(
                         gate.kind as u32,
                         pairs.as_ptr(),
@@ -1239,6 +1240,7 @@ impl PackedMatvec {
                         width as u32,
                         dim as u32,
                         false,
+                        gpu.wide_iq_gate,
                     )
                 })?;
                 self.pack_expert_q8(hidden, hidden_q8, width, hidden_slot)
@@ -1262,7 +1264,7 @@ impl PackedMatvec {
                 }
             }
             gate_result?;
-            self.launch("apply batched resident Q8 down", |_| unsafe {
+            self.launch("apply batched resident Q8 down", |gpu| unsafe {
                 ds_gpu_batched_expert_q8(
                     down.kind as u32,
                     pairs.as_ptr(),
@@ -1272,6 +1274,7 @@ impl PackedMatvec {
                     dim as u32,
                     width as u32,
                     true,
+                    gpu.wide_iq_gate,
                 )
             })
         })();
@@ -1466,7 +1469,7 @@ impl PackedMatvec {
         result
     }
 
-    fn shared_q5_wmma(&self, b: WorkBuffers, count: u32) -> bool {
+    fn shared_k_wmma(&self, b: WorkBuffers, count: u32) -> bool {
         cfg!(feature = "hip")
             && self.wmma_experts
             && !self.legacy_expert_q8
@@ -1539,8 +1542,8 @@ impl PackedMatvec {
             if let Some([input_q8, hidden_q8]) = q8
                 && (supports_q8_expert(kind)
                     || (claim.is_none()
-                        && kind == TensorType::Q5K
-                        && self.shared_q5_wmma(buffers, count)))
+                        && matches!(kind, TensorType::Q5K | TensorType::Q6K)
+                        && self.shared_k_wmma(buffers, count)))
             {
                 #[cfg(feature = "hip")]
                 if down
@@ -1639,7 +1642,10 @@ impl PackedMatvec {
             return Ok(false);
         }
         let kind = model.tensor(gate.0)?.kind;
-        if claim.is_none() && kind == TensorType::Q5K && self.shared_q5_wmma(buffers, count) {
+        if claim.is_none()
+            && matches!(kind, TensorType::Q5K | TensorType::Q6K)
+            && self.shared_k_wmma(buffers, count)
+        {
             return Ok(false);
         }
         let input_q8 = buffers
@@ -2857,6 +2863,7 @@ mod tests {
                                         ROWS as u32,
                                         COLS as u32,
                                         down,
+                                        true,
                                     ),
                                 )?;
                             }
@@ -2896,14 +2903,33 @@ mod tests {
     #[test]
     #[ignore = "requires GPU"]
     fn q5_shared_wmma_routes() -> io::Result<()> {
+        check_shared_k_routes(TensorType::Q5K, 176)
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires GPU"]
+    fn q6_shared_wmma_routes() -> io::Result<()> {
+        check_shared_k_routes(TensorType::Q6K, 210)
+    }
+
+    #[cfg(feature = "hip")]
+    fn check_shared_k_routes(kind: TensorType, bytes: usize) -> io::Result<()> {
         const N: usize = 128;
         const K: usize = 512;
         const M: usize = 32;
-        let mut data: Vec<_> = (0..M * K / 256 * 176)
+        let mut data: Vec<_> = (0..M * K / 256 * bytes)
             .map(|i| (i * 71 + i / 13) as u8)
             .collect();
-        for b in data.chunks_exact_mut(176) {
-            b[..4].copy_from_slice(&[0, 0x30, 0, 0x34]);
+        for b in data.chunks_exact_mut(bytes) {
+            if kind == TensorType::Q5K {
+                b[..4].copy_from_slice(&[0, 0x30, 0, 0x34]);
+            } else {
+                b[208..].copy_from_slice(&0x2800u16.to_le_bytes());
+                for scale in &mut b[192..208] {
+                    *scale = (*scale & 7).wrapping_sub(4);
+                }
+            }
         }
         let w = upload(&data)?;
         let routes: Vec<_> = (0..N)
@@ -2946,7 +2972,7 @@ mod tests {
                 check(
                     "reference",
                     ds_gpu_prefill_matvec(
-                        13,
+                        kind as u32,
                         w.address,
                         input.address,
                         out.address,
@@ -2966,7 +2992,7 @@ mod tests {
                 check(
                     "shared matrix",
                     ds_gpu_prefill_expert_q8(
-                        13,
+                        kind as u32,
                         w.address,
                         std::ptr::null(),
                         q.address,

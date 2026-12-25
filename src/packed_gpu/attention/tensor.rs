@@ -169,8 +169,6 @@ impl PackedMatvec {
                 matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K | TensorType::Q5K)
                     && m.rows.is_multiple_of(64)
             })
-            && q.q_a.kind != TensorType::Q5K
-            && q.kv.kind != TensorType::Q5K
             && o.grouped.rows.is_multiple_of(64 * o.groups);
         #[cfg(feature = "cuda")]
         let supported = if (1..=pair.exact_capacity()).contains(&tokens) {
@@ -512,7 +510,11 @@ impl PackedMatvec {
     ) -> io::Result<()> {
         // CUDA's separate 3- and 4-row kernels run faster on GB10.
         let joint = if cfg!(feature = "hip") {
+            // The joint kernel only handles Q8_0 and Q6_K. Project Q5_K
+            // matrices separately using the same packed activations.
             (2..=6).contains(&n)
+                && q.q_a.kind != TensorType::Q5K
+                && q.kv.kind != TensorType::Q5K
         } else {
             matches!(n, 2 | 5 | 6)
         };

@@ -1577,6 +1577,11 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
             weights, input, output, rows, columns, uses, down);
         return hipGetLastError();
     }
+    if (kind == 14 && wmma && !up && tokens % 64 == 0 && rows % 16 == 0 && columns % 256 == 0) {
+        matrix_dense_q8<14,8,4,ExpertQ8Block><<<dim3(rows / 16, 1, tokens / 64),256>>>(
+            weights, input, output, rows, columns, uses, down);
+        return hipGetLastError();
+    }
 #endif
     auto launch = [&](auto kernel, dim3 grid) {
         kernel<<<grid, Threads>>>(weights, up, input, output, uses, rows, columns, tokens, down);
@@ -1607,15 +1612,12 @@ static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes>
 static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const ExpertQ8Block* input,
-                                float* output, unsigned rows, unsigned columns, bool down) {
-    // GB10 also reuses an IQ1_S block across three or four verification
-    // positions. Keep the smaller kernels for batches without repeated pairs.
-#if defined(__HIP__)
-    constexpr bool merge_iq1 = false;
-#else
+                                float* output, unsigned rows, unsigned columns, bool down, bool wide_iq_gate) {
     constexpr bool merge_iq1 = Kind == 19;
+#if !defined(__HIP__)
+    wide_iq_gate = true;
 #endif
-    if constexpr (merge_iq1 || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22 || Kind == 29) {
+    if ((merge_iq1 && (down || wide_iq_gate)) || Kind == 16 || Kind == 17 || Kind == 18 || Kind == 22 || Kind == 29) {
         // Only adjacent pairs of the same expert can share the unpack. Preserve
         // the hidden row numbers and the per-token output slots chosen by Rust.
         Q8MergedBatch batch{};
@@ -1648,7 +1650,7 @@ static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const
 }
 
 extern "C" int ds_gpu_batched_expert_q8(unsigned kind, const void* pairs, unsigned count,
-    const void* packed, float* output, unsigned rows, unsigned columns, bool down) {
+    const void* packed, float* output, unsigned rows, unsigned columns, bool down, bool wide_iq_gate) {
     if (rows == 0 || columns == 0 || count == 0 || count > MaxQ8Pairs)
         return RUNTIME(ErrorInvalidValue);
     const auto* items = static_cast<const Q8ExpertPair*>(pairs);
@@ -1656,7 +1658,7 @@ extern "C" int ds_gpu_batched_expert_q8(unsigned kind, const void* pairs, unsign
 #define LAUNCH(id, elements, bytes) \
     case id: \
         if (columns % elements != 0) return RUNTIME(ErrorInvalidValue); \
-        launch_expert_pairs<id, elements, bytes>(items, count, input, output, rows, columns, down); \
+        launch_expert_pairs<id, elements, bytes>(items, count, input, output, rows, columns, down, wide_iq_gate); \
         break
     switch (kind) {
         Q8_EXPERT_TYPES(LAUNCH);

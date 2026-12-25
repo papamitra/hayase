@@ -406,6 +406,13 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
                         "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf",
                     )) {
                 "r9700-gsq.toml"
+            } else if cfg!(feature = "hip")
+                && shard
+                    == Some(std::ffi::OsStr::new(
+                        "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+                    ))
+            {
+                "r9700-ud-iq1-s.toml"
             } else {
                 machine_file()?
             };
@@ -1630,6 +1637,27 @@ mod tests {
             printed(&["--config", "auto", "--model", other, "--print-config"]),
             printed(&["--config", normal, "--model", other, "--print-config"])
         );
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn ud_iq1_s_auto_uses_resident_preset_only_for_first_shard() {
+        let model = "/models/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf";
+        let cfg = printed(&["--model", model, "--config", "auto", "--print-config"]);
+        assert_eq!(
+            cfg["cache"]["resident_exchange_slots"].as_integer(),
+            Some(32)
+        );
+        assert_eq!(cfg["engine"]["host_tail_keep"].as_integer(), Some(4));
+        assert_eq!(cfg["speculative"]["dspark_width"].as_integer(), Some(5));
+        assert_eq!(
+            cfg["speculative"]["dspark_confidence"].as_float(),
+            Some(0.25)
+        );
+        assert_eq!(cfg["gpu"]["wide_iq_gate"].as_bool(), Some(true));
+        let second = model.replace("00001", "00002");
+        let normal = printed(&["--config", "auto", "--model", &second, "--print-config"]);
+        assert!(normal["cache"].get("resident_exchange_slots").is_none());
     }
 
     #[test]

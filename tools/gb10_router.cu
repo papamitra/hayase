@@ -6,7 +6,7 @@
 
 extern "C" int ds_gpu_router_topk_batch(const float*, const float*, void*, unsigned, unsigned, unsigned);
 extern "C" int ds_gpu_batched_expert_q8(unsigned, const void*, unsigned, const void*,
-                                        float*, unsigned, unsigned, bool);
+                                        float*, unsigned, unsigned, bool, bool);
 int main() {
     std::mt19937 rng(42);
     auto begin = Clock::now();
@@ -112,7 +112,7 @@ int main() {
                     Q8ExpertBatch batch{};
                     std::copy_n(ref.pairs, count, batch.pairs);
                     consume<2><<<dim3(2304 / (2 * Q8Waves), count), Threads>>>(batch, input, out);
-                } else if (ds_gpu_batched_expert_q8(19, ref.pairs, count, input, out, 2304, 5120, false)) exit(7);
+                } else if (ds_gpu_batched_expert_q8(19, ref.pairs, count, input, out, 2304, 5120, false, false)) exit(7);
             }
             CHECK(cudaDeviceSynchronize());
         };
