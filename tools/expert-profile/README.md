@@ -351,10 +351,10 @@ before expert placement and can change the number of resident matrices.
 
 ### R9700 Nano W2 matrix instructions
 
-Set `HAYASE_NC_W2_WMMA=1` before startup to try matrix instructions for
-the routed experts' output projection during wide prompt processing.
-This requires compact W2 scales and tensor prefill. The sparse kernel
-remains the default and is also used when either condition is missing.
+R9700 uses WMMA by default for the routed experts' output projection
+during wide prompt processing. Set `HAYASE_NC_W2_WMMA=0` before startup
+to restore the sparse kernel. Hayase also uses the sparse kernel if the
+W2 scales cannot be compacted or tensor prefill is disabled.
 WMMA rounds intermediate activations to BF16 and accumulates in FP32.
 It does not rewrite model files. The different rounding can change the
 generated tokens even though the decode kernels are unchanged.

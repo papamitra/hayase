@@ -2717,7 +2717,7 @@ __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,i
 bool tensor_down_enabled(){
     static const bool enabled=[] {
         const char* v=std::getenv("HAYASE_NC_W2_WMMA");
-        return v && std::strcmp(v,"1")==0;
+        return !v || std::strcmp(v,"1")==0;
     }();
     return enabled;
 }
