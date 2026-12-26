@@ -828,7 +828,9 @@ impl Session {
                 "NC main matrix slots {}",
                 (l.budget.remaining - l.budget.draft) / MATRIX
             );
-            if let Some(path) = std::env::var_os("HAYASE_NC_EXPERT_PROFILE") {
+            let path = std::env::var_os("HAYASE_NC_EXPERT_PROFILE")
+                .unwrap_or_else(|| "builtin:nc-nano".into());
+            if path != "none" {
                 let rows = if path == "builtin:nc-nano" {
                     serde_json::from_slice(include_bytes!("../nano-profile.json"))?
                 } else if path == "builtin:nc-nano-decode" {
@@ -840,13 +842,13 @@ impl Session {
                     .ok()
                     .map(|s| s.parse())
                     .transpose()?
-                    .unwrap_or(25);
+                    .unwrap_or(0);
                 l.budget.rank(rows, down)?;
                 l.budget.swap_period = std::env::var("HAYASE_NC_SWAP_PERIOD")
                     .ok()
                     .map(|s| s.parse())
                     .transpose()?
-                    .unwrap_or(0);
+                    .unwrap_or(2);
             }
         }
         let scratch = row * width;

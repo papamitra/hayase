@@ -218,12 +218,14 @@ Only aggregate counts are saved. Scores are averaged equally across domains.
 Omit `NC_COUNTS` to benchmark only held-out inputs without counting.
 
 Set `HAYASE_NC_EXPERT_PROFILE=builtin:nc-nano-decode` for the bundled decode
-table or supply the path to your own JSON. The original prefill table remains
-available as `builtin:nc-nano`. The slot count above is for reporting only.
+table or supply the path to your own JSON. The HIP default is the
+original prefill table (`builtin:nc-nano`) with `HAYASE_NC_W2_COST=0`,
+which prioritizes W1. Set the profile to `none` for unranked placement
+without exchanges. The slot count above is for reporting only.
 
-For adaptive W1 placement, select a profile, use `--graph --mtp 2` and set
-`HAYASE_NC_SWAP_PERIOD=2` to consider an exchange every second verification
-window. Zero (default) disables exchanges. Only layers with compact W1
+With a profile and `--graph --mtp 2`, HIP considers a W1 exchange every
+second verification window by default (`HAYASE_NC_SWAP_PERIOD=2`).
+Set `HAYASE_NC_SWAP_PERIOD=0` to disable exchanges. Only layers with compact W1
 matrices in both mapped RAM and VRAM participate. Counters decay every 32
 windows. The placement persists across requests until the process exits.
 An exchange requires at least 40% of the window's routes in that layer to
