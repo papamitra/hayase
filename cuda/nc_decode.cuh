@@ -686,6 +686,9 @@ struct Mixer {
     const B *iq,*ik,*iw,*iqw,*iqb,*ikw,*ikb;
     float* keys;
     const unsigned* low[6];
+#ifdef __HIP__
+    float* gram;
+#endif
 };
 struct Feed {
     Connection residual;
@@ -1017,14 +1020,15 @@ extern "C" int nc_pack8(const B* raw,unsigned* out,int tiles){
     quant8<<<(tiles+3)/4,128>>>(raw,out,tiles);
     return cudaGetLastError();
 }
-template<int Batch,int N,int K>
-__global__ void eight(const unsigned* w,const float* x,float* y){
+template<int Batch,int N,int K,bool Selected=false>
+__global__ void eight(const unsigned* w,const float* x,float* y,const unsigned* ids=nullptr){
     constexpr int stride=sizeof(Scratch)/4;
     int row=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    int source=Selected?ids[row]:row;
     float sum[Batch]={};
     #pragma unroll 6
     for(int t=0;t<K/128;t++){
-        int b=row*(K/128)+t;
+        int b=source*(K/128)+t;
         unsigned word=w[b*32+l];
         float scale=__uint_as_float(w[N*(K/4)+b]);
         float tmp[Batch]={};
@@ -1073,6 +1077,57 @@ extern "C" int nc_four(const B* raw,unsigned* temp,int tiles){
     quant4<<<(tiles+3)/4,128>>>(raw,temp,tiles);
     return cudaGetLastError();
 }
+#ifdef __HIP__
+// Accumulate 48 independent 64-channel input Gram matrices per GDP layer.
+// Only the calibration test supplies a buffer; each launch owns all cells.
+__global__ void fixed_gram(const Scratch* s,float* gram){
+    int group=blockIdx.x,i=blockIdx.y*16+threadIdx.y,j=blockIdx.z*16+threadIdx.x;
+    float sum=0;
+    for(int t=0;t<256;t++){
+        auto x=s[t].x+group*64;
+        sum=fmaf(x[i],x[j],sum);
+    }
+    gram[(group*64+i)*64+j]+=sum;
+}
+
+// Blockwise LDLQ feedback only, without the transforms from QuIP.
+// https://arxiv.org/pdf/2307.13304 (Section 3)
+// Symmetric RTN, optionally with feedback from the unit upper factor of
+// H = U D U^T. The error is relative to the original, uncorrected weight.
+__global__ void fixed_round(const B* w,unsigned* out,int tiles,const float* feedback){
+    int t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
+    if(t>=tiles)return;
+    unsigned word=0;
+    for(int k=0;k<4;k++){
+        auto p=w+t*256+k*64+l;
+        float a=__bfloat162float(p[0]),b=__bfloat162float(p[32]);
+        float maxval=__uint_as_float(__reduce_max_sync(NC_MASK,__float_as_uint(fmaxf(fabsf(a),fabsf(b)))));
+        float scale=maxval/7.f, inv=maxval?7.f/maxval:0.f;
+        auto quant=[](float v){return min(7,max(-8,__float2int_rn(v)));};
+        int x=quant(a*inv),y=quant(b*inv);
+        if(feedback){
+            auto u=feedback+((t%12)*4+k)*4096;
+            float left=a,right=b;
+            #pragma unroll 1
+            for(int i=0;i<64;i++){
+                int q=quant((i<32?left:right)*inv);
+                if(l==i)x=q;
+                if(l+32==i)y=q;
+                float err=__shfl_sync(NC_MASK,(i<32?a:b)-q*scale,i%32);
+                left=fmaf(err,u[i*64+l],left);
+                right=fmaf(err,u[i*64+l+32],right);
+            }
+        }
+        if(l==0)out[tiles*32+t*4+k]=__float_as_uint(scale);
+        word|=unsigned((x&15)|((y&15)<<4))<<(8*k);
+    }
+    out[t*32+l]=word;
+}
+extern "C" int nc_fixed_round(const B* raw,unsigned* out,int tiles,const float* feedback){
+    fixed_round<<<(tiles+3)/4,128>>>(raw,out,tiles,feedback);
+    return cudaGetLastError();
+}
+#endif
 template<int Batch,bool GDP=false,int N=262144,int K=3072>
 __global__ void four(const unsigned* w,const float* x,float* y,Projections group={}){
     constexpr int stride=sizeof(Scratch)/4;
@@ -1353,13 +1408,22 @@ __device__ __forceinline__ void mma_bf16(float* o,const unsigned a[2],const unsi
         : "r"(a[0]),"r"(b[0]),"r"(a[1]),"r"(b[1]),"r"(x[0]),"r"(x[1]));
 }
 #endif
-template<int N,int K=3072,bool Centered=false,bool Eleven=false>
+template<int N,int K=3072,bool Centered=false,bool Eleven=false,bool Q4=false>
 __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr,bool tc=false){
     constexpr int rows=page_rows<K>;
     static_assert(N%rows==0 && rows*K/2<=262144);
     int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
     float v[8];
-    if constexpr(Eleven)unpack11(w,N*(K/256),row*(K/256)+j,lane,v);
+    if constexpr(Q4){
+        int tile=row*(K/256)+j;
+        unsigned bits=w[tile*32+lane];
+        auto scales=reinterpret_cast<const float*>(w+N*(K/8))+tile*4;
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            float value=float(int(bits<<(28-i*4))>>28)*scales[i/2];
+            v[i]=__bfloat162float(__float2bfloat16(value));
+        }
+    }else if constexpr(Eleven)unpack11(w,N*(K/256),row*(K/256)+j,lane,v);
     else unpack_tile(w,w+N*K/8*3,row*(K/256)+j,lane,v);
     if constexpr(Centered){
         auto off=reinterpret_cast<const uint2*>(offsets)[j*32+lane];
@@ -1617,6 +1681,22 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
     else read_streams<<<Batch,256>>>(streams,m->residual.read,m->residual.scale,s->x);
     if (m->cq) {
         auto* h=reinterpret_cast<History*>(memory);
+#ifdef __HIP__
+        if constexpr(Batch==256){
+            if(m->gram)fixed_gram<<<dim3(48,4,4),dim3(16,16)>>>(s,m->gram);
+        }
+        if(!m->q && Batch!=256){
+            constexpr int width=Batch<=3?Batch:4;
+            static_assert(Batch%width==0);
+            for(int i=0;i<Batch;i+=width){
+                auto q=[&](int j){return reinterpret_cast<const B*>(m->low[j]);};
+                four<width,true><<<18432/4,128>>>(m->low[0],s[i].x,s[i].q,
+                    {q(1),q(2),q(3),nullptr,nullptr,s+i});
+            }
+            batch_mv<Batch,72,3072,true>(m->beta,s->x,s->beta);
+            batch_mv<Batch,24,3072,true>(m->decay,s->x,s->decay);
+        }else
+#endif
         if constexpr(Batch<=3) {
             if(m->low[0]){
                 auto q=[&](int i){return reinterpret_cast<const B*>(m->low[i]);};
@@ -2479,10 +2559,20 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     }
     // group_routes uses the first scratch page until grouped_down finishes.
     if(m && m->cq){
-        expand_projection<9216,3072,false,true><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key,nullptr,nc::tensor_prefill());
-        expand_projection<4608,3072,false,true><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value,nullptr,nc::tensor_prefill());
-        expand_projection<3072,3072,false,true><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query,nullptr,nc::tensor_prefill());
-        expand_projection<1536,3072,false,true><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate,nullptr,nc::tensor_prefill());
+#ifdef __HIP__
+        if(!m->q){
+            expand_projection<9216,3072,false,false,true><<<9216,384>>>(m->low[1],s+recurrent_pages::key,nullptr,nc::tensor_prefill());
+            expand_projection<4608,3072,false,false,true><<<4608,384>>>(m->low[2],s+recurrent_pages::value,nullptr,nc::tensor_prefill());
+            expand_projection<3072,3072,false,false,true><<<3072,384>>>(m->low[0],s+recurrent_pages::query,nullptr,nc::tensor_prefill());
+            expand_projection<1536,3072,false,false,true><<<1536,384>>>(m->low[3],s+recurrent_pages::gate,nullptr,nc::tensor_prefill());
+        }else
+#endif
+        {
+            expand_projection<9216,3072,false,true><<<9216,384>>>((const unsigned*)m->k,s+recurrent_pages::key,nullptr,nc::tensor_prefill());
+            expand_projection<4608,3072,false,true><<<4608,384>>>((const unsigned*)m->v,s+recurrent_pages::value,nullptr,nc::tensor_prefill());
+            expand_projection<3072,3072,false,true><<<3072,384>>>((const unsigned*)m->q,s+recurrent_pages::query,nullptr,nc::tensor_prefill());
+            expand_projection<1536,3072,false,true><<<1536,384>>>((const unsigned*)m->gate,s+recurrent_pages::gate,nullptr,nc::tensor_prefill());
+        }
         expand_projection<3072,1536><<<3072,192>>>((const unsigned*)m->o,s+recurrent_pages::output,nullptr,nc::tensor_prefill());
     }
     // Finish the mixer before its scratch pages become feed weights.
@@ -2586,10 +2676,11 @@ template<int N> void approx_head(const B* head,const unsigned* head2,Scratch* s)
     rerank_head<N,4096>(head,s);
 }
 }
-extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,const unsigned* screen,
+extern "C" int nc_finish(const nc::B* read,const nc::B* scale,const nc::B* head,unsigned head8,const unsigned* screen,
                           nc::Scratch* s,float* streams,unsigned* token) {
     nc::read_streams<<<1,256>>>(streams,read,scale,s->x);
-    if(screen)nc::approx_head<1>(head,screen,s);
+    if(head8)nc::eight<1,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+    else if(screen)nc::approx_head<1>(head,screen,s);
     else nc::batch_mv<1,262144,3072,true>(head,s->x,s->logits);
     nc::argmax<false><<<256,256>>>(s->logits,s->partial,nullptr);
     nc::argmax<true><<<1,256>>>(s->logits,token,s->partial);
@@ -2787,7 +2878,7 @@ extern "C" int nc_mtp_remember(const nc::Mtp* m,const nc::B* read,const nc::B* n
     nc::read_streams<<<1,256>>>(streams,read,norm,m->last);
     return cudaGetLastError();
 }
-extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,
+extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,unsigned head8,
                             unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth,float gap) {
     using namespace nc;
     constexpr unsigned rows=DraftRows;
@@ -2813,7 +2904,8 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
         if(int err=mixer<1>(&m->mixer,&no_edit,s,m->draft,m->cache,pos+i)) return err;
         if(int err=feed<1>(&m->feed,&no_edit,s,m->draft)) return err;
         plain_norm<<<1,256>>>(m->draft,m->norm,s->x);
-        packed_dense<1,262144,3072,false,true,false,ProjectionGroup::Single,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
+        if(head8)eight<1,262144,3072,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
+        else packed_dense<1,262144,3072,false,true,false,ProjectionGroup::Single,true><<<rows/4,128>>>((const unsigned*)head,s->x,s->logits,m->list+Context);
         if(auto err=cudaMemsetAsync(s->partial+rows/1024,0,4*(256-rows/1024))) return err;
         nc::argmax<false><<<rows/1024,256>>>(s->logits,s->partial,nullptr);
         nc::argmax<true><<<1,256>>>(s->logits,ids+i+1,s->partial);
@@ -2827,11 +2919,14 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
     }
     return cudaGetLastError();
 }
-extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,const unsigned* screen,
+extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,unsigned head8,const unsigned* screen,
                               nc::Scratch* s,float* streams,unsigned* ids,unsigned width) {
     if(width<2 || width>3) return cudaErrorInvalidValue;
     nc::read_streams<<<width,256>>>(streams,read,norm,s->x);
-    if(width==2) nc::verify_logits<2>(head,screen,s);
+    if(head8){
+        if(width==2) nc::eight<2,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+        else nc::eight<3,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+    }else if(width==2) nc::verify_logits<2>(head,screen,s);
     else nc::verify_logits<3>(head,screen,s);
 #ifdef __HIP__
     // A verification window shares two launches across all candidate rows.

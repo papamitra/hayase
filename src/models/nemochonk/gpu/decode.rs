@@ -40,6 +40,8 @@ struct Mixer {
     ikb: Ptr,
     keys: Ptr,
     low: [Ptr; 6],
+    #[cfg(feature = "nc-hip-server")]
+    gram: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -109,12 +111,15 @@ unsafe extern "C" {
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
     fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
     fn nc_pack8(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
+    #[cfg(feature = "nc-hip-server")]
+    fn nc_fixed_round(raw: Ptr, dst: Ptr, tiles: i32, feedback: Ptr) -> i32;
     fn nc_four(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
     fn nc_two(raw: Ptr, dst: Ptr) -> i32;
     fn nc_finish(
         read: Ptr,
         norm: Ptr,
         head: Ptr,
+        head_q8: u32,
         screen: Ptr,
         s: Ptr,
         streams: Ptr,
@@ -136,6 +141,7 @@ struct Model {
     read: Ptr,
     norm: Ptr,
     head: Ptr,
+    head_q8: u32,
     screen: Ptr,
     _buffers: Vec<Buffer>,
 }
@@ -220,9 +226,52 @@ impl BankBudget {
     }
 }
 
+#[derive(Default)]
+enum FixedQ4 {
+    #[default]
+    Off,
+    #[cfg(feature = "nc-hip-server")]
+    Fit,
+    #[cfg(feature = "nc-hip-server")]
+    Nearest,
+    #[cfg(feature = "nc-hip-server")]
+    Ldlq(std::path::PathBuf),
+}
+
+impl FixedQ4 {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[cfg(feature = "nc-hip-server")]
+    fn feedback(&self, key: &str) -> Result<Option<Buffer>> {
+        let Self::Ldlq(dir) = self else {
+            return Ok(None);
+        };
+        let index = key
+            .split('.')
+            .nth(1)
+            .ok_or("missing GDP index")?
+            .parse::<usize>()?;
+        let data = std::fs::read(dir.join(format!("{index}.bin")))?;
+        if data.len() != 3072 * 64 * 4
+            || !data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&v| f32::from_le_bytes(v).is_finite())
+        {
+            return Err("invalid LDLQ feedback".into());
+        }
+        Ok(Some(Buffer::upload(&data)?))
+    }
+}
+
 struct Loader {
     #[cfg(feature = "nc-hip-server")]
     budget: BankBudget,
+    head_q8: bool,
+    fixed_q4: FixedQ4,
     low_bit: bool,
     context: usize,
     depth: usize,
@@ -233,12 +282,37 @@ struct Loader {
 }
 impl Loader {
     fn open(dir: &Path) -> Result<Self> {
+        #[cfg(feature = "nc-hip-server")]
+        let fixed_q4 = match std::env::var("HAYASE_NC_FIXED_Q4").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => FixedQ4::Off,
+            Ok("1") => FixedQ4::Fit,
+            Ok("rtn") => FixedQ4::Nearest,
+            Ok("ldlq") => {
+                FixedQ4::Ldlq(std::env::var_os("NC_GRAM_DIR").ok_or("NC_GRAM_DIR")?.into())
+            }
+            _ => return Err("HAYASE_NC_FIXED_Q4 must be 0, 1, rtn or ldlq".into()),
+        };
+        #[cfg(not(feature = "nc-hip-server"))]
+        let fixed_q4 = FixedQ4::Off;
+        let head_q8 = cfg!(feature = "nc-hip-server")
+            && match std::env::var("HAYASE_NC_HEAD_Q8").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Ok("1") => true,
+                _ => return Err("HAYASE_NC_HEAD_Q8 must be 0 or 1".into()),
+            };
+        if (fixed_q4.enabled() || head_q8)
+            && std::env::var_os("HAYASE_NC_LOW_BIT_DECODE").is_some_and(|v| v == "1")
+        {
+            return Err("select fixed quantization or low-bit decode, not both".into());
+        }
         let shards = (1..=4)
             .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
             .collect::<Result<_>>()?;
         Ok(Self {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            head_q8,
+            fixed_q4,
             low_bit: std::env::var_os("HAYASE_NC_LOW_BIT_DECODE")
                 .map_or(!cfg!(feature = "nc-hip-server"), |v| v == "1"),
             shards,
@@ -481,9 +555,27 @@ impl Loader {
             return Err("unsupported 11-bit matrix width".into());
         }
         let tiles = shape[0] * shape[1] / 256;
-        // Keep the original packed matrix for prefill and draft prediction.
+        if self.head_q8 && matches!(kind, DecodeCopy::Head) {
+            let dst = self.alloc(tiles * 66 * 4)?;
+            if self.upload {
+                self.bf(key, &shape)?;
+                let raw = self.buffers.pop().ok_or("missing BF16 head")?;
+                self.bytes -= raw.1;
+                ok(unsafe { nc_pack8(raw.0, dst, (tiles * 2).try_into()?) })?;
+            } else {
+                self.copy(key, "BF16", &shape, null_mut(), 0)?;
+            }
+            return Ok(dst);
+        }
+        // Replace the recurrent Q/K/V/Z matrices for every batch width.
+        // The two small control projections retain the original encoding.
+        let replace = self.fixed_q4.enabled()
+            && matches!(kind, DecodeCopy::Q4)
+            && key.contains(".attention.")
+            && shape[0] >= 1536;
+        // Only the legacy low-bit decode path also retains the original matrix.
         // Include the decode copy in both the dry plan and the real upload.
-        if self.low_bit {
+        if self.low_bit || replace {
             let words = match kind {
                 DecodeCopy::Head => 20,
                 DecodeCopy::Q4 => 36,
@@ -497,12 +589,28 @@ impl Loader {
 
         if !self.upload {
             self.copy(key, "BF16", &shape, null_mut(), 0)?;
+            if replace {
+                return Ok(null_mut());
+            }
             return self.alloc(worst);
         }
         self.bf(key, &shape)?;
         let raw = self.buffers.pop().ok_or("missing BF16 input buffer")?;
         self.bytes -= raw.1;
-        if self.low_bit {
+        #[cfg(feature = "nc-hip-server")]
+        if replace && !matches!(self.fixed_q4, FixedQ4::Fit) {
+            let feedback = self.fixed_q4.feedback(key)?;
+            ok(unsafe {
+                nc_fixed_round(
+                    raw.0,
+                    *low,
+                    tiles.try_into()?,
+                    feedback.as_ref().map_or(null_mut(), |b| b.0),
+                )
+            })?;
+            return Ok(null_mut());
+        }
+        if self.low_bit || replace {
             ok(unsafe {
                 match kind {
                     DecodeCopy::Head => nc_two(raw.0, *low),
@@ -510,6 +618,9 @@ impl Loader {
                     DecodeCopy::Q8 => nc_pack8(raw.0, *low, (tiles * 2).try_into()?),
                 }
             })?;
+        }
+        if replace {
+            return Ok(null_mut());
         }
         if !offsets.is_null() {
             ok(unsafe { nc_center_columns(raw.0, offsets, shape[1] as u32) })?;
@@ -703,6 +814,7 @@ impl Loader {
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
             norm: self.bf("norm.weight", &[3072])?,
+            head_q8: u32::from(self.head_q8),
             head: self.packed11_matrix(
                 "output.weight",
                 [262144, 3072],
@@ -857,7 +969,12 @@ impl Session {
         Ok(Self {
             graphs: None,
             batch_graphs: [None, None],
-            model: l.bind(edits)?,
+            model: {
+                let model = l.bind(edits)?;
+                #[cfg(test)]
+                eprintln!("NC allocated {} scratch {}", l.bytes, scratch);
+                model
+            },
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
             token: Buffer::new(4 * width)?,
@@ -1012,6 +1129,7 @@ impl Session {
                             m.read,
                             m.norm,
                             m.head,
+                            m.head_q8,
                             null_mut(),
                             self.scratch.0,
                             self.streams.0.byte_add((width - 1) * 9216 * 4),
@@ -1078,6 +1196,7 @@ impl Session {
                     m.read,
                     m.norm,
                     m.head,
+                    m.head_q8,
                     m.screen,
                     s,
                     r,
@@ -1429,8 +1548,223 @@ mod tests {
         }
         Ok(())
     }
+    // Reverse LDL decomposition with 1% diagonal damping. Return only
+    // the strict upper triangle; forward rounding adds earlier residuals.
+    #[cfg(feature = "nc-hip-server")]
+    fn fixed_feedback(block: &[u32]) -> [f32; 4096] {
+        assert_eq!(block.len(), 4096);
+        let mut h: Vec<f64> = block.iter().map(|&v| f32::from_bits(v) as f64).collect();
+        let ridge = (0..64).map(|i| h[i * 65]).sum::<f64>() * 0.01 / 64.;
+        assert!(ridge > 0.);
+        let mut u = [0f32; 4096];
+        for j in (0..64).rev() {
+            let d = h[j * 65] + ridge;
+            assert!(d > 0.);
+            for i in 0..j {
+                let r = h[i * 64 + j] / d;
+                u[i * 64 + j] = r as f32;
+                for k in i..j {
+                    h[i * 64 + k] -= r * h[k * 64 + j];
+                }
+            }
+        }
+        u
+    }
+
+    #[cfg(feature = "nc-hip-server")]
     #[test]
-    #[ignore = "GB10 synthetic long prompt, requires NC_MODEL"]
+    fn nc_fixed_feedback() {
+        let mut h = [0; 4096];
+        for i in 0..64 {
+            h[i * 65] = 1f32.to_bits();
+        }
+        assert_eq!(fixed_feedback(&h), [0.; 4096]);
+        h[1] = 0.5f32.to_bits();
+        h[64] = h[1];
+        h[66] = 0.25f32.to_bits();
+        h[129] = h[66];
+        let u = fixed_feedback(&h);
+        let d = 1.01f32;
+        assert!((u[66] - 0.25 / d).abs() < 1e-6);
+        assert!((u[1] - 0.5 / (d - 0.25 * 0.25 / d)).abs() < 1e-6);
+        assert!(
+            u.iter()
+                .enumerate()
+                .all(|(i, &v)| i / 64 < i % 64 || v == 0.)
+        );
+    }
+
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    #[ignore = "collect block LDLQ statistics from public calibration data on HIP"]
+    fn nc_fixed_calibrate() -> Result<()> {
+        let root = std::path::PathBuf::from(std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?);
+        let dir = std::path::PathBuf::from(std::env::var_os("NC_GRAM_DIR").ok_or("NC_GRAM_DIR")?);
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let data: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(std::env::var("NC_DOMAINS")?)?)?;
+        assert!(!data.is_empty());
+        let mut l = Loader::open(&root)?;
+        assert!(!l.fixed_q4.enabled() && !l.head_q8 && !l.low_bit);
+        l.depth = 2;
+        l.context = SERVER_CONTEXT;
+        l.bind(None)?;
+        let mut engine = Session::new(l, None)?;
+        let mut grams = Vec::new();
+        for stage in &mut engine.model.stages {
+            if let Some(m) = &mut stage.mixer
+                && !m.cq.is_null()
+            {
+                let b = Buffer::new(3072 * 64 * 4)?;
+                ok(unsafe { cudaMemset(b.0, 0, b.1) })?;
+                m.gram = b.0;
+                grams.push(b);
+            }
+        }
+        for text in data.values() {
+            let ids = t.encode(text)?;
+            engine.reset_chat()?;
+            engine.prompt(
+                ids.get(..512)
+                    .ok_or("calibration input shorter than 512 tokens")?,
+            )?;
+        }
+        std::fs::create_dir(&dir)?;
+        let layers = PATTERN.iter().enumerate().filter(|&(_, x)| *x == b'M');
+        assert_eq!(grams.len(), layers.clone().count());
+        for ((index, _), buf) in layers.zip(grams) {
+            let mut out = Vec::with_capacity(buf.1);
+            let words = buf.words()?;
+            for block in words.chunks_exact(4096) {
+                let u = fixed_feedback(block);
+                out.extend(u.into_iter().flat_map(f32::to_le_bytes));
+            }
+            std::fs::write(dir.join(format!("{index}.bin")), out)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "nc-hip-server")]
+    fn fixed_quality(engine: &mut Session, t: &Tekken) -> Result<()> {
+        use std::io::{Read, Write};
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let Some(path) = std::env::var_os("NC_FIXED_REFERENCE") else {
+            return Ok(());
+        };
+        let save = std::env::var_os("NC_FIXED_SAVE").is_some();
+        if save {
+            assert!(
+                engine.model.head_q8 == 0
+                    && engine.model.screen.is_null()
+                    && engine
+                        .model
+                        .stages
+                        .iter()
+                        .filter_map(|s| s.mixer.as_ref())
+                        .all(|m| m.low[0].is_null()),
+                "generate reference with unquantized settings"
+            );
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(save)
+            .write(save)
+            .read(!save)
+            .open(path)?;
+        if !save {
+            assert_eq!(file.metadata()?.len(), 256 * (4 + 262144 * 4));
+        }
+        let mut bytes = vec![0u8; 262144 * 4];
+        let mut logits = vec![0f32; 262144];
+        let mut total = 0.;
+        let mut matches = 0;
+        for (name, input) in [
+            (
+                "ja",
+                "川の水位を毎朝記録し、先週との差を表にまとめます。雨の多い季節には測定場所にも注意してください。この記録をもとに防災計画を立てる方法を説明してください。",
+            ),
+            (
+                "code",
+                "Write Python unit tests for this function and explain edge cases.\ndef moving_average(xs, k):\n    return [sum(xs[i:i+k])/k for i in range(len(xs)-k+1)]\n",
+            ),
+            (
+                "math",
+                "For every integer n greater than one, consider the sum of the squares of the first n positive integers. Prove the closed form by induction.",
+            ),
+            (
+                "en",
+                "A small coastal town operates a railway station and a ferry terminal. The timetable changes each summer. Propose a way to coordinate connections and explain the tradeoffs.",
+            ),
+        ] {
+            let ids = t.chat(input, "low")?;
+            engine.reset_chat()?;
+            engine.prompt(&ids)?;
+            let mut kl = 0.;
+            let mut hits = 0;
+            for _ in 0..64 {
+                let mut id = [0u8; 4];
+                if save {
+                    id = engine.token.words()?[0].to_le_bytes();
+                    file.write_all(&id)?;
+                } else {
+                    file.read_exact(&mut id)?;
+                }
+                engine.step(Some(u32::from_le_bytes(id)), true)?;
+                ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;
+                assert!(logits.iter().all(|x| x.is_finite()));
+                if save {
+                    for (p, v) in bytes.chunks_exact_mut(4).zip(&logits) {
+                        p.copy_from_slice(&v.to_le_bytes());
+                    }
+                    file.write_all(&bytes)?;
+                    continue;
+                }
+                file.read_exact(&mut bytes)?;
+                let teacher: Vec<_> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect();
+                assert!(teacher.iter().all(|v| v.is_finite()));
+                let stats = |x: &[f32]| {
+                    let i = (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap();
+                    let m = f64::from(x[i]);
+                    (
+                        i,
+                        m + x
+                            .iter()
+                            .map(|&v| (f64::from(v) - m).exp())
+                            .sum::<f64>()
+                            .ln(),
+                    )
+                };
+                let (a, z) = stats(&teacher);
+                let (b, w) = stats(&logits);
+                hits += usize::from(a == b);
+                kl += teacher
+                    .iter()
+                    .zip(&logits)
+                    .map(|(&x, &y)| {
+                        let logp = f64::from(x) - z;
+                        logp.exp() * (logp - f64::from(y) + w)
+                    })
+                    .sum::<f64>();
+            }
+            if !save {
+                eprintln!("FIXED {name} kl={} top={hits}/64", kl / 64.);
+                total += kl;
+                matches += hits;
+            }
+        }
+        if !save {
+            eprintln!("FIXED all kl={} top={matches}/256", total / 256.);
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "synthetic long prompt, requires NC_MODEL"]
     fn nc_long_bench() -> Result<()> {
         use std::time::Instant;
         unsafe extern "C" {
@@ -1493,6 +1827,8 @@ mod tests {
             engine.accepted,
             engine.proposed
         );
+        #[cfg(feature = "nc-hip-server")]
+        fixed_quality(&mut engine, &t)?;
         Ok(())
     }
     #[test]
@@ -1973,6 +2309,7 @@ mod tests {
                             m.read,
                             m.norm,
                             m.head,
+                            m.head_q8,
                             null_mut(),
                             engine.scratch.0,
                             engine.streams.0.byte_add(i % width * 9216 * 4),
@@ -2083,6 +2420,8 @@ mod tests {
         let mut loader = Loader::open(Path::new(&path))?;
         // Compare the original weights against the unquantized CPU reference.
         loader.low_bit = false;
+        loader.fixed_q4 = FixedQ4::Off;
+        loader.head_q8 = false;
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
         engine.step(Some(1), true)?;
@@ -2120,6 +2459,8 @@ mod tests {
         let mut l = Loader {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            head_q8: false,
+            fixed_q4: FixedQ4::Off,
             low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],
@@ -2181,6 +2522,8 @@ mod tests {
         let mut l = Loader {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            head_q8: false,
+            fixed_q4: FixedQ4::Off,
             low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],

@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- R9700でMistral 5 Nanoを読み込むとき、`HAYASE_NC_FIXED_Q4=1` で線形AttentionのQ・K・V・Zを4ビットに、`HAYASE_NC_HEAD_Q8=1` で出力ヘッドを8ビットに変換できる。空いたVRAMをexpertに使える。どちらも既定では無効で、生成内容が変わることがある。従来の低ビット生成とは併用できない。実行ファイルと `libnc_hip.so` は同じビルドのものを使う。
+
 - GB10のMistral 5 Nanoで、MTPの深さが2のときに `HAYASE_NC_LOOKUP=1` を指定すると、直近の履歴から生成候補を探す。元のコードを多く残す編集で生成が速くなることがある。既定では無効。
 - GB10のMistral 5 Nanoで、入力処理中のMXFP4重みの復号を高速化した。
 - GB10のMistral 5 Nanoで、長い入力の処理をわずかに短縮した。同じexpertの重みを最大32経路で共有する。

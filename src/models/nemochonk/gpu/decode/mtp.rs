@@ -32,6 +32,7 @@ unsafe extern "C" {
         m: &Mtp,
         embed: Ptr,
         head: Ptr,
+        head_q8: u32,
         ids: Ptr,
         s: Ptr,
         pos: u32,
@@ -42,6 +43,7 @@ unsafe extern "C" {
         read: Ptr,
         norm: Ptr,
         head: Ptr,
+        head_q8: u32,
         screen: Ptr,
         s: Ptr,
         streams: Ptr,
@@ -123,6 +125,7 @@ impl Session {
                 self.model.read,
                 self.model.norm,
                 self.model.head,
+                self.model.head_q8,
                 self.model.screen,
                 self.scratch.0,
                 self.streams.0,
@@ -222,6 +225,7 @@ impl Session {
                     m,
                     self.model.embedding,
                     self.model.head,
+                    self.model.head_q8,
                     self.token.0,
                     self.scratch.0,
                     self.pos - 1,
@@ -395,7 +399,12 @@ impl Session {
         };
         let mixer = |m: &Mixer| {
             if !m.low[0].is_null() {
-                return size(m.o) + m.low.iter().copied().map(size).sum::<usize>();
+                let controls = if m.q.is_null() {
+                    size(m.beta) + size(m.decay)
+                } else {
+                    0
+                };
+                return size(m.o) + controls + m.low.iter().copied().map(size).sum::<usize>();
             }
             [m.q, m.k, m.v, m.o, m.gate, m.beta, m.decay]
                 .map(size)

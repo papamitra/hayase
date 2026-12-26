@@ -233,3 +233,53 @@ use RAM and a decayed hit count difference of at least three. A layer can
 exchange at most one pair per window. The HIP compact W2 path automatically
 shares sparse reads across two or three verification rows, independently
 of the profile and the exchange policy.
+
+### Optional fixed matrices on R9700
+
+Rebuild the server and its matching `libnc_hip.so` together. The HIP loader
+can replace selected matrices at startup. The original checkpoint stays
+unchanged. The new representations are shared by prompt processing, ordinary
+decode and verification. Routed experts keep their official MXFP4 weights.
+Both options are off by default and can change token choices. Disable
+`HAYASE_NC_LOW_BIT_DECODE` before using either.
+
+* `HAYASE_NC_FIXED_Q4=1` searches scales for each 64 weights of the recurrent
+  Q/K/V/Z projections. `rtn` rounds to nearest with an absolute-maximum scale.
+  `ldlq` adds error feedback from public calibration inputs. The control
+  projections (beta and decay) retain their lossless packing.
+* `HAYASE_NC_HEAD_Q8=1` uses signed 8-bit weights with a scale per 128 values
+  for the full vocabulary head and MTP shortlist.
+
+The following commands use Bash and the same NC model and public domains as
+above. Use a fresh calibration directory. Calibration processes the first
+512 tokens from each domain. Each recurrent layer gets 48 independent
+64-channel Gram blocks with 1% diagonal damping. The files contain the
+strict upper feedback factors and are needed only at load time.
+
+```bash
+nc_test() {
+    cargo test --release --features nc-hip-server --lib "$1" -- --ignored --nocapture
+}
+unset HAYASE_NC_LOW_BIT_DECODE HAYASE_NC_FIXED_Q4 HAYASE_NC_HEAD_Q8
+export NC_GRAM_DIR="$PWD/nc-grams"
+nc_test nc_fixed_calibrate
+export NC_LEN=4096 NC_FIXED_REFERENCE="$PWD/nc-reference.bin"
+NC_FIXED_SAVE=1 nc_test nc_long_bench
+HAYASE_NC_FIXED_Q4=rtn nc_test nc_long_bench
+HAYASE_NC_FIXED_Q4=1 nc_test nc_long_bench
+HAYASE_NC_HEAD_Q8=1 nc_test nc_long_bench
+HAYASE_NC_FIXED_Q4=ldlq HAYASE_NC_HEAD_Q8=1 nc_test nc_long_bench
+```
+
+The reference must be a new file. It stores greedy IDs and full logits
+for four synthetic tasks (Japanese, Python, math and English). Each trial
+feeds the same 64 reference tokens per task and compares the next-token
+distributions over 262,144 entries. `FIXED all` reports mean KL(reference
+|| trial) in nats and top-1 matches across 256 positions. This compares
+the ordinary target path. The separate speed test uses MTP 2 and free
+generation, so compare acceptance counts as well as tokens per second.
+Remove `NC_FIXED_REFERENCE` from the environment for timing alone.
+Use `HAYASE_NC_EXPERT_VRAM_MIB` to hold the W1 slot count constant and
+check the slot count printed at startup. The loader budgets against
+worst-case encoded sizes, so freed bytes and changes to the slot budget
+can differ.
