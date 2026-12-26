@@ -1,6 +1,6 @@
 #[cfg(all(feature = "model-muse", feature = "cuda"))]
 mod muse;
-#[cfg(any(feature = "muse-server", feature = "nc-server"))]
+#[cfg(any(feature = "muse-server", feature = "nc-http"))]
 mod request_queue;
 #[cfg(feature = "muse-server")]
 pub use muse::server::serve as serve_muse;
@@ -36,13 +36,13 @@ pub fn dispatch(
     }
     #[cfg(feature = "model-nemochonk")]
     if command == Some(OsStr::new("--nc")) {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "nc-hip-server"))]
         {
             nemochonk::gpu::decode::run(args, output)?;
             return Ok(true);
         }
-        #[cfg(not(feature = "cuda"))]
-        return Err("NC requires CUDA".into());
+        #[cfg(not(any(feature = "cuda", feature = "nc-hip-server")))]
+        return Err("NC requires CUDA or nc-hip-server".into());
     }
     #[cfg(feature = "model-nemochonk")]
     if command == Some(OsStr::new("--nc-probe")) {

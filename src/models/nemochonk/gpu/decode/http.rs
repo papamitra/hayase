@@ -448,7 +448,15 @@ impl Checkpoints {
         // and graph creation. Retry smaller slots before disabling reuse.
         let allocate = |mut n: usize| {
             while n >= 2048 {
-                if crate::memory::host_available()
+                #[cfg(feature = "nc-hip-server")]
+                let available = {
+                    let (mut free, mut total) = (0, 0);
+                    ok(unsafe { cudaMemGetInfo(&mut free, &mut total) }).ok()?;
+                    free
+                };
+                #[cfg(not(feature = "nc-hip-server"))]
+                let available = crate::memory::host_available();
+                if available
                     > (5usize << 30)
                         + n * 9 * (512 * 4 + KEY_ROW_BYTES)
                         + (1 + n / INTERVAL) * (32 << 20)

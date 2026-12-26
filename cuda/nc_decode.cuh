@@ -79,7 +79,7 @@ __device__ void conv(float* x,const B* w,const float* src,float* dst,int i) {
     x[i]=v*sigmoid(v);
 }
 
-__device__ float warp_all(float v) { return __shfl_sync(0xffffffff,warp_sum(v),0); }
+__device__ float warp_all(float v) { return __shfl_sync(NC_MASK,warp_sum(v),0); }
 // One warp per value channel. Apply decay once and three successive delta
 // updates, then query the resulting 128-dimensional state.
 __device__ void delta(const float* state,float* next,const float* q,const float* k,const float* v,
@@ -244,7 +244,7 @@ __device__ void pack_key(const float* src,float* keys,unsigned row) {
         a[i]=(u&0x7fffff)|((u>>8)&0x800000);
         exp|=(e&15)<<(4*i);
     }
-    raw=__any_sync(~0u,raw);
+    raw=__any_sync(NC_MASK,raw);
     if(!lane)page.raw[row%32]=raw;
     if(raw) {
         for(int i=0;i<3;i++)dst[i*32+lane]=__float_as_uint(src[i*32+lane]);
@@ -255,7 +255,7 @@ __device__ void pack_key(const float* src,float* keys,unsigned row) {
     dst[lane]=a[0]|(a[3]<<24);
     dst[32+lane]=a[1]|((a[3]<<16)&0xff000000);
     dst[64+lane]=a[2]|((a[3]<<8)&0xff000000);
-    unsigned other=__shfl_xor_sync(~0u,exp,16);
+    unsigned other=__shfl_xor_sync(NC_MASK,exp,16);
     if(lane<16)dst[96+lane]=exp|(other<<16);
 }
 __device__ void unpack_key(const float* keys,unsigned row,float (&key)[4]) {
@@ -349,12 +349,12 @@ __device__ __forceinline__ float fold(float (&v)[Count]){
         #pragma unroll
         for(int i=0;i<Span/gap;i++) {
             float x=v[i], y=v[i+Span/gap];
-            float z=__shfl_xor_sync(~0u,lane&Span?x:y,Span);
+            float z=__shfl_xor_sync(NC_MASK,lane&Span?x:y,Span);
             v[i]=(lane&Span?y:x)+z;
         }
         return fold<Span/2>(v);
     } else if constexpr(Span>0) {
-        v[0]+=__shfl_xor_sync(~0u,v[0],Span);
+        v[0]+=__shfl_xor_sync(NC_MASK,v[0],Span);
         return fold<Span/2>(v);
     }
     else return v[0];
@@ -408,7 +408,7 @@ template<int Rows,bool Segmented=false> __global__ void index_rank_shared(Scratc
             float d=fold(dot);
             float total=0;
             #pragma unroll
-            for(int h=0;h<4;h++)total+=weight[h]*fmaxf(0.f,__shfl_sync(~0u,d,8*h+2*(lane%4)));
+            for(int h=0;h<4;h++)total+=weight[h]*fmaxf(0.f,__shfl_sync(NC_MASK,d,8*h+2*(lane%4)));
             if(lane<4 && j<=first+lane){
                 unsigned bits=__float_as_uint(total==0?0.f:total);
                 s[lane].idx_rank[j]=bits^(bits>>31?~0u:0x80000000u);
@@ -444,7 +444,7 @@ __device__ unsigned index_prefix(unsigned value,unsigned* totals) {
     unsigned sum=value;
     #pragma unroll
     for(int d=1;d<32;d*=2) {
-        unsigned prev=__shfl_up_sync(~0u,sum,d);
+        unsigned prev=__shfl_up_sync(NC_MASK,sum,d);
         if(lane>=d)sum+=prev;
     }
     if(lane==31)totals[warp]=sum;
@@ -576,7 +576,7 @@ __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
             prob[h][j]=x;
             maxval=fmaxf(maxval,x);
         }
-        for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(~0u,maxval,d));
+        for(int d=16;d;d>>=1)maxval=fmaxf(maxval,__shfl_down_sync(NC_MASK,maxval,d));
         if(i%32==0) partial[i/32]=maxval;
         __syncthreads();
         for(int d=0;d<8;++d) maxval=fmaxf(maxval,partial[d]);
@@ -726,7 +726,7 @@ __global__ void pack(const unsigned short* w,unsigned* dst,unsigned* index,int c
         unsigned a=original[j]=w[b*256+j*32+lane];
         hi=max(hi,(a>>7)&255u);
     }
-    unsigned base=max(15u,__reduce_max_sync(~0u,hi))-15;
+    unsigned base=max(15u,__reduce_max_sync(NC_MASK,hi))-15;
     bool bad=false;
     for(int j=0;j<8;j++) {
         unsigned a=original[j];
@@ -734,7 +734,7 @@ __global__ void pack(const unsigned short* w,unsigned* dst,unsigned* index,int c
         bad|=v[j]>=2048;
         v[j]|=(a>>15)<<11;
     }
-    bool raw=__any_sync(~0u,bad);
+    bool raw=__any_sync(NC_MASK,bad);
     __syncwarp();
     if(!lane) index[b]=raw?256:base;
     if(raw) {
@@ -756,7 +756,7 @@ __global__ void tail_offsets(unsigned* tags,int tiles) {
     unsigned next=max(256u,96u*tiles+((tiles+31u)&~31u));
     for(int i=0;i<tiles;i+=32) {
         bool raw=i+lane<tiles && tags[i+lane]==256;
-        unsigned mask=__ballot_sync(~0u,raw);
+        unsigned mask=__ballot_sync(NC_MASK,raw);
         if(raw) tags[i+lane]=next+32*__popc(mask&((1u<<lane)-1));
         next+=32*__popc(mask);
     }
@@ -828,7 +828,7 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
             unsigned e=(f>>7)&255;
             hi=max(e,hi);lo=min(e,lo);
         }
-        hi=__reduce_max_sync(~0u,hi);lo=__reduce_min_sync(~0u,lo);
+        hi=__reduce_max_sync(NC_MASK,hi);lo=__reduce_min_sync(NC_MASK,lo);
         // Eight successive exponents fit. The preceding eight use a correction
         // bit. A zero base marks a raw high plane for all other exponent ranges.
         unsigned base=hi<15||hi>134||lo<hi-15?0:hi-7;
@@ -842,14 +842,14 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
             words[off/32]|=u<<(off%32);
             if(off%32>21)words[off/32+1]|=u>>(32-off%32);
         }
-        int n=__reduce_add_sync(~0u,__popc(mask));
+        int n=__reduce_add_sync(NC_MASK,__popc(mask));
         unsigned long long tag=base;
-        unsigned active=__ballot_sync(~0u,mask!=0);
+        unsigned active=__ballot_sync(NC_MASK,mask!=0);
         bool collision=__popc(active)!=n;
         if(!base||n>8||(n==8&&collision)){
             unsigned off=0;
             if(!l)off=atomicAdd(dst+tiles*90,base?8:40)+tiles*90+8;
-            off=__shfl_sync(~0u,off,0);
+            off=__shfl_sync(NC_MASK,off,0);
             if(off+(base?8:40)>tiles*130+8)return;
             if(!base)dst[off+l]=ex;
             reinterpret_cast<unsigned char*>(dst+off+(base?0:32))[l]=mask;
@@ -860,8 +860,8 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
             unsigned ix=0;
             for(int m=1;m<=7;m++){
                 if(m<=n){
-                    unsigned lane=__ffs(__ballot_sync(~0u,mask!=0))-1;
-                    ix=lane+32*(__ffs(__shfl_sync(~0u,mask,lane))-1);
+                    unsigned lane=__ffs(int(__ballot_sync(NC_MASK,mask!=0)))-1;
+                    ix=lane+32*(__ffs(__shfl_sync(NC_MASK,mask,lane))-1);
                     if(l==lane)mask&=mask-1;
                 }
                 tag|=(unsigned long long)ix<<(8*m);
@@ -870,7 +870,7 @@ __global__ void pack11(const unsigned short* src,unsigned* dst,int tiles){
             unsigned rank=__popc(active&((1u<<l)-1));
             unsigned pack=mask?unsigned(__ffs(mask)-1)<<(3*rank):0;
             tag|=(unsigned long long)active<<32;
-            tag|=__reduce_or_sync(~0u,pack)<<8;
+            tag|=__reduce_or_sync(NC_MASK,pack)<<8;
         }
         if(!l)reinterpret_cast<unsigned long long*>(dst+tiles*88)[t]=tag;
     }
@@ -993,7 +993,7 @@ __global__ void quant8(const B* w,unsigned* out,int tiles){
         v[i]=__bfloat162float(w[t*128+i*32+l]);
         m=max(m,__float_as_uint(fabsf(v[i])));
     }
-    float a=__uint_as_float(__reduce_max_sync(~0u,m));
+    float a=__uint_as_float(__reduce_max_sync(NC_MASK,m));
     float scale=a/127.f,f=a?127.f/a:0.f;
     unsigned u=0;
     #pragma unroll
@@ -1036,7 +1036,7 @@ __global__ void quant4(const B* w,unsigned* out,int tiles){
     unsigned word=0;
     for(int k=0;k<4;k++){
         float a=__bfloat162float(w[t*256+k*64+l]),b=__bfloat162float(w[t*256+k*64+l+32]);
-        float m=__uint_as_float(__reduce_max_sync(~0u,__float_as_uint(fmaxf(fabsf(a),fabsf(b)))));
+        float m=__uint_as_float(__reduce_max_sync(NC_MASK,__float_as_uint(fmaxf(fabsf(a),fabsf(b)))));
         auto quant=[](float v){return min(7,max(-8,__float2int_rn(v)));};
         float best=0.f,scale=0.f;
         unsigned bits=0;
@@ -1046,8 +1046,8 @@ __global__ void quant4(const B* w,unsigned* out,int tiles){
             float corr=warp_sum(a*x+b*y);
             float sq=warp_sum(float(x*x+y*y));
             float gain=sq?corr*corr/sq:0;
-            if(__shfl_sync(~0u,gain,0)>best){
-                best=__shfl_sync(~0u,gain,0);
+            if(__shfl_sync(NC_MASK,gain,0)>best){
+                best=__shfl_sync(NC_MASK,gain,0);
                 scale=corr/sq;
                 bits=(x&15)|((y&15)<<4);
             }
@@ -1326,14 +1326,21 @@ bool tensor_prefill(){
 // A lane reads four consecutive pairs, one for each 8-row panel of a
 // 32-row tile. Use the same layout for the BF16 weights and rounded inputs.
 template<int K> __device__ int tensor_offset(int row,int k){
+#ifdef __HIP__
+    // gfx12: one wave loads a 16x16 tile, eight BF16 values per lane.
+    return ((row/16*(K/16)+k/16)*32+k%16/8*16+row%16)*8+k%8;
+#else
     return (row/32*(K/8)+k/8)*256+(row%8*4+k%8/2)*8+row%32/8*2+k%2;
+#endif
 }
+#ifndef __HIP__
 __device__ __forceinline__ void mma_bf16(float* o,const unsigned a[2],const unsigned b[2],const unsigned x[2]){
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, "
         "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
         : "r"(a[0]),"r"(b[0]),"r"(a[1]),"r"(b[1]),"r"(x[0]),"r"(x[1]));
 }
+#endif
 template<int N,int K=3072,bool Centered=false,bool Eleven=false>
 __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr,bool tc=false){
     constexpr int rows=page_rows<K>;
@@ -1441,6 +1448,42 @@ __global__ void project_tile(const Scratch* pages,const Scratch* inputs,float* y
     }
 }
 
+#ifdef __HIP__
+// A wave multiplies 32 rows by 64 tokens. Both inputs are already in
+// tensor_offset order, so each K step needs six aligned vector loads.
+template<int N,int K,bool Sigmoid,int T>
+__global__ void mma_vec(const Scratch* w,const Scratch* x,float* y){
+    using B8 = short __attribute__((ext_vector_type(8)));
+    using F8 = float __attribute__((ext_vector_type(8)));
+    constexpr int stride=sizeof(Scratch)/4;
+    int row=blockIdx.x*32, t=threadIdx.x/32*T, lane=threadIdx.x%32;
+    F8 acc[2][T/16]={};
+    const auto a=reinterpret_cast<const B8*>(w[row/page_rows<K>].logits)+lane;
+    for(int page=0;page<(K+1023)/1024;page++){
+        const auto b=reinterpret_cast<const B8*>(x[page].logits)+lane;
+        #pragma unroll 4
+        for(int k=0;k<min(1024,K-page*1024);k+=16){
+            B8 av[2];
+            #pragma unroll
+            for(int i=0;i<2;i++)
+                av[i]=a[((row%page_rows<K>/16+i)*(K/16)+page*64+k/16)*32];
+            #pragma unroll
+            for(int j=0;j<T/16;j++){
+                B8 bv=b[((t/16+j)*64+k/16)*32];
+                #pragma unroll
+                for(int i=0;i<2;i++)
+                    acc[i][j]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bv,av[i],acc[i][j]);
+            }
+        }
+    }
+    for(int i=0;i<2;i++)
+        for(int j=0;j<T/16;j++)
+            for(int q=0;q<8;q++){
+                float v=acc[i][j][q];
+                y[(t+j*16+lane/16*8+q)*stride+row+i*16+lane%16]=Sigmoid?sigmoid(v):v;
+            }
+}
+#else
 // One block covers 32 rows and the full 256-token prompt tile.
 template<int N,int K,bool Sigmoid,int T>
 __global__ void mma_vec(const Scratch* w,const Scratch*x,float*y){
@@ -1483,6 +1526,7 @@ __global__ void mma_vec(const Scratch* w,const Scratch*x,float*y){
                 y[(t+j*8+l%4*2+q%2)*(sizeof(Scratch)/4)+row+16*i+l/4+q/2*8]=Sigmoid?sigmoid(v):v;
             }
 }
+#endif
 template<int N,int K=3072,bool Sigmoid=false>
 void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
     if(tensor_prefill()){
@@ -1650,8 +1694,8 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
     // All lanes in the warp need the same activation pair. Fetch all
     // 64 pairs before the loop, then visit only set bits, in dot order.
     float2 lo=a[lane*32+col],hi=a[(lane+32)*32+col];
-    unsigned masks[]={__ballot_sync(~0u,lo.x!=0 || lo.y!=0),
-                      __ballot_sync(~0u,hi.x!=0 || hi.y!=0)};
+    unsigned masks[]={(unsigned)__ballot_sync(NC_MASK,lo.x!=0 || lo.y!=0),
+                      (unsigned)__ballot_sync(NC_MASK,hi.x!=0 || hi.y!=0)};
     if constexpr(Trace){
         if(!blockIdx.x && !lane)
             atomicAdd(&skipped_down,768ull*(64-__popc(masks[0])-__popc(masks[1])));
@@ -1662,7 +1706,7 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
       for(unsigned mask=masks[half];mask;mask&=mask-1){
         unsigned j=__ffs(mask)-1;
         unsigned i=(half*32+j)*32+col;
-        float2 v={__shfl_sync(~0u,source.x,j),__shfl_sync(~0u,source.y,j)};
+        float2 v={__shfl_sync(NC_MASK,source.x,j),__shfl_sync(NC_MASK,source.y,j)};
         unsigned pair=w[i*192],sc=Compact?0:s[i/16*192];
         #pragma unroll
         for(int k=0;k<4;k++){
@@ -1965,10 +2009,10 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
         unsigned bits=0;
         #pragma unroll
         for(int t=0;t<T;t++) bits|=unsigned(v[t].x!=0||v[t].y!=0)<<t;
-        unsigned active=__ballot_sync(~0u,bits!=0);
+        unsigned active=__ballot_sync(NC_MASK,bits!=0);
         for(unsigned m=active;m;m&=m-1){
             unsigned j=__ffs(m)-1,i=(h*32+j)*32+col;
-            unsigned live=__shfl_sync(~0u,bits,j);
+            unsigned live=__shfl_sync(NC_MASK,bits,j);
             unsigned pair=w[i*192],sc=Compact?buf.scales[i/16*32+lane]:w[Payload/4+i/16*192];
             float2 p[4];
             float scale[4];
@@ -1983,7 +2027,7 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
             #pragma unroll
             for(int t=0;t<T;t++){
                 if(!(live&(1u<<t)))continue;
-                float2 x={__shfl_sync(~0u,v[t].x,j),__shfl_sync(~0u,v[t].y,j)};
+                float2 x={__shfl_sync(NC_MASK,v[t].x,j),__shfl_sync(NC_MASK,v[t].y,j)};
                 #pragma unroll
                 for(int k=0;k<4;k++)
                     acc[t][k]=fmaf(fmaf(p[k].y,x.y,__fmul_rn(p[k].x,x.x)),scale[k],acc[t][k]);
@@ -2015,6 +2059,94 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
 }
 // After routing, only page zero contains live route descriptors. Store
 // up to 32 groups per free page, 16 tokens x 768 BF16 elements each.
+#ifdef __HIP__
+// As on GB10, share W1 across two consecutive groups. Store the inputs
+// in the same pair order as four bytes of one interleaved FP4 word.
+using NcB8 = short __attribute__((ext_vector_type(8)));
+__global__ void stage_expert(nc::Scratch* s,int count){
+    unsigned g=blockIdx.y;
+    auto tab=s->idx_rank+count;
+    if(g>=*tab)return;
+    unsigned desc=tab[1+g],len=1+((desc>>9)&15);
+    int t=threadIdx.x/32,k=threadIdx.x%32;
+    unsigned route=s->idx_rank[(desc>>13)+(t<len?t:0)];
+    auto in=reinterpret_cast<const float2*>(s[route/10].narrow);
+    auto out=reinterpret_cast<NcB8*>(s[1+g/32].logits)+(g%32)*1536;
+    NcB8 a;
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        auto v=in[blockIdx.x*128+j*32+k];
+        a[j*2]=__bfloat16_as_short(__float2bfloat16(v.x));
+        a[j*2+1]=__bfloat16_as_short(__float2bfloat16(v.y));
+    }
+    out[(blockIdx.x*16+k/2)*32+(k%2)*16+t]=a;
+}
+template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,int count){
+    auto tab=s->idx_rank+count;
+    unsigned g=blockIdx.y;
+    if(g>=*tab)return;
+    unsigned len=paired_lengths(tab,count)[g];
+    if(!len)return;
+    unsigned desc=tab[1+g];
+    auto matrix=bank+(desc&511)*CompactBytes;
+    int lane=threadIdx.x%32, row=(blockIdx.x*4+threadIdx.x/32)*16*R+lane%16;
+    using F8=float __attribute__((ext_vector_type(8)));
+    F8 acc[R][2]={};
+    // Coalesce PCIe reads even though WMMA consumes one row per lane.
+    // Pad the LDS stride to avoid conflicts on the transposed read.
+    __shared__ unsigned tile[64*R][33];
+    #pragma unroll 1
+    for(int b=0;b<3;b++){
+        if(b)__syncthreads();
+        auto words=reinterpret_cast<const unsigned*>(matrix)+(blockIdx.x*64*R*96+b*32);
+        #pragma unroll
+        for(int i=0;i<16*R;i++){
+            int n=i*4+threadIdx.x/32;
+            tile[n][lane]=words[n*96+lane];
+        }
+        __syncthreads();
+        unsigned scale[R];
+        #pragma unroll
+        for(int r=0;r<R;r++)scale[r]=reinterpret_cast<const unsigned*>(matrix+Payload)[(row+16*r)*3+b];
+        #pragma unroll 4
+        for(int u=0;u<16;u++){
+            NcB8 w[R];
+            #pragma unroll
+            for(int r=0;r<R;r++){
+                unsigned word=tile[threadIdx.x/32*16*R+lane%16+16*r][2*u+lane/16];
+                unsigned q=scale[r];
+                #pragma unroll
+                for(int j=0;j<4;j++){
+                    auto pair=Fp4Perm{}.decode(word>>(8*j));
+                    unsigned e=(q>>24)+((q>>(j*6+u/8*3))&7);
+                    float factor=__uint_as_float(max(e<<23,0x00400000u));
+                    w[r][2*j]=__bfloat16_as_short(__float2bfloat16(pair.x*factor));
+                    w[r][2*j+1]=__bfloat16_as_short(__float2bfloat16(pair.y*factor));
+                }
+            }
+            #pragma unroll
+            for(int z=0;z<2;z++){
+                if(z && len<=16)continue;
+                unsigned group=g+z;
+                auto a=reinterpret_cast<const NcB8*>(s[1+group/32].logits)[group%32*1536+(b*16+u)*32+lane];
+                #pragma unroll
+                for(int r=0;r<R;r++)
+                    acc[r][z]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a,w[r],acc[r][z]);
+            }
+        }
+    }
+    for(int z=0;z<2;z++)for(int k=0;k<8;k++){
+        unsigned t=z*16+lane/16*8+k;
+        if(t>=len)continue;
+        unsigned id=s->idx_rank[(desc>>13)+t];
+        for(int r=0;r<R;r++){
+            float v=16.f*tanhf(fmaxf(0.f,acc[r][z][k])/16.f);
+            unsigned i=row+16*r,p=i/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
+            s[id/10].hidden[id%10*4096+d*2+i%2]=v*v;
+        }
+    }
+}
+#else
 __device__ unsigned pair_bf(float a,float b){
     auto h=__floats2bfloat162_rn(a,b);
     return *reinterpret_cast<unsigned*>(&h);
@@ -2103,6 +2235,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
         }
     }
 }
+#endif
 int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                nc::Scratch* s,float* r,float* memory,unsigned pos,int width) {
     using namespace nc;
@@ -2123,7 +2256,12 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         group_routes<<<1,512>>>(s,width*10);
         dim3 grid(256,512+10*width/16);
         if(tensor_prefill() && f->compact_in){
-            stage_expert<<<dim3(12,grid.y),512>>>(s,width*10);
+#ifdef __HIP__
+            stage_expert<<<dim3(3,grid.y),512>>>
+#else
+            stage_expert<<<dim3(12,grid.y),512>>>
+#endif
+            (s,width*10);
             expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,s,width*10);
         }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
@@ -2203,13 +2341,13 @@ __global__ void make_two(const B* raw,unsigned* dst){
     for(int k=0;k<8;k++){
         auto p=raw+row*3072+b*512+k*64+l;
         float x=__bfloat162float(p[0]),y=__bfloat162float(p[32]);
-        float scale=__shfl_sync(~0u,warp_sum(fabsf(x)+fabsf(y)),0)*(.62f/64.f);
+        float scale=__shfl_sync(NC_MASK,warp_sum(fabsf(x)+fabsf(y)),0)*(.62f/64.f);
         float best=0;
         int a=0,c=0;
         for(int r=0;r<3;r++){
             int i=(x>0?1:-1)*(fabsf(x)>2*scale?3:1);
             int j=(y>0?1:-1)*(fabsf(y)>2*scale?3:1);
-            float xy=__shfl_sync(~0u,warp_sum(x*i+y*j),0),xx=__shfl_sync(~0u,warp_sum(float(i*i+j*j)),0);
+            float xy=__shfl_sync(NC_MASK,warp_sum(x*i+y*j),0),xx=__shfl_sync(NC_MASK,warp_sum(float(i*i+j*j)),0);
             scale=xy/xx;
             if(xy*scale>=best){best=xy*scale;a=i;c=j;if(!l)dst[262144*192+row*48+b*8+k]=__float_as_uint(scale);}
         }

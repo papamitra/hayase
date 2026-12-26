@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!(
             "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR [--uncensor FILE.npz]"
         );
-        #[cfg(not(any(feature = "server", feature = "nc-server")))]
+        #[cfg(not(any(feature = "server", feature = "nc-http")))]
         return Ok(());
     }
     #[cfg(feature = "muse-server")]
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         return hayase::models::serve_muse(&dir, edit.as_deref());
     }
-    #[cfg(feature = "nc-server")]
+    #[cfg(feature = "nc-http")]
     {
         let mut args = std::env::args_os().skip(1);
         let first = args.next();

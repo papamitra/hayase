@@ -1,12 +1,17 @@
 // GB10 single-token routing. All buffers are supplied by the model runtime.
+#ifdef __HIP__
+#include "../gpu/nc-hip.h"
+#else
+#define NC_MASK (~0u)
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
+#endif
 
 namespace {
 __device__ float warp_sum(float x) {
-    for (int d = 16; d; d >>= 1) x += __shfl_down_sync(0xffffffff, x, d);
+    for (int d = 16; d; d >>= 1) x += __shfl_down_sync(NC_MASK, x, d);
     return x;
 }
 
@@ -36,8 +41,8 @@ __global__ void select_routes(const float* scores, const float* bias, int* ids, 
         for (int j=1; j<16; ++j)
             if (best[j] > value) { value = best[j]; id = j*32+lane; }
         for (int d=16; d; d>>=1) {
-            float v = __shfl_xor_sync(0xffffffff, value, d);
-            int i = __shfl_xor_sync(0xffffffff, id, d);
+            float v = __shfl_xor_sync(NC_MASK, value, d);
+            int i = __shfl_xor_sync(NC_MASK, id, d);
             if (v > value || (v == value && i < id)) { value = v; id = i; }
         }
         if (lane == id % 32) best[id/32] = -CUDART_INF_F;
@@ -64,7 +69,7 @@ __global__ void check_scales(const unsigned char* bank,unsigned* invalid) {
     const auto p=bank+blockIdx.y*RawBytes+Payload+i*8;
     unsigned lo=255,hi=0;
     for(int k=0;k<8;k++){lo=min(lo,unsigned(p[k]));hi=max(hi,unsigned(p[k]));}
-    if(__any_sync(~0u,hi-lo>7) && threadIdx.x%32==0) atomicExch(invalid,1u);
+    if(__any_sync(NC_MASK,hi-lo>7) && threadIdx.x%32==0) atomicExch(invalid,1u);
 }
 __global__ void shrink_scales(const unsigned char* bank,unsigned char* dst) {
     auto src=bank+blockIdx.y*RawBytes;
@@ -91,15 +96,35 @@ extern "C" int nc_shrink_scales(const unsigned char* bank,unsigned char* dst) {
 }
 // Every half warp stores all 16 E2M1 values, including both signed zeros.
 // Call from converged warps only. The source lanes come from the low nibbles.
+__device__ float2 fp4_pair(unsigned pair) {
+#ifdef __HIP__
+    constexpr float values[] = {0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
+    return make_float2((pair&8 ? -1.f:1.f)*values[pair&7],
+                       (pair&128 ? -1.f:1.f)*values[(pair>>4)&7]);
+#else
+    return __half22float2(__nv_cvt_fp4x2_to_halfraw2(pair,__NV_E2M1));
+#endif
+}
 struct Fp4Table {
     float value;
     __device__ Fp4Table() :
-        value(__half22float2(__nv_cvt_fp4x2_to_halfraw2(threadIdx.x&15,__NV_E2M1)).x) {}
+        value(fp4_pair(threadIdx.x&15).x) {}
     __device__ __forceinline__ float2 decode(unsigned pair) const {
-        return make_float2(__shfl_sync(~0u,value,pair&15),
-                           __shfl_sync(~0u,value,(pair>>4)&15));
+        return make_float2(__shfl_sync(NC_MASK,value,pair&15),
+                           __shfl_sync(NC_MASK,value,(pair>>4)&15));
     }
 };
+#ifdef __HIP__
+// V_PERM selects the two FP16 high bytes from the E2M1 magnitude table.
+struct Fp4Perm {
+    __device__ __forceinline__ float2 decode(unsigned pair) const {
+        unsigned sel=(pair&7u)|((pair&112u)<<4);
+        unsigned hi=__builtin_amdgcn_perm(0x46444240u,0x3e3c3800u,sel);
+        unsigned bits=__builtin_amdgcn_perm(0,hi,0x01040004u)|((pair&8u)<<12)|((pair&128u)<<24);
+        return __half22float2(__halves2half2(__ushort_as_half(bits),__ushort_as_half(bits>>16)));
+    }
+};
+#else
 // The low byte of every E2M1 magnitude in binary16 is zero.
 // Look up both high bytes, interleave zeros and restore the signs.
 struct Fp4Perm {
@@ -109,16 +134,17 @@ struct Fp4Perm {
         return __half22float2(__halves2half2(__ushort_as_half(bits),__ushort_as_half(bits>>16)));
     }
 };
+#endif
 // Exercise each packed byte in every lane, including both signs of zero.
 __global__ void check_fp4_table(unsigned* result) {
     Fp4Table fp4;
     unsigned mismatches=0;
     for(unsigned pair=0;pair<256;pair++) {
         float2 actual=fp4.decode(pair);
-        float2 perm=Fp4Perm{}.decode(pair);
+        auto perm=Fp4Perm{}.decode(pair);
         mismatches+=(__float_as_uint(actual.x)!=__float_as_uint(perm.x) ||
                      __float_as_uint(actual.y)!=__float_as_uint(perm.y));
-        float2 expected=__half22float2(__nv_cvt_fp4x2_to_halfraw2(pair,__NV_E2M1));
+        float2 expected=fp4_pair(pair);
         mismatches+=(__float_as_uint(actual.x)!=__float_as_uint(expected.x) ||
                      __float_as_uint(actual.y)!=__float_as_uint(expected.y));
     }
@@ -295,7 +321,11 @@ extern "C" int nc_edit(float* x, const float* basis, const float* strength) {
 
 #ifdef NC_SERVER
 // Use the shared GPU sampler without exporting the packed backend's ABI.
+#ifdef __HIP__
+#define RUNTIME(name) hip##name
+#else
 #define RUNTIME(name) cuda##name
+#endif
 #define ds_gpu_sample_workspace nc_sample_workspace
 #define ds_gpu_sample nc_sample_logits
 #define ds_gpu_gumbel nc_gumbel

@@ -1,5 +1,5 @@
 //! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
-#[cfg(feature = "nc-server")]
+#[cfg(feature = "nc-http")]
 mod http;
 mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
@@ -92,7 +92,9 @@ unsafe extern "C" {
     fn nc_pack_bf16(p: Ptr, count: i32, words: *mut u32) -> i32;
     fn nc_temp_bytes() -> usize;
     fn nc_history_bytes() -> usize;
+    #[cfg_attr(feature = "nc-hip-server", link_name = "nc_set")]
     fn cudaMemset(p: Ptr, v: i32, n: usize) -> i32;
+    #[cfg_attr(feature = "nc-hip-server", link_name = "nc_mem_info")]
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn nc_clear_branch(s: Ptr) -> i32;
     fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32) -> i32;
@@ -139,7 +141,39 @@ enum DecodeCopy {
     Q4,
     Q8,
 }
+// Reserve both MTP banks first: each speculative step revisits them.
+// W1 reads every input weight; W2 skips inactive pairs after activation.
+#[cfg(feature = "nc-hip-server")]
+#[derive(Default)]
+struct BankBudget {
+    remaining: usize,
+    draft: usize,
+}
+#[cfg(feature = "nc-hip-server")]
+impl BankBudget {
+    fn new(bytes: usize, mtp: bool) -> Self {
+        Self {
+            remaining: bytes,
+            draft: if mtp { bytes.min(2 * 512 * MATRIX) } else { 0 },
+        }
+    }
+    fn take(&mut self, bytes: usize, draft: bool, first: bool) -> bool {
+        let room = if draft {
+            self.remaining
+        } else {
+            self.remaining.saturating_sub(self.draft)
+        };
+        if (!draft && !first) || bytes > room {
+            return false;
+        }
+        self.remaining -= bytes;
+        true
+    }
+}
+
 struct Loader {
+    #[cfg(feature = "nc-hip-server")]
+    budget: BankBudget,
     low_bit: bool,
     context: usize,
     depth: usize,
@@ -154,7 +188,10 @@ impl Loader {
             .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
             .collect::<Result<_>>()?;
         Ok(Self {
-            low_bit: std::env::var_os("HAYASE_NC_LOW_BIT_DECODE").is_none_or(|v| v == "1"),
+            #[cfg(feature = "nc-hip-server")]
+            budget: BankBudget::default(),
+            low_bit: std::env::var_os("HAYASE_NC_LOW_BIT_DECODE")
+                .map_or(!cfg!(feature = "nc-hip-server"), |v| v == "1"),
             shards,
             buffers: vec![],
             bytes: 0,
@@ -243,6 +280,22 @@ impl Loader {
         ok(unsafe { nc_compact(staging.0, result.0, n) })?;
         Ok(result)
     }
+    // Keep the temporary checkpoint layout on device. Only final expert
+    // banks consume mapped RAM on the discrete GPU.
+    fn final_bank(&mut self, n: usize, _layer: &str, _first: bool) -> Result<Ptr> {
+        #[cfg(feature = "nc-hip-server")]
+        if self.upload {
+            if self.budget.take(n, _layer == "mtp_layers.0", _first) {
+                return self.alloc(n);
+            }
+            let b = Buffer::bank(n)?;
+            self.bytes += n;
+            let ptr = b.0;
+            self.buffers.push(b);
+            return Ok(ptr);
+        }
+        self.alloc(n)
+    }
     fn bank(&mut self, p: &str, name: &str, rows: usize, cols: usize) -> Result<(Ptr, u32)> {
         let dst = self.alloc(512 * MATRIX)?;
         for id in 0..512 {
@@ -264,11 +317,15 @@ impl Loader {
                 let raw = self.buffers.pop().unwrap();
                 self.bytes -= raw.1;
                 let compact = u32::from(invalid == 0);
-                let transposed = self.alloc(if compact == 1 {
-                    512 * 4096 * 396
-                } else {
-                    raw.1
-                })?;
+                let transposed = self.final_bank(
+                    if compact == 1 {
+                        512 * 4096 * 396
+                    } else {
+                        raw.1
+                    },
+                    p,
+                    false,
+                )?;
                 ok(unsafe { nc_transpose_down(raw.0, transposed, compact) })?;
                 return Ok((transposed, compact));
             }
@@ -276,9 +333,17 @@ impl Loader {
             if invalid == 0 {
                 let raw = self.buffers.pop().unwrap();
                 self.bytes -= raw.1;
-                let packed = self.alloc(512 * 4096 * 396)?;
+                let packed = self.final_bank(512 * 4096 * 396, p, true)?;
                 ok(unsafe { nc_shrink_scales(raw.0, packed) })?;
                 return Ok((packed, 1));
+            }
+            #[cfg(feature = "nc-hip-server")]
+            {
+                let raw = self.buffers.pop().unwrap();
+                self.bytes -= raw.1;
+                let mapped = self.final_bank(raw.1, p, true)?;
+                ok(unsafe { super::cudaMemcpy(mapped, raw.0, raw.1, 4) })?;
+                return Ok((mapped, 0));
             }
         }
         Ok((dst, 0))
@@ -591,15 +656,50 @@ impl Session {
         let (mut free, mut total) = (0, 0);
         ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
         // GB10 shares physical RAM. Reclaimable file pages are absent from CUDA free bytes.
+        #[cfg(not(feature = "nc-hip-server"))]
         let available = total.min(crate::memory::host_available());
+        #[cfg(feature = "nc-hip-server")]
+        let available = {
+            // The dry plan includes two full-size expert matrices per MoE layer.
+            // Reserve host headroom before pinning and leave VRAM for staging,
+            // scratch, and the output head. Account for the optional MTP layer.
+            let layers =
+                PATTERN.iter().filter(|&&op| op == b'E').count() + usize::from(l.depth > 0);
+            let banks = layers * 2 * 512 * MATRIX;
+            if crate::memory::host_available() < banks + (16usize << 30) {
+                return Err("not enough available RAM for mapped NC experts".into());
+            }
+            free + banks
+        };
         let row = unsafe { nc_temp_bytes() };
-        let width = [4096, 2048, 1024, 512, 32]
+        #[cfg(feature = "nc-hip-server")]
+        let max_width = match std::env::var("HAYASE_NC_PREFILL_CHUNK").as_deref() {
+            Err(std::env::VarError::NotPresent) => 2048,
+            Ok(s) if matches!(s, "256" | "512" | "1024" | "2048" | "4096") => s.parse::<usize>()?,
+            _ => return Err("HAYASE_NC_PREFILL_CHUNK must be 256, 512, 1024, 2048 or 4096".into()),
+        };
+        #[cfg(not(feature = "nc-hip-server"))]
+        let max_width = 4096;
+        let width = [4096, 2048, 1024, 512, 256, 32]
             .into_iter()
             .find(|&width| {
-                width <= l.context
+                width <= max_width
+                    && (cfg!(feature = "nc-hip-server") || width != 256)
+                    && width <= l.context
                     && l.bytes + (row + 9216 * 4 + 4) * width + (4usize << 30) <= available
             })
             .ok_or("not enough free GPU memory for NC")?;
+        #[cfg(feature = "nc-hip-server")]
+        {
+            let limit = std::env::var("HAYASE_NC_EXPERT_VRAM_MIB")
+                .ok()
+                .map(|s| s.parse::<usize>())
+                .transpose()?
+                .unwrap_or(usize::MAX)
+                .saturating_mul(1 << 20);
+            let spare = available - l.bytes - (row + 9216 * 4 + 4) * width - (4usize << 30);
+            l.budget = BankBudget::new(limit.min(spare), l.depth > 0);
+        }
         let scratch = row * width;
         l.upload = true;
         l.bytes = 0;
@@ -846,7 +946,7 @@ pub(in crate::models) fn run(
         .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--mtp 0|1|2] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
     let mut depth = None;
-    #[cfg(feature = "nc-server")]
+    #[cfg(feature = "nc-http")]
     let mut listen = false;
     let mut inspect = false;
     let mut graph = false;
@@ -866,7 +966,7 @@ pub(in crate::models) fn run(
                     _ => return Err("expected --mtp 0|1|2".into()),
                 })
             }
-            #[cfg(feature = "nc-server")]
+            #[cfg(feature = "nc-http")]
             Some("--serve") => listen = true,
             Some("--inspect") => inspect = true,
             Some("--graph") => graph = true,
@@ -907,7 +1007,7 @@ pub(in crate::models) fn run(
     if !chat && effort.is_some() {
         return Err("--reasoning-effort requires --chat".into());
     }
-    #[cfg(not(feature = "nc-server"))]
+    #[cfg(not(feature = "nc-http"))]
     let listen = false;
     if usize::from(inspect) + usize::from(prompt.is_some()) + usize::from(listen) != 1 {
         return Err("choose one NC mode: --inspect, --prompt, --chat or --serve".into());
@@ -938,7 +1038,7 @@ pub(in crate::models) fn run(
     }
     drop(plan);
     let t = Tekken::load(&dir.join("tekken.json"))?;
-    #[cfg(feature = "nc-server")]
+    #[cfg(feature = "nc-http")]
     if listen {
         return http::serve(l, t, edits, graph);
     }
@@ -1202,6 +1302,14 @@ mod tests {
         let result = Buffer::new(32 * 4)?;
         ok(unsafe { nc_check_fp4_table(result.0) })?;
         assert_eq!(result.words()?, [0; 32]);
+        #[cfg(feature = "nc-hip-server")]
+        {
+            let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
+            let graph = Graph::capture(|| ok(unsafe { nc_check_fp4_table(result.0) }))?;
+            result.put(0, &[0xff; 128])?;
+            graph.replay(&scratch, 0, 1)?;
+            assert_eq!(result.words()?, [0; 32]);
+        }
         Ok(())
     }
     #[test]
@@ -1609,6 +1717,20 @@ mod tests {
         }
         Ok(())
     }
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_bank_priority() {
+        let n = 512 * MATRIX;
+        let mut b = BankBudget::new(3 * n, true);
+        assert!(!b.take(n, false, false));
+        assert!(b.take(n, false, true));
+        assert!(!b.take(n, false, true));
+        assert!(b.take(n, true, true));
+        assert!(b.take(n, true, false));
+        assert!(!b.take(n, true, false));
+        assert!(!BankBudget::new(0, true).take(n, true, true));
+        assert!(BankBudget::new(n, false).take(n, false, true));
+    }
     #[test]
     fn edit_mapping() {
         assert_eq!(edit_index(12), None);
@@ -1670,6 +1792,8 @@ mod tests {
         let steps = [0, 1, 7, 8, 31, 255, 256, 2047];
         assert_eq!(reference.len(), steps.len() * 9216 * 4);
         let mut l = Loader {
+            #[cfg(feature = "nc-hip-server")]
+            budget: BankBudget::default(),
             low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],
@@ -1729,6 +1853,8 @@ mod tests {
         let reference = std::fs::read(std::env::var_os("NC_REFERENCE").ok_or("NC_REFERENCE")?)?;
         assert_eq!(reference.len(), 6 * 3 * 9216 * 4);
         let mut l = Loader {
+            #[cfg(feature = "nc-hip-server")]
+            budget: BankBudget::default(),
             low_bit: false,
             shards: vec![Shard::open(Path::new(&file))?],
             buffers: vec![],

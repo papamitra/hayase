@@ -2,8 +2,11 @@ use super::{Result, Shard};
 use std::{ffi::c_void, io::Write};
 type Ptr = *mut c_void;
 unsafe extern "C" {
+    #[cfg_attr(feature = "nc-hip-server", link_name = "nc_alloc")]
     fn cudaMalloc(p: *mut Ptr, n: usize) -> i32;
+    #[cfg_attr(feature = "nc-hip-server", link_name = "nc_free")]
     fn cudaFree(p: Ptr) -> i32;
+    #[cfg_attr(feature = "nc-hip-server", link_name = "nc_copy")]
     fn cudaMemcpy(dst: Ptr, src: *const c_void, n: usize, kind: i32) -> i32;
     fn nc_interleave(bank: Ptr) -> i32;
     fn nc_route(w: Ptr, x: Ptr, bias: Ptr, scratch: Ptr, ids: Ptr, weights: Ptr) -> i32;
@@ -15,14 +18,24 @@ unsafe extern "C" {
 }
 fn ok(status: i32) -> Result<()> {
     if status != 0 {
-        return Err(format!("CUDA error {status}").into());
+        return Err(format!("NC GPU error {status}").into());
     }
     Ok(())
 }
-struct Buffer(Ptr, usize);
+#[cfg(feature = "nc-hip-server")]
+unsafe extern "C" {
+    fn nc_alloc_bank(gpu: *mut Ptr, host: *mut Ptr, n: usize) -> i32;
+    fn nc_free_bank(host: Ptr) -> i32;
+}
+struct Buffer(Ptr, usize, #[cfg(feature = "nc-hip-server")] Ptr);
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(feature = "nc-hip-server")]
+            if !self.2.is_null() {
+                nc_free_bank(self.2);
+                return;
+            }
             cudaFree(self.0);
         }
     }
@@ -31,7 +44,19 @@ impl Buffer {
     fn new(n: usize) -> Result<Self> {
         let mut p = std::ptr::null_mut();
         ok(unsafe { cudaMalloc(&mut p, n) })?;
-        Ok(Self(p, n))
+        Ok(Self(
+            p,
+            n,
+            #[cfg(feature = "nc-hip-server")]
+            std::ptr::null_mut(),
+        ))
+    }
+    #[cfg(feature = "nc-hip-server")]
+    fn bank(n: usize) -> Result<Self> {
+        let mut gpu = std::ptr::null_mut();
+        let mut host = std::ptr::null_mut();
+        ok(unsafe { nc_alloc_bank(&mut gpu, &mut host, n) })?;
+        Ok(Self(gpu, n, host))
     }
     fn put(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         if offset > self.1 || bytes.len() > self.1 - offset {
@@ -271,3 +296,17 @@ pub(super) fn check(
 }
 
 pub(in crate::models) mod decode;
+
+#[cfg(all(test, feature = "nc-hip-server"))]
+#[test]
+#[ignore = "requires R9700"]
+fn nc_mapped_bank_roundtrip() -> Result<()> {
+    let src = Buffer::upload(&[0x5a; 4096])?;
+    let mapped = Buffer::bank(src.1)?;
+    let dst = Buffer::new(src.1)?;
+    // hipMemcpyDefault infers the direction for a mapped allocation.
+    ok(unsafe { cudaMemcpy(mapped.0, src.0, src.1, 4) })?;
+    ok(unsafe { cudaMemcpy(dst.0, mapped.0, src.1, 4) })?;
+    assert_eq!(dst.words()?, vec![0x5a5a5a5a; 1024]);
+    Ok(())
+}

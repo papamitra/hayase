@@ -9,9 +9,9 @@ use std::{
     os::unix::fs::FileExt,
     path::Path,
 };
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "nc-hip-server"))]
 mod edit;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "nc-hip-server"))]
 pub(super) mod gpu;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -109,7 +109,7 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
     shard.read("layers.14.gate.weight", "BF16", &[512, 3072], &mut gate)?;
     shard.read("layers.14.router_biases", "F32", &[512], &mut bias)?;
     writeln!(out, "NC layer 14 gate and bias validated")?;
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "nc-hip-server"))]
     {
         let edits = edit_path
             .as_deref()
@@ -125,9 +125,9 @@ pub(super) fn probe(args: &mut impl Iterator<Item = OsString>, out: &mut impl Wr
             out,
         )?;
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "nc-hip-server")))]
     if experts {
-        return Err("--experts requires cuda".into());
+        return Err("--experts requires cuda or nc-hip-server".into());
     }
     Ok(())
 }

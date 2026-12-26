@@ -26,6 +26,44 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    if env::var_os("CARGO_FEATURE_NC_HIP_SERVER").is_some() {
+        assert!(
+            env::var_os("CARGO_FEATURE_CUDA").is_none(),
+            "select one NC backend"
+        );
+        for file in [
+            "cuda/nemochonk.cu",
+            "cuda/nc_decode.cuh",
+            "gpu/nc-hip.h",
+            "gpu/sampling.h",
+        ] {
+            println!("cargo:rerun-if-changed={file}");
+        }
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        assert!(
+            Command::new(env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into()))
+                .args([
+                    "-std=c++17",
+                    "-O3",
+                    "-x",
+                    "hip",
+                    "--offload-arch=gfx1201",
+                    "-fgpu-default-stream=per-thread",
+                    "-shared",
+                    "-fPIC",
+                    "-DNC_SERVER",
+                    "cuda/nemochonk.cu",
+                    "-o"
+                ])
+                .arg(out.join("libnc_hip.so"))
+                .status()
+                .expect("hipcc")
+                .success()
+        );
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=dylib=nc_hip");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    }
     let backend = match (
         env::var_os("CARGO_FEATURE_HIP").is_some(),
         env::var_os("CARGO_FEATURE_CUDA").is_some(),
