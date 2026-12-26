@@ -294,3 +294,40 @@ Use `HAYASE_NC_EXPERT_VRAM_MIB` to hold the W1 slot count constant and
 check the slot count printed at startup. The loader budgets against
 worst-case encoded sizes, so freed bytes and changes to the slot budget
 can differ.
+
+### Additional fixed Q8 matrices on R9700
+
+Set `HAYASE_NC_EXTRA_Q8=all` to convert all six groups below at load time.
+Use `0` (default) to disable the additional conversions, or a comma-separated
+subset such as `shared,dense`. Keep the same build of the binary and HIP
+library. These settings can change generated tokens.
+
+| Group | Additional 8-bit weights |
+| --- | --- |
+| shared | Shared expert W1 and W2 |
+| dense | Dense FFN W1 and W2 |
+| embedding | Token embedding, including MTP lookups |
+| attention | Linear attention output and ordinary attention Q/K/V/O |
+| moe | Projections into and out of the routed expert space |
+| router | Expert selection matrix |
+
+The source files, routed MXFP4 experts, draft-only matrices, indexer,
+normalization, beta and decay are unchanged. Without `NC_Q8_GRAM_DIR`,
+Q8 uses nearest rounding. To use 64-channel LDLQ feedback for the enabled
+Q8 projections and output head, generate coefficients from the original
+model once. Embedding lookup has no cross-channel input correlation to
+correct and keeps nearest rounding. Use the public domains and the
+`nc_test` function above. Keep the Q8 directory separate from Q4.
+
+```bash
+unset NC_GRAM_DIR HAYASE_NC_LOW_BIT_DECODE NC_FIXED_SAVE
+export NC_Q8_GRAM_DIR="$PWD/nc-grams-q8"
+HAYASE_NC_FIXED_Q4=0 HAYASE_NC_HEAD_Q8=0 HAYASE_NC_EXTRA_Q8=0 nc_test nc_fixed_calibrate
+export HAYASE_NC_FIXED_Q4=ldlq HAYASE_NC_HEAD_Q8=1 HAYASE_NC_EXTRA_Q8=all
+nc_test nc_long_bench
+unset NC_Q8_GRAM_DIR
+nc_test nc_long_bench
+```
+
+Unset both `NC_Q8_GRAM_DIR` and `HAYASE_NC_EXTRA_Q8` before creating
+a new reference or calibrating Q4.

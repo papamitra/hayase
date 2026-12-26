@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- R9700 can optionally convert more Mistral 5 Nano matrices to 8 bits with `HAYASE_NC_EXTRA_Q8=all`. See [calibration and group selection](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700). This can change generated tokens.
+
 - On R9700, Mistral 5 Nano now defaults to 4-bit LDLQ for linear attention Q/K/V/Z and an 8-bit output head. Calibration coefficients are bundled. This frees VRAM for experts and can change the output. Set both `HAYASE_NC_FIXED_Q4=0` and `HAYASE_NC_HEAD_Q8=0` to restore the previous precision. Use binaries and `libnc_hip.so` from the same build.
 
 - On GB10, set `HAYASE_NC_LOOKUP=1` with Mistral 5 Nano and MTP depth 2 to reuse matching token sequences as drafts. This can speed up code edits with repeated text. Off by default.

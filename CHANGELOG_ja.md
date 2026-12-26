@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- R9700では `HAYASE_NC_EXTRA_Q8=all` を指定すると、Mistral 5 Nanoの埋め込みや共有expertなども8ビットに変換できる。生成内容が変わることがある。[対象の選び方と校正手順](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)を参照。
+
 - R9700ではMistral 5 Nanoの読み込み時に、線形AttentionのQ・K・V・ZをLDLQで4ビットに、出力ヘッドを8ビットに変換する。校正係数は同梱した。空いたVRAMをexpertに使える。生成内容が変わることがある。以前の精度に戻すには `HAYASE_NC_FIXED_Q4=0` と `HAYASE_NC_HEAD_Q8=0` を指定する。実行ファイルと `libnc_hip.so` は同じビルドのものを使う。
 
 - GB10のMistral 5 Nanoで、MTPの深さが2のときに `HAYASE_NC_LOOKUP=1` を指定すると、直近の履歴から生成候補を探す。元のコードを多く残す編集で生成が速くなることがある。既定では無効。

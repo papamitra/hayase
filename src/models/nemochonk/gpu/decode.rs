@@ -42,6 +42,13 @@ struct Mixer {
     low: [Ptr; 6],
     #[cfg(feature = "nc-hip-server")]
     gram: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    gram_o: Ptr,
+
+    #[cfg(feature = "nc-hip-server")]
+    q8: u32,
+    #[cfg(feature = "nc-hip-server")]
+    embed8: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -69,6 +76,18 @@ struct Feed {
     residency: Ptr,
     #[cfg(feature = "nc-hip-server")]
     swap_period: u32,
+    #[cfg(feature = "nc-hip-server")]
+    projection8: u32,
+    #[cfg(feature = "nc-hip-server")]
+    router8: u32,
+    #[cfg(feature = "nc-hip-server")]
+    gram_in: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    gram_out: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    gram_skip: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    gram_up: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -105,12 +124,14 @@ unsafe extern "C" {
     #[cfg_attr(feature = "nc-hip-server", link_name = "nc_mem_info")]
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn nc_clear_branch(s: Ptr) -> i32;
-    fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32) -> i32;
+    fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32, embed8: u32) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
     fn nc_encode11(src: Ptr, dst: Ptr, tiles: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
     fn nc_feed(f: &Feed, e: &Adjustment, s: Ptr, streams: Ptr) -> i32;
     fn nc_pack8(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
+    #[cfg(feature = "nc-hip-server")]
+    fn nc_feedback8(raw: Ptr, dst: Ptr, tiles: i32, width: i32, feedback: Ptr) -> i32;
     #[cfg(feature = "nc-hip-server")]
     fn nc_fixed_round(raw: Ptr, dst: Ptr, tiles: i32, feedback: Ptr) -> i32;
     fn nc_four(raw: Ptr, dst: Ptr, tiles: i32) -> i32;
@@ -137,6 +158,7 @@ struct Model {
     depth: usize,
     mtp: Option<mtp::Mtp>,
     embedding: Ptr,
+    embed8: u32,
     stages: Vec<Stage>,
     read: Ptr,
     norm: Ptr,
@@ -290,7 +312,44 @@ impl FixedQ4 {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtraQ8 {
+    shared: bool,
+    dense: bool,
+    embedding: bool,
+    attention: bool,
+    moe: bool,
+    router: bool,
+}
+impl ExtraQ8 {
+    fn parse(spec: &str) -> Result<Self> {
+        let mut options = Self::default();
+        if spec == "0" {
+            return Ok(options);
+        }
+        if spec == "all" {
+            return Self::parse("shared,dense,embedding,attention,moe,router");
+        }
+        for group in spec.split(',') {
+            match group {
+                "shared" => options.shared = true,
+                "dense" => options.dense = true,
+                "embedding" => options.embedding = true,
+                "attention" => options.attention = true,
+                "moe" => options.moe = true,
+                "router" => options.router = true,
+
+                _ => return Err(format!("invalid HAYASE_NC_EXTRA_Q8 group {group}").into()),
+            }
+        }
+        Ok(options)
+    }
+}
+
 struct Loader {
+    #[cfg(feature = "nc-hip-server")]
+    q8_dir: Option<std::path::PathBuf>,
+    extra: ExtraQ8,
     #[cfg(feature = "nc-hip-server")]
     budget: BankBudget,
     head_q8: bool,
@@ -325,7 +384,12 @@ impl Loader {
                 Ok("1") => true,
                 _ => return Err("HAYASE_NC_HEAD_Q8 must be 0 or 1".into()),
             };
-        if (fixed_q4.enabled() || head_q8) && low_bit {
+        let extra = if cfg!(feature = "nc-hip-server") {
+            ExtraQ8::parse(&std::env::var("HAYASE_NC_EXTRA_Q8").unwrap_or_else(|_| "0".into()))?
+        } else {
+            ExtraQ8::default()
+        };
+        if (fixed_q4.enabled() || head_q8 || extra != ExtraQ8::default()) && low_bit {
             return Err("select fixed quantization or low-bit decode, not both".into());
         }
         let shards = (1..=4)
@@ -334,7 +398,10 @@ impl Loader {
         Ok(Self {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            #[cfg(feature = "nc-hip-server")]
+            q8_dir: std::env::var_os("NC_Q8_GRAM_DIR").map(Into::into),
             head_q8,
+            extra,
             fixed_q4,
             low_bit,
             shards,
@@ -400,6 +467,55 @@ impl Loader {
         let dst = self.alloc(2 * shape.iter().product::<usize>())?;
         self.copy(key, "BF16", shape, dst, 0)?;
         Ok(dst)
+    }
+    fn q8(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
+        let n = shape.iter().product::<usize>();
+        if n % 256 != 0 {
+            return Err("invalid Q8 size".into());
+        }
+        let tiles = n / 256;
+        let dst = self.alloc(tiles * 66 * 4)?;
+        if self.upload {
+            self.bf(key, shape)?;
+            let raw = self.buffers.pop().ok_or("missing BF16 matrix")?;
+            self.bytes -= raw.1;
+            #[cfg(feature = "nc-hip-server")]
+            if let Some(dir) = &self.q8_dir
+                && key != "tok_embeddings.weight"
+            {
+                let data = std::fs::read(dir.join(format!("{key}.bin")))?;
+                if data.len() != shape[1] * 64 * 4
+                    || shape[1] % 128 != 0
+                    || !data
+                        .chunks_exact(4)
+                        .all(|x| f32::from_le_bytes(x.try_into().unwrap()).is_finite())
+                {
+                    return Err(format!("invalid Q8 feedback for {key}").into());
+                }
+                let feedback = Buffer::upload(&data)?;
+                ok(unsafe {
+                    nc_feedback8(
+                        raw.0,
+                        dst,
+                        (tiles * 2).try_into()?,
+                        shape[1].try_into()?,
+                        feedback.0,
+                    )
+                })?;
+                return Ok(dst);
+            }
+            ok(unsafe { nc_pack8(raw.0, dst, (tiles * 2).try_into()?) })?;
+        } else {
+            self.copy(key, "BF16", shape, null_mut(), 0)?;
+        }
+        Ok(dst)
+    }
+    fn projection(&mut self, key: &str, shape: &[usize], q8: bool) -> Result<Ptr> {
+        if q8 {
+            self.q8(key, shape)
+        } else {
+            self.packed(key, shape)
+        }
     }
     fn packed(&mut self, key: &str, shape: &[usize]) -> Result<Ptr> {
         let count = shape.iter().product::<usize>();
@@ -578,16 +694,7 @@ impl Loader {
         }
         let tiles = shape[0] * shape[1] / 256;
         if self.head_q8 && matches!(kind, DecodeCopy::Head) {
-            let dst = self.alloc(tiles * 66 * 4)?;
-            if self.upload {
-                self.bf(key, &shape)?;
-                let raw = self.buffers.pop().ok_or("missing BF16 head")?;
-                self.bytes -= raw.1;
-                ok(unsafe { nc_pack8(raw.0, dst, (tiles * 2).try_into()?) })?;
-            } else {
-                self.copy(key, "BF16", &shape, null_mut(), 0)?;
-            }
-            return Ok(dst);
+            return self.q8(key, &shape);
         }
         // Replace the recurrent Q/K/V/Z matrices for every batch width.
         // The two small control projections retain the original encoding.
@@ -660,6 +767,7 @@ impl Loader {
         Ok(dst)
     }
     fn mixer(&mut self, p: &str, gdp: bool) -> Result<Mixer> {
+        let q8 = self.extra.attention && p.starts_with("layers.");
         let p = format!("{p}.attention");
         let mut low = [null_mut(); 6];
         let mut input = |i: usize, name: &str, recurrent_rows, attention_rows| {
@@ -667,7 +775,7 @@ impl Loader {
             if gdp {
                 self.packed11(&key, recurrent_rows, &mut low[i])
             } else {
-                self.packed(&key, &[attention_rows, 3072])
+                self.projection(&key, &[attention_rows, 3072], q8)
             }
         };
         let q = input(0, "wq", 3072, 4096)?;
@@ -679,9 +787,14 @@ impl Loader {
             q,
             k,
             v,
-            o: self.packed(
+            #[cfg(feature = "nc-hip-server")]
+            q8: u32::from(q8),
+            #[cfg(feature = "nc-hip-server")]
+            embed8: u32::from(self.extra.embedding),
+            o: self.projection(
                 &format!("{p}.wo.weight"),
                 &[3072, if gdp { 1536 } else { 4096 }],
+                q8,
             )?,
             ..Mixer::default()
         };
@@ -714,25 +827,46 @@ impl Loader {
         } else {
             ("ffn.ffn", 12288)
         };
-        let offsets = self.alloc(width)?;
+        let main = p.starts_with("layers.");
+        let fixed = main
+            && if moe {
+                self.extra.shared
+            } else {
+                self.extra.dense
+            };
+        let offsets = if fixed {
+            null_mut()
+        } else {
+            self.alloc(width)?
+        };
         let (mut low_in, mut low_out) = (null_mut(), null_mut());
         let mut f = Feed {
             offsets,
             residual: self.connection(&format!("{p}.ffn"))?,
-            input: self.packed11_matrix(
-                &format!("{p}.{name}.w1.weight"),
-                [width, 3072],
-                null_mut(),
-                DecodeCopy::Q8,
-                &mut low_in,
-            )?,
-            output: self.packed11_matrix(
-                &format!("{p}.{name}.w2.weight"),
-                [3072, width],
-                offsets,
-                if moe { DecodeCopy::Q8 } else { DecodeCopy::Q4 },
-                &mut low_out,
-            )?,
+            input: if fixed {
+                low_in = self.q8(&format!("{p}.{name}.w1.weight"), &[width, 3072])?;
+                null_mut()
+            } else {
+                self.packed11_matrix(
+                    &format!("{p}.{name}.w1.weight"),
+                    [width, 3072],
+                    null_mut(),
+                    DecodeCopy::Q8,
+                    &mut low_in,
+                )?
+            },
+            output: if fixed {
+                low_out = self.q8(&format!("{p}.{name}.w2.weight"), &[3072, width])?;
+                null_mut()
+            } else {
+                self.packed11_matrix(
+                    &format!("{p}.{name}.w2.weight"),
+                    [3072, width],
+                    offsets,
+                    if moe { DecodeCopy::Q8 } else { DecodeCopy::Q4 },
+                    &mut low_out,
+                )?
+            },
             low_in,
             low_out,
             ..Feed::default()
@@ -742,12 +876,29 @@ impl Loader {
                 f.shortcut = self.bf(&format!("{p}.shortcut_moe_reader.read_logit"), &[3])?;
             }
             f.scale = self.bf(&format!("{p}.shortcut_moe_pre_norm.weight"), &[3072])?;
-            f.router = self.packed(&format!("{p}.gate.weight"), &[512, 3072])?;
+            #[cfg(feature = "nc-hip-server")]
+            {
+                f.projection8 = u32::from(main && self.extra.moe);
+                f.router8 = u32::from(main && self.extra.router);
+            }
+            f.router = self.projection(
+                &format!("{p}.gate.weight"),
+                &[512, 3072],
+                main && self.extra.router,
+            )?;
             f.bias = self.alloc(512 * 4)?;
             self.copy(&format!("{p}.router_biases"), "F32", &[512], f.bias, 0)?;
-            f.down = self.packed(&format!("{p}.routed_expert_down_proj.weight"), &[768, 3072])?;
+            f.down = self.projection(
+                &format!("{p}.routed_expert_down_proj.weight"),
+                &[768, 3072],
+                main && self.extra.moe,
+            )?;
             f.norm = self.bf(&format!("{p}.routed_expert_norm.weight"), &[768])?;
-            f.up = self.packed(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
+            f.up = self.projection(
+                &format!("{p}.routed_expert_up_proj.weight"),
+                &[3072, 768],
+                main && self.extra.moe,
+            )?;
             (f.first, f.compact_in) = self.bank(p, "w1", 4096, 768)?;
             (f.second, f.compact_out) = self.bank(p, "w2", 768, 4096)?;
             #[cfg(feature = "nc-hip-server")]
@@ -790,7 +941,11 @@ impl Loader {
         Ok(p)
     }
     fn bind(&mut self, edits: Option<&[Edit]>) -> Result<Model> {
-        let embedding = self.packed("tok_embeddings.weight", &[262144, 3072])?;
+        let embedding = self.projection(
+            "tok_embeddings.weight",
+            &[262144, 3072],
+            self.extra.embedding,
+        )?;
         let mut stages = Vec::new();
         for (i, &op) in PATTERN.iter().enumerate() {
             if op == b'E' {
@@ -833,6 +988,7 @@ impl Loader {
             depth: self.depth,
             mtp: self.bind_mtp()?,
             embedding,
+            embed8: u32::from(self.extra.embedding),
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
             norm: self.bf("norm.weight", &[3072])?,
@@ -1095,6 +1251,7 @@ impl Session {
                 self.token.0,
                 self.streams.0,
                 width as u32,
+                self.model.embed8,
             ))?;
             for stage in &self.model.stages {
                 // A wide tile lasts several seconds. Stop queuing layers on disconnect.
@@ -1199,7 +1356,7 @@ impl Session {
         // Descriptors live on the host. All tensor addresses point to retained
         // device allocations; the next input ID stays on the same stream.
         unsafe {
-            ok(nc_start(m.embedding, self.token.0, r, 1))?;
+            ok(nc_start(m.embedding, self.token.0, r, 1, m.embed8))?;
             for stage in &m.stages {
                 if let Some(f) = &stage.feed
                     && !f.router.is_null()
@@ -1577,6 +1734,9 @@ mod tests {
         assert_eq!(block.len(), 4096);
         let mut h: Vec<f64> = block.iter().map(|&v| f32::from_bits(v) as f64).collect();
         let ridge = (0..64).map(|i| h[i * 65]).sum::<f64>() * 0.01 / 64.;
+        if ridge == 0. {
+            return [0.; 4096];
+        }
         assert!(ridge > 0.);
         let mut u = [0f32; 4096];
         for j in (0..64).rev() {
@@ -1593,6 +1753,26 @@ mod tests {
         u
     }
 
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_extra_q8_groups() {
+        assert_eq!(ExtraQ8::parse("0").unwrap(), ExtraQ8::default());
+        assert_eq!(
+            ExtraQ8::parse("shared,dense").unwrap(),
+            ExtraQ8 {
+                shared: true,
+                dense: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            ExtraQ8::parse("all").unwrap(),
+            ExtraQ8::parse("embedding,router,attention,moe,dense,shared").unwrap()
+        );
+        for s in ["", "shared,", "all,invalid", "none", "0,dense"] {
+            assert!(ExtraQ8::parse(s).is_err());
+        }
+    }
     #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_bundled_feedback() -> Result<()> {
@@ -1616,6 +1796,7 @@ mod tests {
     #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_fixed_feedback() {
+        assert_eq!(fixed_feedback(&[0; 4096]), [0.; 4096]);
         let mut h = [0; 4096];
         for i in 0..64 {
             h[i * 65] = 1f32.to_bits();
@@ -1641,47 +1822,113 @@ mod tests {
     #[ignore = "collect block LDLQ statistics from public calibration data on HIP"]
     fn nc_fixed_calibrate() -> Result<()> {
         let root = std::path::PathBuf::from(std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?);
-        let dir = std::path::PathBuf::from(std::env::var_os("NC_GRAM_DIR").ok_or("NC_GRAM_DIR")?);
+        let q8 = std::env::var_os("NC_Q8_GRAM_DIR");
+        let extra = q8.is_some();
+        let dir = std::path::PathBuf::from(
+            q8.or_else(|| std::env::var_os("NC_GRAM_DIR"))
+                .ok_or("NC_GRAM_DIR")?,
+        );
         let t = Tekken::load(&root.join("tekken.json"))?;
         let data: std::collections::BTreeMap<String, String> =
             serde_json::from_slice(&std::fs::read(std::env::var("NC_DOMAINS")?)?)?;
         assert!(!data.is_empty());
         let mut l = Loader::open(&root)?;
         assert!(!l.fixed_q4.enabled() && !l.head_q8 && !l.low_bit);
+        assert_eq!(l.extra, ExtraQ8::default());
         l.depth = 2;
         l.context = SERVER_CONTEXT;
         l.bind(None)?;
         let mut engine = Session::new(l, None)?;
         let mut grams = Vec::new();
-        for stage in &mut engine.model.stages {
-            if let Some(m) = &mut stage.mixer
-                && !m.cq.is_null()
-            {
-                let b = Buffer::new(3072 * 64 * 4)?;
-                ok(unsafe { cudaMemset(b.0, 0, b.1) })?;
-                m.gram = b.0;
-                grams.push(b);
+        let mut alloc = |names: Vec<String>, width: usize| -> Result<Ptr> {
+            let b = Buffer::new(width * 64 * 4)?;
+            ok(unsafe { cudaMemset(b.0, 0, b.1) })?;
+            let ptr = b.0;
+            grams.push((names, b));
+            Ok(ptr)
+        };
+        for ((i, op), stage) in PATTERN
+            .iter()
+            .enumerate()
+            .filter(|&(_, op)| *op != b'E')
+            .zip(&mut engine.model.stages)
+        {
+            let keys = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|name| format!("layers.{i}.{name}.weight"))
+                    .collect()
+            };
+            if let Some(m) = &mut stage.mixer {
+                if extra {
+                    if *op != b'M' {
+                        m.gram = alloc(
+                            keys(&["attention.wq", "attention.wk", "attention.wv"]),
+                            3072,
+                        )?;
+                    }
+                    m.gram_o = alloc(
+                        keys(&["attention.wo"]),
+                        if *op == b'M' { 1536 } else { 4096 },
+                    )?;
+                } else if *op == b'M' {
+                    m.gram = alloc(vec![i.to_string()], 3072)?;
+                }
+            }
+            if extra && let Some(f) = &mut stage.feed {
+                let (name, width) = if !f.router.is_null() {
+                    f.gram_skip = alloc(keys(&["gate", "routed_expert_down_proj"]), 3072)?;
+                    f.gram_up = alloc(keys(&["routed_expert_up_proj"]), 768)?;
+                    ("shared_experts", 4096)
+                } else {
+                    ("ffn.ffn", 12288)
+                };
+                f.gram_in = alloc(keys(&[&format!("{name}.w1")]), 3072)?;
+                f.gram_out = alloc(keys(&[&format!("{name}.w2")]), width)?;
             }
         }
+        let head = if extra {
+            alloc(vec!["output.weight".into()], 3072)?
+        } else {
+            null_mut()
+        };
         for text in data.values() {
             let ids = t.encode(text)?;
             engine.reset_chat()?;
-            engine.prompt(
+            engine.prompt_batch(
                 ids.get(..512)
                     .ok_or("calibration input shorter than 512 tokens")?,
+                &|| false,
             )?;
+            if extra {
+                unsafe extern "C" {
+                    fn nc_head_gram(read: Ptr, norm: Ptr, streams: Ptr, s: Ptr, gram: Ptr) -> i32;
+                }
+                for i in [0, 256] {
+                    ok(unsafe {
+                        nc_head_gram(
+                            engine.model.read,
+                            engine.model.norm,
+                            engine.streams.0.byte_add(i * 9216 * 4),
+                            engine.scratch.0,
+                            head,
+                        )
+                    })?;
+                }
+            }
         }
         std::fs::create_dir(&dir)?;
-        let layers = PATTERN.iter().enumerate().filter(|&(_, x)| *x == b'M');
-        assert_eq!(grams.len(), layers.clone().count());
-        for ((index, _), buf) in layers.zip(grams) {
+        for (names, buf) in grams {
             let mut out = Vec::with_capacity(buf.1);
             let words = buf.words()?;
             for block in words.chunks_exact(4096) {
                 let u = fixed_feedback(block);
                 out.extend(u.into_iter().flat_map(f32::to_le_bytes));
             }
-            std::fs::write(dir.join(format!("{index}.bin")), out)?;
+            assert!(words.iter().any(|&w| w != 0), "{names:?}");
+            for name in names {
+                std::fs::write(dir.join(format!("{name}.bin")), &out)?;
+            }
         }
         Ok(())
     }
@@ -1815,6 +2062,13 @@ mod tests {
         let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
         let root = Path::new(&path);
         let mut loader = Loader::open(root)?;
+        if std::env::var_os("NC_FIXED_SAVE").is_some() {
+            assert_eq!(
+                loader.extra,
+                ExtraQ8::default(),
+                "generate reference without extra Q8"
+            );
+        }
         loader.depth = 2;
         loader.context = SERVER_CONTEXT;
         loader.bind(None)?;
@@ -2464,6 +2718,7 @@ mod tests {
         loader.low_bit = false;
         loader.fixed_q4 = FixedQ4::Off;
         loader.head_q8 = false;
+        loader.extra = ExtraQ8::default();
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
         engine.step(Some(1), true)?;
@@ -2501,6 +2756,9 @@ mod tests {
         let mut l = Loader {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            #[cfg(feature = "nc-hip-server")]
+            q8_dir: None,
+            extra: ExtraQ8::default(),
             head_q8: false,
             fixed_q4: FixedQ4::Off,
             low_bit: false,
@@ -2564,6 +2822,9 @@ mod tests {
         let mut l = Loader {
             #[cfg(feature = "nc-hip-server")]
             budget: BankBudget::default(),
+            #[cfg(feature = "nc-hip-server")]
+            q8_dir: None,
+            extra: ExtraQ8::default(),
             head_q8: false,
             fixed_q4: FixedQ4::Off,
             low_bit: false,
