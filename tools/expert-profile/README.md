@@ -348,3 +348,26 @@ scratch pages, a 16,384-token chunk needs about 468 MiB more for residual
 streams and token IDs. Use `HAYASE_NC_PREFILL_CHUNK=2048` to disable the
 new layout. Explicit sizes (256, 512, 1024, 2048 or 4096) are still applied
 before expert placement and can change the number of resident matrices.
+
+### R9700 Nano W2 matrix instructions
+
+Set `HAYASE_NC_W2_WMMA=1` before startup to try matrix instructions for
+the routed experts' output projection during wide prompt processing.
+This requires compact W2 scales and tensor prefill. The sparse kernel
+remains the default and is also used when either condition is missing.
+WMMA rounds intermediate activations to BF16 and accumulates in FP32.
+It does not rewrite model files. The different rounding can change the
+generated tokens even though the decode kernels are unchanged.
+
+To check the HIP kernels without loading the model, run from the repo root:
+
+```sh
+hipcc -O3 -std=c++17 --offload-arch=gfx1201 -fgpu-default-stream=per-thread \
+  -x hip tools/nc_r9700_routes.hip -o /tmp/nc_r9700_routes
+/tmp/nc_r9700_routes
+```
+
+The prompt test uses exactly representable inputs and bounded scales to
+check the lane and route mappings, including partial groups. To measure
+rounding effects with real weights, compare logits after long prompts.
+Short prompts may bypass the wide path altogether.

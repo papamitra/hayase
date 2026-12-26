@@ -2653,6 +2653,75 @@ template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc
     }
 }
 #endif
+#ifdef __HIP__
+// One block computes 16 routes x 128 output columns. Each wave uses
+// the same 16x16 activation tile and a different panel of W2. Unlike
+// grouped_down, this rounds the W1 activations to BF16 before the dot.
+template<class Row>
+__global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
+    auto table=s->idx_rank+count;
+    if(blockIdx.y>=*table)return;
+    unsigned desc=table[blockIdx.y+1],len=1+((desc>>9)&15);
+    auto base=expert_matrix(bank,desc&511,CompactBytes);
+    auto weights=reinterpret_cast<const unsigned*>(base);
+    auto scales=reinterpret_cast<const unsigned*>(base+Payload);
+    unsigned lane=threadIdx.x%32;
+    unsigned col=blockIdx.x*128+threadIdx.x/32*16+lane%16;
+    unsigned route=threadIdx.x/16;
+    // Fill incomplete tiles from a valid route. Discard padded results below.
+    auto ids=s->idx_rank+(desc>>13);
+    unsigned id=ids[route<len?route:0];
+    auto hidden=rows[id/10].hidden+(id%10)*4096;
+    __shared__ NcB8 tile[8][32];
+    using F8=float __attribute__((ext_vector_type(8)));
+    F8 acc={};
+    Fp4Perm fp4;
+    for(int b=0;b<32;b++){
+        NcB8 input;
+        int u=threadIdx.x%16;
+        for(int j=0;j<4;j++){
+            // Undo the 32x32 pair transpose in expert_tc.
+            int pair=b*64+u*4+j;
+            int offset=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
+            input[2*j]=__bfloat16_as_short(__float2bfloat16(hidden[offset*2]));
+            input[2*j+1]=__bfloat16_as_short(__float2bfloat16(hidden[offset*2+1]));
+        }
+        __syncthreads();
+        tile[u/2][route+16*(u%2)]=input;
+        __syncthreads();
+        // A compact scale word covers eight groups of 32 input features.
+        unsigned code=scales[b/2*768+col];
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            NcB8 w;
+            unsigned e=(code>>24)+((code>>(3*(b%2*4+k/2)))&7);
+            float scale=__uint_as_float(max(0x00400000u,e<<23));
+            for(int j=0;j<4;j++){
+                unsigned pair=b*64+8*k+4*(lane/16)+j;
+                auto v=fp4.decode(weights[pair*192+col/4]>>(8*(col%4)));
+                w[2*j]=__bfloat16_as_short(__float2bfloat16(v.x*scale));
+                w[2*j+1]=__bfloat16_as_short(__float2bfloat16(v.y*scale));
+            }
+            acc=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(tile[k][lane],w,acc);
+        }
+    }
+    for(unsigned k=0;k<8;k++){
+        unsigned t=lane/16*8+k;
+        if(t<len){
+            unsigned slot=ids[t];
+            rows[slot/10].parts[slot%10*768+col]=acc[k];
+        }
+    }
+}
+
+bool tensor_down_enabled(){
+    static const bool enabled=[] {
+        const char* v=std::getenv("HAYASE_NC_W2_WMMA");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return enabled;
+}
+#endif
 // Keep only the fields used by routed experts across tiles. The mixer
 // and dense projections reuse a single 256-token window.
 struct alignas(16) ExpertRow {
@@ -2740,9 +2809,16 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
             expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
         }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,table,rows,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,table,rows,width*10);
-        grid=dim3(6,2*grid.y);
-        if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,table,rows,width*10);
-        else grouped_down<false><<<grid,1024>>>(f->second,table,rows,width*10);
+#ifdef __HIP__
+        if(f->compact_out && tensor_prefill() && tensor_down_enabled()){
+            tensor_down<<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
+        }else
+#endif
+        {
+            grid=dim3(6,2*grid.y);
+            if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,table,rows,width*10);
+            else grouped_down<false><<<grid,1024>>>(f->second,table,rows,width*10);
+        }
         reduce<stride><<<dim3(3,width),256>>>(rows->parts,rows->weights,rows->narrow);
         norm<stride><<<dim3(1,width),256>>>(rows->narrow,f->norm);
     }

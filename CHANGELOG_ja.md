@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- R9700で `HAYASE_NC_W2_WMMA=1` を指定すると、Mistral 5 Nanoの入力処理で、各expertの出力を行列演算命令で計算する。中間値をBF16に丸めるため、生成結果が変わることがある。既定では従来の計算方法を使う。
+
 - R9700のMistral 5 Nanoでは、Attentionを256トークンずつ計算し、最大16,384トークン分の入力をexpertごとにまとめて処理する。既定のQ4・Q8設定では、expertの配置後に空きVRAMに応じて処理量を決める。従来の処理に戻すには `HAYASE_NC_PREFILL_CHUNK=2048` を指定する。
 
 - R9700では `HAYASE_NC_EXTRA_Q8=all` を指定すると、Mistral 5 Nanoの埋め込みやルーターなども8ビットに変換できる。生成内容が変わることがある。[対象の選び方と校正手順](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)を参照。
