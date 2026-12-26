@@ -331,3 +331,14 @@ nc_test nc_long_bench
 
 Unset both `NC_Q8_GRAM_DIR` and `HAYASE_NC_EXTRA_Q8` before creating
 a new reference or calibrating Q4.
+
+### R9700 prefill chunk size
+
+With fixed Q4, Q8 head and both shared and dense FFNs in Q8, HIP first
+budgets expert slots for a 2,048-token chunk. After loading the weights,
+it can use spare VRAM to increase this to at most 3,072 tokens in steps
+of 256. The extra allocation must leave at least 2 GiB free. This can
+use about 1.43 GiB more VRAM on R9700. Set
+`HAYASE_NC_PREFILL_CHUNK=2048` to disable expansion. Explicit limits
+are applied before expert placement, so choosing 4096 can reduce
+the number of W1 matrices resident in VRAM.

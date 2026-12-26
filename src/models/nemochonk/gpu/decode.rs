@@ -1072,6 +1072,12 @@ struct Session {
     attention_rows: [usize; 2],
     pos: u32,
 }
+// Reuse staging headroom only after the model has its original expert budget.
+#[cfg(feature = "nc-hip-server")]
+fn prefill_width(free: usize, row: usize, context: usize) -> usize {
+    let capacity = free.saturating_sub(2usize << 30) / (row + 9216 * 4 + 4);
+    (capacity.min(context).min(3072) / 256 * 256).max(2048)
+}
 impl Session {
     fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
         let (mut free, mut total) = (0, 0);
@@ -1148,18 +1154,32 @@ impl Session {
                     .unwrap_or(2);
             }
         }
-        let scratch = row * width;
         l.upload = true;
         l.bytes = 0;
+        let model = l.bind(edits)?;
+        #[cfg(feature = "nc-hip-server")]
+        let width = if width == 2048
+            && std::env::var_os("HAYASE_NC_PREFILL_CHUNK").is_none()
+            && l.extra.shared
+            && l.extra.dense
+            && l.fixed_q4.enabled()
+            && l.head_q8
+        {
+            ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
+            prefill_width(free, row, l.context)
+        } else {
+            width
+        };
+        let scratch = row * width;
+        #[cfg(test)]
+        eprintln!(
+            "NC allocated {} scratch {} width {}",
+            l.bytes, scratch, width
+        );
         Ok(Self {
             graphs: None,
             batch_graphs: [None, None],
-            model: {
-                let model = l.bind(edits)?;
-                #[cfg(test)]
-                eprintln!("NC allocated {} scratch {}", l.bytes, scratch);
-                model
-            },
+            model,
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
             token: Buffer::new(4 * width)?,
@@ -1760,6 +1780,16 @@ mod tests {
         u
     }
 
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_prefill_width() {
+        let cost = 1500000 + 9216 * 4 + 4;
+        let reserve = 2usize << 30;
+        assert_eq!(prefill_width(0, 1500000, 32768), 2048);
+        assert_eq!(prefill_width(reserve + cost * 2815, 1500000, 32768), 2560);
+        assert_eq!(prefill_width(reserve + cost * 4096, 1500000, 32768), 3072);
+        assert_eq!(prefill_width(reserve + cost * 4096, 1500000, 2048), 2048);
+    }
     #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_extra_q8_groups() {
