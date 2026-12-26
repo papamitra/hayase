@@ -4,18 +4,11 @@
 
 ## Unreleased
 
-- On R9700, Mistral 5 Nano prefill unrolls linear attention updates four tokens at a time. With compact W1 and W2 weights and WMMA enabled, up to 32 routes through the same expert share each W2 weight load.
+## 0.5.8 (2026-12-26)
 
-- On R9700, Mistral 5 Nano now computes two W1 rows at once and applies the activation in the same kernel when verifying two or three tokens with compact expert weights.
-
-- R9700 now uses WMMA by default for the routed experts’ output projection during Mistral 5 Nano prefill when compact W2 scales and tensor prefill are available. Rounding activations to BF16 can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to restore the sparse kernel.
-
-- On R9700, Mistral 5 Nano groups up to 16,384 prompt tokens by expert while processing attention in 256-token tiles. The default Q4/Q8 configuration selects the group size after expert placement. Set `HAYASE_NC_PREFILL_CHUNK=2048` to use the original 2,048-token path.
-
-- R9700 can optionally convert more Mistral 5 Nano matrices to 8 bits with `HAYASE_NC_EXTRA_Q8=all`. See [calibration and group selection](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700). This can change generated tokens.
-
-- On R9700, Mistral 5 Nano now defaults to 4-bit LDLQ for linear attention Q/K/V/Z and 8-bit weights for the output head, shared experts and dense FFNs. Set `HAYASE_NC_EXTRA_Q8=0` to keep only the Q4 projections and Q8 head. Calibration coefficients are bundled. This frees VRAM for experts and can change the output. Set both `HAYASE_NC_FIXED_Q4=0` and `HAYASE_NC_HEAD_Q8=0` to restore the previous precision. Use binaries and `libnc_hip.so` from the same build.
-
+- Mistral 5 Nano now runs on Radeon AI PRO R9700. Build with `nc-hip-server` and keep the matching `libnc_hip.so` next to the executable. Hayase places frequently used experts in VRAM and adjusts placement during generation.
+- On R9700, the loader converts linear attention Q/K/V/Z to Q4 with LDLQ and the output head, shared experts and dense FFNs to Q8. These defaults can change the output. To disable these conversions, set `HAYASE_NC_FIXED_Q4=0`, `HAYASE_NC_HEAD_Q8=0` and `HAYASE_NC_EXTRA_Q8=0`. [Additional Q8 options](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700) include `HAYASE_NC_EXTRA_Q8=all`.
+- R9700 prefill groups up to 16,384 tokens by expert and shares W2 weights across up to 32 routes. The WMMA path rounds activations to BF16, which can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to use the sparse kernel.
 - On GB10, set `HAYASE_NC_LOOKUP=1` with Mistral 5 Nano and MTP depth 2 to reuse matching token sequences as drafts. This can speed up code edits with repeated text. Off by default.
 - Mistral 5 Nano on GB10 decodes MXFP4 expert weights more efficiently during prefill.
 - Mistral 5 Nano on GB10 now reuses expert weights across up to 32 routes during prefill, slightly reducing processing time for long prompts.

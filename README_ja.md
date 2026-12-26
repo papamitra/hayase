@@ -7,6 +7,7 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | GPU | 主な対象モデル | メモリ | ビルド |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / UD-IQ1_S / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| Radeon AI PRO R9700 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB 統合メモリ | CUDA 13 |
 | NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB 統合メモリ | CUDA 13 + cuBLAS |
 
@@ -17,22 +18,36 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,151.43 tok/s | 44.68 tok/s | 0.1545 nats |
 | R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75、通常配置) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
+| R9700・Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | — |
 | GB10・Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
-Mistral 5 Nanoは既定で入力処理にBF16を使い、生成時に一部の重みを低ビット化して使う。生成内容は従来の設定と異なることがある。
+GB10では、Mistral 5 Nanoの入力処理に既定でBF16を使い、生成時に一部の重みを低ビット化して使う。生成内容は従来の設定と異なることがある。
+
+R9700のMistral 5 Nanoは公式の重みを使い、HIP Graphと深さ2のMTPを有効にしてgreedyで生成した。入力処理はコンテキスト上限を32Kに設定し、32,768トークンの入力10件で測った。生成速度はコンテキスト上限を9,216トークンに設定し、6ターンの合成会話を2回（各1,920トークン）実行して測った。コンテキスト上限を大きくすると、VRAMに置けるexpertが減る。
 
 入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。
 
 Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransformers 5.17.0を基準に、短い合成入力4件の計512位置で全語彙を対象に測定した。DeepSeekとは基準も入力も異なるため、KLの値は直接比較できない。
 
-R9700では3種類の重みすべてで内蔵のexpert頻度表 `builtin:hayase-1214` と1214用のQ2K-Q4K版DSparkを使った。UD-IQ2_XXSには `configs/r9700.toml`、GSQ-1.75の通常配置には `configs/r9700-gsq.toml` を指定した。UD-IQ1_Sは、現行の `configs/r9700-ud-iq1-s.toml` と同じ設定で採用前の試作版を測定した。平均KLはそれぞれ `adopt` の18問、計2,080位置で評価した。
+R9700のDeepSeekでは3種類の重みすべてで内蔵のexpert頻度表 `builtin:hayase-1214` と1214用のQ2K-Q4K版DSparkを使った。UD-IQ2_XXSには `configs/r9700.toml`、GSQ-1.75の通常配置には `configs/r9700-gsq.toml` を指定した。UD-IQ1_Sは、現行の `configs/r9700-ud-iq1-s.toml` と同じ設定で採用前の試作版を測定した。平均KLはそれぞれ `adopt` の18問、計2,080位置で評価した。
 
 両機とも拒否抑制を無効にした。GB10ではgreedyで生成した。
 
-## GB10でMistral 5 Nanoを起動
+## Mistral 5 Nanoを起動
 
 公式の重みと `tekken.json` を同じディレクトリに置く。
+
+### R9700
+
+```sh
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+cargo run --locked --release --features nc-hip-server --bin hayase-server -- --nc /path/to/model --graph --mtp 2
+```
+
+gfx1201に対応した `hipcc` を使う。実行ファイルを直接起動する場合は、同じビルドの `libnc_hip.so` を実行ファイルと同じディレクトリに置く。起動時に一部の重みをメモリ上でQ4とQ8に変換する。元のファイルは変更しない。変換によって生成内容が変わることがある。[精度の設定](tools/expert-profile/README.md#fixed-matrices-on-r9700)を参照。
+
+### GB10
 
 ```sh
 cargo build --locked --release --features nc-server --bin hayase-server --target-dir target
@@ -41,6 +56,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ```
 
 従来の計算方法に戻すには、起動前に `HAYASE_NC_TENSOR_PREFILL=0` と `HAYASE_NC_LOW_BIT_DECODE=0` を設定する。個別に無効にすることもできる。後者を無効にすると、メモリ使用量が約2.1 GiB減る。
+
+### 両機種共通のチャットAPI
 
 Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
 

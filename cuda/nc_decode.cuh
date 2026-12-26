@@ -2330,7 +2330,7 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 }
 // Group routes without changing the slot that receives each result.
 // The indexer only needs idx_rank after the expert projections finish.
-// Page zero has 262144 words. At count <= 40960 both tables fit after
+// Page zero has 262144 words. At count <= 163840 both tables fit after
 // the route IDs. wide_stage supplies count in multiples of 16.
 __device__ unsigned* paired_lengths(unsigned* table,int count){
     return table+1+512+count/16;

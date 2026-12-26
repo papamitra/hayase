@@ -4,18 +4,11 @@
 
 ## 未リリース
 
-- R9700でMistral 5 Nanoの入力処理を高速化した。線形Attentionでは状態更新のループを4トークン分展開する。W1とW2のスケールを圧縮でき、WMMAが有効な場合は、同じexpertを使う最大32経路でW2の重みを一度に読み込む。
+## 0.5.8 (2026-12-26)
 
-- R9700でMistral 5 Nanoの2〜3トークンをまとめて検証するとき、W1の重みのスケールを圧縮できた層では、2行ずつ計算し、同じカーネルで活性化関数を適用する。
-
-- R9700でMistral 5 Nanoの入力を処理するとき、各expertの出力を既定でWMMA命令で計算する。W2のスケールを圧縮でき、入力処理でテンソル演算が有効な場合に使う。中間値をBF16に丸めるため、生成結果が変わることがある。従来の疎な演算に戻すには `HAYASE_NC_W2_WMMA=0` を指定する。
-
-- R9700のMistral 5 Nanoでは、Attentionを256トークンずつ計算し、最大16,384トークン分の入力をexpertごとにまとめて処理する。既定のQ4・Q8設定では、expertの配置後に空きVRAMに応じて処理量を決める。従来の処理に戻すには `HAYASE_NC_PREFILL_CHUNK=2048` を指定する。
-
-- R9700では `HAYASE_NC_EXTRA_Q8=all` を指定すると、Mistral 5 Nanoの埋め込みやルーターなども8ビットに変換できる。生成内容が変わることがある。[対象の選び方と校正手順](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)を参照。
-
-- R9700ではMistral 5 Nanoの読み込み時に、線形AttentionのQ・K・V・ZをLDLQで4ビットに、出力ヘッド、共有expert、Dense FFNを8ビットに変換する。共有expertとDense FFNを元の精度に戻すには `HAYASE_NC_EXTRA_Q8=0` を指定する。校正係数は同梱した。空いたVRAMをexpertに使える。生成内容が変わることがある。以前の精度に戻すには `HAYASE_NC_FIXED_Q4=0` と `HAYASE_NC_HEAD_Q8=0` を指定する。実行ファイルと `libnc_hip.so` は同じビルドのものを使う。
-
+- Radeon AI PRO R9700でMistral 5 Nanoを実行できるようになった。`nc-hip-server` でビルドし、実行ファイルを直接起動する場合は同じビルドの `libnc_hip.so` を実行ファイルと同じディレクトリに置く。使用頻度の高いexpertをVRAMに置き、生成中も利用状況に応じて入れ替える。
+- R9700では起動時に線形AttentionのQ・K・V・ZをLDLQで4ビットに、出力ヘッド、共有expert、Dense FFNを8ビットに変換する。生成内容が変わることがある。変換を無効にするには `HAYASE_NC_FIXED_Q4=0`、`HAYASE_NC_HEAD_Q8=0`、`HAYASE_NC_EXTRA_Q8=0` をすべて指定する。`HAYASE_NC_EXTRA_Q8=all` などの[追加設定](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)も使える。
+- R9700の入力処理では最大16,384トークンをexpertごとにまとめ、最大32経路でW2の重みを共有する。WMMAを使うと中間値をBF16に丸めるため、生成内容が変わることがある。`HAYASE_NC_W2_WMMA=0` で疎な演算に切り替えられる。
 - GB10のMistral 5 Nanoで、MTPの深さが2のときに `HAYASE_NC_LOOKUP=1` を指定すると、直近の履歴から生成候補を探す。元のコードを多く残す編集で生成が速くなることがある。既定では無効。
 - GB10のMistral 5 Nanoで、入力処理中のMXFP4重みの復号を高速化した。
 - GB10のMistral 5 Nanoで、長い入力の処理をわずかに短縮した。同じexpertの重みを最大32経路で共有する。

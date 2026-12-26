@@ -7,6 +7,7 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | GPU | Primary model | Memory | Build |
 |---|---|---|---|
 | Radeon AI PRO R9700 | DeepSeek V4.1 Flash 1214 · [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) / UD-IQ1_S / [GSQ-1.75](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
+| Radeon AI PRO R9700 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 32 GB VRAM + 128 GB RAM | HIP / ROCm 10.1.0 |
 | NVIDIA GB10 | [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · BF16/MXFP4 | 128 GB unified | CUDA 13 |
 | NVIDIA GB10 | [Muse-Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · NVFP4 / Q8_0 | 128 GB unified | CUDA 13 + cuBLAS |
 
@@ -17,22 +18,36 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,151.43 tok/s | 44.68 tok/s | 0.1545 nats |
 | R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, default) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
+| R9700 · Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | — |
 | GB10 · Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10 · Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
-By default, Mistral 5 Nano uses BF16 for prompt processing and lower-bit copies of selected weights for generation. These settings can change the output.
+On GB10, Mistral 5 Nano defaults to BF16 for prompt processing and lower-bit copies of selected weights for generation. These settings can change the output.
+
+On R9700, Mistral 5 Nano used the official checkpoint, HIP graphs, greedy decoding and MTP depth 2. Prefill covers ten independent 32,768-token prompts with a 32K context. Decode covers two six-turn runs of 1,920 tokens each with a 9,216-token context. Larger contexts leave less VRAM for experts.
 
 Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer decode uses DFlash-2 over two synthetic conversations of 1,920 generated tokens each.
 
 Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to BF16) to Hayase over the full vocabulary at 512 positions across four short synthetic inputs. The reference and inputs differ from DeepSeek’s, so the KL values are not directly comparable.
 
-All R9700 runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq.toml`. UD-IQ1_S was measured on a prototype with the same settings as `configs/r9700-ud-iq1-s.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
+All R9700 DeepSeek runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq.toml`. UD-IQ1_S was measured on a prototype with the same settings as `configs/r9700-ud-iq1-s.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
 
 Refusal suppression was off on both systems. GB10 used greedy decoding.
 
-## Run Mistral 5 Nano on GB10
+## Run Mistral 5 Nano
 
 Place the official checkpoint shards and `tekken.json` in the same directory.
+
+### R9700
+
+```sh
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+cargo run --locked --release --features nc-hip-server --bin hayase-server -- --nc /path/to/model --graph --mtp 2
+```
+
+Use `hipcc` for gfx1201. To start the executable directly, place `libnc_hip.so` from the same build next to it. The loader converts selected weights to Q4 and Q8 in memory. The checkpoint files stay unchanged. These conversions can change the output. See [R9700 precision settings](tools/expert-profile/README.md#fixed-matrices-on-r9700).
+
+### GB10
 
 ```sh
 cargo build --locked --release --features nc-server --bin hayase-server --target-dir target
@@ -41,6 +56,8 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ```
 
 To restore the previous settings, set `HAYASE_NC_TENSOR_PREFILL=0` and `HAYASE_NC_LOW_BIT_DECODE=0` before launch. You can disable either option independently. Disabling the second saves about 2.1 GiB of memory.
+
+### Chat API on both GPUs
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
 
