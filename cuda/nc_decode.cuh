@@ -611,8 +611,15 @@ __global__ void attend(const float* cache,Scratch* s,unsigned pos) {
     }
     for(int h=0;h<Heads;h++)s->attention[(head+h)*256+i]=out[h]/denom[h];
 }
-template<bool Final>
+template<bool Final,bool Multi=false>
 __global__ void argmax(const float* logits,unsigned* token,const unsigned* partial) {
+    if constexpr(Multi){
+        logits+=blockIdx.y*(sizeof(Scratch)/4);
+        if constexpr(Final){
+            partial+=blockIdx.y*(sizeof(Scratch)/4);
+            token+=blockIdx.y;
+        }else token+=blockIdx.y*(sizeof(Scratch)/4);
+    }
     __shared__ float best[256];
     __shared__ unsigned ids[256];
     unsigned t=threadIdx.x, id;
@@ -1394,7 +1401,7 @@ __global__ void stage_input(const float* x,Scratch* pages,bool tc=false){
 template<int N,int K,bool Sigmoid,int Warps>
 __global__ void project_tile(const Scratch* pages,const Scratch* inputs,float* y){
     constexpr int stride=sizeof(Scratch)/4;
-    constexpr int chunk=16;
+    constexpr int chunk=N==128?8:16;
     static_assert(N%(16*chunk)==0 && K%256==0);
     // The eight-warp block covers four 16-row tiles and 16 input tokens.
     // For the shorter GDP output keep four warps on one tile and 32 tokens.
@@ -1556,7 +1563,25 @@ void wide_feed(Scratch* s,Scratch* pages){
     stage_input<<<dim3(64,Hidden/256),256>>>(s->ffn,input,nc::tensor_prefill());
     wide_projection<3072,Hidden>(pages+Hidden/128,input,s->update);
 }
+#ifdef __HIP__
+// The index and attention projections can reuse the logits scratch before
+// ranking, after selection and after softmax. Only full 256-token tiles
+// have this workspace. Keep the original FP32 FMA and reduction order.
+template<int N,int K=3072>
+void attention_projection(const B* weights,Scratch* pages,const Scratch* input,float* out){
+    static_assert(N%128==0 && (K==3072 || K==4096));
+    expand_projection<N,K><<<N,K/8>>>((const unsigned*)weights,pages,nullptr,false);
+    project_tile<N,K,false,8><<<N/4,256>>>(pages,input,out);
+}
+#endif
 template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
+#ifdef __HIP__
+    if constexpr(Batch==256){
+        auto input=s+1;
+        stage_input<<<dim3(64,12),256>>>(s->x,input,false);
+        attention_projection<128,3072>(m->ik,s,input,s->idx_k);
+    } else
+#endif
     batch_mv<Batch,128,3072>(m->ik,s->x,s->idx_k);
     index_norm<<<Batch,256>>>(s,m->ikw,m->ikb,m->keys,pos);
 }
@@ -1564,6 +1589,13 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     index_keys<Batch>(m,s,pos);
     if(pos!=~0u && pos+Batch<=2048)return;
     index_norm<<<Batch,256>>>(s,m->iqw,m->iqb,nullptr,pos);
+#ifdef __HIP__
+    if constexpr(Batch==256){
+        auto input=s+4;
+        stage_input<<<dim3(64,12),256>>>(s->idx_input,input,false);
+        attention_projection<512,3072>(m->iq,s,input,s->idx_q);
+    } else
+#endif
     batch_mv<Batch,512,3072>(m->iq,s->idx_input,s->idx_q);
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
     if constexpr(Batch==2 || Batch==3)
@@ -1623,7 +1655,19 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         if constexpr(Batch<=3) {
             packed_dense<Batch,4096,3072,false,false,false,ProjectionGroup::Attention><<<4608/4,128>>>(
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
-        } else {
+        }
+#ifdef __HIP__
+        else if constexpr(Batch==256){
+            // Share one interleaved input across Q/K/V. Each launch consumes
+            // its own expanded weights before the next one reuses the pages.
+            auto input=s+4096/128;
+            stage_input<<<dim3(64,12),256>>>(s->x,input,false);
+            attention_projection<4096>(m->q,s,input,s->q);
+            attention_projection<256>(m->k,s,input,s->k);
+            attention_projection<256>(m->v,s,input,s->v);
+        }
+#endif
+        else {
             batch_mv<Batch,4096,3072>(m->q,s->x,s->q);
             batch_mv<Batch,256,3072>(m->k,s->x,s->k);
             batch_mv<Batch,256,3072>(m->v,s->x,s->v);
@@ -1633,6 +1677,13 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         attention_dot<<<dim3(Batch,(tiles+1)/2),128>>>(memory,s,pos);
         if constexpr(Batch>=32)attend<8,512><<<dim3(2,Batch),256>>>(memory,s,pos);
         else attend<2,2048><<<dim3(8,Batch),256>>>(memory,s,pos);
+#ifdef __HIP__
+        if constexpr(Batch==256){
+            auto input=s+24;
+            stage_input<<<dim3(64,16),256>>>(s->attention,input,false);
+            attention_projection<3072,4096>(m->o,s,input,s->update);
+        } else
+#endif
         batch_mv<Batch,3072,4096>(m->o,s->attention,s->update);
     }
     for(int j=0;j<Batch;j++) edit->apply(s[j].update);
@@ -2641,10 +2692,16 @@ extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* h
     nc::read_streams<<<width,256>>>(streams,read,norm,s->x);
     if(width==2) nc::verify_logits<2>(head,screen,s);
     else nc::verify_logits<3>(head,screen,s);
+#ifdef __HIP__
+    // A verification window shares two launches across all candidate rows.
+    nc::argmax<false,true><<<dim3(256,width),256>>>(s->logits,s->partial,nullptr);
+    nc::argmax<true,true><<<dim3(1,width),256>>>(s->logits,ids,s->partial);
+#else
     for(unsigned i=0;i<width;i++){
         nc::argmax<false><<<256,256>>>(s[i].logits,s[i].partial,nullptr);
         nc::argmax<true><<<1,256>>>(s[i].logits,ids+i,s[i].partial);
     }
+#endif
     return cudaGetLastError();
 }
 extern "C" int nc_restore_gdp(nc::History* h,unsigned accepted) {
