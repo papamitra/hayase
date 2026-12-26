@@ -534,7 +534,7 @@ impl Checkpoints {
     }
 }
 impl Session {
-    fn reset_chat(&mut self) -> Result<()> {
+    pub(super) fn reset_chat(&mut self) -> Result<()> {
         self.pos = 0;
         // Only GDP is recurrent. Attention reads just the newly populated prefix.
         for stage in &self.model.stages {

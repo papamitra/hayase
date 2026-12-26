@@ -1,5 +1,5 @@
 //! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
-#[cfg(feature = "nc-http")]
+#[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
 mod http;
 mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
@@ -61,6 +61,8 @@ struct Feed {
     offsets: Ptr,
     low_in: Ptr,
     low_out: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    histogram: Ptr,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -148,14 +150,55 @@ enum DecodeCopy {
 struct BankBudget {
     remaining: usize,
     draft: usize,
+    hot: Option<Vec<[[bool; 512]; 2]>>,
 }
 #[cfg(feature = "nc-hip-server")]
 impl BankBudget {
     fn new(bytes: usize, mtp: bool) -> Self {
         Self {
             remaining: bytes,
+            hot: None,
             draft: if mtp { bytes.min(2 * 512 * MATRIX) } else { 0 },
         }
+    }
+    // Scores are per-domain normalized counts in routed layer order.
+    fn rank(&mut self, rows: Vec<Vec<u32>>, down: u32) -> Result<()> {
+        if rows.len() != PATTERN.iter().filter(|&&op| op == b'E').count()
+            || rows
+                .iter()
+                .any(|r| r.len() != 512 || r.iter().all(|&x| x == 0))
+            || down > 100
+        {
+            return Err("invalid NC expert profile or W2 cost".into());
+        }
+        let mut order = Vec::new();
+        for ((i, _), row) in PATTERN
+            .iter()
+            .enumerate()
+            .filter(|&(_, op)| *op == b'E')
+            .zip(rows)
+        {
+            for (id, n) in row.into_iter().enumerate() {
+                for (side, weight) in [100, down].into_iter().enumerate() {
+                    order.push((
+                        std::cmp::Reverse(u64::from(n) * u64::from(weight)),
+                        i - 1,
+                        side,
+                        id,
+                    ));
+                }
+            }
+        }
+        order.sort_unstable();
+        let mut hot = vec![[[false; 512]; 2]; PATTERN.len()];
+        for (_, layer, side, id) in order
+            .into_iter()
+            .take((self.remaining - self.draft) / MATRIX)
+        {
+            hot[layer][side][id] = true;
+        }
+        self.hot = Some(hot);
+        Ok(())
     }
     fn take(&mut self, bytes: usize, draft: bool, first: bool) -> bool {
         let room = if draft {
@@ -282,17 +325,62 @@ impl Loader {
     }
     // Keep the temporary checkpoint layout on device. Only final expert
     // banks consume mapped RAM on the discrete GPU.
+    #[cfg(feature = "nc-hip-server")]
+    fn addresses(&mut self, n: usize, layer: &str, first: bool) -> Result<Vec<usize>> {
+        let draft = layer == "mtp_layers.0";
+        let mask = if let Some(hot) = &self.budget.hot
+            && !draft
+        {
+            let i = layer
+                .strip_prefix("layers.")
+                .ok_or("unknown NC layer")?
+                .parse::<usize>()?;
+            hot[i][usize::from(!first)]
+        } else {
+            [self.budget.take(n, draft, first); 512]
+        };
+        let mut addresses = vec![0; 512];
+        let stride = n / 512;
+        for device in [true, false] {
+            let bytes = mask.iter().filter(|&&v| v == device).count() * stride;
+            if bytes == 0 {
+                continue;
+            }
+            let b = if device {
+                Buffer::new(bytes)?
+            } else {
+                Buffer::bank(bytes)?
+            };
+            let mut next = b.0 as usize;
+            for (addr, &v) in addresses.iter_mut().zip(&mask) {
+                if v == device {
+                    *addr = next;
+                    next += stride;
+                }
+            }
+            self.bytes += bytes;
+            self.buffers.push(b);
+        }
+        Ok(addresses)
+    }
+    #[cfg(feature = "nc-hip-server")]
+    fn pointer_table(&mut self, addresses: Vec<usize>) -> Result<Ptr> {
+        let b = Buffer::upload(
+            &addresses
+                .into_iter()
+                .flat_map(usize::to_ne_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        self.bytes += b.1;
+        let ptr = b.0;
+        self.buffers.push(b);
+        Ok(ptr)
+    }
     fn final_bank(&mut self, n: usize, _layer: &str, _first: bool) -> Result<Ptr> {
         #[cfg(feature = "nc-hip-server")]
         if self.upload {
-            if self.budget.take(n, _layer == "mtp_layers.0", _first) {
-                return self.alloc(n);
-            }
-            let b = Buffer::bank(n)?;
-            self.bytes += n;
-            let ptr = b.0;
-            self.buffers.push(b);
-            return Ok(ptr);
+            let addresses = self.addresses(n, _layer, _first)?;
+            return self.pointer_table(addresses);
         }
         self.alloc(n)
     }
@@ -341,9 +429,13 @@ impl Loader {
             {
                 let raw = self.buffers.pop().unwrap();
                 self.bytes -= raw.1;
-                let mapped = self.final_bank(raw.1, p, true)?;
-                ok(unsafe { super::cudaMemcpy(mapped, raw.0, raw.1, 4) })?;
-                return Ok((mapped, 0));
+                let addresses = self.addresses(raw.1, p, true)?;
+                for (i, &dst) in addresses.iter().enumerate() {
+                    ok(unsafe {
+                        super::cudaMemcpy(dst as Ptr, raw.0.byte_add(i * MATRIX), MATRIX, 4)
+                    })?;
+                }
+                return Ok((self.pointer_table(addresses)?, 0));
             }
         }
         Ok((dst, 0))
@@ -699,6 +791,24 @@ impl Session {
                 .saturating_mul(1 << 20);
             let spare = available - l.bytes - (row + 9216 * 4 + 4) * width - (4usize << 30);
             l.budget = BankBudget::new(limit.min(spare), l.depth > 0);
+            #[cfg(test)]
+            eprintln!(
+                "NC main matrix slots {}",
+                (l.budget.remaining - l.budget.draft) / MATRIX
+            );
+            if let Some(path) = std::env::var_os("HAYASE_NC_EXPERT_PROFILE") {
+                let rows = if path == "builtin:nc-nano" {
+                    serde_json::from_slice(include_bytes!("../nano-profile.json"))?
+                } else {
+                    serde_json::from_slice(&std::fs::read(path)?)?
+                };
+                let down = std::env::var("HAYASE_NC_W2_COST")
+                    .ok()
+                    .map(|s| s.parse())
+                    .transpose()?
+                    .unwrap_or(25);
+                l.budget.rank(rows, down)?;
+            }
         }
         let scratch = row * width;
         l.upload = true;
@@ -946,7 +1056,7 @@ pub(in crate::models) fn run(
         .ok_or("--nc MODEL_DIR --inspect | --prompt TEXT | --chat TEXT [--reasoning-effort low|high|max] [--max-tokens N] [--mtp 0|1|2] [--uncensor FILE]")?;
     let dir = Path::new(&dir);
     let mut depth = None;
-    #[cfg(feature = "nc-http")]
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     let mut listen = false;
     let mut inspect = false;
     let mut graph = false;
@@ -966,7 +1076,7 @@ pub(in crate::models) fn run(
                     _ => return Err("expected --mtp 0|1|2".into()),
                 })
             }
-            #[cfg(feature = "nc-http")]
+            #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
             Some("--serve") => listen = true,
             Some("--inspect") => inspect = true,
             Some("--graph") => graph = true,
@@ -1007,7 +1117,7 @@ pub(in crate::models) fn run(
     if !chat && effort.is_some() {
         return Err("--reasoning-effort requires --chat".into());
     }
-    #[cfg(not(feature = "nc-http"))]
+    #[cfg(not(any(feature = "nc-server", feature = "nc-hip-server")))]
     let listen = false;
     if usize::from(inspect) + usize::from(prompt.is_some()) + usize::from(listen) != 1 {
         return Err("choose one NC mode: --inspect, --prompt, --chat or --serve".into());
@@ -1038,7 +1148,7 @@ pub(in crate::models) fn run(
     }
     drop(plan);
     let t = Tekken::load(&dir.join("tekken.json"))?;
-    #[cfg(feature = "nc-http")]
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     if listen {
         return http::serve(l, t, edits, graph);
     }
@@ -1146,6 +1256,60 @@ mod tests {
         Ok(value)
     }
 
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    #[ignore = "requires NC_MODEL and NC_DOMAINS (public calibration data)"]
+    fn nc_collect_profile() -> Result<()> {
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let data: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(std::env::var("NC_DOMAINS")?)?)?;
+        let mut loader = Loader::open(root)?;
+        loader.depth = 0;
+        loader.context = 8192;
+        loader.bind(None)?;
+        let mut counters = Vec::new();
+        let mut engine = Session::new(loader, None)?;
+        for stage in &mut engine.model.stages {
+            if let Some(f) = &mut stage.feed
+                && !f.first.is_null()
+            {
+                let buf = Buffer::new(512 * 4)?;
+                f.histogram = buf.0;
+                counters.push(buf);
+            }
+        }
+        assert_eq!(
+            counters.len(),
+            PATTERN.iter().filter(|&&op| op == b'E').count()
+        );
+        let mut out = std::collections::BTreeMap::new();
+        for (domain, text) in data {
+            let ids = t.encode(&text)?;
+            let n = ids.len() / 2048 * 2048;
+            assert!(n >= 4096);
+            for (part, tokens) in [("train", &ids[..n - 2048]), ("hold", &ids[n - 2048..n])] {
+                for b in &counters {
+                    ok(unsafe { cudaMemset(b.0, 0, b.1) })?;
+                }
+                for block in tokens.chunks(8192) {
+                    engine.reset_chat()?;
+                    engine.prompt_until(block, false, || false)?;
+                }
+                let mut rows = Vec::new();
+                for b in &counters {
+                    let row = b.words()?;
+                    assert_eq!(row.iter().sum::<u32>() as usize, tokens.len() * 10);
+                    rows.push(row);
+                }
+                eprintln!("profile {domain} {part} {}", tokens.len());
+                out.insert(format!("{domain}/{part}"), rows);
+            }
+        }
+        std::fs::write(std::env::var("NC_COUNTS")?, serde_json::to_vec(&out)?)?;
+        Ok(())
+    }
     #[test]
     #[ignore = "GB10 synthetic long prompt, requires NC_MODEL"]
     fn nc_long_bench() -> Result<()> {
@@ -1730,6 +1894,27 @@ mod tests {
         assert!(!b.take(n, true, false));
         assert!(!BankBudget::new(0, true).take(n, true, true));
         assert!(BankBudget::new(n, false).take(n, false, true));
+    }
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_global_rank() {
+        let layers: Vec<_> = PATTERN
+            .iter()
+            .enumerate()
+            .filter(|&(_, op)| *op == b'E')
+            .map(|(i, _)| i - 1)
+            .collect();
+        let mut b = BankBudget::new((1024 + 3) * MATRIX, true);
+        let mut rows = vec![vec![1; 512]; layers.len()];
+        rows[0][12] = 10;
+        rows[1][34] = 6;
+        assert!(b.rank(vec![], 50).is_err());
+        assert!(b.rank(rows.clone(), 101).is_err());
+        b.rank(rows, 50).unwrap();
+        let hot = b.hot.unwrap();
+        assert!(hot[layers[0]][0][12] && hot[layers[0]][1][12]);
+        assert!(hot[layers[1]][0][34]);
+        assert_eq!(hot.iter().flatten().flatten().filter(|&&v| v).count(), 3);
     }
     #[test]
     fn edit_mapping() {

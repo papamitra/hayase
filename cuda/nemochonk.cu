@@ -64,6 +64,15 @@ __global__ void interleave(unsigned char* bank) {
 // Eight E8M0 scales fit in a word if their range spans at most seven.
 // Keep an entire bank in its source layout if any group cannot round-trip.
 constexpr int RawBytes=4096*408, CompactBytes=4096*396, Payload=4096*384;
+// Only the HIP session uses per-expert device pointers. The standalone
+// probe (Runtime=false) and CUDA model keep their flat bank layout.
+template<bool Runtime=true,typename T>
+__device__ __forceinline__ T* expert_matrix(T* bank,unsigned id,size_t stride){
+#ifdef __HIP__
+    if constexpr(Runtime)return reinterpret_cast<T* const*>(bank)[id];
+#endif
+    return bank+id*stride;
+}
 __global__ void check_scales(const unsigned char* bank,unsigned* invalid) {
     unsigned i=blockIdx.x*256+threadIdx.x;
     const auto p=bank+blockIdx.y*RawBytes+Payload+i*8;
@@ -73,7 +82,7 @@ __global__ void check_scales(const unsigned char* bank,unsigned* invalid) {
 }
 __global__ void shrink_scales(const unsigned char* bank,unsigned char* dst) {
     auto src=bank+blockIdx.y*RawBytes;
-    auto out=dst+blockIdx.y*CompactBytes;
+    auto out=expert_matrix(dst,blockIdx.y,CompactBytes);
     unsigned i=blockIdx.x*256+threadIdx.x;
     if(i<Payload/16) reinterpret_cast<uint4*>(out)[i]=reinterpret_cast<const uint4*>(src)[i];
     if(i<(RawBytes-Payload)/8){
@@ -155,7 +164,7 @@ extern "C" int nc_check_fp4_table(unsigned* result) {
     return cudaGetLastError();
 }
 // Four bytes per 8 values, low nibble first. One E8M0 scale per 32.
-template<int Rows, int Cols, int Stride=0,bool Compact=false>
+template<int Rows, int Cols, int Stride=0,bool Compact=false,bool Runtime=false>
 __global__ void project(const unsigned char* bank, const int* ids, const float* x, float* y) {
     int row = blockIdx.x * 4 + threadIdx.x / 32;
     int slot = blockIdx.y;
@@ -167,7 +176,7 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
         x+=t*Stride;
         y+=t*Stride;
     }
-    const unsigned char* matrix = bank + size_t(ids[slot]) * (Compact?CompactBytes:RawBytes);
+    const unsigned char* matrix = expert_matrix<Runtime>(bank,ids[slot],Compact?CompactBytes:RawBytes);
     const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/(Compact?64:32));
     if constexpr (Cols == 4096) x += slot*Cols;
     Fp4Table table;

@@ -1,6 +1,10 @@
 #[cfg(all(feature = "model-muse", feature = "cuda"))]
 mod muse;
-#[cfg(any(feature = "muse-server", feature = "nc-http"))]
+#[cfg(any(
+    feature = "muse-server",
+    feature = "nc-server",
+    feature = "nc-hip-server"
+))]
 mod request_queue;
 #[cfg(feature = "muse-server")]
 pub use muse::server::serve as serve_muse;

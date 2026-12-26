@@ -690,6 +690,9 @@ struct Feed {
     unsigned compact_in,compact_out;
     const unsigned char* offsets;
     const unsigned *low_in,*low_out;
+#ifdef __HIP__
+    unsigned* histogram;
+#endif
 };
 // W2 columns span different exponents. Bias each column before packing.
 // Addition/subtraction wraps modulo 2^16, including signed zero and subnormals.
@@ -1645,7 +1648,7 @@ extern "C" int nc_shortcut(const nc::Feed* f,nc::Scratch* s,float* streams) {
 template<bool Compact>
 __global__ void transpose_down(const unsigned char* src,unsigned char* dst) {
     src+=size_t(blockIdx.y)*RawBytes;
-    dst+=size_t(blockIdx.y)*(Compact?CompactBytes:RawBytes);
+    dst=expert_matrix(dst,blockIdx.y,Compact?CompactBytes:RawBytes);
     unsigned i=blockIdx.x*256+threadIdx.x;
     dst[i%2048*768+i/2048]=src[i];
     if constexpr(Compact) {
@@ -1679,7 +1682,7 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
     int t=index/10,slot=index%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
     unsigned row=blockIdx.x*128+lane*4;
-    auto base=bank+size_t(ids[t*Stride+slot])*(Compact?CompactBytes:RawBytes);
+    auto base=expert_matrix(bank,ids[t*Stride+slot],Compact?CompactBytes:RawBytes);
     auto w=(const unsigned*)(base+row);
     __shared__ unsigned scales[Compact?2048:1];
     if constexpr(Compact){
@@ -1740,8 +1743,8 @@ void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool
         else sparse_down<Stride,false><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
         return;
     }
-    if(compact) project<Rows,Cols,Stride,true><<<grid,128,0,stream>>>(bank,ids,input,output);
-    else project<Rows,Cols,Stride><<<grid,128,0,stream>>>(bank,ids,input,output);
+    if(compact) project<Rows,Cols,Stride,true,true><<<grid,128,0,stream>>>(bank,ids,input,output);
+    else project<Rows,Cols,Stride,false,true><<<grid,128,0,stream>>>(bank,ids,input,output);
 }
 namespace nc {
 // Only needed to describe the fork and join during graph capture.
@@ -1862,7 +1865,7 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 __device__ unsigned* paired_lengths(unsigned* table,int count){
     return table+1+512+count/16;
 }
-__global__ void group_routes(nc::Scratch* s,int count) {
+__global__ void group_routes(nc::Scratch* s,int count,unsigned* hist=nullptr) {
     __shared__ unsigned offsets[512];
     int t=threadIdx.x;
     offsets[t]=0;
@@ -1870,6 +1873,7 @@ __global__ void group_routes(nc::Scratch* s,int count) {
     for(int i=t;i<count;i+=512)atomicAdd(offsets+s[i/10].ids[i%10],1u);
     __syncthreads();
     unsigned sum=offsets[t];
+    if(hist)hist[t]+=sum;
     for(int d=1;d<512;d*=2) {
         unsigned prev=t>=d?offsets[t-d]:0;
         __syncthreads();
@@ -1907,7 +1911,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
     unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&15);
     constexpr int R=4;
     int lane=threadIdx.x%32,row=(blockIdx.x*4+threadIdx.x/32)*R;
-    auto matrix=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
+    auto matrix=expert_matrix(bank,desc&511,Compact?CompactBytes:RawBytes);
     unsigned routes[16];
     float sums[R][16]={};
     #pragma unroll
@@ -1971,7 +1975,7 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
     unsigned desc=tab[g+1], first=(blockIdx.y%(16/T))*T, len=1+((desc>>9)&15);
     if(first>=len)return;
     unsigned lane=threadIdx.x%32,col=threadIdx.x/32;
-    auto base=bank+(desc&511)*(Compact?CompactBytes:RawBytes);
+    auto base=expert_matrix(bank,desc&511,Compact?CompactBytes:RawBytes);
     auto w=(const unsigned*)(base+blockIdx.x*128+lane*4);
     // Expand four compact exponents per word once for all 16 columns.
     // Reuse the same shared storage for the final transpose.
@@ -2088,7 +2092,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
     unsigned len=paired_lengths(tab,count)[g];
     if(!len)return;
     unsigned desc=tab[1+g];
-    auto matrix=bank+(desc&511)*CompactBytes;
+    auto matrix=expert_matrix(bank,desc&511,CompactBytes);
     int lane=threadIdx.x%32, row=(blockIdx.x*4+threadIdx.x/32)*16*R+lane%16;
     using F8=float __attribute__((ext_vector_type(8)));
     F8 acc[R][2]={};
@@ -2174,7 +2178,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
     if(g>=*tab)return;
     unsigned desc=tab[1+g],len=paired_lengths(tab,count)[g];
     if(!len)return;
-    auto matrix=bank+(desc&511)*CompactBytes;
+    auto matrix=expert_matrix(bank,desc&511,CompactBytes);
     int l=threadIdx.x%32, row=(blockIdx.x*4+threadIdx.x/32)*16*R;
     auto inputs=reinterpret_cast<const unsigned*>(s[1+g/32].logits)+(g%32)*6144+l;
     auto extra=reinterpret_cast<const unsigned*>(s[1+(g+1)/32].logits)+((g+1)%32)*6144+l;
@@ -2253,7 +2257,11 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
             wide_projection<768>(s+down,s+input,s[i].narrow);
         }
         select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
+#ifdef __HIP__
+        group_routes<<<1,512>>>(s,width*10,f->histogram);
+#else
         group_routes<<<1,512>>>(s,width*10);
+#endif
         dim3 grid(256,512+10*width/16);
         if(tensor_prefill() && f->compact_in){
 #ifdef __HIP__

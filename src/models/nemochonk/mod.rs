@@ -1,4 +1,4 @@
-//! NemoChonk Nano 95B checkpoint and isolated CUDA checks.
+//! NemoChonk Nano 95B checkpoint and isolated GPU checks.
 mod tekken;
 use serde::Deserialize;
 use std::{

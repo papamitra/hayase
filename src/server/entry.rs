@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!(
             "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR [--uncensor FILE.npz]"
         );
-        #[cfg(not(any(feature = "server", feature = "nc-http")))]
+        #[cfg(not(any(feature = "server", feature = "nc-server", feature = "nc-hip-server")))]
         return Ok(());
     }
     #[cfg(feature = "muse-server")]
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         return hayase::models::serve_muse(&dir, edit.as_deref());
     }
-    #[cfg(feature = "nc-http")]
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     {
         let mut args = std::env::args_os().skip(1);
         let first = args.next();
@@ -49,5 +49,5 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "server")]
     return deepseek::start();
     #[cfg(not(feature = "server"))]
-    Err("use --muse MODEL_DIR with muse-server, --nc MODEL_DIR with nc-server or build with the server feature for DeepSeek".into())
+    Err("use --muse MODEL_DIR with muse-server, --nc MODEL_DIR with nc-server or nc-hip-server, or build with the server feature for DeepSeek".into())
 }
