@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- On R9700, Mistral 5 Nano now computes two W1 rows at once and applies the activation in the same kernel when verifying two or three tokens with compact expert weights.
+
 - R9700 now uses WMMA by default for the routed experts’ output projection during Mistral 5 Nano prefill when compact W2 scales and tensor prefill are available. Rounding activations to BF16 can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to restore the sparse kernel.
 
 - On R9700, Mistral 5 Nano groups up to 16,384 prompt tokens by expert while processing attention in 256-token tiles. The default Q4/Q8 configuration selects the group size after expert placement. Set `HAYASE_NC_PREFILL_CHUNK=2048` to use the original 2,048-token path.

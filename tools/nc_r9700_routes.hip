@@ -29,6 +29,33 @@ int main(){
         CHECK(hipMemcpy(addresses[i],matrix.data(),CompactBytes,hipMemcpyHostToDevice));
     }
     CHECK(hipMemcpy(table,addresses.data(),experts*sizeof(*table),hipMemcpyHostToDevice));
+    // Compare both MTP verification widths, including shared routes.
+    int w1_checked=0;
+    for(int batch:{2,3})for(int shift:{0,4,10}){
+        for(int t=0;t<batch;t++){
+            for(int i=0;i<10;i++)host[t].ids[i]=t*shift+(i+3*t)%10;
+            for(auto& x:host[t].narrow)x=(int(gen()%2049)-1024)*0.001f;
+        }
+        CHECK(hipMemcpy(device,host.data(),rows*sizeof(Scratch),hipMemcpyHostToDevice));
+        auto bank=reinterpret_cast<const unsigned char*>(table);
+        project<4096,768,stride,true,true><<<dim3(16,10*batch,64),128>>>(
+            bank,device->ids,device->narrow,device->hidden);
+        activate<stride><<<dim3(160,batch),256>>>(device->hidden);
+        CHECK(hipGetLastError());
+        std::vector<float> ref(batch*40960),got(40960);
+        for(int t=0;t<batch;t++){
+            CHECK(hipMemcpy(ref.data()+t*40960,device[t].hidden,sizeof(host[t].hidden),hipMemcpyDeviceToHost));
+            CHECK(hipMemset(device[t].hidden,255,sizeof(host[t].hidden)));
+        }
+        verify_w1<<<dim3(8,10*batch,64),128>>>(bank,device);
+        CHECK(hipGetLastError());
+        for(int t=0;t<batch;t++){
+            CHECK(hipMemcpy(got.data(),device[t].hidden,sizeof(host[t].hidden),hipMemcpyDeviceToHost));
+            if(std::memcmp(got.data(),ref.data()+t*40960,sizeof(host[t].hidden)))return 4;
+            w1_checked+=40960;
+        }
+    }
+    std::printf("W1 exact: %d floats\n",w1_checked);
     int checked=0;
     for(int batch:{2,3})for(int shift:{0,4,10})for(int density:{0,1,17,100}){
         for(int t=0;t<batch;t++){

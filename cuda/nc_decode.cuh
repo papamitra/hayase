@@ -2042,6 +2042,49 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
         if(!lane)y[t*Stride+slot*768+blockIdx.x*128+col*4+k]=sum;
     }
 }
+#ifdef __HIP__
+// Compact W1 during MTP verification. Each wave computes two rows with
+// the same input pairs. Keep project()'s FP32 FMA and reduction order,
+// then apply activate() before writing the hidden values to scratch.
+__global__ void verify_w1(const unsigned char* bank,nc::Scratch* s){
+    unsigned slot=blockIdx.y%10,lane=threadIdx.x%32;
+    s+=blockIdx.y/10;
+    unsigned row=((blockIdx.x+blockIdx.z*gridDim.x)*4+threadIdx.x/32)*2;
+    auto matrix=expert_matrix(bank,s->ids[slot],CompactBytes);
+    auto weights=reinterpret_cast<const unsigned*>(matrix);
+    auto scales=reinterpret_cast<const unsigned*>(matrix+Payload);
+    auto input=reinterpret_cast<const float2*>(s->narrow);
+    unsigned w[2][3],q[2][3];
+    for(int r=0;r<2;r++)for(int i=0;i<3;i++){
+        w[r][i]=weights[(row+r)*96+i*32+lane];
+        q[r][i]=scales[(row+r)*3+i];
+    }
+    float sum[2]={};
+    #pragma unroll
+    for(int i=0;i<3;i++){
+        #pragma unroll
+        for(int j=0;j<4;j++){
+            auto x=input[i*128+j*32+lane];
+            #pragma unroll
+            for(int r=0;r<2;r++){
+                auto v=Fp4Perm{}.decode(w[r][i]>>(8*j));
+                unsigned code=q[r][i];
+                unsigned e=(code>>24)+((code>>(6*j+lane/16*3))&7);
+                float factor=__uint_as_float(max(e<<23,0x00400000u));
+                float dot=fmaf(v.y,x.y,__fmul_rn(v.x,x.x));
+                sum[r]=fmaf(dot,factor,sum[r]);
+            }
+        }
+    }
+    for(int r=0;r<2;r++){
+        float v=warp_sum(sum[r]);
+        if(!lane){
+            v=16.f*tanhf(fmaxf(0.f,v)/16.f);
+            s->hidden[slot*4096+row+r]=v*v;
+        }
+    }
+}
+#endif
 // Single-token and batched paths use the same bank layout and dot order.
 template<int Rows,int Cols,int Stride>
 void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool compact,
@@ -2161,8 +2204,15 @@ template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
     constexpr int stride=Batch==1?0:sizeof(Scratch)/4;
     dim3 first=Batch==1?dim3(1024,10):dim3(16,10*Batch,64);
     dim3 second=Batch==1?dim3(192,10):dim3(4,10*Batch,48);
-    expert_project<4096,768,stride>(first,route,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
-    activate<step><<<dim3(160,Batch),256,0,route>>>(s->hidden);
+#ifdef __HIP__
+    if((Batch==2 || Batch==3) && f->compact_in){
+        verify_w1<<<dim3(8,10*Batch,64),128,0,route>>>(f->first,s);
+    }else
+#endif
+    {
+        expert_project<4096,768,stride>(first,route,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
+        activate<step><<<dim3(160,Batch),256,0,route>>>(s->hidden);
+    }
 #ifdef __HIP__
     if constexpr(Batch==2 || Batch==3){
         if(f->compact_out && !trace_down){
