@@ -346,3 +346,136 @@ fn server_discovers_adjacent_files_and_respects_overrides() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+
+async fn responses_request(addr: SocketAddr, key: &str, body: Value) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let data = body.to_string();
+    s.write_all(format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+    s
+}
+
+#[tokio::test]
+async fn responses_history_and_events() {
+    let (addr, mut jobs) = start().await;
+    let mut req = json!({"model":"test","instructions":"system","input":[
+ {"role":"developer","content":[{"type":"input_text","text":"dev"}]},
+ {"role":"user","content":"sample"},
+ {"type":"function_call","name":"lookup","namespace":"demo","arguments":"{}","call_id":"c1"},
+ {"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"ok"}]}],
+ "max_output_tokens":42,"reasoning":{"effort":"low"},"tools":[{"type":"namespace","name":"demo","tools":[{"type":"function","name":"lookup"}]}],"store":false});
+    assert!(
+        read(responses_request(addr, "bad", req.clone()).await)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    for stream in [false, true] {
+        req["stream"] = stream.into();
+        let socket = responses_request(addr, "test", req.clone()).await;
+        let job = next(&mut jobs).await;
+        assert_eq!(job.limit, 42);
+        assert_eq!(
+            job.data["messages"][3]["tool_calls"][0]["function"]["name"],
+            "demo__lookup"
+        );
+        assert_eq!(job.data["messages"][4]["tool_call_id"], "c1");
+        assert_eq!(job.data["reasoning_effort"], "low");
+        job.admit.send(()).unwrap();
+        for part in [
+            Part::Started,
+            Part::Text("reasoning_content", "brief".into()),
+            Part::Text("content", "テスト".into()),
+            Part::Done {
+                reason: "tool_calls",
+                calls: vec![
+                    json!({"type":"function","id":"c2","function":{"name":"demo__lookup","arguments":"{}"}}),
+                ],
+                counts: json!({"prompt_tokens":23,"completion_tokens":7,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":5}}),
+            },
+        ] {
+            job.tx.send(part).await.unwrap();
+        }
+        let response = read(socket).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        let v: Value = if stream {
+            let events: Vec<Value> = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            for (i, e) in events.iter().enumerate() {
+                assert_eq!(e["sequence_number"], i);
+            }
+            for kind in [
+                "response.created",
+                "response.reasoning_summary_text.delta",
+                "response.output_text.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+            ] {
+                assert!(events.iter().any(|e| e["type"] == kind));
+            }
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "response.completed");
+            last["response"].clone()
+        } else {
+            serde_json::from_str(body).unwrap()
+        };
+        assert_eq!(v["output"][0]["summary"][0]["text"], "brief");
+        assert_eq!(v["output"][1]["content"][0]["text"], "テスト");
+        assert_eq!(v["output"][2]["namespace"], "demo");
+        assert_eq!(v["output"][2]["name"], "lookup");
+        assert_eq!(v["output"][2]["call_id"], "c2");
+        assert_eq!(v["usage"]["input_tokens_details"]["cached_tokens"], 5);
+    }
+}
+
+#[tokio::test]
+async fn responses_stateless_and_incomplete() {
+    let (addr, mut jobs) = start().await;
+    for extra in [
+        json!({"previous_response_id":"x"}),
+        json!({"store":true}),
+        json!({"tools":[{"type":"web_search"}]}),
+        json!({"input":[{"type":"item_reference","id":"x"}]}),
+    ] {
+        let mut req = json!({"model":"test","input":"x"});
+        req.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(
+            read(responses_request(addr, "test", req).await)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+    }
+    for failed in [true, false] {
+        let socket = responses_request(
+            addr,
+            "test",
+            json!({"model":"test","input":"test","stream":true}),
+        )
+        .await;
+        let job = next(&mut jobs).await;
+        job.admit.send(()).unwrap();
+        job.tx.send(Part::Started).await.unwrap();
+        if !failed {
+            job.tx
+                .send(Part::Done {
+                    reason: "length",
+                    calls: vec![],
+                    counts: json!({}),
+                })
+                .await
+                .unwrap();
+        }
+        drop(job.tx);
+        let s = read(socket).await;
+        assert!(s.contains(if failed {
+            "response.failed"
+        } else {
+            "response.incomplete"
+        }));
+        assert!(!s.contains("response.completed"));
+    }
+}

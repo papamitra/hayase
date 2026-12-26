@@ -11,7 +11,7 @@ path = "src/server/entry.rs"
 required-features = ["server-bin"]
 
 [features]
-server-bin = ["dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
+server-bin = ["dep:futures-util", "dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
 nc-server = ["model-nemochonk", "server-bin", "cuda"]
 nc-hip-server = ["model-nemochonk", "server-bin", "dep:libc"]
 muse-server = ["model-muse", "cuda", "server-bin", "dep:serde", "dep:minijinja", "dep:minijinja-contrib", "dep:rand", "dep:base64", "dep:image"]
@@ -27,6 +27,7 @@ model-nemochonk = ["dep:serde_json", "dep:serde", "dep:base64", "dep:fancy-regex
 model-muse = ["dep:serde_json", "dep:zip"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, optional = true }
 zip = { version = "4", default-features = false, optional = true }
 image = { version = "0.25", default-features = false, features = ["png","jpeg"], optional = true }
 rand = { version = "0.9", optional = true }

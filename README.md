@@ -70,6 +70,24 @@ Configure your OpenAI-compatible client with the following base URL and model ID
 | Mistral 5 Nano | `http://127.0.0.1:8091/v1` | `hayase-nemochonk-nano-95b-a7b` |
 | Muse-Glimmer 1.5 30B | `http://127.0.0.1:8092/v1` | `Muse-Glimmer-1.5-30B-NVFP4` |
 
+### Codex CLI
+
+For Codex CLI 0.180.0, save this Mistral 5 Nano example as `~/.codex/hayase.config.toml`. Run `codex -p hayase` with `HAYASE_API_KEY` set. For other models, change `model` and `base_url` to match the table above.
+
+```toml
+model = "hayase-nemochonk-nano-95b-a7b"
+model_provider = "hayase"
+web_search = "disabled"
+
+[model_providers.hayase]
+name = "Hayase"
+base_url = "http://127.0.0.1:8091/v1"
+env_key = "HAYASE_API_KEY"
+wire_api = "responses"
+```
+
+`POST /v1/responses` is stateless. Send the full history with `store=false` and run tools on the client. Hayase does not support `previous_response_id` or hosted web search. For search, configure a search MCP server in Codex.
+
 ## Benchmarks
 
 | GPU and model | Prefill length | Prefill | Decode | Mean KL |

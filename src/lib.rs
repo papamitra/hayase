@@ -26,3 +26,6 @@ pub mod sampling;
     )
 ))]
 mod memory;
+
+#[cfg(feature = "server-bin")]
+pub mod responses;

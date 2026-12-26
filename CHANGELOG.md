@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Added stateless `POST /v1/responses` for Codex CLI across all models, with JSON, streaming, and client-side tool calls.
+
 ## 0.5.8 (2026-12-26)
 
 - Simplified server startup. Mistral 5 Nano enables graphs and MTP depth 2 by default. Muse loads DFlash-2 from the model’s `assistant` directory. On R9700 the server recognizes published DeepSeek 1214 shard names and discovers the matching preset, tokenizer and draft. See [model settings](SETTINGS.md).

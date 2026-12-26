@@ -1,0 +1,98 @@
+//! Stateless Responses adapter shared by the model-specific chat routes.
+//! No loopback HTTP or detached worker: dropping the client drops the chat body.
+mod input;
+mod output;
+use axum::{
+    Json, RequestExt,
+    body::Body,
+    extract::Request,
+    http::{StatusCode, header},
+    middleware::Next,
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::convert::Infallible;
+
+fn error(code: StatusCode, msg: &str) -> Response {
+    (code,Json(json!({"error":{"type":if code.is_server_error(){"server_error"}else{"invalid_request_error"},"message":msg}}))).into_response()
+}
+
+pub async fn serve(req: Request, next: Next) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let request = Request::from_parts(parts.clone(), body);
+    let Json(value) = match request.extract::<Json<Value>, _>().await {
+        Ok(v) => v,
+        Err(e) => return error(e.status(), "Invalid Responses request body"),
+    };
+    let input = match input::convert(value) {
+        Ok(v) => v,
+        Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
+    };
+    let mut output = output::Output::new(&input.chat["model"], input.tools);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let chat = next
+        .run(Request::from_parts(
+            parts,
+            Body::from(input.chat.to_string()),
+        ))
+        .await;
+    if !chat.status().is_success() {
+        return chat;
+    }
+    let mut chunks = chat.into_body().into_data_stream();
+    // Hayase's local SSE writers produce one JSON data line per event.
+    // A body frame can split a UTF-8 sequence or contain multiple events.
+    let events = async_stream::stream! {
+        for kind in ["response.created","response.in_progress"]{
+            let mut v=output.initial(kind);
+            output.number(&mut v);
+            yield v;
+        }
+        let mut buf=Vec::new();
+        let mut done=false;
+        'stream: while let Some(Ok(frame))=chunks.next().await{
+            for line in frame.split_inclusive(|b|*b==b'\n'){
+                buf.extend_from_slice(line);
+                if !line.ends_with(b"\n"){continue}
+                if let Some(data)=buf.strip_prefix(b"data:"){
+                    let data=data.trim_ascii();
+                    if data==b"[DONE]"{done=true;break 'stream}
+                    let Ok(value)=serde_json::from_slice(data) else{break 'stream};
+                    let Ok(batch)=output.chunk(value) else{break 'stream};
+                    for mut v in batch{
+                        output.number(&mut v);
+                        yield v;
+                    }
+                }
+                buf.clear();
+            }
+        }
+        for v in output.finish(done){yield v;}
+    };
+    if input.stream {
+        return Sse::new(events.map(|v| {
+            Ok::<_, Infallible>(
+                Event::default()
+                    .event(v["type"].as_str().unwrap())
+                    .data(v.to_string()),
+            )
+        }))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    }
+    tokio::pin!(events);
+    while let Some(mut v) = events.next().await {
+        match v["type"].as_str() {
+            Some("response.completed" | "response.incomplete") => {
+                return Json(v["response"].take()).into_response();
+            }
+            Some("response.failed") => break,
+            _ => {}
+        }
+    }
+    error(StatusCode::INTERNAL_SERVER_ERROR, "Inference failed")
+}

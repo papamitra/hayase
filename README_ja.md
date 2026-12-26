@@ -70,6 +70,24 @@ OpenAI互換クライアントに次の接続先とモデル名を設定する�
 | Mistral 5 Nano | `http://127.0.0.1:8091/v1` | `hayase-nemochonk-nano-95b-a7b` |
 | Muse-Glimmer 1.5 30B | `http://127.0.0.1:8092/v1` | `Muse-Glimmer-1.5-30B-NVFP4` |
 
+### Codex CLI
+
+Codex CLI 0.180.0でMistral 5 Nanoを使う例。次の内容を `~/.codex/hayase.config.toml` に保存し、`HAYASE_API_KEY` を設定した端末で `codex -p hayase` を起動する。他のモデルを使う場合は、上の表に合わせて `model` と `base_url` を変える。
+
+```toml
+model = "hayase-nemochonk-nano-95b-a7b"
+model_provider = "hayase"
+web_search = "disabled"
+
+[model_providers.hayase]
+name = "Hayase"
+base_url = "http://127.0.0.1:8091/v1"
+env_key = "HAYASE_API_KEY"
+wire_api = "responses"
+```
+
+`POST /v1/responses` は会話を保存しない。`store=false` で毎回履歴を送り、ツールはクライアント側で実行する。`previous_response_id` と組み込みのWeb検索には対応しない。検索が必要なら、Codexに検索用のMCPサーバーを登録する。
+
 ## ベンチマーク
 
 | GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |

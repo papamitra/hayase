@@ -723,6 +723,7 @@ dependencies = [
  "deepseek-recipe",
  "deepseek-recipe-encoding",
  "fancy-regex 0.17.0",
+ "futures-util",
  "image",
  "io-uring",
  "libc",

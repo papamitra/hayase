@@ -634,6 +634,10 @@ pub(super) fn serve(
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route(
+            "/v1/responses",
+            post(chat).route_layer(axum::middleware::from_fn(crate::responses::serve)),
+        )
         .with_state(api.clone());
     runtime.spawn(async move {
         if axum::serve(listener, app).await.is_err() {

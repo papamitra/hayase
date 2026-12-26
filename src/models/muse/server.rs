@@ -452,6 +452,10 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
         .route("/v1/models", get(models))
         .route("/v1/completions", post(complete))
         .route("/v1/chat/completions", post(conversation))
+        .route(
+            "/v1/responses",
+            post(conversation).route_layer(axum::middleware::from_fn(crate::responses::serve)),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(api);
     let runtime = tokio::runtime::Builder::new_multi_thread()

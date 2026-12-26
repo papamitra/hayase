@@ -158,6 +158,10 @@ fn router(state: Api) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route(
+            "/v1/responses",
+            post(chat).route_layer(axum::middleware::from_fn(hayase::responses::serve)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(24 << 20))
