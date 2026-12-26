@@ -57,7 +57,12 @@ export HAYASE_API_KEY="$(openssl rand -hex 32)"
 ./target/release/hayase-server --nc /path/to/model --graph --mtp 2
 ```
 
-To restore the previous settings, set `HAYASE_NC_TENSOR_PREFILL=0` and `HAYASE_NC_LOW_BIT_DECODE=0` before launch. You can disable either option independently. Disabling the second saves about 2.1 GiB of memory.
+GB10 enables two optimizations by default. Both can affect the generated text. To disable either one, run the corresponding command before starting `hayase-server` in the example above.
+
+| Default behavior | Command to disable |
+|---|---|
+| Prefill uses Tensor Cores for some BF16 matrix multiplications. | `export HAYASE_NC_TENSOR_PREFILL=0` |
+| Decode uses lower-bit copies of selected weights. Disabling these copies saves about 2.1 GiB of memory. | `export HAYASE_NC_LOW_BIT_DECODE=0` |
 
 ### Chat API on both GPUs
 
