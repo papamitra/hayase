@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On GB10, set `HAYASE_NC_LOOKUP=1` with Mistral 5 Nano and MTP depth 2 to reuse matching token sequences as drafts. This can speed up code edits with repeated text. Off by default.
 - Mistral 5 Nano on GB10 decodes MXFP4 expert weights more efficiently during prefill.
 - Mistral 5 Nano on GB10 now reuses expert weights across up to 32 routes during prefill, slightly reducing processing time for long prompts.
 

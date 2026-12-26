@@ -2323,6 +2323,33 @@ __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
         list[2*Context+t]=best;
     }
 }
+// The MTP ring contains committed positions 1..end, modulo Context.
+// Match at least four tokens and keep two known successors. Prefer the
+// longest match, then the most recent. Never inspect a previous prompt.
+__global__ void lookup_pair(const unsigned* ring,unsigned end,unsigned* ids,Scratch* s) {
+    __shared__ unsigned rank;
+    unsigned t=threadIdx.x;
+    if(!t)rank=0;
+    __syncthreads();
+    unsigned first=end>=Context?end+1-Context:1;
+    unsigned best=0;
+    for(unsigned j=first+3+t;j+2<=end;j+=256) {
+        unsigned n=0;
+        while(n<32 && j>=first+n && ring[(j-n)%Context]==ring[(end-n)%Context])++n;
+        if(n>=4)best=max(best,n*Context+j-first);
+    }
+    if(best)atomicMax(&rank,best);
+    __syncthreads();
+    if(!t) {
+        ids[6]=rank;
+        if(rank) {
+            unsigned j=first+rank%Context;
+            ids[1]=ids[4]=ring[(j+1)%Context];
+            ids[2]=ids[5]=ring[(j+2)%Context];
+            ids[7]=s[2].sibling=0;
+        }
+    }
+}
 // The shortlist can contain the same token more than once. Compare distinct
 // predictions and spend the second slot on a sibling for close decisions.
 __global__ void fork_candidate(const unsigned* list,const float* logits,unsigned* ids,
@@ -2429,6 +2456,18 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
     if(depth<1 || depth>2 || pos>=262144-depth) return cudaErrorInvalidValue;
     Edit no_edit{};
     recent<<<1,1>>>(m->list,pos+1,ids);
+    static const bool lookup=[] {
+        const char* v=std::getenv("HAYASE_NC_LOOKUP");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    if(lookup && depth==2 && pos>=5) {
+        lookup_pair<<<1,256>>>(m->list,pos+1,ids,s);
+        unsigned rank;
+        if(auto e=cudaMemcpy(&rank,ids+6,4,cudaMemcpyDeviceToHost))return e;
+        // Verification and rollback stay unchanged. Prime the preceding
+        // cache slot that the first draft step normally populates.
+        if(rank)return nc_mtp_prime(m,embed,ids,s,pos);
+    }
     shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);
     for(unsigned i=0;i<depth;i++) {
         mtp_input(m,embed,ids+i,i?s->x:m->last,s);
