@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "muse-server")]
     if std::env::args_os().nth(1).is_none_or(|arg| arg == "--help") {
         println!(
-            "Set HAYASE_API_KEY and optionally HAYASE_MUSE_ASSISTANT, then run hayase-server --muse MODEL_DIR [--uncensor FILE.npz]"
+            "Set HAYASE_API_KEY and run hayase-server --muse MODEL_DIR [--uncensor FILE.npz]. DFlash-2 loads from MODEL_DIR/assistant when present."
         );
         #[cfg(not(any(feature = "server", feature = "nc-server", feature = "nc-hip-server")))]
         return Ok(());
@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let first = args.next();
         if first.is_none() || first.as_deref() == Some(std::ffi::OsStr::new("--help")) {
             println!(
-                "Set HAYASE_API_KEY and run hayase-server --nc MODEL_DIR [--graph] [--mtp 0|1|2] [--uncensor FILE]"
+                "Set HAYASE_API_KEY and run hayase-server --nc MODEL_DIR [--no-graph] [--mtp 0|1|2] [--uncensor FILE]. Defaults: graph enabled, MTP depth 2."
             );
             #[cfg(not(feature = "server"))]
             return Ok(());

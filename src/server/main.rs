@@ -53,11 +53,55 @@ pub(super) fn start() -> Result<(), Error> {
         .build()?
         .block_on(run())
 }
+// Keep legacy checkpoints and custom server configurations unchanged.
+fn server_defaults(args: &mut Vec<std::ffi::OsString>, fallback: &str) -> String {
+    let Some(model) = args
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0] == "--model")
+        .map(|pair| std::path::Path::new(&pair[1]))
+    else {
+        return fallback.into();
+    };
+    let gsq = match model.file_name().and_then(|name| name.to_str()) {
+        Some(
+            "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf"
+            | "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+        ) => false,
+        Some("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf") => true,
+        _ => return fallback.into(),
+    };
+    if cfg!(feature = "hip") && !args.iter().any(|a| a == "--config") {
+        let mut defaults = vec!["--config".into(), "auto".into()];
+        for (flag, file) in [
+            ("--stream-json", "tokenizer.json"),
+            (
+                "--dspark",
+                "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+            ),
+            ("--ple", "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"),
+        ] {
+            if (flag == "--ple" && !gsq) || args.iter().any(|a| a == flag) {
+                continue;
+            }
+            let mut path = model.with_file_name(file);
+            if flag == "--dspark" && !path.is_file() {
+                path = model.with_file_name("extra").join(file);
+            }
+            if path.is_file() {
+                defaults.extend([flag.into(), path.into_os_string()]);
+            }
+        }
+        args.splice(..0, defaults);
+    }
+    "hayase-deepseek-v4.1-flash-1214".into()
+}
+
 async fn run() -> Result<(), Error> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
         println!(
-            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server --config PRESET --model GGUF --stream-json TOKENIZER [engine options]. Optional: HAYASE_SAMPLING_MODE (custom, recipe, greedy), HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_MODEL_ALIAS, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. Prefix reuse is on by default."
+            "Set HAYASE_API_KEY and HAYASE_CHAT_TEMPLATE (optional with a built-in renderer), then run hayase-server [--config PRESET] --model GGUF [--stream-json TOKENIZER] [engine options]. Optional: HAYASE_SAMPLING_MODE (custom, recipe, greedy), HAYASE_BIND (127.0.0.1:8091), HAYASE_ALLOWED_IPS, HAYASE_MODEL_ID, HAYASE_MODEL_ALIAS, HAYASE_VISION_ENCODER, HAYASE_VISION_MODEL and HAYASE_MMPROJ. On HIP, published 1214 shards select the preset and load adjacent tokenizer.json and DSpark files automatically unless --config is set. Prefix reuse is on by default."
         );
         return Ok(());
     }
@@ -67,7 +111,8 @@ async fn run() -> Result<(), Error> {
     }
     let bind = env::var("HAYASE_BIND").unwrap_or_else(|_| "127.0.0.1:8091".into());
     let chat = hayase::models::chat::load()?;
-    let model = env::var("HAYASE_MODEL_ID").unwrap_or_else(|_| chat.default_model_id().into());
+    let default_id = server_defaults(&mut args, chat.default_model_id());
+    let model = env::var("HAYASE_MODEL_ID").unwrap_or(default_id);
     let allow = env::var_os("HAYASE_ALLOWED_IPS");
     let allow = allow
         .as_ref()

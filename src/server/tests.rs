@@ -253,3 +253,96 @@ async fn model_alias_is_opt_in_and_responses_identify_the_active_model() {
         "test"
     );
 }
+
+#[test]
+fn server_preset_for_published_1214_shards() {
+    let mut args = vec![
+        "--model".into(),
+        "/dir/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf".into(),
+    ];
+    assert_eq!(
+        server_defaults(&mut args, "legacy"),
+        "hayase-deepseek-v4.1-flash-1214"
+    );
+    assert_eq!(args[0] == "--config", cfg!(feature = "hip"));
+    let mut custom = vec![
+        "--config".into(),
+        "custom.toml".into(),
+        "--model".into(),
+        args.last().unwrap().clone(),
+    ];
+    let before = custom.clone();
+    server_defaults(&mut custom, "legacy");
+    assert_eq!(custom, before);
+    let mut old = vec!["--model".into(), "old.gguf".into()];
+    assert_eq!(server_defaults(&mut old, "legacy"), "legacy");
+    assert_eq!(old.len(), 2);
+}
+
+#[cfg(feature = "hip")]
+#[test]
+fn server_discovers_adjacent_files_and_respects_overrides() {
+    let dir = std::env::temp_dir().join(format!("hayase-ds-files-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let files = [
+        "tokenizer.json",
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+    ];
+    for file in files {
+        std::fs::write(dir.join(file), []).unwrap();
+    }
+    for (model, gsq) in [
+        (
+            "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+            false,
+        ),
+        (
+            "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+            false,
+        ),
+        (
+            "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf",
+            true,
+        ),
+    ] {
+        let input = vec!["--model".into(), dir.join(model).into_os_string()];
+        let mut args = input.clone();
+        server_defaults(&mut args, "legacy");
+        for (flag, file) in ["--stream-json", "--dspark", "--ple"]
+            .into_iter()
+            .zip(files)
+        {
+            assert_eq!(
+                args.windows(2)
+                    .any(|p| p[0] == flag && p[1] == dir.join(file)),
+                flag != "--ple" || gsq
+            );
+        }
+        let mut explicit = input;
+        explicit.extend(["--dspark".into(), "other.gguf".into()]);
+        server_defaults(&mut explicit, "legacy");
+        assert_eq!(explicit.iter().filter(|a| *a == "--dspark").count(), 1);
+        assert_eq!(explicit.last().unwrap(), "other.gguf");
+    }
+    let extra = dir.join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    let nested = extra.join(files[1]);
+    std::fs::rename(dir.join(files[1]), &nested).unwrap();
+    let mut args = vec![
+        "--model".into(),
+        dir.join("DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf")
+            .into_os_string(),
+    ];
+    server_defaults(&mut args, "legacy");
+    assert!(
+        args.windows(2)
+            .any(|p| p[0] == "--dspark" && p[1] == nested)
+    );
+    std::fs::rename(&nested, dir.join(files[1])).unwrap();
+    std::fs::remove_dir(extra).unwrap();
+    for file in files {
+        std::fs::remove_file(dir.join(file)).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

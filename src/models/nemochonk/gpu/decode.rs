@@ -1431,6 +1431,21 @@ impl Session {
         Ok(())
     }
 }
+fn decode_options(listen: bool, depth: Option<usize>, graph: Option<bool>) -> (usize, bool) {
+    (
+        depth.unwrap_or(if listen { 2 } else { 0 }),
+        graph.unwrap_or(listen),
+    )
+}
+
+#[test]
+fn server_decode_defaults() {
+    assert_eq!(decode_options(true, None, None), (2, true));
+    assert_eq!(decode_options(false, None, None), (0, false));
+    assert_eq!(decode_options(true, Some(0), Some(false)), (0, false));
+    assert_eq!(decode_options(true, Some(1), None), (1, true));
+}
+
 pub(in crate::models) fn run(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
     out: &mut impl Write,
@@ -1443,7 +1458,7 @@ pub(in crate::models) fn run(
     #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     let mut listen = false;
     let mut inspect = false;
-    let mut graph = false;
+    let mut graph = None;
     let mut stats = false;
     let mut prompt = None;
     let mut chat = false;
@@ -1463,7 +1478,8 @@ pub(in crate::models) fn run(
             #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
             Some("--serve") => listen = true,
             Some("--inspect") => inspect = true,
-            Some("--graph") => graph = true,
+            Some("--graph") => graph = Some(true),
+            Some("--no-graph") => graph = Some(false),
             Some("--stats") => stats = true,
             Some("--reasoning-effort") if effort.is_none() => {
                 effort = Some(
@@ -1516,7 +1532,8 @@ pub(in crate::models) fn run(
         return Err("unsupported NC architecture".into());
     }
     let mut l = Loader::open(dir)?;
-    l.depth = depth.unwrap_or(0);
+    let (effective_depth, graph) = decode_options(listen, depth, graph);
+    l.depth = effective_depth;
     if listen {
         l.context = SERVER_CONTEXT;
     }
@@ -2432,8 +2449,8 @@ mod tests {
         )?)?;
         let t = Tekken::load(&root.join("tekken.json"))?;
         let mut loader = Loader::open(root)?;
-        loader.context = 32768;
-        loader.depth = 2;
+        loader.context = SERVER_CONTEXT;
+        loader.depth = decode_options(true, None, None).0;
         loader.bind(None)?;
         let mut engine = Session::new(loader, None)?;
         engine.graphs = Some([None, None]);
@@ -2487,11 +2504,13 @@ mod tests {
         weight_snapshot(trace, true)?;
         let ds = std::env::var_os("NC_DS_BENCH").is_some();
         if ds {
-            loader.context = 9216;
+            loader.context = SERVER_CONTEXT;
         }
         loader.depth = std::env::var("NC_MTP_DEPTH")
-            .unwrap_or_else(|_| "0".into())
-            .parse()?;
+            .ok()
+            .map(|s| s.parse::<usize>())
+            .transpose()?
+            .unwrap_or_else(|| decode_options(ds, None, None).0);
         if loader.depth > 2 {
             return Err("invalid depth".into());
         }

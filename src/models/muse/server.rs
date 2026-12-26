@@ -380,6 +380,34 @@ fn infer(
     }
     Ok(())
 }
+fn assistant_path(dir: &Path, setting: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    match setting {
+        Some(value) if value == "off" => None,
+        Some(value) => Some(value.into()),
+        None => {
+            let path = dir.join("assistant");
+            path.is_dir().then_some(path)
+        }
+    }
+}
+
+#[test]
+fn assistant_defaults_and_overrides() {
+    let root = std::env::temp_dir().join(format!("hayase-muse-test-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    assert_eq!(assistant_path(&root, None), None);
+    let path = root.join("assistant");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(assistant_path(&root, None), Some(path.clone()));
+    assert_eq!(assistant_path(&root, Some("off".into())), None);
+    assert_eq!(
+        assistant_path(&root, Some("other".into())),
+        Some("other".into())
+    );
+    std::fs::remove_dir(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     let dir = Path::new(dir);
     let key = std::env::var("HAYASE_API_KEY")?;
@@ -408,9 +436,8 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     let mut model = Session::load(dir, LIMIT)?;
     model.apply_edit(edits.as_deref())?;
     drop(edits);
-    if let Some(path) = std::env::var_os("HAYASE_MUSE_ASSISTANT") {
-        model.configure_draft(Some(Path::new(&path)), None)?;
-    }
+    let assistant = assistant_path(dir, std::env::var_os("HAYASE_MUSE_ASSISTANT"));
+    model.configure_draft(assistant.as_deref(), None)?;
     let (tx, mut rx) = mpsc::channel(1);
     let api = Api {
         model_id: model_id(&model),
