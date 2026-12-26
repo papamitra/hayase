@@ -67,6 +67,7 @@ pub fn ready(socket: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(feature = "server")]
     fn notify_service_manager() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notify");

@@ -29,3 +29,7 @@ mod memory;
 
 #[cfg(feature = "server-bin")]
 pub mod responses;
+
+#[cfg(any(feature = "server", feature = "nc-hip-server"))]
+#[path = "server/service.rs"]
+pub mod service;

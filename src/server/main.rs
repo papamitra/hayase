@@ -1,5 +1,5 @@
 //! Single-worker OpenAI-compatible server. No HTTP request bodies are logged.
-mod service;
+use hayase::service;
 mod worker;
 use axum::serve::Listener;
 use axum::{

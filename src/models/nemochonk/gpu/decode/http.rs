@@ -608,13 +608,25 @@ pub(super) fn serve(
     let bind: std::net::SocketAddr = std::env::var("HAYASE_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8091".into())
         .parse()?;
-    if !bind.ip().is_loopback() {
+    #[cfg(feature = "nc-hip-server")]
+    let allow = std::env::var_os("HAYASE_ALLOWED_IPS");
+    #[cfg(feature = "nc-hip-server")]
+    let allow = allow
+        .as_ref()
+        .map(|s| s.to_str().ok_or("invalid HAYASE_ALLOWED_IPS"))
+        .transpose()?;
+    #[cfg(not(feature = "nc-hip-server"))]
+    let allow: Option<&str> = None;
+    if !bind.ip().is_loopback() && allow.is_none() {
         return Err("NC server requires loopback".into());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
+    #[cfg(feature = "nc-hip-server")]
+    let listener = runtime.block_on(crate::service::Ingress::bind(&bind.to_string(), allow))?;
+    #[cfg(not(feature = "nc-hip-server"))]
     let listener = runtime.block_on(tokio::net::TcpListener::bind(bind))?;
     let mut sampler = Sampler::new()?;
     let mut session = Session::new(loader, edits.as_deref())?;
@@ -644,6 +656,10 @@ pub(super) fn serve(
             std::process::exit(1)
         }
     });
+    #[cfg(feature = "nc-hip-server")]
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        crate::service::ready(&path)?;
+    }
     let mut history = Vec::new();
     let mut prefix = Checkpoints::new(&session);
     while let Some(job) = jobs.blocking_recv() {
