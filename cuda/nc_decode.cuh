@@ -172,11 +172,18 @@ __global__ void delta_factors(Scratch* s,const B* a,const B* bias){
 // One warp per value channel. Only the factors are shared across the 64
 // channels of a head. Preserve the state update order and lane reduction.
 template<int Batch>
-__global__ void prompt_delta(Scratch* s,History* h){
+__global__ void prompt_delta(const Scratch* __restrict__ s,History* __restrict__ h,
+                             float* __restrict__ attention){
     int channel=blockIdx.x*4+threadIdx.x/32,head=channel/64,lane=threadIdx.x%32;
     float state[4];
     for(int i=0;i<4;i++)state[i]=h->state[channel*128+i*32+lane];
+    // Only the state is recurrent. Expose independent Q/K/V loads across
+    // rows and keep the output separate from the read-only input fields.
+#ifdef __HIP__
+    #pragma unroll 4
+#else
     #pragma unroll 1
+#endif
     for(int j=0;j<Batch;j++){
         const auto& f=s[j].factors[head];
         for(int i=0;i<4;i++)state[i]*=f.forget;
@@ -196,7 +203,7 @@ __global__ void prompt_delta(Scratch* s,History* h){
         for(int i=0;i<4;i++)dot+=s[j].q[head*128+lane+32*i]*state[i];
         float result=warp_all(dot)*f.query;
         float gate=s[j].gate[channel];
-        if(!lane)s[j].attention[channel]=result*gate*sigmoid(gate);
+        if(!lane)attention[j*(sizeof(Scratch)/4)+channel]=result*gate*sigmoid(gate);
     }
     for(int i=0;i<4;i++)h->state[channel*128+i*32+lane]=state[i];
 }
@@ -1819,7 +1826,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
         conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
         if constexpr(Batch>=32){
             delta_factors<<<dim3(24,Batch),128>>>(s,m->a,m->bias);
-            prompt_delta<Batch><<<384,128>>>(s,h);
+            prompt_delta<Batch><<<384,128>>>(s,h,s->attention);
         }
         else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
