@@ -1919,7 +1919,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
 // Skip zero activation pairs separately per route, in original dot order.
 template<bool Compact>
 __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
-    Fp4Table fp4;
+    Fp4Perm fp4;
     constexpr int T=8;
     auto tab=s->idx_rank+n;
     int g=blockIdx.y/(16/T);
@@ -2047,7 +2047,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
     auto inputs=reinterpret_cast<const unsigned*>(s[1+g/32].logits)+(g%32)*6144+l;
     auto extra=reinterpret_cast<const unsigned*>(s[1+(g+1)/32].logits)+((g+1)%32)*6144+l;
     float acc[R][4][4]={};
-    Fp4Table fp4;
+    Fp4Perm fp4;
     #pragma unroll 1
     for(int b=0;b<3;b++){
         unsigned q[R*2];

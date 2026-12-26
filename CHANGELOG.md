@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Mistral 5 Nano on GB10 decodes MXFP4 expert weights more efficiently during prefill.
 - Mistral 5 Nano on GB10 now reuses expert weights across up to 32 routes during prefill, slightly reducing processing time for long prompts.
 
 ## 0.5.7 (2026-12-25)

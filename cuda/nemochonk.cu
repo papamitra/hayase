@@ -100,12 +100,24 @@ struct Fp4Table {
                            __shfl_sync(~0u,value,(pair>>4)&15));
     }
 };
+// The low byte of every E2M1 magnitude in binary16 is zero.
+// Look up both high bytes, interleave zeros and restore the signs.
+struct Fp4Perm {
+    __device__ __forceinline__ float2 decode(unsigned pair) const {
+        unsigned hi=__byte_perm(0x3e3c3800u,0x46444240u,pair&0x77u);
+        unsigned bits=__byte_perm(hi,0,0x1404u)|((pair&8u)<<12)|((pair&128u)<<24);
+        return __half22float2(__halves2half2(__ushort_as_half(bits),__ushort_as_half(bits>>16)));
+    }
+};
 // Exercise each packed byte in every lane, including both signs of zero.
 __global__ void check_fp4_table(unsigned* result) {
     Fp4Table fp4;
     unsigned mismatches=0;
     for(unsigned pair=0;pair<256;pair++) {
         float2 actual=fp4.decode(pair);
+        float2 perm=Fp4Perm{}.decode(pair);
+        mismatches+=(__float_as_uint(actual.x)!=__float_as_uint(perm.x) ||
+                     __float_as_uint(actual.y)!=__float_as_uint(perm.y));
         float2 expected=__half22float2(__nv_cvt_fp4x2_to_halfraw2(pair,__NV_E2M1));
         mismatches+=(__float_as_uint(actual.x)!=__float_as_uint(expected.x) ||
                      __float_as_uint(actual.y)!=__float_as_uint(expected.y));
