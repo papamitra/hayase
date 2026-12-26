@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- On R9700, Mistral 5 Nano can quantize the linear attention Q/K/V/Z projections to 4 bits with `HAYASE_NC_FIXED_Q4=1` and the output head to 8 bits with `HAYASE_NC_HEAD_Q8=1` at load time. The freed VRAM can hold more experts. Both options are off by default, can change the output and cannot be combined with the previous low-bit decode mode. Use binaries and `libnc_hip.so` from the same build.
+- On R9700, Mistral 5 Nano now defaults to 4-bit LDLQ for linear attention Q/K/V/Z and an 8-bit output head. Calibration coefficients are bundled. This frees VRAM for experts and can change the output. Set both `HAYASE_NC_FIXED_Q4=0` and `HAYASE_NC_HEAD_Q8=0` to restore the previous precision. Use binaries and `libnc_hip.so` from the same build.
 
 - On GB10, set `HAYASE_NC_LOOKUP=1` with Mistral 5 Nano and MTP depth 2 to reuse matching token sequences as drafts. This can speed up code edits with repeated text. Off by default.
 - Mistral 5 Nano on GB10 decodes MXFP4 expert weights more efficiently during prefill.

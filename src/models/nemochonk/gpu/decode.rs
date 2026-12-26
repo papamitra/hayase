@@ -235,12 +235,32 @@ enum FixedQ4 {
     #[cfg(feature = "nc-hip-server")]
     Nearest,
     #[cfg(feature = "nc-hip-server")]
-    Ldlq(std::path::PathBuf),
+    Ldlq(Option<std::path::PathBuf>),
 }
 
 impl FixedQ4 {
     fn enabled(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    #[cfg(feature = "nc-hip-server")]
+    fn bundled_feedback(index: usize) -> Result<Vec<u8>> {
+        // Only the strict upper triangle of each 64-channel block is nonzero.
+        const LEN: usize = 48 * 64 * 63 / 2 * 4;
+        const DATA: &[u8; 32 * LEN] = include_bytes!("../nano-ldlq.bin");
+        if PATTERN.get(index) != Some(&b'M') {
+            return Err("invalid GDP layer".into());
+        }
+        let layer = PATTERN[..index].iter().filter(|&&op| op == b'M').count();
+        let mut src = &DATA[layer * LEN..(layer + 1) * LEN];
+        let mut data = vec![0; 3072 * 64 * 4];
+        for (i, row) in data.chunks_exact_mut(256).enumerate() {
+            let dst = &mut row[(i % 64 + 1) * 4..];
+            let (values, rest) = src.split_at(dst.len());
+            dst.copy_from_slice(values);
+            src = rest;
+        }
+        Ok(data)
     }
 
     #[cfg(feature = "nc-hip-server")]
@@ -253,7 +273,10 @@ impl FixedQ4 {
             .nth(1)
             .ok_or("missing GDP index")?
             .parse::<usize>()?;
-        let data = std::fs::read(dir.join(format!("{index}.bin")))?;
+        let data = match dir {
+            Some(dir) => std::fs::read(dir.join(format!("{index}.bin")))?,
+            None => Self::bundled_feedback(index)?,
+        };
         if data.len() != 3072 * 64 * 4
             || !data
                 .as_chunks::<4>()
@@ -282,27 +305,27 @@ struct Loader {
 }
 impl Loader {
     fn open(dir: &Path) -> Result<Self> {
+        let low_bit = std::env::var_os("HAYASE_NC_LOW_BIT_DECODE")
+            .map_or(!cfg!(feature = "nc-hip-server"), |v| v == "1");
         #[cfg(feature = "nc-hip-server")]
         let fixed_q4 = match std::env::var("HAYASE_NC_FIXED_Q4").as_deref() {
+            Err(std::env::VarError::NotPresent) if !low_bit => FixedQ4::Ldlq(None),
             Err(std::env::VarError::NotPresent) | Ok("0") => FixedQ4::Off,
             Ok("1") => FixedQ4::Fit,
             Ok("rtn") => FixedQ4::Nearest,
-            Ok("ldlq") => {
-                FixedQ4::Ldlq(std::env::var_os("NC_GRAM_DIR").ok_or("NC_GRAM_DIR")?.into())
-            }
+            Ok("ldlq") => FixedQ4::Ldlq(std::env::var_os("NC_GRAM_DIR").map(Into::into)),
             _ => return Err("HAYASE_NC_FIXED_Q4 must be 0, 1, rtn or ldlq".into()),
         };
         #[cfg(not(feature = "nc-hip-server"))]
         let fixed_q4 = FixedQ4::Off;
         let head_q8 = cfg!(feature = "nc-hip-server")
             && match std::env::var("HAYASE_NC_HEAD_Q8").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Err(std::env::VarError::NotPresent) => !low_bit,
+                Ok("0") => false,
                 Ok("1") => true,
                 _ => return Err("HAYASE_NC_HEAD_Q8 must be 0 or 1".into()),
             };
-        if (fixed_q4.enabled() || head_q8)
-            && std::env::var_os("HAYASE_NC_LOW_BIT_DECODE").is_some_and(|v| v == "1")
-        {
+        if (fixed_q4.enabled() || head_q8) && low_bit {
             return Err("select fixed quantization or low-bit decode, not both".into());
         }
         let shards = (1..=4)
@@ -313,8 +336,7 @@ impl Loader {
             budget: BankBudget::default(),
             head_q8,
             fixed_q4,
-            low_bit: std::env::var_os("HAYASE_NC_LOW_BIT_DECODE")
-                .map_or(!cfg!(feature = "nc-hip-server"), |v| v == "1"),
+            low_bit,
             shards,
             buffers: vec![],
             bytes: 0,
@@ -1569,6 +1591,26 @@ mod tests {
             }
         }
         u
+    }
+
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_bundled_feedback() -> Result<()> {
+        assert_eq!(PATTERN.iter().filter(|&&op| op == b'M').count(), 32);
+        for (i, &op) in PATTERN.iter().enumerate() {
+            if op != b'M' {
+                assert!(FixedQ4::bundled_feedback(i).is_err());
+                continue;
+            }
+            let bytes = FixedQ4::bundled_feedback(i)?;
+            assert_eq!(bytes.len(), 3072 * 64 * 4);
+            assert!(bytes.iter().any(|&b| b != 0));
+            for (j, raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let v = f32::from_le_bytes(*raw);
+                assert!(v.is_finite() && (j / 64 % 64 < j % 64 || v == 0.));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "nc-hip-server")]
