@@ -98,7 +98,16 @@ int main(){
     }
     auto bank=reinterpret_cast<const unsigned char*>(table);
     int compared=0;
-    auto ref=prompt,got=prompt;
+    auto ref=prompt,got=prompt,packed=prompt;
+    // Convert the FP32 pair transpose back to the compact W1 output order.
+    for(int t=0;t<33;t++)for(int slot=0;slot<10;slot++){
+        auto src=prompt[t].hidden+slot*4096;
+        auto dst=reinterpret_cast<nc::B*>(packed[t].hidden+slot*4096);
+        for(int i=0;i<4096;i++){
+            int p=i/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
+            dst[i]=__float2bfloat16(src[2*d+i%2]);
+        }
+    }
     for(int batch=17;batch<=33;batch++){
         int count=batch*10;
         size_t bytes=batch*sizeof(ExpertRow);
@@ -113,6 +122,13 @@ int main(){
         CHECK(hipMemcpy(got.data(),drows,bytes,hipMemcpyDeviceToHost));
         for(int t=0;t<batch;t++)for(int k=0;k<7680;k++){
             if(got[t].parts[k]!=ref[t].parts[k])return 3;
+        }
+        CHECK(hipMemcpy(drows,packed.data(),bytes,hipMemcpyHostToDevice));
+        tensor_down<true><<<dim3(6,30),256>>>(bank,device,drows,count);
+        CHECK(hipGetLastError());
+        CHECK(hipMemcpy(got.data(),drows,bytes,hipMemcpyDeviceToHost));
+        for(int t=0;t<batch;t++)for(int k=0;k<7680;k++){
+            if(got[t].parts[k]!=ref[t].parts[k])return 5;
             compared++;
         }
     }

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- On R9700, Mistral 5 Nano prefill unrolls linear attention updates four tokens at a time. With compact W1 and W2 weights and WMMA enabled, up to 32 routes through the same expert share each W2 weight load.
+
 - On R9700, Mistral 5 Nano now computes two W1 rows at once and applies the activation in the same kernel when verifying two or three tokens with compact expert weights.
 
 - R9700 now uses WMMA by default for the routed experts’ output projection during Mistral 5 Nano prefill when compact W2 scales and tensor prefill are available. Rounding activations to BF16 can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to restore the sparse kernel.

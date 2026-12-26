@@ -2555,7 +2555,7 @@ template<class Row> __global__ void stage_expert(nc::Scratch* s,Row* rows,int co
     }
     out[(blockIdx.x*16+k/2)*32+(k%2)*16+t]=a;
 }
-template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
+template<int R,bool Packed=false,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
     auto tab=s->idx_rank+count;
     unsigned g=blockIdx.y;
     if(g>=*tab)return;
@@ -2616,7 +2616,10 @@ template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc
         for(int r=0;r<R;r++){
             float v=16.f*tanhf(fmaxf(0.f,acc[r][z][k])/16.f);
             unsigned i=row+16*r,p=i/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
-            rows[id/10].hidden[id%10*4096+d*2+i%2]=v*v;
+            auto out=rows[id/10].hidden+id%10*4096;
+            if constexpr(Packed)
+                reinterpret_cast<nc::B*>(out)[i]=__float2bfloat16(v*v);
+            else out[d*2+i%2]=v*v;
         }
     }
 }
@@ -2711,14 +2714,20 @@ template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc
 }
 #endif
 #ifdef __HIP__
-// One block computes 16 routes x 128 output columns. Each wave uses
+// One block computes up to 32 routes x 128 output columns. Each wave uses
 // the same 16x16 activation tile and a different panel of W2. Unlike
-// grouped_down, this rounds the W1 activations to BF16 before the dot.
-template<class Row>
+// grouped_down, this uses BF16 activations. Compact W1 supplies them
+// in K order; the fallback converts transposed FP32 pairs here.
+template<bool Packed=false,class Row>
 __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
     auto table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
     unsigned desc=table[blockIdx.y+1],len=1+((desc>>9)&15);
+    constexpr int Groups=Packed?2:1;
+    if constexpr(Packed){
+        len=paired_lengths(table,count)[blockIdx.y];
+        if(!len)return; // The preceding block handles this half of the pair.
+    }
     auto base=expert_matrix(bank,desc&511,CompactBytes);
     auto weights=reinterpret_cast<const unsigned*>(base);
     auto scales=reinterpret_cast<const unsigned*>(base+Payload);
@@ -2729,14 +2738,19 @@ __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,i
     auto ids=s->idx_rank+(desc>>13);
     unsigned id=ids[route<len?route:0];
     auto hidden=rows[id/10].hidden+(id%10)*4096;
-    __shared__ NcB8 tile[8][32];
+    unsigned other=ids[route+16<len?route+16:0];
+    auto high=rows[other/10].hidden+(other%10)*4096;
+    __shared__ NcB8 tile[Groups][8][32];
     using F8=float __attribute__((ext_vector_type(8)));
-    F8 acc={};
+    F8 acc[Groups]={};
     Fp4Perm fp4;
     for(int b=0;b<32;b++){
-        NcB8 input;
+        NcB8 input,second;
         int u=threadIdx.x%16;
-        for(int j=0;j<4;j++){
+        if constexpr(Packed){
+            second=reinterpret_cast<const NcB8*>(high)[b*16+u];
+            input=reinterpret_cast<const NcB8*>(hidden)[b*16+u];
+        }else for(int j=0;j<4;j++){
             // Undo the 32x32 pair transpose in expert_tc.
             int pair=b*64+u*4+j;
             int offset=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
@@ -2744,7 +2758,8 @@ __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,i
             input[2*j+1]=__bfloat16_as_short(__float2bfloat16(hidden[offset*2+1]));
         }
         __syncthreads();
-        tile[u/2][route+16*(u%2)]=input;
+        tile[0][u/2][route+16*(u%2)]=input;
+        if constexpr(Packed)tile[1][u/2][route+16*(u%2)]=second;
         __syncthreads();
         // A compact scale word covers eight groups of 32 input features.
         unsigned code=scales[b/2*768+col];
@@ -2759,14 +2774,15 @@ __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,i
                 w[2*j]=__bfloat16_as_short(__float2bfloat16(v.x*scale));
                 w[2*j+1]=__bfloat16_as_short(__float2bfloat16(v.y*scale));
             }
-            acc=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(tile[k][lane],w,acc);
+            for(int z=0;z<Groups;z++)
+                acc[z]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(tile[z][k][lane],w,acc[z]);
         }
     }
-    for(unsigned k=0;k<8;k++){
-        unsigned t=lane/16*8+k;
+    for(int z=0;z<Groups;z++)for(unsigned k=0;k<8;k++){
+        unsigned t=16*z+lane/16*8+k;
         if(t<len){
             unsigned slot=ids[t];
-            rows[slot/10].parts[slot%10*768+col]=acc[k];
+            rows[slot/10].parts[slot%10*768+col]=acc[z][k];
         }
     }
 }
@@ -2863,12 +2879,22 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
             stage_expert<<<dim3(12,grid.y),512>>>
 #endif
             (table,rows,width*10);
-            expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
+#ifdef __HIP__
+            // The WMMA down projection already rounds each activation to BF16.
+            // Store it once in K order for the six output panels to reuse.
+            if(f->compact_out && tensor_down_enabled())
+                expert_tc<2,true><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
+            else
+#endif
+                expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
         }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,table,rows,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,table,rows,width*10);
 #ifdef __HIP__
         if(f->compact_out && tensor_prefill() && tensor_down_enabled()){
-            tensor_down<<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
+            if(f->compact_in)
+                tensor_down<true><<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
+            else
+                tensor_down<<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
         }else
 #endif
         {
