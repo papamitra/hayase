@@ -18,9 +18,11 @@ HayaseはLinux（x86_64・aarch64）向けの実験的なRust製推論エンジ�
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,151.43 tok/s | 44.68 tok/s | 0.1545 nats |
 | R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75、通常配置) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
-| R9700・Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | — |
+| R9700・Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | 0.004552 nats[^nc-kl] |
 | GB10・Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
+
+[^nc-kl]: R9700のMistral 5 Nanoでは、追加量子化の影響を測るため、追加量子化を無効にしたHayaseを基準に平均KLを求めた。合成入力4件を各64位置で評価し、全256位置のうち251位置で最上位のトークンが一致した。DeepSeekとは基準と評価データが異なるため、KLの値は直接比較できない。
 
 GB10では、Mistral 5 Nanoの入力処理に既定でBF16を使い、生成時に一部の重みを低ビット化して使う。生成内容は従来の設定と異なることがある。
 

@@ -18,9 +18,11 @@ Hayase is an experimental Rust inference engine for Linux (x86_64 and aarch64).
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700 · DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,151.43 tok/s | 44.68 tok/s | 0.1545 nats |
 | R9700 · DeepSeek V4.1 Flash 1214 (GSQ-1.75, default) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
-| R9700 · Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | — |
+| R9700 · Mistral 5 Nano | 32K | 2,114.54 tok/s | 92.80 tok/s | 0.004552 nats[^nc-kl] |
 | GB10 · Mistral 5 Nano | 32K | 1,286.7 tok/s | 69.98 tok/s | — |
 | GB10 · Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
+
+[^nc-kl]: For Mistral 5 Nano on R9700, mean KL measures the effect of additional quantization relative to Hayase with that quantization disabled. The top-ranked token matched at 251 of 256 positions across four synthetic prompts (64 positions each). DeepSeek uses a different reference and evaluation set, so the KL values are not directly comparable.
 
 On GB10, Mistral 5 Nano defaults to BF16 for prompt processing and lower-bit copies of selected weights for generation. These settings can change the output.
 
