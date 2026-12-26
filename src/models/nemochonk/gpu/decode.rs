@@ -63,6 +63,10 @@ struct Feed {
     low_out: Ptr,
     #[cfg(feature = "nc-hip-server")]
     histogram: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    residency: Ptr,
+    #[cfg(feature = "nc-hip-server")]
+    swap_period: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -151,6 +155,7 @@ struct BankBudget {
     remaining: usize,
     draft: usize,
     hot: Option<Vec<[[bool; 512]; 2]>>,
+    swap_period: u32,
 }
 #[cfg(feature = "nc-hip-server")]
 impl BankBudget {
@@ -158,6 +163,7 @@ impl BankBudget {
         Self {
             remaining: bytes,
             hot: None,
+            swap_period: 0,
             draft: if mtp { bytes.min(2 * 512 * MATRIX) } else { 0 },
         }
     }
@@ -611,6 +617,32 @@ impl Loader {
             f.up = self.packed(&format!("{p}.routed_expert_up_proj.weight"), &[3072, 768])?;
             (f.first, f.compact_in) = self.bank(p, "w1", 4096, 768)?;
             (f.second, f.compact_out) = self.bank(p, "w2", 768, 4096)?;
+            #[cfg(feature = "nc-hip-server")]
+            if self.upload
+                && self.budget.swap_period > 0
+                && f.compact_in == 1
+                && let Some(layer) = p.strip_prefix("layers.")
+                && let Some(hot) = &self.budget.hot
+            {
+                let mask = &hot[layer.parse::<usize>()?][0];
+                if mask.contains(&true) && mask.contains(&false) {
+                    // Device flags, decaying counts, clock and two expert IDs.
+                    let mut state = vec![0u32; 512 * 2 + 3];
+                    for (v, &flag) in state.iter_mut().zip(mask) {
+                        *v = u32::from(flag);
+                    }
+                    let buf = Buffer::upload(
+                        &state
+                            .into_iter()
+                            .flat_map(u32::to_ne_bytes)
+                            .collect::<Vec<_>>(),
+                    )?;
+                    self.bytes += buf.1;
+                    f.residency = buf.0;
+                    f.swap_period = self.budget.swap_period;
+                    self.buffers.push(buf);
+                }
+            }
         }
         Ok(f)
     }
@@ -799,6 +831,8 @@ impl Session {
             if let Some(path) = std::env::var_os("HAYASE_NC_EXPERT_PROFILE") {
                 let rows = if path == "builtin:nc-nano" {
                     serde_json::from_slice(include_bytes!("../nano-profile.json"))?
+                } else if path == "builtin:nc-nano-decode" {
+                    serde_json::from_slice(include_bytes!("../nano-decode-profile.json"))?
                 } else {
                     serde_json::from_slice(&std::fs::read(path)?)?
                 };
@@ -808,6 +842,11 @@ impl Session {
                     .transpose()?
                     .unwrap_or(25);
                 l.budget.rank(rows, down)?;
+                l.budget.swap_period = std::env::var("HAYASE_NC_SWAP_PERIOD")
+                    .ok()
+                    .map(|s| s.parse())
+                    .transpose()?
+                    .unwrap_or(0);
             }
         }
         let scratch = row * width;
@@ -1308,6 +1347,84 @@ mod tests {
             }
         }
         std::fs::write(std::env::var("NC_COUNTS")?, serde_json::to_vec(&out)?)?;
+        Ok(())
+    }
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    #[ignore = "public NC_DOMAINS, no text or token logging"]
+    fn nc_decode_profile() -> Result<()> {
+        let path = std::env::var_os("NC_MODEL").ok_or("NC_MODEL")?;
+        let root = Path::new(&path);
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let data: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(std::env::var("NC_DOMAINS")?)?)?;
+        let mut loader = Loader::open(root)?;
+        loader.depth = 2;
+        loader.context = SERVER_CONTEXT;
+        loader.bind(None)?;
+        let mut counters = Vec::new();
+        let mut engine = Session::new(loader, None)?;
+        engine.graphs = Some([None, None]);
+        let collect = std::env::var_os("NC_COUNTS");
+        if collect.is_some() {
+            for stage in &mut engine.model.stages {
+                if let Some(f) = &mut stage.feed
+                    && !f.first.is_null()
+                {
+                    let buf = Buffer::new(512 * 4)?;
+                    ok(unsafe { cudaMemset(buf.0, 0, buf.1) })?;
+                    f.histogram = buf.0;
+                    counters.push(buf);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for (domain, text) in data {
+            let ids = t.encode(&text)?;
+            assert!(ids.len() >= 8192);
+            for part in ["train", "hold"] {
+                if collect.is_none() && part == "train" {
+                    continue;
+                }
+                let mut rows = vec![vec![0u32; 512]; counters.len()];
+                for i in 0..if part == "hold" { 1 } else { 4 } {
+                    let start = if part == "hold" {
+                        ids.len() - 1024
+                    } else {
+                        i * (ids.len() - 4096) / 4
+                    };
+                    engine.reset_chat()?;
+                    engine.prompt(&ids[start..start + 512])?;
+                    engine.token.words()?;
+                    for b in &counters {
+                        ok(unsafe { cudaMemset(b.0, 0, b.1) })?;
+                    }
+                    let mut hash = 0u64;
+                    let then = std::time::Instant::now();
+                    let n = engine.generate_chat(256, false, None, |id| {
+                        hash = (hash ^ u64::from(id)).wrapping_mul(0x100000001b3);
+                        Ok(())
+                    })?;
+                    let dt = then.elapsed().as_secs_f64();
+                    eprintln!("NCSTAT {domain} {part} {i} {n} {dt:.6} {hash:x}");
+                    let mut count = None;
+                    for (b, row) in counters.iter().zip(&mut rows) {
+                        let vals = b.words()?;
+                        let total = vals.iter().sum::<u32>();
+                        assert_eq!(*count.get_or_insert(total), total);
+                        for (a, v) in row.iter_mut().zip(vals) {
+                            *a += v;
+                        }
+                    }
+                }
+                if collect.is_some() {
+                    out.insert(format!("{domain}/{part}"), rows);
+                }
+            }
+        }
+        if let Some(path) = collect {
+            std::fs::write(path, serde_json::to_vec(&out)?)?;
+        }
         Ok(())
     }
     #[test]
@@ -1879,6 +1996,28 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_decode_table() -> Result<()> {
+        let rows: Vec<Vec<u32>> =
+            serde_json::from_slice(include_bytes!("../nano-decode-profile.json"))?;
+        assert!(
+            rows.iter()
+                .all(|r| r.iter().sum::<u32>().abs_diff(100_000_000) <= 256)
+        );
+        let mut budget = BankBudget::new((5058 + 1024) * MATRIX, true);
+        budget.rank(rows, 0)?;
+        let hot = budget.hot.unwrap();
+        assert_eq!(
+            hot.iter()
+                .flat_map(|layer| &layer[0])
+                .filter(|&&v| v)
+                .count(),
+            5058
+        );
+        assert!(hot.iter().all(|layer| !layer[1].contains(&true)));
         Ok(())
     }
     #[cfg(feature = "nc-hip-server")]

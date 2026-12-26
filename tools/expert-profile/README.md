@@ -194,3 +194,40 @@ limit. With 15,000-token windows the extra input is 102,446 tokens, giving
 402,446 tokens overall. This will produce a different ranking from the original
 Strata-DS traces. Merging preserves disjoint group labels, raw counts and both
 recipes. Overlapping labels and mismatched model or quantization are rejected.
+
+## NemoChonk decode placement on R9700
+
+Use the official Nano checkpoint and a public calibration set. Set
+`NC_DOMAINS` to a JSON object mapping domain names to text (at least 8192
+Tekken tokens each). Run the following with the HIP SDK and the matching
+`libnc_hip.so` on the library path.
+
+```sh
+export NC_MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview
+export NC_DOMAINS=/path/to/domains.json
+export HAYASE_NC_EXPERT_PROFILE=builtin:nc-nano HAYASE_NC_W2_COST=0
+NC_COUNTS=decode.json cargo test --release --features nc-hip-server --lib nc_decode_profile -- --ignored --nocapture
+python3 tools/expert-profile/nc_profile.py decode.json --slots 5058 >decode-profile.json
+```
+
+Each domain contributes four 512-token prefixes for calibration and one
+held-out prefix from the last 1024 tokens. Each prefix is followed by up to
+256 generated tokens. Counters reset after prefill and include every main
+model route in the MTP verification window, including rejected candidates.
+Only aggregate counts are saved. Scores are averaged equally across domains.
+Omit `NC_COUNTS` to benchmark only held-out inputs without counting.
+
+Set `HAYASE_NC_EXPERT_PROFILE=builtin:nc-nano-decode` for the bundled decode
+table or supply the path to your own JSON. The original prefill table remains
+available as `builtin:nc-nano`. The slot count above is for reporting only.
+
+For adaptive W1 placement, select a profile, use `--graph --mtp 2` and set
+`HAYASE_NC_SWAP_PERIOD=2` to consider an exchange every second verification
+window. Zero (default) disables exchanges. Only layers with compact W1
+matrices in both mapped RAM and VRAM participate. Counters decay every 32
+windows. The placement persists across requests until the process exits.
+An exchange requires at least 40% of the window's routes in that layer to
+use RAM and a decayed hit count difference of at least three. A layer can
+exchange at most one pair per window. The HIP compact W2 path automatically
+shares sparse reads across two or three verification rows, independently
+of the profile and the exchange policy.

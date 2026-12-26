@@ -699,6 +699,8 @@ struct Feed {
     const unsigned *low_in,*low_out;
 #ifdef __HIP__
     unsigned* histogram;
+    unsigned* residency;
+    unsigned swap_period;
 #endif
 };
 // W2 columns span different exponents. Bias each column before packing.
@@ -1718,6 +1720,69 @@ extern "C" int nc_transpose_down(const unsigned char* src,unsigned char* dst,uns
     else transpose_down<false><<<dim3(Payload/256,512),256>>>(src,dst);
     return cudaGetLastError();
 }
+#ifdef __HIP__
+// Elect the earliest verification row for each expert. Its block visits
+// the union of nonzero activation pairs, but accumulates only the active
+// terms of each row, preserving both FMA and warp reduction order.
+template<int Batch>
+__global__ void shared_sparse_down(const unsigned char* bank,nc::Scratch* s){
+    int token=blockIdx.y/10,slot=blockIdx.y%10;
+    int lane=threadIdx.x%32,col=threadIdx.x/32;
+    int id=s[token].ids[slot];
+    int dest[Batch];
+    #pragma unroll
+    for(int t=0;t<Batch;t++){
+        int other=lane<10?s[t].ids[lane]:-1;
+        dest[t]=__ffs((unsigned)__ballot_sync(NC_MASK,other==id))-1;
+        if(t<token && dest[t]>=0)return;
+    }
+    auto base=expert_matrix(bank,id,CompactBytes);
+    auto w=(const unsigned*)(base+blockIdx.x*128+lane*4);
+    __shared__ unsigned scales[2048];
+    unsigned r=threadIdx.x%128;
+    for(unsigned tile=threadIdx.x/128;tile<16;tile+=8)
+        scales[tile*128+r/4+(r%4)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*128+r];
+    __syncthreads();
+    Fp4Table fp;
+    float acc[Batch][4]={};
+    for(int half=0;half<2;half++){
+        float2 src[Batch]={};
+        unsigned all=0,active[Batch]={};
+        #pragma unroll
+        for(int t=0;t<Batch;t++)if(dest[t]>=0){
+            src[t]=reinterpret_cast<const float2*>(s[t].hidden+dest[t]*4096)[(half*32+lane)*32+col];
+            active[t]=__ballot_sync(NC_MASK,src[t].x!=0 || src[t].y!=0);
+            all|=active[t];
+        }
+        for(unsigned mask=all;mask;mask&=mask-1){
+            unsigned j=__ffs(mask)-1,i=(half*32+j)*32+col;
+            unsigned pair=w[i*192];
+            #pragma unroll
+            for(int k=0;k<4;k++){
+                auto p=fp.decode(pair>>(8*k));
+                unsigned code=scales[i/128*128+k*32+lane],e=(code>>24)+((code>>(i/16%8*3))&7);
+                float scale=__uint_as_float(e?e<<23:0x00400000u);
+                #pragma unroll
+                for(int t=0;t<Batch;t++)if((active[t]>>j)&1){
+                    float x=__shfl_sync(NC_MASK,src[t].x,j),y=__shfl_sync(NC_MASK,src[t].y,j);
+                    acc[t][k]=fmaf(fmaf(p.y,y,__fmul_rn(p.x,x)),scale,acc[t][k]);
+                }
+            }
+        }
+    }
+    __shared__ float tmp[128][33];
+    #pragma unroll
+    for(int t=0;t<Batch;t++)if(dest[t]>=0){
+        __syncthreads();
+        for(int k=0;k<4;k++)tmp[lane*4+k][col]=acc[t][k];
+        __syncthreads();
+        for(int k=0;k<4;k++){
+            float y=warp_sum(tmp[col*4+k][lane]);
+            if(!lane)s[t].parts[dest[t]*768+blockIdx.x*128+col*4+k]=y;
+        }
+    }
+}
+#endif
 // Optional isolated benchmark only. Select the instrumented kernel before
 // graph capture. Count each skipped pair once for all 768 output rows.
 static thread_local bool trace_down=false;
@@ -1816,6 +1881,59 @@ struct Fork {
 };
 static thread_local Fork branch;
 }
+#ifdef __HIP__
+// One block per routed layer. Count only verified windows, including
+// rejected proposals: all of their matrices had to be read.
+__global__ void pick_w1_swap(unsigned* state,const nc::Scratch* s,int batch,unsigned period){
+    unsigned t=threadIdx.x;
+    auto counts=state+512, step=counts+512;
+    unsigned now=step[0]+1;
+    unsigned hits=0;
+    for(int j=0;j<batch*10;j++)hits+=s[j/10].ids[j%10]==t;
+    unsigned v=counts[t]+hits;
+    counts[t]=now%32==0?v/2:v;
+    // Only pay for a two-way exchange on a miss-heavy verification window.
+    __shared__ unsigned misses,high[512],low[512];
+    if(t<32){
+        bool cold=t<batch*10 && !state[s[t/10].ids[t%10]];
+        unsigned n=__popc((unsigned)__ballot_sync(NC_MASK,cold));
+        if(!t)misses=n;
+    }
+    high[t]=state[t]?0:v*512+t;
+    low[t]=state[t]?v*512+t:~0u;
+    __syncthreads();
+    if(!t){step[0]=now;step[1]=512;}
+    if(now%period || misses<4*batch)return;
+    for(int j=256;j;j/=2){
+        if(t<j){high[t]=max(high[t],high[t+j]);low[t]=min(low[t],low[t+j]);}
+        __syncthreads();
+    }
+    if(!t && low[0]!=~0u && high[0]/512>=low[0]/512+3){
+        step[1]=high[0]%512;
+        step[2]=low[0]%512;
+    }
+}
+// No backing mirror. Exchange each vector once and then publish the
+// new addresses on the same stream before the next consumer can run.
+__global__ void exchange_w1(unsigned char** table,const unsigned* state){
+    unsigned a=state[1025],b=state[1026];
+    if(a>=512)return;
+    auto x=(uint4*)table[a],y=(uint4*)table[b];
+    for(int i=blockIdx.x*256+threadIdx.x;i<CompactBytes/16;i+=gridDim.x*256){
+        uint4 tmp=x[i];x[i]=y[i];y[i]=tmp;
+    }
+}
+__global__ void publish_w1(unsigned char** table,unsigned* state){
+    unsigned a=state[1025],b=state[1026];
+    if(a>=512)return;
+    auto tmp=table[a];table[a]=table[b];table[b]=tmp;
+    state[a]=1;state[b]=0;
+}
+__global__ void count_decode_routes(const nc::Scratch* s,unsigned* counts,int rows){
+    unsigned i=threadIdx.x;
+    if(i<rows*10)atomicAdd(counts+s[i/10].ids[i%10],1u);
+}
+#endif
 // Routing reads the pre-mixer shortcut, so its weights can stream in while
 // the main branch runs attention/GDP and the shared FFN. Each branch owns
 // disjoint Scratch fields until the join before the residual write.
@@ -1832,16 +1950,39 @@ template<int Batch> int route_early(const nc::Feed* f,nc::Scratch* s) {
     packed_dense<Batch,768,3072><<<dense_grid<Batch>(768),128,0,route>>>(
         reinterpret_cast<const unsigned*>(f->down),s->skip,s->narrow);
     select_routes<step><<<dim3(1,Batch),32,0,route>>>(s->scores,f->bias,s->ids,s->weights);
+#ifdef __HIP__
+    if constexpr(Batch<=3)if(f->histogram)
+        count_decode_routes<<<1,32,0,route>>>(s,f->histogram,Batch);
+#endif
     // Keep the same strip of rows hot across all prompt routes.
     constexpr int stride=Batch==1?0:sizeof(Scratch)/4;
     dim3 first=Batch==1?dim3(1024,10):dim3(16,10*Batch,64);
     dim3 second=Batch==1?dim3(192,10):dim3(4,10*Batch,48);
     expert_project<4096,768,stride>(first,route,f->first,f->compact_in,s->ids,s->narrow,s->hidden);
     activate<step><<<dim3(160,Batch),256,0,route>>>(s->hidden);
+#ifdef __HIP__
+    if constexpr(Batch==2 || Batch==3){
+        if(f->compact_out && !trace_down){
+            shared_sparse_down<Batch><<<dim3(6,10*Batch),1024,0,route>>>(f->second,s);
+        }else{
+            expert_project<768,4096,stride>(second,route,f->second,f->compact_out,s->ids,s->hidden,s->parts);
+        }
+    }else
+#endif
     expert_project<768,4096,stride>(second,route,f->second,f->compact_out,s->ids,s->hidden,s->parts);
     reduce<step><<<dim3(3,Batch),256,0,route>>>(s->parts,s->weights,s->narrow);
     norm<step><<<dim3(1,Batch),256,0,route>>>(s->narrow,f->norm);
     packed_dense<Batch,3072,768><<<dense_grid<Batch>(3072),128,0,route>>>((const unsigned*)f->up,s->narrow,s->extra);
+#ifdef __HIP__
+    if constexpr(Batch==2 || Batch==3){
+        if(branch.stream && f->residency){
+            auto table=(unsigned char**)f->first;
+            pick_w1_swap<<<1,512,0,route>>>(f->residency,s,Batch,f->swap_period);
+            exchange_w1<<<128,256,0,route>>>(table,f->residency);
+            publish_w1<<<1,1,0,route>>>(table,f->residency);
+        }
+    }
+#endif
     if(branch.stream) {
         if(auto e=cudaEventRecord(branch.done,route))return e;
     }
