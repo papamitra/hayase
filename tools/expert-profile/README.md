@@ -240,11 +240,11 @@ Rebuild the server and its matching `libnc_hip.so` together. The HIP loader
 can replace selected matrices at startup. The original checkpoint stays
 unchanged. The new representations are shared by prompt processing, ordinary
 decode and verification. Routed experts keep their official MXFP4 weights.
-HIP defaults to block LDLQ for Q/K/V/Z and Q8 for the head. The feedback
+HIP defaults to block LDLQ for Q/K/V/Z and Q8 for the head, shared experts and dense FFNs. The feedback
 coefficients are bundled, so no calibration files are needed. These settings
 can change token choices. Set both `HAYASE_NC_FIXED_Q4=0` and
 `HAYASE_NC_HEAD_Q8=0` to restore lossless storage. Explicit legacy
-`HAYASE_NC_LOW_BIT_DECODE=1` disables both defaults and is incompatible
+`HAYASE_NC_LOW_BIT_DECODE=1` disables these defaults and is incompatible
 with explicitly enabled fixed quantization.
 
 * `HAYASE_NC_FIXED_Q4=1` searches scales for each 64 weights of the recurrent
@@ -271,7 +271,7 @@ nc_test() {
     cargo test --release --features nc-hip-server --lib "$1" -- --ignored --nocapture
 }
 unset HAYASE_NC_LOW_BIT_DECODE
-export HAYASE_NC_FIXED_Q4=0 HAYASE_NC_HEAD_Q8=0
+export HAYASE_NC_FIXED_Q4=0 HAYASE_NC_HEAD_Q8=0 HAYASE_NC_EXTRA_Q8=0
 export NC_GRAM_DIR="$PWD/nc-grams"
 nc_test nc_fixed_calibrate
 export NC_LEN=4096 NC_FIXED_REFERENCE="$PWD/nc-reference.bin"
@@ -298,8 +298,8 @@ can differ.
 ### Additional fixed Q8 matrices on R9700
 
 Set `HAYASE_NC_EXTRA_Q8=all` to convert all six groups below at load time.
-Use `0` (default) to disable the additional conversions, or a comma-separated
-subset such as `shared,dense`. Keep the same build of the binary and HIP
+The provisional default is `shared,dense` when fixed Q4 or head Q8 is active.
+Use `0` to disable additional conversions, or a comma-separated subset. Keep the same build of the binary and HIP
 library. These settings can change generated tokens.
 
 | Group | Additional 8-bit weights |

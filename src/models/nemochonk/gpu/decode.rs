@@ -322,6 +322,10 @@ struct ExtraQ8 {
     router: bool,
 }
 impl ExtraQ8 {
+    fn resolve(spec: Option<&str>, fixed: bool) -> Result<Self> {
+        Self::parse(spec.unwrap_or(if fixed { "shared,dense" } else { "0" }))
+    }
+
     fn parse(spec: &str) -> Result<Self> {
         let mut options = Self::default();
         if spec == "0" {
@@ -385,7 +389,10 @@ impl Loader {
                 _ => return Err("HAYASE_NC_HEAD_Q8 must be 0 or 1".into()),
             };
         let extra = if cfg!(feature = "nc-hip-server") {
-            ExtraQ8::parse(&std::env::var("HAYASE_NC_EXTRA_Q8").unwrap_or_else(|_| "0".into()))?
+            ExtraQ8::resolve(
+                std::env::var("HAYASE_NC_EXTRA_Q8").ok().as_deref(),
+                !low_bit && (fixed_q4.enabled() || head_q8),
+            )?
         } else {
             ExtraQ8::default()
         };
@@ -1756,6 +1763,19 @@ mod tests {
     #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_extra_q8_groups() {
+        assert_eq!(
+            ExtraQ8::resolve(None, true).unwrap(),
+            ExtraQ8::parse("shared,dense").unwrap()
+        );
+        assert_eq!(ExtraQ8::resolve(None, false).unwrap(), ExtraQ8::default());
+        assert_eq!(
+            ExtraQ8::resolve(Some("0"), true).unwrap(),
+            ExtraQ8::default()
+        );
+        assert_eq!(
+            ExtraQ8::resolve(Some("all"), false).unwrap(),
+            ExtraQ8::parse("all").unwrap()
+        );
         assert_eq!(ExtraQ8::parse("0").unwrap(), ExtraQ8::default());
         assert_eq!(
             ExtraQ8::parse("shared,dense").unwrap(),
