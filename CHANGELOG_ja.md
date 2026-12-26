@@ -4,7 +4,7 @@
 
 ## 未リリース
 
-- R9700のMistral 5 Nanoでは、重みの読み込み後にVRAMに余裕があれば、expertの枠数を保ったまま入力の分割幅を最大3,072トークンに広げる。従来の上限に戻すには `HAYASE_NC_PREFILL_CHUNK=2048` を指定する。
+- R9700のMistral 5 Nanoでは、Attentionを256トークンずつ計算し、最大16,384トークン分の入力をexpertごとにまとめて処理する。既定のQ4・Q8設定では、expertの配置後に空きVRAMに応じて処理量を決める。従来の処理に戻すには `HAYASE_NC_PREFILL_CHUNK=2048` を指定する。
 
 - R9700では `HAYASE_NC_EXTRA_Q8=all` を指定すると、Mistral 5 Nanoの埋め込みやルーターなども8ビットに変換できる。生成内容が変わることがある。[対象の選び方と校正手順](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)を参照。
 

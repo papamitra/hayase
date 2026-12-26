@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- On R9700, Mistral 5 Nano can process up to 3,072 prompt tokens per chunk when VRAM is available after loading the model. This preserves expert capacity. Set `HAYASE_NC_PREFILL_CHUNK=2048` to restore the previous limit.
+- On R9700, Mistral 5 Nano groups up to 16,384 prompt tokens by expert while processing attention in 256-token tiles. The default Q4/Q8 configuration selects the group size after expert placement. Set `HAYASE_NC_PREFILL_CHUNK=2048` to use the original 2,048-token path.
 
 - R9700 can optionally convert more Mistral 5 Nano matrices to 8 bits with `HAYASE_NC_EXTRA_Q8=all`. See [calibration and group selection](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700). This can change generated tokens.
 

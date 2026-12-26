@@ -1074,9 +1074,20 @@ struct Session {
 }
 // Reuse staging headroom only after the model has its original expert budget.
 #[cfg(feature = "nc-hip-server")]
-fn prefill_width(free: usize, row: usize, context: usize) -> usize {
-    let capacity = free.saturating_sub(2usize << 30) / (row + 9216 * 4 + 4);
-    (capacity.min(context).min(3072) / 256 * 256).max(2048)
+fn prefill_width(free: usize, row: usize, context: usize) -> (usize, usize) {
+    // The router, feed and mixer reuse a tile of 256 full rows. Only
+    // routed expert fields scale with the prompt (see expert_offset).
+    let budget = free.saturating_sub(2usize << 30);
+    for (pages, limit) in [(3072, 16384), (2048, 8192)] {
+        if pages == 3072 && context < 16384 {
+            continue;
+        }
+        let width = limit.min(context / 256 * 256);
+        if pages * row + (9216 * 4 + 4) * width <= budget {
+            return (pages, width);
+        }
+    }
+    (2048, 2048)
 }
 impl Session {
     fn new(mut l: Loader, edits: Option<&[Edit]>) -> Result<Self> {
@@ -1158,7 +1169,7 @@ impl Session {
         l.bytes = 0;
         let model = l.bind(edits)?;
         #[cfg(feature = "nc-hip-server")]
-        let width = if width == 2048
+        let (pages, width) = if width == 2048
             && std::env::var_os("HAYASE_NC_PREFILL_CHUNK").is_none()
             && l.extra.shared
             && l.extra.dense
@@ -1168,9 +1179,11 @@ impl Session {
             ok(unsafe { cudaMemGetInfo(&mut free, &mut total) })?;
             prefill_width(free, row, l.context)
         } else {
-            width
+            (width, width)
         };
-        let scratch = row * width;
+        #[cfg(not(feature = "nc-hip-server"))]
+        let pages = width;
+        let scratch = row * pages;
         #[cfg(test)]
         eprintln!(
             "NC allocated {} scratch {} width {}",
@@ -1199,7 +1212,7 @@ impl Session {
     fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
         if !(matches!(width, 4 | 16 | 32)
-            || ((256..=4096).contains(&width) && width.is_multiple_of(256))
+            || ((256..=16384).contains(&width) && width.is_multiple_of(256))
             || (width >= 2 && width <= self.model.depth + 1))
             || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
@@ -1253,7 +1266,8 @@ impl Session {
                             m,
                             self.model.embedding,
                             self.token.0.byte_add(j * 4),
-                            self.scratch.0.byte_add(j * nc_temp_bytes()),
+                            // MTP tiles run sequentially and share scratch.
+                            self.scratch.0,
                             self.pos + j as u32,
                             self.model.read,
                             self.model.norm,
@@ -1316,7 +1330,11 @@ impl Session {
     ) -> Result<()> {
         // Share expert grouping and weight expansion across all complete
         // 256-token tiles, even when the prompt is just short of a power of two.
-        for width in (1..=16).rev().map(|n| n * 256).chain([32, 16, 4]) {
+        for width in (1..=(self.token.1 / 4 / 256))
+            .rev()
+            .map(|n| n * 256)
+            .chain([32, 16, 4])
+        {
             if width > self.token.1 / 4 {
                 continue;
             }
@@ -1783,12 +1801,16 @@ mod tests {
     #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_prefill_width() {
-        let cost = 1500000 + 9216 * 4 + 4;
+        let row = 1465344;
         let reserve = 2usize << 30;
-        assert_eq!(prefill_width(0, 1500000, 32768), 2048);
-        assert_eq!(prefill_width(reserve + cost * 2815, 1500000, 32768), 2560);
-        assert_eq!(prefill_width(reserve + cost * 4096, 1500000, 32768), 3072);
-        assert_eq!(prefill_width(reserve + cost * 4096, 1500000, 2048), 2048);
+        let small = reserve + row * 2048 + 8192 * (9216 * 4 + 4);
+        let large = reserve + row * 3072 + 16384 * (9216 * 4 + 4);
+        assert_eq!(prefill_width(small - 1, row, 32768), (2048, 2048));
+        assert_eq!(prefill_width(small, row, 32768), (2048, 8192));
+        assert_eq!(prefill_width(large - 1, row, 32768), (2048, 8192));
+        assert_eq!(prefill_width(large, row, 32768), (3072, 16384));
+        assert_eq!(prefill_width(large, row, 9216), (2048, 8192));
+        assert_eq!(prefill_width(large, row, 4097), (2048, 4096));
     }
     #[cfg(feature = "nc-hip-server")]
     #[test]

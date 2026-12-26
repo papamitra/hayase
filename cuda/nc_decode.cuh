@@ -2278,12 +2278,12 @@ template<int PromptWidth> int prompt_stage(const nc::Mixer* m,const nc::Feed* f,
 __device__ unsigned* paired_lengths(unsigned* table,int count){
     return table+1+512+count/16;
 }
-__global__ void group_routes(nc::Scratch* s,int count,unsigned* hist=nullptr) {
+template<class Row> __global__ void group_routes(nc::Scratch* s,Row* rows,int count,unsigned* hist=nullptr) {
     __shared__ unsigned offsets[512];
     int t=threadIdx.x;
     offsets[t]=0;
     __syncthreads();
-    for(int i=t;i<count;i+=512)atomicAdd(offsets+s[i/10].ids[i%10],1u);
+    for(int i=t;i<count;i+=512)atomicAdd(offsets+rows[i/10].ids[i%10],1u);
     __syncthreads();
     unsigned sum=offsets[t];
     if(hist)hist[t]+=sum;
@@ -2310,14 +2310,14 @@ __global__ void group_routes(nc::Scratch* s,int count,unsigned* hist=nullptr) {
         }
     }
     for(int i=t;i<count;i+=512)
-        s->idx_rank[atomicSub(offsets+s[i/10].ids[i%10],1u)-1]=i;
+        s->idx_rank[atomicSub(offsets+rows[i/10].ids[i%10],1u)-1]=i;
     __syncthreads();
     if(!t)*table=groups;
 }
 // Each warp unpacks four rows once for up to sixteen tokens of the same expert.
 // Keep lane pairing, FMA order and warp reduction identical to project().
-template<bool Compact>
-__global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count) {
+template<bool Compact,class Row>
+__global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,Row* rows,int count) {
     Fp4Table fp4;
     const unsigned* table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
@@ -2350,7 +2350,7 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
             }
             #pragma unroll
             for(int k=0;k<16;k++) {
-                float2 a=reinterpret_cast<const float2*>(s[routes[k]/10].narrow)[i];
+                float2 a=reinterpret_cast<const float2*>(rows[routes[k]/10].narrow)[i];
                 #pragma unroll
                 for(int r=0;r<R;r++)
                     sums[r][k]=fmaf(fmaf(v[r].y,a.y,__fmul_rn(v[r].x,a.x)),factors[r],sums[r][k]);
@@ -2372,14 +2372,14 @@ __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,int count
             // Transpose pairs within each half for contiguous down-projection reads.
             int pair=(row+lane%4)/2;
             int dst=(pair&1024)|((pair&31)<<5)|((pair>>5)&31);
-            s[route/10].hidden[route%10*4096+dst*2+lane%2]=v*v;
+            rows[route/10].hidden[route%10*4096+dst*2+lane%2]=v*v;
         }
     }
 }
 // One expert, up to eight routes. Decode each weight pair only once.
 // Skip zero activation pairs separately per route, in original dot order.
-template<bool Compact>
-__global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,nc::Scratch* s,int n){
+template<bool Compact,class Row>
+__global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,nc::Scratch* s,Row* rows,int n){
     Fp4Perm fp4;
     constexpr int T=8;
     auto tab=s->idx_rank+n;
@@ -2418,7 +2418,7 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
         #pragma unroll
         for(int t=0;t<T;t++){
             unsigned id=s->idx_rank[(desc>>13)+first+(first+t<len?t:0)];
-            auto a=(const float2*)(s[id/10].hidden+(id%10)*4096);
+            auto a=(const float2*)(rows[id/10].hidden+(id%10)*4096);
             v[t]=a[h*1024+col*32+lane];
         }
         // One bit per route in this lane. Broadcast the selected lane's
@@ -2470,7 +2470,7 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
         for(int r=0;r<2;r++){
             unsigned id=s->idx_rank[(desc>>13)+first+(first+t+r<len?t+r:0)];
             if(lane/16==r && lane%4==0 && first+t+r<len)
-                s[id/10].parts[id%10*768+blockIdx.x*128+col*4+(lane/4)%4]=sum;
+                rows[id/10].parts[id%10*768+blockIdx.x*128+col*4+(lane/4)%4]=sum;
         }
     }
 }
@@ -2480,14 +2480,14 @@ __global__ void __launch_bounds__(1024) grouped_down(const unsigned char* bank,n
 // As on GB10, share W1 across two consecutive groups. Store the inputs
 // in the same pair order as four bytes of one interleaved FP4 word.
 using NcB8 = short __attribute__((ext_vector_type(8)));
-__global__ void stage_expert(nc::Scratch* s,int count){
+template<class Row> __global__ void stage_expert(nc::Scratch* s,Row* rows,int count){
     unsigned g=blockIdx.y;
     auto tab=s->idx_rank+count;
     if(g>=*tab)return;
     unsigned desc=tab[1+g],len=1+((desc>>9)&15);
     int t=threadIdx.x/32,k=threadIdx.x%32;
     unsigned route=s->idx_rank[(desc>>13)+(t<len?t:0)];
-    auto in=reinterpret_cast<const float2*>(s[route/10].narrow);
+    auto in=reinterpret_cast<const float2*>(rows[route/10].narrow);
     auto out=reinterpret_cast<NcB8*>(s[1+g/32].logits)+(g%32)*1536;
     NcB8 a;
     #pragma unroll
@@ -2498,7 +2498,7 @@ __global__ void stage_expert(nc::Scratch* s,int count){
     }
     out[(blockIdx.x*16+k/2)*32+(k%2)*16+t]=a;
 }
-template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,int count){
+template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
     auto tab=s->idx_rank+count;
     unsigned g=blockIdx.y;
     if(g>=*tab)return;
@@ -2559,7 +2559,7 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
         for(int r=0;r<R;r++){
             float v=16.f*tanhf(fmaxf(0.f,acc[r][z][k])/16.f);
             unsigned i=row+16*r,p=i/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
-            s[id/10].hidden[id%10*4096+d*2+i%2]=v*v;
+            rows[id/10].hidden[id%10*4096+d*2+i%2]=v*v;
         }
     }
 }
@@ -2568,14 +2568,14 @@ __device__ unsigned pair_bf(float a,float b){
     auto h=__floats2bfloat162_rn(a,b);
     return *reinterpret_cast<unsigned*>(&h);
 }
-__global__ void stage_expert(nc::Scratch* s,int count){
+template<class Row> __global__ void stage_expert(nc::Scratch* s,Row* rows,int count){
     auto tab=s->idx_rank+count;
     int g=blockIdx.y;
     if(g>=*tab)return;
     unsigned desc=tab[1+g],len=1+((desc>>9)&15);
     unsigned t=threadIdx.x/32,l=threadIdx.x%32;
     unsigned route=s->idx_rank[(desc>>13)+(t<len?t:0)];
-    auto in=reinterpret_cast<const float2*>(s[route/10].narrow);
+    auto in=reinterpret_cast<const float2*>(rows[route/10].narrow);
     auto out=reinterpret_cast<unsigned*>(s[1+g/32].logits)+(g%32)*6144;
     int k=blockIdx.x*32+l;
     float2 v=in[k];
@@ -2585,7 +2585,7 @@ __global__ void stage_expert(nc::Scratch* s,int count){
 // two adjacent groups of up to 16 routes. Inspired by spark.cu's
 // weight-stationary W1 prefill (src/model.cu, fa5e35d). Keep the original
 // per-route MMA order and transposed layout for grouped_down.
-template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,int count){
+template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
     auto tab=s->idx_rank+count;
     unsigned g=blockIdx.y;
     if(g>=*tab)return;
@@ -2647,20 +2647,58 @@ template<int R> __global__ void expert_tc(const unsigned char* bank,nc::Scratch*
                 float v=16.f*tanhf(fmaxf(0.f,acc[i][z][k])/16.f);
                 int r=row+i*16+l/4+k/2*8;
                 int p=r/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
-                s[id/10].hidden[id%10*4096+d*2+r%2]=v*v;
+                rows[id/10].hidden[id%10*4096+d*2+r%2]=v*v;
             }
         }
     }
 }
 #endif
+// Keep only the fields used by routed experts across tiles. The mixer
+// and dense projections reuse a single 256-token window.
+struct alignas(16) ExpertRow {
+    float narrow[768], hidden[40960], parts[7680], weights[10];
+    int ids[10];
+};
+// Reserve 256 full scratch pages for attention and the router. The next
+// pages hold the route index and 32 groups of 16 inputs per page. Reuse
+// them for the output projection after the expert kernels have finished.
+constexpr int expert_offset(int width){
+    return width>8192?640:512;
+}
+static_assert(256+1+(512+16384*10/16)/32<=expert_offset(16384));
+static_assert(256+1+(512+8192*10/16)/32<=expert_offset(8192));
+static_assert(16384*10+1+2*(512+16384*10/16)<=262144);
+static_assert(expert_offset(8192)*sizeof(nc::Scratch)+8192*sizeof(ExpertRow)<=2048*sizeof(nc::Scratch));
+static_assert(expert_offset(16384)*sizeof(nc::Scratch)+16384*sizeof(ExpertRow)<=3072*sizeof(nc::Scratch));
+template<bool Save>
+__global__ void move_routes(nc::Scratch* s,ExpertRow* rows){
+    unsigned t=blockIdx.x;
+    for(unsigned i=threadIdx.x;i<768;i+=blockDim.x){
+        if constexpr(Save)rows[t].narrow[i]=s[t].narrow[i];
+        else s[t].narrow[i]=rows[t].narrow[i];
+    }
+    if constexpr(Save)if(threadIdx.x<10){
+        rows[t].ids[threadIdx.x]=s[t].ids[threadIdx.x];
+        rows[t].weights[threadIdx.x]=s[t].weights[threadIdx.x];
+    }
+}
+template<bool Split>
 int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                nc::Scratch* s,float* r,float* memory,unsigned pos,int width) {
     using namespace nc;
     constexpr int step=sizeof(Scratch)/4;
     constexpr int tile=256;
-    if(width<tile || width>4096 || width%tile)return cudaErrorInvalidValue;
+    if(width<tile || width>(Split?16384:4096) || width%tile)return cudaErrorInvalidValue;
+    auto rows=[&](){
+        if constexpr(Split)return reinterpret_cast<ExpertRow*>(s+expert_offset(width));
+        else return s;
+    }();
+    constexpr int stride=sizeof(*rows)/4;
+    auto window=[&](int i){return Split?s:s+i;};
+    auto table=Split?s+256:s;
+    auto up=Split?s+256:s;
     if(f && f->router) {
-        read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
+        if constexpr(!Split)read_streams<<<width,256>>>(r,f->shortcut,f->scale,s->skip);
         constexpr int down=512/128, input=down+768/128;
 #ifdef __HIP__
         if(f->router8)expand8<512,3072>(f->router,s,nc::tensor_prefill());
@@ -2673,18 +2711,23 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 #endif
         expand_projection<768><<<768,384>>>((const unsigned*)f->down,s+down,nullptr,nc::tensor_prefill());
         for(int i=0;i<width;i+=tile) {
+            if constexpr(Split)read_streams<<<tile,256>>>(r+i*9216,f->shortcut,f->scale,s->skip);
 #ifdef __HIP__
-            observe<3072>(s[i].skip,f->gram_skip);
+            observe<3072>(window(i)->skip,f->gram_skip);
 #endif
-            stage_input<<<dim3(64,12),256>>>(s[i].skip,s+input,nc::tensor_prefill());
-            wide_projection<512,3072,true>(s,s+input,s[i].scores);
-            wide_projection<768>(s+down,s+input,s[i].narrow);
+            stage_input<<<dim3(64,12),256>>>(window(i)->skip,s+input,nc::tensor_prefill());
+            wide_projection<512,3072,true>(s,s+input,window(i)->scores);
+            wide_projection<768>(s+down,s+input,window(i)->narrow);
+            if constexpr(Split){
+                select_routes<step><<<dim3(1,tile),32>>>(s->scores,f->bias,s->ids,s->weights);
+                move_routes<true><<<tile,256>>>(s,rows+i);
+            }
         }
-        select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
+        if constexpr(!Split)select_routes<step><<<dim3(1,width),32>>>(s->scores,f->bias,s->ids,s->weights);
 #ifdef __HIP__
-        group_routes<<<1,512>>>(s,width*10,f->histogram);
+        group_routes<<<1,512>>>(table,rows,width*10,f->histogram);
 #else
-        group_routes<<<1,512>>>(s,width*10);
+        group_routes<<<1,512>>>(table,rows,width*10);
 #endif
         dim3 grid(256,512+10*width/16);
         if(tensor_prefill() && f->compact_in){
@@ -2693,30 +2736,16 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 #else
             stage_expert<<<dim3(12,grid.y),512>>>
 #endif
-            (s,width*10);
-            expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,s,width*10);
-        }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,s,width*10);
-        else grouped_input<false><<<grid,128>>>(f->first,s,width*10);
+            (table,rows,width*10);
+            expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
+        }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,table,rows,width*10);
+        else grouped_input<false><<<grid,128>>>(f->first,table,rows,width*10);
         grid=dim3(6,2*grid.y);
-        if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,s,width*10);
-        else grouped_down<false><<<grid,1024>>>(f->second,s,width*10);
-        reduce<step><<<dim3(3,width),256>>>(s->parts,s->weights,s->narrow);
-        norm<step><<<dim3(1,width),256>>>(s->narrow,f->norm);
-        constexpr int up_input=3072/128;
-#ifdef __HIP__
-        if(f->projection8)expand8<3072,768>(f->up,s,nc::tensor_prefill());
-        else
-#endif
-        expand_projection<3072,768><<<3072,96>>>((const unsigned*)f->up,s,nullptr,nc::tensor_prefill());
-        for(int i=0;i<width;i+=tile){
-#ifdef __HIP__
-            observe<768>(s[i].narrow,f->gram_up);
-#endif
-            stage_input<<<dim3(64,3),256>>>(s[i].narrow,s+up_input,nc::tensor_prefill());
-            wide_projection<3072,768>(s,s+up_input,s[i].extra);
-        }
+        if(f->compact_out) grouped_down<true><<<grid,1024>>>(f->second,table,rows,width*10);
+        else grouped_down<false><<<grid,1024>>>(f->second,table,rows,width*10);
+        reduce<stride><<<dim3(3,width),256>>>(rows->parts,rows->weights,rows->narrow);
+        norm<stride><<<dim3(1,width),256>>>(rows->narrow,f->norm);
     }
-    // group_routes uses the first scratch page until grouped_down finishes.
     if(m && m->cq){
 #ifdef __HIP__
         if(!m->q){
@@ -2740,18 +2769,42 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     }
     // Finish the mixer before its scratch pages become feed weights.
     if(m)for(int i=0;i<width;i+=tile)
-        if(int err=mixer<tile>(m,e,s+i,r+i*9216,memory,pos+i,s))return err;
+        if(int err=mixer<tile>(m,e,window(i),r+i*9216,memory,pos+i,s))return err;
+    auto project_up=[&](Scratch* w){
+#ifdef __HIP__
+        observe<768>(w->narrow,f->gram_up);
+#endif
+        auto input=up+3072/128;
+        stage_input<<<dim3(64,3),256>>>(w->narrow,input,tensor_prefill());
+        wide_projection<3072,768>(up,input,w->extra);
+    };
+    if(f && f->router){
+#ifdef __HIP__
+        if(f->projection8)expand8<3072,768>(f->up,up,nc::tensor_prefill());
+        else
+#endif
+        expand_projection<3072,768><<<3072,96>>>((const unsigned*)f->up,up,nullptr,nc::tensor_prefill());
+        if constexpr(!Split)for(int i=0;i<width;i+=tile)project_up(window(i));
+    }
     if(f){
         if(f->router)prepare_feed<4096>(f,s);
         else prepare_feed<12288>(f,s);
-        for(int i=0;i<width;i+=tile)
-            if(int err=feed<tile>(f,e,s+i,r+i*9216,s))return err;
+        for(int i=0;i<width;i+=tile){
+            if constexpr(Split)if(f->router){
+                move_routes<false><<<tile,256>>>(s,rows+i);
+                project_up(s);
+            }
+            if(int err=feed<tile>(f,e,window(i),r+i*9216,s))return err;
+        }
     }
     return cudaGetLastError();
 }
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
-    if(width>=256 && width<=4096)return wide_stage(m,f,e,s,r,memory,pos,width);
+#ifdef __HIP__
+    if(width>2048 && width<=16384)return wide_stage<true>(m,f,e,s,r,memory,pos,width);
+#endif
+    if(width>=256 && width<=4096)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
     switch(width) {
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);

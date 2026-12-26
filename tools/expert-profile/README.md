@@ -335,10 +335,16 @@ a new reference or calibrating Q4.
 ### R9700 prefill chunk size
 
 With fixed Q4, Q8 head and both shared and dense FFNs in Q8, HIP first
-budgets expert slots for a 2,048-token chunk. After loading the weights,
-it can use spare VRAM to increase this to at most 3,072 tokens in steps
-of 256. The extra allocation must leave at least 2 GiB free. This can
-use about 1.43 GiB more VRAM on R9700. Set
-`HAYASE_NC_PREFILL_CHUNK=2048` to disable expansion. Explicit limits
-are applied before expert placement, so choosing 4096 can reduce
-the number of W1 matrices resident in VRAM.
+budgets expert slots for a 2,048-token chunk. It then checks free VRAM
+after loading the model. The automatic planner tries 16,384 tokens with
+3,072 scratch pages, then up to 8,192 tokens with 2,048 pages, keeping
+2 GiB free for expansion. If neither fits it retains the original limit.
+Contexts shorter than 16,384 skip the largest option.
+
+For chunks above 2,048 tokens, only expert inputs, routes, activations and
+partial sums span the whole chunk. Attention, dense projections and MTP
+reuse smaller workspaces. Compared with a 3,072-token chunk using 3,072
+scratch pages, a 16,384-token chunk needs about 468 MiB more for residual
+streams and token IDs. Use `HAYASE_NC_PREFILL_CHUNK=2048` to disable the
+new layout. Explicit sizes (256, 512, 1024, 2048 or 4096) are still applied
+before expert placement and can change the number of resident matrices.
