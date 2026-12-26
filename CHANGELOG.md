@@ -6,6 +6,7 @@
 
 ## 0.5.8 (2026-12-26)
 
+- Simplified server startup. Mistral 5 Nano enables graphs and MTP depth 2 by default. Muse loads DFlash-2 from the model’s `assistant` directory. On R9700 the server recognizes published DeepSeek 1214 shard names and discovers the matching preset, tokenizer and draft. See [model settings](SETTINGS.md).
 - Mistral 5 Nano now runs on Radeon AI PRO R9700. Build with `nc-hip-server` and keep the matching `libnc_hip.so` next to the executable. Hayase places frequently used experts in VRAM and adjusts placement during generation.
 - On R9700, the loader converts linear attention Q/K/V/Z to Q4 with LDLQ and the output head, shared experts and dense FFNs to Q8. These defaults can change the output. To disable these conversions, set `HAYASE_NC_FIXED_Q4=0`, `HAYASE_NC_HEAD_Q8=0` and `HAYASE_NC_EXTRA_Q8=0`. [Additional Q8 options](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700) include `HAYASE_NC_EXTRA_Q8=all`.
 - R9700 prefill groups up to 16,384 tokens by expert and shares W2 weights across up to 32 routes. The WMMA path rounds activations to BF16, which can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to use the sparse kernel.

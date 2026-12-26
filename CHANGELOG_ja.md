@@ -6,6 +6,7 @@
 
 ## 0.5.8 (2026-12-26)
 
+- サーバーの起動に必要な引数を減らした。Mistral 5 NanoではGraphと深さ2のMTPを既定で使う。Museではモデル内の `assistant` ディレクトリからDFlash-2を読み込む。R9700ではDeepSeek 1214の先頭ファイル名から設定を選び、同じディレクトリのトークナイザーと補助モデルを検出する。詳細は[モデル別の設定](SETTINGS_ja.md)を参照。
 - Radeon AI PRO R9700でMistral 5 Nanoを実行できるようになった。`nc-hip-server` でビルドし、実行ファイルを直接起動する場合は同じビルドの `libnc_hip.so` を実行ファイルと同じディレクトリに置く。使用頻度の高いexpertをVRAMに置き、生成中も利用状況に応じて入れ替える。
 - R9700では起動時に線形AttentionのQ・K・V・ZをLDLQで4ビットに、出力ヘッド、共有expert、Dense FFNを8ビットに変換する。生成内容が変わることがある。変換を無効にするには `HAYASE_NC_FIXED_Q4=0`、`HAYASE_NC_HEAD_Q8=0`、`HAYASE_NC_EXTRA_Q8=0` をすべて指定する。`HAYASE_NC_EXTRA_Q8=all` などの[追加設定](tools/expert-profile/README.md#additional-fixed-q8-matrices-on-r9700)も使える。
 - R9700の入力処理では最大16,384トークンをexpertごとにまとめ、最大32経路でW2の重みを共有する。WMMAを使うと中間値をBF16に丸めるため、生成内容が変わることがある。`HAYASE_NC_W2_WMMA=0` で疎な演算に切り替えられる。

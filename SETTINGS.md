@@ -4,7 +4,7 @@
 
 ## Mistral 5 Nano settings
 
-Append `--graph --mtp 2` to the Nano command in the README to enable the benchmark settings.
+The server enables graphs and MTP depth 2 by default. Use `--no-graph` to disable graphs or `--mtp 0` to disable MTP.
 
 ### R9700
 
@@ -29,14 +29,7 @@ Mistral 5 Nano chat defaults to greedy decoding. For sampling, try `{"temperatur
 
 ## Muse-Glimmer settings on GB10
 
-Download the [official NVFP4 model](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4). For the benchmark configuration, put the [DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) in a separate directory. Omit the `HAYASE_MUSE_ASSISTANT` line to run without it.
-
-```sh
-cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
-export HAYASE_API_KEY="$(openssl rand -hex 32)"
-export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
-./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
-```
+The server loads DFlash-2 from the model’s `assistant` subdirectory. If the directory is absent, the main model runs alone. Set `HAYASE_MUSE_ASSISTANT` to a different directory or to `off` to disable the assistant.
 
 Point an OpenAI-compatible client at `http://127.0.0.1:8092/v1` with model `Muse-Glimmer-1.5-30B-NVFP4` and the key in `HAYASE_API_KEY`. Input and output share a 262,144-token limit. Images can occupy up to 8,192 tokens in total. Chat requires the official `chat_template.jinja`.
 
@@ -47,6 +40,8 @@ Decoding defaults to greedy. Sampling uses the main model alone. Chat supports f
 For optional refusal suppression, download the [Muse-Glimmer edit (5.6 MB)](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz) and append `--uncensor /path/to/abliteration-edit.npz` at launch. It is off by default.
 
 ## DeepSeek settings on R9700
+
+On R9700, the server recognizes the published first shard names for UD-IQ2_XXS, UD-IQ1_S and GSQ-1.75 and selects the preset and 1214 model ID automatically. Without `--config`, the server looks beside the shards for `tokenizer.json`, the Q2K-Q4K DSpark draft and the GSQ Engram file. It also checks the `extra` subdirectory for DSpark. Explicit paths take precedence. Set the preset and model ID explicitly if you rename the shards.
 
 Install Rust and the GPU toolkit. Download all GGUF shards to one directory, the official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) and the matching DSpark weights. Run from the repository root with your file paths.
 
@@ -94,7 +89,7 @@ Refusal suppression was off on both systems. GB10 used greedy decoding.
 
 On GB10, Mistral 5 Nano defaults to BF16 for prompt processing and lower-bit copies of selected weights for generation. These settings can change the output.
 
-On R9700, Mistral 5 Nano used the official checkpoint, HIP graphs, greedy decoding and MTP depth 2. Prefill covers ten independent 32,768-token prompts with a 32K context. Decode covers two six-turn runs of 1,920 tokens each with a 9,216-token context. Larger contexts leave less VRAM for experts.
+Both GPUs used the official checkpoint and the server’s 262,144-token context limit with graphs, MTP depth 2 and greedy decoding. Prefill covers ten independent 32,768-token prompts after warmup. Decode covers two six-turn synthetic conversations of 1,920 generated tokens each.
 
 For Mistral 5 Nano on R9700, mean KL measures the effect of additional quantization relative to Hayase with that quantization disabled. The top-ranked token matched at 251 of 256 positions across four synthetic prompts (64 positions each). DeepSeek uses a different reference and evaluation set, so the KL values are not directly comparable.
 

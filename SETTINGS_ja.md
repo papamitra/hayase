@@ -4,7 +4,7 @@
 
 ## Mistral 5 Nanoの設定
 
-ベンチマークと同じ設定で起動するには、READMEのNanoのコマンド末尾に `--graph --mtp 2` を追加する。
+サーバーでは既定でGraphと深さ2のMTPを使う。Graphを無効にするには `--no-graph`、MTPを無効にするには `--mtp 0` を指定する。
 
 ### R9700
 
@@ -29,14 +29,7 @@ Mistral 5 NanoのチャットAPIは、既定でgreedyを使う。サンプリン
 
 ## Muse-Glimmerの設定（GB10）
 
-[公式のNVFP4モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)を用意する。ベンチマークと同じ設定で生成するには、[DFlash-2の補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)も別のディレクトリに置く。補助モデルを使わない場合は `HAYASE_MUSE_ASSISTANT` の行を省く。
-
-```sh
-cargo build --locked --release --features muse-server --bin hayase-server --target-dir target
-export HAYASE_API_KEY="$(openssl rand -hex 32)"
-export HAYASE_MUSE_ASSISTANT=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
-./target/release/hayase-server --muse /path/to/Muse-Glimmer-1.5-30B-NVFP4
-```
+起動時にモデルの `assistant` サブディレクトリからDFlash-2を読み込む。このディレクトリがなければ本体だけで生成する。補助モデルを別の場所に置く場合は `HAYASE_MUSE_ASSISTANT` にそのパスを指定する。`off` を指定すると補助モデルを使わない。
 
 OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モデル名は `Muse-Glimmer-1.5-30B-NVFP4`。APIキーには `HAYASE_API_KEY` の値を使う。入力と出力は合計262,144トークンまで。このうち画像には合計8,192トークンまで使える。チャットには公式の `chat_template.jinja` が必要。
 
@@ -47,6 +40,8 @@ OpenAI互換クライアントの接続先は `http://127.0.0.1:8092/v1`、モ�
 拒否抑制を使う場合は、[Muse-Glimmer専用の編集ファイル（約5.6 MB）](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated/resolve/main/abliteration-edit.npz)をダウンロードし、起動時に `--uncensor /path/to/abliteration-edit.npz` を追加する。既定は無効。
 
 ## DeepSeekの設定（R9700）
+
+R9700のサーバーでは、配布時の先頭ファイル名からUD-IQ2_XXS、UD-IQ1_S、GSQ-1.75の設定と1214のモデル名を自動で選ぶ。設定ファイルを指定しない場合は、重みと同じディレクトリにある `tokenizer.json`、Q2K-Q4K版DSpark、GSQ用のEngramも検出する。DSparkは `extra` サブディレクトリも探す。パスを明示した場合はその指定を優先する。ファイル名を変えた場合は、設定とモデル名を明示する。
 
 RustとGPU用の開発ツールをインストールする。GGUFの全分割ファイルを同じディレクトリに置き、公式の[トークナイザー](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json)と同じモデル用のDSpark重みを用意する。以下のパスを置き換え、リポジトリのルートで実行する。
 
@@ -94,7 +89,7 @@ GSQ=/path/to/gsq
 
 GB10では、Mistral 5 Nanoの入力処理に既定でBF16を使い、生成時に一部の重みを低ビット化して使う。これらの機能の有無によって生成内容が変わることがある。
 
-R9700のMistral 5 Nanoは公式の重みを使い、HIP Graphと深さ2のMTPを有効にしてgreedyで生成した。入力処理はコンテキスト上限を32Kに設定し、32,768トークンの入力10件で測った。生成速度はコンテキスト上限を9,216トークンに設定し、6ターンの合成会話を2回（各1,920トークン）実行して測った。コンテキスト上限を大きくすると、VRAMに置けるexpertが減る。
+両機種とも公式の重みを使い、コンテキスト上限をサーバーと同じ262,144トークンに設定した。Graphと深さ2のMTPを使い、greedyで生成した。入力処理はウォームアップ後に32,768トークンの入力10件で測った。生成速度は6ターンの合成会話を2回（各1,920トークン）実行して測った。
 
 R9700のMistral 5 Nanoでは、追加量子化の影響を測るため、追加量子化を無効にしたHayaseを基準に平均KLを求めた。合成入力4件を各64位置で評価し、全256位置のうち251位置で最上位のトークンが一致した。DeepSeekとは基準と評価データが異なるため、KLの値は直接比較できない。
 
