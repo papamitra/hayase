@@ -122,7 +122,18 @@ impl Output {
         let f = &call["function"];
         let name = f["name"].as_str().ok_or(())?;
         let args = f["arguments"].as_str().ok_or(())?;
-        let tool = self.tools.get(name).ok_or(())?;
+        // A resumed history can contain bare names from before a namespace
+        // was added. Prefer an exact registration and never guess between tools.
+        let tool = if let Some(tool) = self.tools.get(name) {
+            tool
+        } else {
+            let mut candidates = self.tools.values().filter(|t| t.name == name);
+            let only = candidates.next().ok_or(())?;
+            if candidates.next().is_some() {
+                return Err(());
+            }
+            only
+        };
         let name = &tool.name;
         let (kind, key, prefix, value) = if tool.custom {
             let body: Value = serde_json::from_str(args).map_err(|_| ())?;
@@ -205,5 +216,43 @@ impl Output {
             self.number(event)
         }
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_only_unambiguous_tool_names() {
+        let tool = json!({"type":"function","name":"exec_command"});
+        let ns = |name| json!({"type":"namespace","name":name,"tools":[tool]});
+        let call = |tools: Value, name: &str| {
+            let req = crate::responses::input::convert(
+                json!({"model":"test","input":"test","tools":tools}),
+            )
+            .unwrap();
+            let mut out = Output::new(&json!("test"), req.tools);
+            let mut events = vec![];
+            out.call(
+                &json!({"id":"c","function":{"name":name,"arguments":"{}"}}),
+                &mut events,
+            )?;
+            Ok::<_, ()>(events[0]["item"].clone())
+        };
+        let one = json!([ns("functions")]);
+        let bare = call(one.clone(), "exec_command").unwrap();
+        assert_eq!(bare["namespace"], "functions");
+        assert_eq!(bare["name"], "exec_command");
+        assert!(call(one, "unknown").is_err());
+        let both = json!([ns("functions"), ns("other")]);
+        assert!(call(both.clone(), "exec_command").is_err());
+        assert_eq!(
+            call(both, "other__exec_command").unwrap()["namespace"],
+            "other"
+        );
+        assert!(
+            call(json!([tool, ns("functions")]), "exec_command").unwrap()["namespace"].is_null()
+        );
     }
 }

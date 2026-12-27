@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- The Responses API now accepts a tool name without its namespace when it identifies exactly one registered tool. Exact matches take precedence.
 - The Responses API now accepts client-side tools alongside optional web search, image generation and tool search declarations. Hayase only passes supported client tools to the model.
 - On R9700, Mistral 5 Nano now supports systemd readiness notifications and non-loopback listening with an explicit `HAYASE_ALLOWED_IPS` list.
 - Added stateless `POST /v1/responses` for Codex CLI across all models, with JSON, streaming, and client-side tool calls.
