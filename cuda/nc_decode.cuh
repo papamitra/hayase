@@ -1068,7 +1068,6 @@ __global__ void eight(const unsigned* w,const float* x,float* y,const unsigned* 
     }
 }
 
-#ifdef __HIP__
 template<int Batch,int N,int K,bool Sigmoid=false>
 void fixed8(const void* w,const float* x,float* y,cudaStream_t stream=cudaStreamPerThread){
     constexpr int width=Batch<4?Batch:4;
@@ -1078,7 +1077,6 @@ void fixed8(const void* w,const float* x,float* y,cudaStream_t stream=cudaStream
         eight<width,N,K,false,Sigmoid><<<N/4,128,0,stream>>>(
             (const unsigned*)w,x+i*stride,y+i*stride);
 }
-#endif
 
 __global__ void quant4(const B* w,unsigned* out,int tiles){
     int t=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x%32;
@@ -1693,23 +1691,19 @@ void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
     constexpr int warps=K==1536?4:8;
     project_tile<N,K,Sigmoid,warps><<<N*2/warps,warps*32>>>(pages,inputs,y);
 }
-#ifdef __HIP__
 template<int N,int K=3072>
 void expand8(const void* w,Scratch* pages,bool tc){
     constexpr int part=K>4096?4096:K;
     expand_projection<N,K,false,false,false,true><<<dim3(N,K/part),part/8>>>(
         (const unsigned*)w,pages,nullptr,tc);
 }
-#endif
 template<int Hidden>
 void prepare_feed(const Feed* f,Scratch* pages){
-#ifdef __HIP__
     if(!f->in){
         expand8<Hidden>(f->low_in,pages,nc::tensor_prefill());
         expand8<3072,Hidden>(f->low_out,pages+Hidden/128,nc::tensor_prefill());
         return;
     }
-#endif
     expand_projection<Hidden,3072,false,true><<<Hidden,384>>>((const unsigned*)f->in,pages,nullptr,nc::tensor_prefill());
     expand_projection<3072,Hidden,true,true><<<dim3(3072,Hidden/4096),512>>>(
         (const unsigned*)f->out,pages+Hidden/128,f->offsets,nc::tensor_prefill());
@@ -2263,13 +2257,11 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
             if(int err=route_early<Batch>(f,s))return err;
         }
         if constexpr(Batch==256)wide_feed<4096>(f,s,pages);
-#ifdef __HIP__
         else if(!f->in){
             fixed8<Batch,4096,3072>(f->low_in,s->x,s->ffn);
             activate<step><<<dim3(16,Batch),256>>>(s->ffn);
             fixed8<Batch,3072,4096>(f->low_out,s->ffn,s->update);
         }
-#endif
         else {
             if constexpr(Batch<=3){
                 if(f->low_in)eight<Batch,4096,3072><<<1024,128>>>(f->low_in,s->x,s->ffn);
@@ -2287,13 +2279,11 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
         for(int j=0;j<Batch;j++) edit->apply(s[j].extra);
     } else {
         if constexpr(Batch==256)wide_feed<12288>(f,s,pages);
-#ifdef __HIP__
         else if(!f->in){
             fixed8<Batch,12288,3072>(f->low_in,s->x,s->ffn);
             activate<step><<<dim3(48,Batch),256>>>(s->ffn);
             fixed8<Batch,3072,12288>(f->low_out,s->ffn,s->update);
         }
-#endif
         else {
             if constexpr(Batch<=3){
                 if(f->low_in)eight<Batch,12288,3072><<<3072,128>>>(f->low_in,s->x,s->ffn);

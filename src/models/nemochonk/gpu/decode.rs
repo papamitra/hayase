@@ -326,6 +326,14 @@ impl ExtraQ8 {
         Self::parse(spec.unwrap_or(if fixed { "shared,dense" } else { "0" }))
     }
 
+    fn cuda(spec: Option<&str>, low_bit: bool) -> Result<Self> {
+        let groups = Self::resolve(spec, low_bit)?;
+        if groups.moe || groups.router || groups.embedding || groups.attention {
+            return Err("CUDA supports only shared and dense for HAYASE_NC_EXTRA_Q8".into());
+        }
+        Ok(groups)
+    }
+
     fn parse(spec: &str) -> Result<Self> {
         let mut options = Self::default();
         if spec == "0" {
@@ -388,17 +396,17 @@ impl Loader {
                 Ok("1") => true,
                 _ => return Err("HAYASE_NC_HEAD_Q8 must be 0 or 1".into()),
             };
+        let spec = std::env::var("HAYASE_NC_EXTRA_Q8").ok();
         let extra = if cfg!(feature = "nc-hip-server") {
-            ExtraQ8::resolve(
-                std::env::var("HAYASE_NC_EXTRA_Q8").ok().as_deref(),
-                !low_bit && (fixed_q4.enabled() || head_q8),
-            )?
+            let groups =
+                ExtraQ8::resolve(spec.as_deref(), !low_bit && (fixed_q4.enabled() || head_q8))?;
+            if (fixed_q4.enabled() || head_q8 || groups != ExtraQ8::default()) && low_bit {
+                return Err("select fixed quantization or low-bit decode, not both".into());
+            }
+            groups
         } else {
-            ExtraQ8::default()
+            ExtraQ8::cuda(spec.as_deref(), low_bit)?
         };
-        if (fixed_q4.enabled() || head_q8 || extra != ExtraQ8::default()) && low_bit {
-            return Err("select fixed quantization or low-bit decode, not both".into());
-        }
         let shards = (1..=4)
             .map(|i| Shard::open(&dir.join(format!("consolidated-{i:05}-of-00004.safetensors"))))
             .collect::<Result<_>>()?;
@@ -1844,7 +1852,17 @@ mod tests {
         assert_eq!(prefill_width(large, row, 9216), (2048, 8192));
         assert_eq!(prefill_width(large, row, 4097), (2048, 4096));
     }
-    #[cfg(feature = "nc-hip-server")]
+    #[test]
+    fn nc_cuda_q8_defaults() {
+        let off = ExtraQ8::default();
+        assert_eq!(
+            ExtraQ8::cuda(None, true).unwrap(),
+            ExtraQ8::parse("shared,dense").unwrap()
+        );
+        assert_eq!(ExtraQ8::cuda(None, false).unwrap(), off);
+        assert_eq!(ExtraQ8::cuda(Some("0"), true).unwrap(), off);
+        assert!(ExtraQ8::cuda(Some("all"), true).is_err());
+    }
     #[test]
     fn nc_extra_q8_groups() {
         assert_eq!(
