@@ -2645,8 +2645,8 @@ template<class Row> __global__ void stage_expert(nc::Scratch* s,Row* rows,int co
 // Each warp restores FP4 weights for 32 rows and applies them to the
 // two adjacent groups of up to 16 routes. Inspired by spark.cu's
 // weight-stationary W1 prefill (src/model.cu, fa5e35d). Keep the original
-// per-route MMA order and transposed layout for grouped_down.
-template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
+// per-route MMA order. Pack BF16 in K order only for tensor_down.
+template<int R,bool Packed=false,class Row> __global__ void expert_tc(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
     auto tab=s->idx_rank+count;
     unsigned g=blockIdx.y;
     if(g>=*tab)return;
@@ -2708,7 +2708,10 @@ template<int R,class Row> __global__ void expert_tc(const unsigned char* bank,nc
                 float v=16.f*tanhf(fmaxf(0.f,acc[i][z][k])/16.f);
                 int r=row+i*16+l/4+k/2*8;
                 int p=r/2,d=(p&1024)|((p&31)<<5)|((p>>5)&31);
-                rows[id/10].hidden[id%10*4096+d*2+r%2]=v*v;
+                if constexpr(Packed){
+                    auto dst=reinterpret_cast<nc::B*>(rows[id/10].hidden+id%10*4096);
+                    dst[r]=__float2bfloat16(v*v);
+                }else rows[id/10].hidden[id%10*4096+d*2+r%2]=v*v;
             }
         }
     }
@@ -2788,14 +2791,93 @@ __global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,i
     }
 }
 
-bool tensor_down_enabled(){
-    static const bool enabled=[] {
-        const char* v=std::getenv("HAYASE_NC_W2_WMMA");
-        return !v || std::strcmp(v,"1")==0;
-    }();
-    return enabled;
+#else
+// CUDA m16n8k16: A is up to two tiles of 16 routed activations.
+// A warp reads one packed weight word for four interleaved B panels.
+// Reuse each decoded panel across both halves of a paired expert group.
+template<class Row>
+__global__ void tensor_down(const unsigned char* bank,nc::Scratch* s,Row* rows,int count){
+    auto table=s->idx_rank+count;
+    unsigned g=blockIdx.y;
+    if(g>=*table)return;
+    unsigned len=paired_lengths(table,count)[g];
+    if(!len)return;
+    unsigned desc=table[g+1],lane=threadIdx.x%32;
+    auto ids=s->idx_rank+(desc>>13);
+    auto base=expert_matrix(bank,desc&511,CompactBytes);
+    unsigned panel=blockIdx.x*4+threadIdx.x/32;
+    auto weights=reinterpret_cast<const unsigned*>(base)+panel*8+lane/4;
+    auto scales=reinterpret_cast<const uint4*>(base+Payload)+panel*8+lane/4;
+    const unsigned* x[4];
+    #pragma unroll
+    for(unsigned z=0;z<4;z++){
+        unsigned route=z*8+lane/4,id=ids[route<len?route:0];
+        x[z]=reinterpret_cast<const unsigned*>(rows[id/10].hidden+(id%10)*4096)+lane%4;
+    }
+    float acc[2][4][4]={};
+    Fp4Perm fp4;
+    #pragma unroll 1
+    for(int b=0;b<16;b++){
+        uint4 q=scales[b*192];
+        unsigned codes[]={q.x,q.y,q.z,q.w};
+        #pragma unroll 1
+        for(int u=0;u<8;u++){
+            float scale[4];
+            #pragma unroll
+            for(int k=0;k<4;k++){
+                unsigned e=(codes[k]>>24)+((codes[k]>>(3*u))&7);
+                scale[k]=__uint_as_float(max(0x00400000u,e<<23));
+            }
+            #pragma unroll
+            for(int j=0;j<2;j++){
+                int offset=b*128+u*16+j*8;
+                unsigned a[4][2],w[2];
+                #pragma unroll
+                for(int h=0;h<2;h++){
+                    w[h]=weights[(offset+4*h+lane%4)*192];
+                    #pragma unroll
+                    for(int z=0;z<4;z++)a[z][h]=x[z][offset+4*h];
+                }
+                #pragma unroll
+                for(int k=0;k<4;k++){
+                    unsigned rhs[2];
+                    #pragma unroll
+                    for(int h=0;h<2;h++){
+                        auto p=fp4.decode(w[h]>>(8*k));
+                        rhs[h]=pair_bf(p.x*scale[k],p.y*scale[k]);
+                    }
+                    nc::mma_bf16(acc[0][k],a[0],a[1],rhs);
+                    if(len>16)nc::mma_bf16(acc[1][k],a[2],a[3],rhs);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int z=0;z<4;z++){
+        unsigned route=z*8+lane/4;
+        if(route<len){
+            unsigned id=ids[route];
+            auto out=rows[id/10].parts+id%10*768+panel*32+(lane%4)*8;
+            for(int k=0;k<4;k++)for(int h=0;h<2;h++)
+                out[h*4+k]=acc[z/2][k][(z%2)*2+h];
+        }
+    }
 }
 #endif
+bool tensor_down_enabled(int width){
+    static const int mode=[]{
+        const char* v=std::getenv("HAYASE_NC_W2_WMMA");
+        return v ? int(std::strcmp(v,"1")==0) : -1;
+    }();
+    if(mode>=0)return mode==1;
+#ifdef __HIP__
+    return true;
+#else
+    // Keep sparse FP32 on short prompts. At 8K the average expert has
+    // 160 routes, enough to amortize the paired BF16 panels.
+    return width>=8192;
+#endif
+}
 // Keep only the fields used by routed experts across tiles. The mixer
 // and dense projections reuse a single 256-token window.
 struct alignas(16) ExpertRow {
@@ -2873,6 +2955,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
         group_routes<<<1,512>>>(table,rows,width*10);
 #endif
         dim3 grid(256,512+10*width/16);
+        const bool tensor_w2=f->compact_out && tensor_prefill() && tensor_down_enabled(width);
         if(tensor_prefill() && f->compact_in){
 #ifdef __HIP__
             stage_expert<<<dim3(3,grid.y),512>>>
@@ -2880,22 +2963,24 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
             stage_expert<<<dim3(12,grid.y),512>>>
 #endif
             (table,rows,width*10);
-#ifdef __HIP__
-            // The WMMA down projection already rounds each activation to BF16.
+            // The tensor down projection already rounds each activation to BF16.
             // Store it once in K order for the six output panels to reuse.
-            if(f->compact_out && tensor_down_enabled())
+            if(tensor_w2)
                 expert_tc<2,true><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
             else
-#endif
                 expert_tc<2><<<dim3(32,grid.y),128>>>(f->first,table,rows,width*10);
         }else if(f->compact_in) grouped_input<true><<<grid,128>>>(f->first,table,rows,width*10);
         else grouped_input<false><<<grid,128>>>(f->first,table,rows,width*10);
 #ifdef __HIP__
-        if(f->compact_out && tensor_prefill() && tensor_down_enabled()){
+        if(tensor_w2){
             if(f->compact_in)
                 tensor_down<true><<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
             else
                 tensor_down<<<dim3(6,grid.y),256>>>(f->second,table,rows,width*10);
+        }else
+#else
+        if(f->compact_in && tensor_w2){
+            tensor_down<<<dim3(6,grid.y),128>>>(f->second,table,rows,width*10);
         }else
 #endif
         {
@@ -2961,10 +3046,8 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 }
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
-#ifdef __HIP__
     if(width>2048 && width<=16384)return wide_stage<true>(m,f,e,s,r,memory,pos,width);
-#endif
-    if(width>=256 && width<=4096)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
+    if(width>=256 && width<=2048)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
     switch(width) {
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);

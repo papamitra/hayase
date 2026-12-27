@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On GB10, Mistral 5 Nano now groups up to 16,384 prompt tokens by expert. For chunks of at least 8,192 tokens, the W2 projection uses BF16 Tensor Cores when both expert matrices have compact scales. Rounding can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to keep the sparse FP32 path.
 - Mistral 5 Nano on R9700 can now reuse the shared part of a conversation when a client omits earlier reasoning. Recurrent checkpoints use host RAM and share the existing GPU attention cache.
 - On R9700, Mistral 5 Nano now uses BF16 matrix instructions with FP32 accumulation for attention projections in full 256-token prefill tiles. This speeds up long prompts and may change generated text.
 - The Responses API distinguishes invalid tool arguments, unknown or ambiguous tool names and backend failures. Diagnostics omit tool names, arguments and message contents.

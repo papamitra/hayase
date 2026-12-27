@@ -1073,7 +1073,6 @@ struct Session {
     pos: u32,
 }
 // Reuse staging headroom only after the model has its original expert budget.
-#[cfg(feature = "nc-hip-server")]
 fn prefill_width(free: usize, row: usize, context: usize) -> (usize, usize) {
     // The router, feed and mixer reuse a tile of 256 full rows. Only
     // routed expert fields scale with the prompt (see expert_offset).
@@ -1110,19 +1109,26 @@ impl Session {
             free + banks
         };
         let row = unsafe { nc_temp_bytes() };
-        #[cfg(feature = "nc-hip-server")]
         let max_width = match std::env::var("HAYASE_NC_PREFILL_CHUNK").as_deref() {
-            Err(std::env::VarError::NotPresent) => 2048,
+            Err(std::env::VarError::NotPresent) => {
+                if cfg!(feature = "nc-hip-server") {
+                    2048
+                } else {
+                    16384
+                }
+            }
+            #[cfg(not(feature = "nc-hip-server"))]
+            Ok("8192") => 8192,
+            #[cfg(not(feature = "nc-hip-server"))]
+            Ok("16384") => 16384,
             Ok(s) if matches!(s, "256" | "512" | "1024" | "2048" | "4096") => s.parse::<usize>()?,
-            _ => return Err("HAYASE_NC_PREFILL_CHUNK must be 256, 512, 1024, 2048 or 4096".into()),
+            _ => return Err("unsupported HAYASE_NC_PREFILL_CHUNK for this backend".into()),
         };
-        #[cfg(not(feature = "nc-hip-server"))]
-        let max_width = 4096;
+
         let width = [4096, 2048, 1024, 512, 256, 32]
             .into_iter()
             .find(|&width| {
                 width <= max_width
-                    && (cfg!(feature = "nc-hip-server") || width != 256)
                     && width <= l.context
                     && l.bytes + (row + 9216 * 4 + 4) * width + (4usize << 30) <= available
             })
@@ -1182,7 +1188,17 @@ impl Session {
             (width, width)
         };
         #[cfg(not(feature = "nc-hip-server"))]
-        let pages = width;
+        let (pages, width) = if width >= 2048 {
+            // Leave the same 4 GiB shared-memory reserve used in the dry plan.
+            // prefill_width already sets aside 2 GiB for the GPU.
+            prefill_width(
+                available.saturating_sub(l.bytes + (2usize << 30)),
+                row,
+                l.context.min(max_width),
+            )
+        } else {
+            (width, width)
+        };
         let scratch = row * pages;
         #[cfg(test)]
         eprintln!(
@@ -1815,7 +1831,6 @@ mod tests {
         u
     }
 
-    #[cfg(feature = "nc-hip-server")]
     #[test]
     fn nc_prefill_width() {
         let row = 1465344;
@@ -2021,7 +2036,7 @@ mod tests {
         }
         Ok(())
     }
-    #[cfg(feature = "nc-hip-server")]
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     fn fixed_quality(engine: &mut Session, t: &Tekken) -> Result<()> {
         use std::io::{Read, Write};
         unsafe extern "C" {
@@ -2031,6 +2046,7 @@ mod tests {
             return Ok(());
         };
         let save = std::env::var_os("NC_FIXED_SAVE").is_some();
+        #[cfg(feature = "nc-hip-server")]
         if save {
             assert!(
                 engine.model.head_q8 == 0
@@ -2074,6 +2090,18 @@ mod tests {
                 "A small coastal town operates a railway station and a ferry terminal. The timetable changes each summer. Propose a way to coordinate connections and explain the tradeoffs.",
             ),
         ] {
+            // CUDA compares the new prefill with the previous CUDA default.
+            // Generate a separate reference with HAYASE_NC_W2_WMMA=0.
+            // Exercise full tiles before scoring the same continuation.
+            #[cfg(feature = "nc-server")]
+            let extended = format!(
+                "{}\n{input}",
+                (0..1024)
+                    .map(|i| format!("Item {i} costs {} credits.\n", i * 17 + 9))
+                    .collect::<String>()
+            );
+            #[cfg(feature = "nc-server")]
+            let input = extended.as_str();
             let ids = t.chat(input, "low")?;
             engine.reset_chat()?;
             engine.prompt(&ids)?;
@@ -2212,7 +2240,7 @@ mod tests {
             engine.accepted,
             engine.proposed
         );
-        #[cfg(feature = "nc-hip-server")]
+        #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
         fixed_quality(&mut engine, &t)?;
         Ok(())
     }
