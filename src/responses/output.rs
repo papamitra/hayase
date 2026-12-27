@@ -117,38 +117,41 @@ impl Output {
         }
     }
     // All three Hayase backends emit complete calls, never fragments.
-    fn call(&mut self, call: &Value, events: &mut Vec<Value>) -> Result<(), ()> {
+    fn call(&mut self, call: &Value, events: &mut Vec<Value>) -> Result<(), &'static str> {
         self.close(events);
         let f = &call["function"];
-        let name = f["name"].as_str().ok_or(())?;
-        let args = f["arguments"].as_str().ok_or(())?;
+        let name = f["name"].as_str().ok_or("Malformed tool call")?;
+        let args = f["arguments"].as_str().ok_or("Malformed tool call")?;
         // A resumed history can contain bare names from before a namespace
         // was added. Prefer an exact registration and never guess between tools.
         let tool = if let Some(tool) = self.tools.get(name) {
             tool
         } else {
             let mut candidates = self.tools.values().filter(|t| t.name == name);
-            let only = candidates.next().ok_or(())?;
+            let only = candidates.next().ok_or("Unknown tool name")?;
             if candidates.next().is_some() {
-                return Err(());
+                return Err("Ambiguous tool name");
             }
             only
         };
         let name = &tool.name;
         let (kind, key, prefix, value) = if tool.custom {
-            let body: Value = serde_json::from_str(args).map_err(|_| ())?;
+            let body: Value = serde_json::from_str(args).map_err(|_| "Invalid custom tool JSON")?;
             (
                 "custom_tool_call",
                 "input",
                 "ctc",
-                body["input"].as_str().ok_or(())?.to_owned(),
+                body["input"]
+                    .as_str()
+                    .ok_or("Malformed tool call")?
+                    .to_owned(),
             )
         } else {
             ("function_call", "arguments", "fc", args.to_owned())
         };
         let id = self.id(prefix);
         let i = self.index();
-        let mut item = json!({"type":kind,"id":id,"call_id":call["id"].as_str().ok_or(())?,
+        let mut item = json!({"type":kind,"id":id,"call_id":call["id"].as_str().ok_or("Malformed tool call")?,
             "name":name,(key):"","status":"in_progress"});
         if let Some(ns) = &tool.namespace {
             item["namespace"] = ns.as_str().into();
@@ -161,9 +164,17 @@ impl Output {
         self.done(item, events);
         Ok(())
     }
-    pub fn chunk(&mut self, v: Value) -> Result<Vec<Value>, ()> {
+    pub fn chunk(&mut self, v: Value) -> Result<Vec<Value>, &'static str> {
         if !v["error"].is_null() {
-            return Err(());
+            // Do not forward backend strings, names or arguments.
+            return Err(match v["error"]["code"].as_str() {
+                Some("unexpected_tool_arguments") => "Tool arguments without a call",
+                Some("missing_tool_name") => "Missing tool name",
+                Some("invalid_tool_json") => "Invalid tool arguments JSON",
+                Some("invalid_tool_object") => "Tool arguments must be a JSON object",
+                Some("invalid_output_encoding") => "Invalid output encoding",
+                _ => "Backend inference failed",
+            });
         }
         let mut events = vec![];
         let usage = &v["usage"];
@@ -196,11 +207,13 @@ impl Output {
         }
         Ok(events)
     }
-    pub fn finish(mut self, ok: bool) -> Vec<Value> {
+    pub fn finish(mut self, failure: Option<&'static str>) -> Vec<Value> {
         let mut events = vec![];
-        let kind = if !ok || !self.finished {
+        let kind = if failure.is_some() || !self.finished {
             self.response["status"] = "failed".into();
-            self.response["error"] = json!({"code":"server_error","message":"Inference failed"});
+            let message = failure.unwrap_or("Missing finish reason");
+            eprintln!("Hayase Responses failure: {message}");
+            self.response["error"] = json!({"code":"server_error","message":message});
             "response.failed"
         } else {
             self.close(&mut events);
@@ -224,6 +237,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sanitized_failure() {
+        let mut out = Output::new(&json!("test"), Default::default());
+        let error = out
+            .chunk(json!({"error":{"code":"invalid_tool_json","message":"private"}}))
+            .unwrap_err();
+        let events = out.finish(Some(error));
+        assert_eq!(
+            events[0]["response"]["error"]["message"],
+            "Invalid tool arguments JSON"
+        );
+        assert!(!format!("{events:?}").contains("private"));
+    }
+
+    #[test]
     fn resolve_only_unambiguous_tool_names() {
         let tool = json!({"type":"function","name":"exec_command"});
         let ns = |name| json!({"type":"namespace","name":name,"tools":[tool]});
@@ -238,7 +265,7 @@ mod tests {
                 &json!({"id":"c","function":{"name":name,"arguments":"{}"}}),
                 &mut events,
             )?;
-            Ok::<_, ()>(events[0]["item"].clone())
+            Ok::<_, &'static str>(events[0]["item"].clone())
         };
         let one = json!([ns("functions")]);
         let bare = call(one.clone(), "exec_command").unwrap();

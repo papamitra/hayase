@@ -53,16 +53,16 @@ pub async fn serve(req: Request, next: Next) -> Response {
             yield v;
         }
         let mut buf=Vec::new();
-        let mut done=false;
+        let mut failure=Some("Backend stream ended early");
         'stream: while let Some(Ok(frame))=chunks.next().await{
             for line in frame.split_inclusive(|b|*b==b'\n'){
                 buf.extend_from_slice(line);
                 if !line.ends_with(b"\n"){continue}
                 if let Some(data)=buf.strip_prefix(b"data:"){
                     let data=data.trim_ascii();
-                    if data==b"[DONE]"{done=true;break 'stream}
-                    let Ok(value)=serde_json::from_slice(data) else{break 'stream};
-                    let Ok(batch)=output.chunk(value) else{break 'stream};
+                    if data==b"[DONE]"{failure=None;break 'stream}
+                    let Ok(value)=serde_json::from_slice(data) else{failure=Some("Invalid backend event");break 'stream};
+                    let batch=match output.chunk(value){Ok(batch)=>batch,Err(message)=>{failure=Some(message);break 'stream}};
                     for mut v in batch{
                         output.number(&mut v);
                         yield v;
@@ -71,7 +71,7 @@ pub async fn serve(req: Request, next: Next) -> Response {
                 buf.clear();
             }
         }
-        for v in output.finish(done){yield v;}
+        for v in output.finish(failure){yield v;}
     };
     if input.stream {
         return Sse::new(events.map(|v| {
@@ -90,7 +90,13 @@ pub async fn serve(req: Request, next: Next) -> Response {
             Some("response.completed" | "response.incomplete") => {
                 return Json(v["response"].take()).into_response();
             }
-            Some("response.failed") => break,
+            Some("response.failed") => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":v["response"]["error"]})),
+                )
+                    .into_response();
+            }
             _ => {}
         }
     }

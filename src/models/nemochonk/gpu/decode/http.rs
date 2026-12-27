@@ -208,6 +208,10 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
             let chunk=|delta:Value,finish:Value|json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
             yield Ok::<_,Infallible>(Event::default().data(chunk(json!({"role":"assistant"}),Value::Null).to_string()));
             while let Some(v)=rx.recv().await{
+                if v.get("error").is_some(){
+                    yield Ok(Event::default().data(v.to_string()));
+                    return;
+                }
                 if v.get("usage").is_some(){
                     yield Ok(Event::default().data(chunk(json!({}),v["finish"].clone()).to_string()));
                     yield Ok(Event::default().data(json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":[],"usage":v["usage"]}).to_string()));
@@ -226,6 +230,9 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     let mut text = String::new();
     let mut thought = String::new();
     while let Some(v) = rx.recv().await {
+        if v.get("error").is_some() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(v)).into_response();
+        }
         if v.get("usage").is_some() {
             message["content"] = text.into();
             if !thought.is_empty() {
@@ -258,7 +265,7 @@ struct Output {
     arguments: bool,
 }
 impl Output {
-    fn push(&mut self, id: u32, bytes: &[u8]) -> Result<Option<Value>> {
+    fn push(&mut self, id: u32, bytes: &[u8]) -> std::result::Result<Option<Value>, &'static str> {
         match id {
             34 => self.thinking = true,
             35 => self.thinking = false,
@@ -267,13 +274,13 @@ impl Output {
                 self.arguments = false;
             }
             32 if !self.calls.is_empty() => self.arguments = true,
-            32 => return Err("unexpected tool arguments".into()),
+            32 => return Err("unexpected_tool_arguments"),
             _ => {
                 self.pending.extend_from_slice(bytes);
                 let text = match std::str::from_utf8(&self.pending) {
                     Ok(t) => t,
                     Err(e) if e.error_len().is_none() => return Ok(None),
-                    Err(_) => return Err("invalid NC output encoding".into()),
+                    Err(_) => return Err("invalid_output_encoding"),
                 };
                 let delta = if let Some((name, args)) = self.calls.last_mut() {
                     if self.arguments {
@@ -293,11 +300,15 @@ impl Output {
         }
         Ok(None)
     }
-    fn tool_delta(&self, number: u64) -> Result<Value> {
+    fn tool_delta(&self, number: u64) -> std::result::Result<Value, &'static str> {
         let mut calls = vec![];
         for (i, (name, args)) in self.calls.iter().enumerate() {
-            if name.trim().is_empty() || !serde_json::from_str::<Value>(args)?.is_object() {
-                return Err("invalid NC tool call".into());
+            if name.trim().is_empty() {
+                return Err("missing_tool_name");
+            }
+            let value = serde_json::from_str::<Value>(args).map_err(|_| "invalid_tool_json")?;
+            if !value.is_object() {
+                return Err("invalid_tool_object");
             }
             calls.push(
                 json!({"index":i,"id":format!("nc{number:05}{i:02}"),"type":"function",
@@ -556,6 +567,12 @@ impl Session {
         let cache = prefix.prepare(self, &job.ids, job.boundary, history, || job.tx.is_closed())?;
         history.clear();
         history.extend_from_slice(&job.ids);
+        let report = |code: &'static str| {
+            let _ = job
+                .tx
+                .blocking_send(json!({"error":{"code":code,"message":code}}));
+            code
+        };
         let mut output = Output::default();
         let greedy = job.settings.is_greedy();
         if !greedy {
@@ -572,7 +589,7 @@ impl Session {
                 }
                 history.push(id);
                 let bytes = if id >= 1000 { t.token_bytes(id)? } else { &[] };
-                if let Some(delta) = output.push(id, bytes)? {
+                if let Some(delta) = output.push(id, bytes).map_err(report)? {
                     job.tx.blocking_send(delta)?
                 }
                 Ok(())
@@ -583,7 +600,8 @@ impl Session {
         let finish = if n == job.limit {
             "length"
         } else if !output.calls.is_empty() {
-            job.tx.blocking_send(output.tool_delta(job.number)?)?;
+            job.tx
+                .blocking_send(output.tool_delta(job.number).map_err(report)?)?;
             "tool_calls"
         } else {
             "stop"
@@ -835,6 +853,15 @@ mod tests {
         Ok(())
     }
     use super::*;
+    #[test]
+    fn tool_errors_do_not_include_arguments() {
+        let mut out = Output::default();
+        assert_eq!(out.push(32, &[]), Err("unexpected_tool_arguments"));
+        out.calls.push(("test".into(), "{".into()));
+        assert_eq!(out.tool_delta(1), Err("invalid_tool_json"));
+        out.calls[0].1 = "[]".into();
+        assert_eq!(out.tool_delta(1), Err("invalid_tool_object"));
+    }
     #[test]
     fn split_unicode_thought_and_tool() {
         let mut out = Output::default();
