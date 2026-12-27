@@ -957,11 +957,7 @@ impl Loader {
         Ok(p)
     }
     fn bind(&mut self, edits: Option<&[Edit]>) -> Result<Model> {
-        let lookup = match (self.depth, std::env::var("HAYASE_NC_LOOKUP").as_deref()) {
-            (2, Ok("12")) => mtp::MAX_LOOKUP,
-            (2, Ok("1" | "2")) => 2,
-            _ => 0,
-        };
+        let lookup = mtp::lookup_limit(self.depth, std::env::var("HAYASE_NC_LOOKUP").as_deref());
         let checkpoints = self.depth.max(lookup);
         let embedding = self.projection(
             "tok_embeddings.weight",

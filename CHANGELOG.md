@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- On GB10 and R9700, set `HAYASE_NC_LOOKUP=12` to let Mistral 5 Nano reuse up to 12 tokens from recent text during greedy generation with MTP depth 2. This can speed up repetitive edits and needs about 302 MiB of extra GPU memory. Lookup remains off by default. Use `1` for the original two-token limit.
+- Mistral 5 Nano now enables lookup by default on GB10 with MTP depth 2. It stays off by default on R9700. Set `HAYASE_NC_LOOKUP=0` to disable it, `1` or `2` for two candidates, or `12` for the GB10 default. The latter uses about 302 MiB of extra GPU memory and can speed up repetitive edits by proposing up to 12 tokens during greedy generation. Sampling uses at most two.
 - On GB10, Mistral 5 Nano processes attention projections in 256-token tiles to reduce prefill time for long prompts.
 - On GB10, Mistral 5 Nano now uses Q8 for shared experts and dense FFNs by default. This saves about 1.28 GiB of model memory and can change generated tokens. Set `HAYASE_NC_EXTRA_Q8=0` to disable this conversion. Disabling low-bit decoding also disables it unless explicitly requested.
 - On GB10, Mistral 5 Nano now groups up to 16,384 prompt tokens by expert. For chunks of at least 8,192 tokens, the W2 projection uses BF16 Tensor Cores when both expert matrices have compact scales. Rounding can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to keep the sparse FP32 path.

@@ -84,6 +84,19 @@ pub(super) const MAX_LOOKUP: usize = 12;
 const WIDE_START: usize = MAX_LOOKUP + 2;
 const VERIFY_WORDS: usize = WIDE_START + MAX_LOOKUP;
 
+pub(super) fn lookup_limit(
+    depth: usize,
+    setting: std::result::Result<&str, &std::env::VarError>,
+) -> usize {
+    match (depth, setting) {
+        (2, Ok("12")) => MAX_LOOKUP,
+        (2, Ok("1" | "2")) => 2,
+        #[cfg(not(feature = "nc-hip-server"))]
+        (2, Err(std::env::VarError::NotPresent)) => MAX_LOOKUP,
+        _ => 0,
+    }
+}
+
 // Keep sampling on the original pair layout. Always reserve the bonus token.
 fn lookup_cap(widen: bool, sampling: bool, remaining: usize) -> usize {
     remaining.min(if widen && !sampling { MAX_LOOKUP } else { 2 })
@@ -338,6 +351,21 @@ impl Session {
 }
 #[test]
 fn nc_lookup_limits() {
+    let absent = Err(&std::env::VarError::NotPresent);
+    assert_eq!(
+        lookup_limit(2, absent),
+        if cfg!(feature = "nc-hip-server") {
+            0
+        } else {
+            12
+        }
+    );
+    assert_eq!(lookup_limit(1, absent), 0);
+    assert_eq!(lookup_limit(2, Ok("0")), 0);
+    assert_eq!(lookup_limit(2, Ok("1")), 2);
+    assert_eq!(lookup_limit(2, Ok("2")), 2);
+    assert_eq!(lookup_limit(2, Ok("12")), 12);
+    assert_eq!(lookup_limit(0, Ok("12")), 0);
     assert_eq!(lookup_cap(false, false, 20), 2);
     assert_eq!(lookup_cap(true, false, 20), 12);
     assert_eq!(lookup_cap(true, true, 20), 2);
