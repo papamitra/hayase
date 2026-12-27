@@ -38,6 +38,8 @@ unsafe extern "C" {
         pos: u32,
         depth: u32,
         gap: f32,
+        lookup_cap: u32,
+        used: *mut u32,
     ) -> i32;
     fn nc_verify_head(
         read: Ptr,
@@ -77,6 +79,16 @@ impl Loader {
 fn stop(id: u32) -> bool {
     id < 1000 && !matches!(id, 34 | 35)
 }
+pub(super) const MAX_LOOKUP: usize = 12;
+// nc_decode.cuh reserves a bonus prediction and a draft length before the IDs.
+const WIDE_START: usize = MAX_LOOKUP + 2;
+const VERIFY_WORDS: usize = WIDE_START + MAX_LOOKUP;
+
+// Keep sampling on the original pair layout. Always reserve the bonus token.
+fn lookup_cap(widen: bool, sampling: bool, remaining: usize) -> usize {
+    remaining.min(if widen && !sampling { MAX_LOOKUP } else { 2 })
+}
+
 fn prefix(proposed: &[u32], actual: &[u32]) -> usize {
     proposed
         .iter()
@@ -160,12 +172,20 @@ impl Session {
         self.attention_rows[0] += rows[0];
         self.attention_rows[1] += rows[1];
     }
-    // The wider prompt token buffer shares its first eight words with
-    // verification. Keep prompt capacity out of decode transfers.
-    fn verification_ids(&self) -> Result<[u32; 8]> {
-        let mut ids = [0u32; 8];
+    // Keep the original eight-word transfer unless wide proposals are enabled.
+    fn verification_ids(&self) -> Result<[u32; VERIFY_WORDS]> {
+        let mut ids = [0u32; VERIFY_WORDS];
         ok(unsafe {
-            super::super::cudaMemcpy(ids.as_mut_ptr().cast(), self.token.0, size_of_val(&ids), 2)
+            super::super::cudaMemcpy(
+                ids.as_mut_ptr().cast(),
+                self.token.0,
+                if self.model.lookup > 2 {
+                    size_of_val(&ids)
+                } else {
+                    8 * size_of::<u32>()
+                },
+                2,
+            )
         })?;
         Ok(ids)
     }
@@ -192,6 +212,7 @@ impl Session {
         }
         let mut actual = self.verification_ids()?;
         let mut accepted = 0;
+        let mut widen = false;
         loop {
             for &id in &actual[..=accepted] {
                 if stop(id) && !(tools && matches!(id, 9 | 32)) {
@@ -203,11 +224,9 @@ impl Session {
             if n == limit {
                 return Ok(n);
             }
-            let depth = self
-                .model
-                .depth
-                .min(limit - n - 1)
-                .min(self.model.context.saturating_sub(self.pos as usize + 1));
+            let remaining =
+                (limit - n - 1).min(self.model.context.saturating_sub(self.pos as usize + 1));
+            let mut depth = self.model.depth.min(remaining);
             if depth == 0 {
                 #[cfg(test)]
                 self.count_batch(depth, false);
@@ -219,6 +238,8 @@ impl Session {
                 accepted = 0;
                 continue;
             }
+            let cap = lookup_cap(widen, sample.is_some(), remaining).min(self.model.lookup);
+            let mut used = 0u32;
             let m = self.model.mtp.as_ref().ok_or("missing MTP weights")?;
             ok(unsafe {
                 nc_mtp_draft(
@@ -231,8 +252,13 @@ impl Session {
                     self.pos - 1,
                     depth as u32,
                     SIBLING_GAP,
+                    cap as u32,
+                    &mut used,
                 )
             })?;
+            if used > 0 {
+                depth = used as usize;
+            }
             self.run_batch(depth + 1, true, &|| false)?;
             self.verify_head(depth + 1)?;
             #[cfg(test)]
@@ -267,7 +293,16 @@ impl Session {
                     }
                 }
             }
-            accepted = prefix(&actual[4..4 + if fork { 1 } else { depth }], &actual);
+            // Wider verification writes predictions through slot 12. Its saved
+            // proposals start at slot 14, outside the MTP/sibling layout.
+            let start = if depth > 2 { WIDE_START } else { 4 };
+            accepted = prefix(
+                &actual[start..start + if fork { 1 } else { depth }],
+                &actual,
+            );
+            if used > 0 {
+                widen = accepted == depth;
+            }
             let second = fork && actual[0] == actual[5] && !stop(actual[0]);
             self.pos -= (depth + 1) as u32;
             #[cfg(test)]
@@ -299,6 +334,15 @@ impl Session {
                 self.token.put(0, &actual[accepted].to_le_bytes())?;
             }
         }
+    }
+}
+#[test]
+fn nc_lookup_limits() {
+    assert_eq!(lookup_cap(false, false, 20), 2);
+    assert_eq!(lookup_cap(true, false, 20), 12);
+    assert_eq!(lookup_cap(true, true, 20), 2);
+    for n in 0..12 {
+        assert_eq!(lookup_cap(true, false, n), n);
     }
 }
 #[test]

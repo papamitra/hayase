@@ -1,6 +1,11 @@
 #include <cstdlib>
 #include <cstring>
 // Single sequence. Up to 2048 keys the sparse indexer selects the entire prefix.
+// Batches of 5, 9 and 13 rows are lookup verification only. Keep rollback checkpoints
+// and the same projection precision as for ordinary MTP verification.
+__host__ __device__ constexpr bool nc_verification(int rows) {
+    return rows <= 3 || rows == 5 || rows == 9 || rows == 13;
+}
 namespace nc {
 using B = __nv_bfloat16;
 struct alignas(128) Scratch {
@@ -140,7 +145,7 @@ template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc
     #pragma unroll 1
     for(int j=0;j<Batch;j++) {
         if constexpr(Batch==3) if(j==2 && s[2].sibling)prev=h+1;
-        History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
+        History* next=(nc_verification(Batch) && j+1<Batch)?h+j+1:h;
         if(i<3072)conv(s[j].q,q,prev->q,next->q,i);
         else if(i<12288)conv(s[j].k,k,prev->k,next->k,i-3072);
         else conv(s[j].v,v,prev->v,next->v,i-12288);
@@ -212,7 +217,7 @@ template<int Batch> __global__ void delta_scan(Scratch* s,const B* a,const B* bi
     #pragma unroll 1
     for(int j=0;j<Batch;j++) {
         if constexpr(Batch==3) if(j==2 && s[2].sibling)prev=h+1;
-        History* next=(Batch<=3 && j+1<Batch)?h+j+1:h;
+        History* next=(nc_verification(Batch) && j+1<Batch)?h+j+1:h;
         delta(prev->state,next->state,s[j].q,s[j].k,s[j].v,s[j].beta,s[j].decay,a,bias,s[j].gate,s[j].attention);
         prev=next;
     }
@@ -1070,7 +1075,7 @@ __global__ void eight(const unsigned* w,const float* x,float* y,const unsigned* 
 
 template<int Batch,int N,int K,bool Sigmoid=false>
 void fixed8(const void* w,const float* x,float* y,cudaStream_t stream=cudaStreamPerThread){
-    constexpr int width=Batch<4?Batch:4;
+    constexpr int width=nc_verification(Batch)?Batch:4;
     constexpr int stride=sizeof(Scratch)/4;
     static_assert(Batch%width==0);
     for(int i=0;i<Batch;i+=width)
@@ -1319,7 +1324,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
     float sums[Batch]={};
     // Issue loads for the next group before unpacking this one. Resolve
     // exception addresses early, without changing the FP32 accumulation order.
-    if constexpr(Eleven && Batch<=3){
+    if constexpr(Eleven && nc_verification(Batch)){
         static_assert(K%1024==0);
         constexpr int T=K/256;
         Block11 tiles[4];
@@ -1342,7 +1347,7 @@ __global__ void packed_dense(const unsigned* w,const float* x,float* y,const uns
                 }
             }
         }
-    }else if constexpr(Batch<=3 && K%1024==0) {
+    }else if constexpr(nc_verification(Batch) && K%1024==0) {
         constexpr int P=4,T=K/256;
         unsigned a[P],c[P],d[P],tag[P],extra[P];
         auto fetch=[&](int i,int j){
@@ -1783,7 +1788,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
 #ifdef __HIP__
 
         if(!m->q && Batch!=256){
-            constexpr int width=Batch<=3?Batch:4;
+            constexpr int width=nc_verification(Batch)?Batch:4;
             static_assert(Batch%width==0);
             for(int i=0;i<Batch;i+=width){
                 auto q=[&](int j){return reinterpret_cast<const B*>(m->low[j]);};
@@ -1794,7 +1799,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             batch_mv<Batch,24,3072,true>(m->decay,s->x,s->decay);
         }else
 #endif
-        if constexpr(Batch<=3) {
+        if constexpr(nc_verification(Batch)) {
             if(m->low[0]){
                 auto q=[&](int i){return reinterpret_cast<const B*>(m->low[i]);};
                 four<Batch,true><<<18528/4,128>>>(m->low[0],s->x,s->q,{q(1),q(2),q(3),q(4),q(5),s});
@@ -1850,7 +1855,7 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             fixed8<Batch,256,3072>(m->v,s->x,s->v);
         }else
 #endif
-        if constexpr(Batch<=3) {
+        if constexpr(nc_verification(Batch)) {
             packed_dense<Batch,4096,3072,false,false,false,ProjectionGroup::Attention><<<4608/4,128>>>(
                 (const unsigned*)m->q,s->x,s->q,nullptr,nullptr,{m->k,m->v,m->gate,m->beta,m->decay,s});
         }
@@ -2263,12 +2268,12 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
             fixed8<Batch,3072,4096>(f->low_out,s->ffn,s->update);
         }
         else {
-            if constexpr(Batch<=3){
+            if constexpr(nc_verification(Batch)){
                 if(f->low_in)eight<Batch,4096,3072><<<1024,128>>>(f->low_in,s->x,s->ffn);
                 else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             }else batch_mv<Batch,4096,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(16,Batch),256>>>(s->ffn);
-            if constexpr(Batch<=3){
+            if constexpr(nc_verification(Batch)){
                 if(f->low_in)eight<Batch,3072,4096><<<768,128>>>(f->low_out,s->ffn,s->update);
                 else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
             }else packed_dense<Batch,3072,4096,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
@@ -2285,12 +2290,12 @@ template<int Batch> int feed(const nc::Feed* f,const nc::Edit* edit,nc::Scratch*
             fixed8<Batch,3072,12288>(f->low_out,s->ffn,s->update);
         }
         else {
-            if constexpr(Batch<=3){
+            if constexpr(nc_verification(Batch)){
                 if(f->low_in)eight<Batch,12288,3072><<<3072,128>>>(f->low_in,s->x,s->ffn);
                 else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             }else batch_mv<Batch,12288,3072,true>(f->in,s->x,s->ffn);
             activate<step><<<dim3(48,Batch),256>>>(s->ffn);
-            if constexpr(Batch<=3){
+            if constexpr(nc_verification(Batch)){
                 if(f->low_in)four<Batch,false,3072,12288><<<768,128>>>(f->low_out,s->ffn,s->update);
                 else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
             }else packed_dense<Batch,3072,12288,false,false,true><<<dense_grid<Batch>(3072),128>>>((const unsigned*)f->out,s->ffn,s->update,nullptr,f->offsets);
@@ -3040,6 +3045,9 @@ extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Ed
     if(width>=256 && width<=2048)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
     switch(width) {
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
+    case 5: return prompt_stage<5>(m,f,e,s,r,memory,pos);
+    case 9: return prompt_stage<9>(m,f,e,s,r,memory,pos);
+    case 13: return prompt_stage<13>(m,f,e,s,r,memory,pos);
     case 3: return prompt_stage<3>(m,f,e,s,r,memory,pos);
     case 32: return prompt_stage<32>(m,f,e,s,r,memory,pos);
     case 16: return prompt_stage<16>(m,f,e,s,r,memory,pos);
@@ -3160,7 +3168,7 @@ extern "C" int nc_end_graph(cudaGraphExec_t* result) {
     return err;
 }
 extern "C" int nc_replay(cudaGraphExec_t graph,nc::Scratch* work,unsigned pos,unsigned width) {
-    if(pos>=262144 || !width || width>3 || pos+width>262144) return cudaErrorInvalidValue;
+    if(pos>=262144 || !width || !nc_verification(width) || pos+width>262144) return cudaErrorInvalidValue;
     nc::set_position<<<1,width>>>(work,pos);
     return cudaGraphLaunch(graph,cudaStreamPerThread);
 }
@@ -3204,7 +3212,7 @@ __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
 // The MTP ring contains committed positions 1..end, modulo Context.
 // Match at least four tokens and keep two known successors. Prefer the
 // longest match, then the most recent. Never inspect a previous prompt.
-__global__ void lookup_pair(const unsigned* ring,unsigned end,unsigned* ids,Scratch* s) {
+__global__ void lookup_suffix(const unsigned* ring,unsigned end,unsigned* ids,Scratch* s,unsigned cap) {
     __shared__ unsigned rank;
     unsigned t=threadIdx.x;
     if(!t)rank=0;
@@ -3219,12 +3227,20 @@ __global__ void lookup_pair(const unsigned* ring,unsigned end,unsigned* ids,Scra
     if(best)atomicMax(&rank,best);
     __syncthreads();
     if(!t) {
-        ids[6]=rank;
+        ids[13]=0;
         if(rank) {
             unsigned j=first+rank%Context;
-            ids[1]=ids[4]=ring[(j+1)%Context];
-            ids[2]=ids[5]=ring[(j+2)%Context];
-            ids[7]=s[2].sibling=0;
+            // Keep short suffixes on the pair path even after full acceptance.
+            unsigned available=rank/Context>=12 ? min(cap,end-j) : 2;
+            unsigned depth=available>=12 ? 12 : available>=8 ? 8 : available>=4 ? 4 : 2;
+            // Slot 13 returns the draft depth. Preserve proposals beyond
+            // the predictions overwritten by nc_verify_head.
+            unsigned start=depth==2?4:14;
+            for(unsigned i=0;i<depth;i++)
+                ids[i+1]=ids[start+i]=ring[(j+1+i)%Context];
+            if(depth==2)ids[7]=0;
+            s[2].sibling=0;
+            ids[13]=depth;
         }
     }
 }
@@ -3336,23 +3352,17 @@ extern "C" int nc_mtp_remember(const nc::Mtp* m,const nc::B* read,const nc::B* n
     return cudaGetLastError();
 }
 extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* head,unsigned head8,
-                            unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth,float gap) {
+                            unsigned* ids,nc::Scratch* s,unsigned pos,unsigned depth,float gap,unsigned cap,unsigned* used) {
     using namespace nc;
     constexpr unsigned rows=DraftRows;
     if(depth<1 || depth>2 || pos>=262144-depth) return cudaErrorInvalidValue;
     Edit no_edit{};
     recent<<<1,1>>>(m->list,pos+1,ids);
-    static const bool lookup=[] {
-        const char* v=std::getenv("HAYASE_NC_LOOKUP");
-        return v && std::strcmp(v,"1")==0;
-    }();
-    if(lookup && depth==2 && pos>=5) {
-        lookup_pair<<<1,256>>>(m->list,pos+1,ids,s);
-        unsigned rank;
-        if(auto e=cudaMemcpy(&rank,ids+6,4,cudaMemcpyDeviceToHost))return e;
-        // Verification and rollback stay unchanged. Prime the preceding
-        // cache slot that the first draft step normally populates.
-        if(rank)return nc_mtp_prime(m,embed,ids,s,pos);
+    *used=0;
+    if(cap>=2 && depth==2 && pos>=5) {
+        lookup_suffix<<<1,256>>>(m->list,pos+1,ids,s,cap);
+        if(auto e=cudaMemcpy(used,ids+13,4,cudaMemcpyDeviceToHost))return e;
+        if(*used)return nc_mtp_prime(m,embed,ids,s,pos);
     }
     shortlist<<<Prefix/256,256>>>(m->list,s->logits,pos+1);
     for(unsigned i=0;i<depth;i++) {
@@ -3378,12 +3388,18 @@ extern "C" int nc_mtp_draft(const nc::Mtp* m,const nc::B* embed,const nc::B* hea
 }
 extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* head,unsigned head8,const unsigned* screen,
                               nc::Scratch* s,float* streams,unsigned* ids,unsigned width) {
-    if(width<2 || width>3) return cudaErrorInvalidValue;
+    if(width<2 || !nc_verification(width)) return cudaErrorInvalidValue;
     nc::read_streams<<<width,256>>>(streams,read,norm,s->x);
     if(head8){
         if(width==2) nc::eight<2,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+        else if(width==5) nc::eight<5,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+        else if(width==9) nc::eight<9,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
+        else if(width==13) nc::eight<13,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
         else nc::eight<3,262144,3072><<<65536,128>>>((const unsigned*)head,s->x,s->logits);
     }else if(width==2) nc::verify_logits<2>(head,screen,s);
+    else if(width==5) nc::verify_logits<5>(head,screen,s);
+    else if(width==9) nc::verify_logits<9>(head,screen,s);
+    else if(width==13) nc::verify_logits<13>(head,screen,s);
     else nc::verify_logits<3>(head,screen,s);
 #ifdef __HIP__
     // A verification window shares two launches across all candidate rows.
@@ -3398,6 +3414,6 @@ extern "C" int nc_verify_head(const nc::B* read,const nc::B* norm,const nc::B* h
     return cudaGetLastError();
 }
 extern "C" int nc_restore_gdp(nc::History* h,unsigned accepted) {
-    if(accepted>1) return cudaErrorInvalidValue;
+    if(accepted>11) return cudaErrorInvalidValue;
     return cudaMemcpyAsync(h,h+accepted+1,sizeof(*h),cudaMemcpyDeviceToDevice);
 }

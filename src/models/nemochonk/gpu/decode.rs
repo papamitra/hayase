@@ -154,6 +154,7 @@ struct Stage {
     state: Ptr,
 }
 struct Model {
+    lookup: usize,
     context: usize,
     depth: usize,
     mtp: Option<mtp::Mtp>,
@@ -956,6 +957,12 @@ impl Loader {
         Ok(p)
     }
     fn bind(&mut self, edits: Option<&[Edit]>) -> Result<Model> {
+        let lookup = match (self.depth, std::env::var("HAYASE_NC_LOOKUP").as_deref()) {
+            (2, Ok("12")) => mtp::MAX_LOOKUP,
+            (2, Ok("1" | "2")) => 2,
+            _ => 0,
+        };
+        let checkpoints = self.depth.max(lookup);
         let embedding = self.projection(
             "tok_embeddings.weight",
             &[262144, 3072],
@@ -982,7 +989,7 @@ impl Loader {
             if op != b'-' {
                 stage.mixer = Some(self.mixer(&p, op == b'M')?);
                 let n = if op == b'M' {
-                    unsafe { nc_history_bytes() * (1 + self.depth) }
+                    unsafe { nc_history_bytes() * (1 + checkpoints) }
                 } else {
                     self.context * 512 * 4
                 };
@@ -999,6 +1006,7 @@ impl Loader {
         }
         let mut screen = null_mut();
         Ok(Model {
+            lookup,
             context: self.context,
             depth: self.depth,
             mtp: self.bind_mtp()?,
@@ -1062,7 +1070,7 @@ impl Drop for Graph {
 }
 struct Session {
     // Drop graphs before freeing any allocation they reference.
-    batch_graphs: [Option<Graph>; 2],
+    batch_graphs: [Option<Graph>; mtp::MAX_LOOKUP],
     graphs: Option<[Option<Graph>; 2]>,
     model: Model,
     scratch: Buffer,
@@ -1215,7 +1223,7 @@ impl Session {
         );
         Ok(Self {
             graphs: None,
-            batch_graphs: [None, None],
+            batch_graphs: std::array::from_fn(|_| None),
             model,
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
@@ -1260,13 +1268,16 @@ impl Session {
             || width > self.token.1 / 4
             || self.pos as usize + width > self.model.context
             || (width <= 3 && width > self.model.depth + 1)
+            || (drafted
+                && width > 3
+                && !(self.model.lookup >= width - 1 && matches!(width, 5 | 9 | 13)))
         {
             return Err("invalid NC verification width or position".into());
         }
         if width == 3 && !drafted {
             ok(unsafe { nc_clear_branch(self.scratch.0) })?;
         }
-        if width <= 3 && self.graphs.is_some() {
+        if (drafted || width <= 3) && self.graphs.is_some() {
             let index = width - 2;
             if self.batch_graphs[index].is_none() {
                 self.batch_graphs[index] = Some(Graph::capture(|| {
@@ -2212,7 +2223,13 @@ mod tests {
         let t = Tekken::load(&root.join("tekken.json"))?;
         let mut ids = t.chat("", "low")?;
         ids.pop();
-        let suffix=t.encode("\nWrite a detailed Python implementation of a database for this inventory, with full unit tests.")?;
+        let edit = std::env::var_os("NC_BENCH_EDIT").is_some();
+        let suffix = if edit {
+            let code=(0..32).map(|i|format!("def compute_{i}(value):\n    result = value * {} + {}\n    return result\n\n",17*i+3,13*i+7)).collect::<String>();
+            t.encode(&format!("\nReturn the following complete Python code verbatim, changing only the final return value to 42. Start with def.\n{code}\n"))?
+        } else {
+            t.encode("\nWrite a detailed Python implementation of a database for this inventory, with full unit tests.")?
+        };
         let body = t.encode(
             &(0..5000)
                 .map(|i| format!("Item {i} costs {} credits.\n", 17 * i + 9))
@@ -2241,7 +2258,7 @@ mod tests {
         let mut out = 0u64;
         let trace = std::env::var_os("NC_WEIGHT_TRAFFIC").is_some();
         let before = weight_snapshot(trace, true)?;
-        let generated = engine.generate_chat(128, false, None, |id| {
+        let generated = engine.generate_chat(if edit { 512 } else { 128 }, false, None, |id| {
             first.get_or_insert_with(Instant::now);
             out = hash(out, id);
             Ok(())
