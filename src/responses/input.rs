@@ -145,7 +145,8 @@ pub(super) fn convert(req: Value) -> Checked<Request> {
     let mut registry = HashMap::new();
     if !req["tools"].is_null() {
         let mut tools = vec![];
-        for group in req["tools"].as_array().ok_or("Expected a tools array")? {
+        let groups = req["tools"].as_array().ok_or("Expected a tools array")?;
+        for group in groups {
             let (ns, items) = match group["type"].as_str() {
                 Some("namespace") => (
                     Some(string(group, "name")?),
@@ -155,11 +156,12 @@ pub(super) fn convert(req: Value) -> Checked<Request> {
                         .as_slice(),
                 ),
                 Some("function" | "custom") => (None, std::slice::from_ref(group)),
-                _ => {
-                    return Err(
-                        "Only client-side tools are supported. In Codex set web_search to disabled.",
-                    );
+                // Codex can advertise optional hosted tools again on resume.
+                // Do not expose them to the model as executable functions.
+                Some("web_search" | "web_search_preview" | "image_generation" | "tool_search") => {
+                    continue;
                 }
+                _ => return Err("Unknown Responses tool type; use function, custom or namespace"),
             };
             for t in items {
                 let original = string(t, "name")?;
@@ -187,6 +189,9 @@ pub(super) fn convert(req: Value) -> Checked<Request> {
                 tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}}));
             }
         }
+        if tools.is_empty() && !groups.is_empty() && req["tool_choice"] != "none" {
+            return Err("Hayase requires a client-side tool when tools are provided");
+        }
         chat["tools"] = tools.into();
     }
     Ok(Request {
@@ -194,4 +199,29 @@ pub(super) fn convert(req: Value) -> Checked<Request> {
         stream,
         tools: registry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resume_preserves_client_tools_only() {
+        let mut req = json!({"model":"test","input":"test","tools":[
+            {"type":"web_search"},{"type":"web_search_preview"},
+            {"type":"namespace","name":"files","tools":[{"type":"function","name":"read"}]},
+            {"type":"image_generation"},{"type":"tool_search"},
+            {"type":"custom","name":"patch"}
+        ]});
+        let parsed = convert(req.clone()).unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        assert_eq!(parsed.chat["tools"][0]["function"]["name"], "files__read");
+        assert!(parsed.tools["patch"].custom);
+        req["tool_choice"] = json!({"type":"web_search"});
+        assert!(convert(req.clone()).is_err());
+        req["tool_choice"] = json!("auto");
+        req["tools"][0]["type"] = json!("unknown");
+        assert!(convert(req.clone()).is_err());
+        req["tools"] = json!([{"type":"web_search"}]);
+        assert!(convert(req).is_err());
+    }
 }
