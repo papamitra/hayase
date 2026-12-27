@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On GB10, Mistral 5 Nano processes attention projections in 256-token tiles to reduce prefill time for long prompts.
 - On GB10, Mistral 5 Nano now uses Q8 for shared experts and dense FFNs by default. This saves about 1.28 GiB of model memory and can change generated tokens. Set `HAYASE_NC_EXTRA_Q8=0` to disable this conversion. Disabling low-bit decoding also disables it unless explicitly requested.
 - On GB10, Mistral 5 Nano now groups up to 16,384 prompt tokens by expert. For chunks of at least 8,192 tokens, the W2 projection uses BF16 Tensor Cores when both expert matrices have compact scales. Rounding can change generated tokens. Set `HAYASE_NC_W2_WMMA=0` to keep the sparse FP32 path.
 - Mistral 5 Nano on R9700 can now reuse the shared part of a conversation when a client omits earlier reasoning. Recurrent checkpoints use host RAM and share the existing GPU attention cache.
