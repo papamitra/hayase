@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On R9700, Mistral 5 Nano now uses BF16 matrix instructions with FP32 accumulation for attention projections in full 256-token prefill tiles. This speeds up long prompts and may change generated text.
 - The Responses API distinguishes invalid tool arguments, unknown or ambiguous tool names and backend failures. Diagnostics omit tool names, arguments and message contents.
 - The Responses API now accepts a tool name without its namespace when it identifies exactly one registered tool. Exact matches take precedence.
 - The Responses API now accepts client-side tools alongside optional web search, image generation and tool search declarations. Hayase only passes supported client tools to the model.

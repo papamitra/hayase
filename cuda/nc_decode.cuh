@@ -1734,13 +1734,14 @@ void wide_feed(const Feed* f,Scratch* s,Scratch* pages){
 #ifdef __HIP__
 // The index and attention projections can reuse the logits scratch before
 // ranking, after selection and after softmax. Only full 256-token tiles
-// have this workspace. Keep the original FP32 FMA and reduction order.
+// have this workspace. Keep index ranking on the original FP32 path.
 template<int N,int K=3072>
-void attention_projection(const B* weights,Scratch* pages,const Scratch* input,float* out,bool q8=false){
+void attention_projection(const B* weights,Scratch* pages,const Scratch* input,float* out,bool q8=false,bool tc=false){
     static_assert(N%128==0 && (K==3072 || K==4096));
-    if(q8)expand8<N,K>(weights,pages,false);
-    else expand_projection<N,K><<<N,K/8>>>((const unsigned*)weights,pages,nullptr,false);
-    project_tile<N,K,false,8><<<N/4,256>>>(pages,input,out);
+    if(q8)expand8<N,K>(weights,pages,tc);
+    else expand_projection<N,K><<<N,K/8>>>((const unsigned*)weights,pages,nullptr,tc);
+    if(tc)wide_projection<N,K>(pages,input,out);
+    else project_tile<N,K,false,8><<<N/4,256>>>(pages,input,out);
 }
 #endif
 template<int Batch> void index_keys(const Mixer* m,Scratch* s,unsigned pos) {
@@ -1861,10 +1862,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             // Share one interleaved input across Q/K/V. Each launch consumes
             // its own expanded weights before the next one reuses the pages.
             auto input=s+4096/128;
-            stage_input<<<dim3(64,12),256>>>(s->x,input,false);
-            attention_projection<4096>(m->q,s,input,s->q,m->q8);
-            attention_projection<256>(m->k,s,input,s->k,m->q8);
-            attention_projection<256>(m->v,s,input,s->v,m->q8);
+            stage_input<<<dim3(64,12),256>>>(s->x,input,tensor_prefill());
+            attention_projection<4096>(m->q,s,input,s->q,m->q8,tensor_prefill());
+            attention_projection<256>(m->k,s,input,s->k,m->q8,tensor_prefill());
+            attention_projection<256>(m->v,s,input,s->v,m->q8,tensor_prefill());
         }
 #endif
         else {
@@ -1883,8 +1884,8 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
 #ifdef __HIP__
             observe<4096>(s->attention,m->gram_o);
 #endif
-            stage_input<<<dim3(64,16),256>>>(s->attention,input,false);
-            attention_projection<3072,4096>(m->o,s,input,s->update,m->q8);
+            stage_input<<<dim3(64,16),256>>>(s->attention,input,tensor_prefill());
+            attention_projection<3072,4096>(m->o,s,input,s->update,m->q8,tensor_prefill());
         }else if(m->q8)fixed8<Batch,3072,4096>(m->o,s->attention,s->update);
         else
 #endif
