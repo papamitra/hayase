@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Mistral 5 Nano on R9700 can now reuse the shared part of a conversation when a client omits earlier reasoning. Recurrent checkpoints use host RAM and share the existing GPU attention cache.
 - On R9700, Mistral 5 Nano now uses BF16 matrix instructions with FP32 accumulation for attention projections in full 256-token prefill tiles. This speeds up long prompts and may change generated text.
 - The Responses API distinguishes invalid tool arguments, unknown or ambiguous tool names and backend failures. Diagnostics omit tool names, arguments and message contents.
 - The Responses API now accepts a tool name without its namespace when it identifies exactly one registered tool. Exact matches take precedence.

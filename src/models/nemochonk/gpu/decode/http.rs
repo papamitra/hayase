@@ -1,4 +1,8 @@
 //! One resident GPU session, owned by the launch thread. No request logging.
+#[cfg(feature = "nc-hip-server")]
+mod host_prefix;
+#[cfg(feature = "nc-hip-server")]
+use host_prefix::Checkpoints;
 mod sampling;
 use super::*;
 use crate::models::request_queue::RequestQueue;
@@ -324,7 +328,9 @@ impl Output {
 // The recurrent state alone is valid only while those rows are still live.
 // Keep immutable KV/index rows once per slot. Only recurrent and draft
 // state need a separate image at each interior restart point.
+#[cfg(not(feature = "nc-hip-server"))]
 const INTERVAL: usize = 8192;
+#[cfg(not(feature = "nc-hip-server"))]
 struct Prefix {
     valid: Vec<bool>,
     ids: Vec<u32>,
@@ -332,6 +338,7 @@ struct Prefix {
     states: Vec<(Ptr, Buffer)>,
     rows: Vec<(Ptr, Buffer, usize)>,
 }
+#[cfg(not(feature = "nc-hip-server"))]
 impl Prefix {
     fn new(session: &Session, capacity: usize) -> Result<Self> {
         let copies = 1 + capacity / INTERVAL;
@@ -449,23 +456,18 @@ impl Prefix {
     }
 }
 
+#[cfg(not(feature = "nc-hip-server"))]
 struct Checkpoints {
     system: Option<Prefix>,
     recent: Vec<Prefix>,
 }
+#[cfg(not(feature = "nc-hip-server"))]
 impl Checkpoints {
     fn new(session: &Session) -> Self {
         // Bound optional storage on shared-memory GPUs. Keep room for the OS
         // and graph creation. Retry smaller slots before disabling reuse.
         let allocate = |mut n: usize| {
             while n >= 2048 {
-                #[cfg(feature = "nc-hip-server")]
-                let available = {
-                    let (mut free, mut total) = (0, 0);
-                    ok(unsafe { cudaMemGetInfo(&mut free, &mut total) }).ok()?;
-                    free
-                };
-                #[cfg(not(feature = "nc-hip-server"))]
                 let available = crate::memory::host_available();
                 if available
                     > (5usize << 30)
@@ -744,6 +746,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "nc-hip-server"))]
     #[ignore = "requires GB10 and NC_MODEL"]
     fn nc_chat_resume() -> Result<()> {
         unsafe extern "C" {
