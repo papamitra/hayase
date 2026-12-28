@@ -492,7 +492,7 @@ __global__ void rms_norm(float* values, const float* weights, unsigned width, fl
                          DenseQ8Block* packed) {
     if constexpr (Batched) {
         values += uint64_t(blockIdx.x) * width;
-        packed += uint64_t(blockIdx.x) * (width / Q8Width);
+        if constexpr (PackQ8) packed += uint64_t(blockIdx.x) * (width / Q8Width);
     }
     __shared__ float squares[RmsMaxWidth];
     __shared__ float scale;
@@ -507,6 +507,13 @@ __global__ void rms_norm(float* values, const float* weights, unsigned width, fl
         if constexpr (PackQ8) store_dense_q8(value, packed[i / Q8Width], i % Q8Width);
         else values[i] = value;
     }
+}
+
+extern "C" int ds_gpu_index_rms(float* values, const float* weights, unsigned width,
+                                float epsilon, unsigned tokens) {
+    if (!tokens || !width || width > RmsMaxWidth) return RUNTIME(ErrorInvalidValue);
+    rms_norm<false, true><<<tokens, Threads>>>(values, weights, width, epsilon, nullptr);
+    return RUNTIME(GetLastError)();
 }
 
 extern "C" int ds_gpu_rms_norm(float* values, const float* weights, unsigned width, float epsilon) {

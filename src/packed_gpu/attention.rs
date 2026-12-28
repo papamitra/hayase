@@ -2222,7 +2222,7 @@ impl IndexKeys {
         gpu: &mut PackedMatvec,
         projections: (&Gguf, [&str; 2]),
         inputs: Range<usize>,
-        low: &[f32],
+        low: super::IndexLow<'_>,
         phases: &[[[f32; 2]; 32]],
         (scores, plan): (&mut [f32], IndexRows<'_>),
     ) -> io::Result<bool> {

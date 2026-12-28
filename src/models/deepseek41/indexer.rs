@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     gguf::{Gguf, Value},
-    packed_gpu::{IndexInput, IndexKeys, IndexMap, IndexRows},
+    packed_gpu::{IndexInput, IndexKeys, IndexLow, IndexMap, IndexRows},
 };
 use std::{io, ops::Range};
 
@@ -940,17 +940,27 @@ impl DeepSeek41<'_> {
     ) -> io::Result<()> {
         use super::{DIM, apply_rms};
         let count = (start + inputs.len()) / ratio;
-        let mut low = self.index_matrix(
-            layer,
-            "attn_q_a.weight",
-            IndexInput::Residual(inputs.clone()),
-            DIM,
-            QUERY_RANK,
-        )?;
-        let norm = self.vector(&block(layer, "attn_q_a_norm.weight"), QUERY_RANK)?;
-        for v in low.chunks_exact_mut(QUERY_RANK) {
-            apply_rms(&norm, v);
-        }
+        let host_low = |this: &mut Self| -> io::Result<Vec<f32>> {
+            let mut low = this.index_matrix(
+                layer,
+                "attn_q_a.weight",
+                IndexInput::Residual(inputs.clone()),
+                DIM,
+                QUERY_RANK,
+            )?;
+            let norm = this.vector(&block(layer, "attn_q_a_norm.weight"), QUERY_RANK)?;
+            for v in low.chunks_exact_mut(QUERY_RANK) {
+                apply_rms(&norm, v);
+            }
+            Ok(low)
+        };
+        let low = if cfg!(feature = "hip") && inputs.len() <= 6 {
+            None
+        } else {
+            Some(host_low(self)?)
+        };
+        #[cfg(feature = "hip")]
+        let qa = block(layer, "attn_q_a.weight");
         let bank = self.bank(layer);
         let phases: Vec<_> = (0..inputs.len())
             .map(|i| phase(i).map(|(sin, cos)| [sin, cos]))
@@ -1001,13 +1011,29 @@ impl DeepSeek41<'_> {
                     &mut self.gpu,
                     (self.model, [&q_b, &proj]),
                     inputs.start + range.start..inputs.start + range.end,
-                    &low[range.start * QUERY_RANK..range.end * QUERY_RANK],
+                    match &low {
+                        Some(v) => {
+                            IndexLow::Host(&v[range.start * QUERY_RANK..range.end * QUERY_RANK])
+                        }
+                        #[cfg(feature = "hip")]
+                        None => IndexLow::Resident {
+                            name: &qa,
+                            layer,
+                            epsilon: super::NORM_EPS,
+                        },
+                        #[cfg(not(feature = "hip"))]
+                        None => unreachable!(),
+                    },
                     &phases[range.clone()],
                     (out, plan.group(n, range)),
                 )
             },
         )?;
         if !projected {
+            let low = match low {
+                Some(v) => v,
+                None => host_low(self)?,
+            };
             let mut q = self.index_matrix(
                 layer,
                 "indexer.attn_q_b.weight",

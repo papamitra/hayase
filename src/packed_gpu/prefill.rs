@@ -1795,6 +1795,44 @@ impl PackedMatvec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP"]
+    fn index_low_norm_matches_host() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4096, 7680, 1280)?;
+        let mut v: Vec<f32> = (0..7680)
+            .map(|i| {
+                if i < 1280 {
+                    0.
+                } else {
+                    ((i * 37 % 123) as f32 - 60.) / 31.
+                }
+            })
+            .collect();
+        let w: Vec<f32> = (0..1280).map(|i| (i % 13) as f32 / 11.).collect();
+        let src = gpu.input.address;
+        let weights = gpu.output.address;
+        gpu.upload_activation(src, &v)?;
+        gpu.upload_activation(weights, &w)?;
+        gpu.launch("index RMS test", |_| unsafe {
+            ds_gpu_index_rms(src, weights, 1280, 1e-20, 6)
+        })?;
+        let mut actual = vec![0f32; v.len()];
+        gpu.download_bytes(src, actual.as_mut_ptr().cast(), v.len() * 4)?;
+        for row in v.chunks_exact_mut(1280) {
+            let scale = (row.iter().map(|x| x * x).sum::<f32>() / 1280. + 1e-20)
+                .sqrt()
+                .recip();
+            for (x, y) in row.iter_mut().zip(&w) {
+                *x *= y * scale;
+            }
+        }
+        for (x, y) in v.iter().zip(actual) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        Ok(())
+    }
+
     use crate::packed_gpu::{ds_gpu_download, ds_gpu_upload};
 
     #[cfg(feature = "hip")]
@@ -2233,7 +2271,7 @@ mod tests {
                     &mut gpu,
                     (&model, ["gate", "up"]),
                     1..1 + n,
-                    &low,
+                    IndexLow::Host(&low),
                     &phases,
                     (&mut actual, 517.into()),
                 )?);
@@ -3412,6 +3450,28 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum IndexLow<'a> {
+    Host(&'a [f32]),
+    #[cfg(feature = "hip")]
+    Resident {
+        name: &'a str,
+        layer: usize,
+        epsilon: f32,
+    },
+}
+
+#[cfg(feature = "hip")]
+unsafe extern "C" {
+    fn ds_gpu_index_rms(
+        values: *mut c_void,
+        weights: *const c_void,
+        width: u32,
+        epsilon: f32,
+        tokens: u32,
+    ) -> i32;
+}
+
 pub(crate) enum IndexInput<'a> {
     Host(&'a [f32]),
     Residual(Range<usize>),
@@ -3461,7 +3521,7 @@ impl PackedMatvec {
         model: &Gguf,
         names: [&str; 2],
         inputs: Range<usize>,
-        low: &[f32],
+        low: IndexLow<'_>,
         phases: &[[[f32; 2]; 32]],
     ) -> io::Result<bool> {
         let n = inputs.len();
@@ -3472,13 +3532,16 @@ impl PackedMatvec {
             || n > scratch.tokens
             || inputs.end > self.residual_rows()
             || phases.len() != n
-            || low.is_empty()
-            || !low.len().is_multiple_of(n)
             || scratch.dim < 4096
         {
             return Ok(false);
         }
-        let width = low.len() / n;
+        let width = match low {
+            IndexLow::Host(v) if !v.is_empty() && v.len().is_multiple_of(n) => v.len() / n,
+            IndexLow::Host(_) => return Ok(false),
+            #[cfg(feature = "hip")]
+            IndexLow::Resident { .. } => 1280,
+        };
         let dim = self.residual_width();
         for (name, cols, rows) in [(names[0], width, 4096), (names[1], dim, 32)] {
             let kind = model.tensor(name)?.kind;
@@ -3486,14 +3549,39 @@ impl PackedMatvec {
                 return Ok(false);
             }
         }
-        scratch
-            .input
-            .require("low-rank queries", size_of_val(low))?;
+        scratch.input.require("low-rank queries", n * width * 4)?;
         scratch.input.require("index weights", n * 32 * 4)?;
         scratch.output.require("index queries", n * 4096 * 4)?;
         let (temp, q) = (scratch.input.address, scratch.output.address);
         let hidden = self.residual_hidden(inputs.start);
-        self.upload_activation(temp, low)?;
+        match low {
+            IndexLow::Host(v) => self.upload_activation(temp, v)?,
+            #[cfg(feature = "hip")]
+            IndexLow::Resident {
+                name,
+                layer,
+                epsilon,
+            } => {
+                let Some(norms) = &self.query_norms else {
+                    return Ok(false);
+                };
+                if norms.width != width
+                    || dim != 5120
+                    || n > 6
+                    || !self.supports_index_projection(model.tensor(name)?.kind, dim, width)
+                {
+                    return Ok(false);
+                }
+                norms
+                    .weights
+                    .require("query norm weights", (layer + 1) * width * 4)?;
+                let norm = norms.weights.at(layer * width * 4);
+                self.launch_index_projection(model, name, (dim, width, n), hidden, temp)?;
+                self.launch("normalize index queries", |_| unsafe {
+                    ds_gpu_index_rms(temp, norm, width as u32, epsilon, n as u32)
+                })?;
+            }
+        }
         self.launch_index_projection(model, names[0], (width, 4096, n), temp, q)?;
         self.rotate_index_queries(phases)?;
         self.launch_index_projection(model, names[1], (dim, 32, n), hidden, temp)?;
