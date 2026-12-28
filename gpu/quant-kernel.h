@@ -566,6 +566,60 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
         hidden + uint64_t(blockIdx.y) * gridDim.x, columns, item.scale);
 }
 
+#if defined(__HIP__)
+// One lane visits the same position in both halves of every Q6_K block.
+// Keep the original per-lane FMA order across all verification positions.
+__device__ __forceinline__ float shared_q6_weight(const uint8_t* b, unsigned lane, unsigned half) {
+    const unsigned low = (b[half * 64 + lane % 64] >> (4 * (lane / 64))) & 15;
+    const unsigned high = (b[128 + half * 32 + lane % 32] >> (2 * (lane / 32))) & 3;
+    const auto bits = *reinterpret_cast<const uint16_t*>(b + 208);
+    return __half2float(__ushort_as_half(bits)) * int8_t(b[192 + half * 8 + lane / 16])
+        * (int(low | (high << 4)) - 32);
+}
+
+template <unsigned Tile>
+__global__ void shared_q6_gate(const uint8_t* gate, const uint8_t* up,
+    const float* input, float* output, const PrefillExpertUse* uses, unsigned columns) {
+    const unsigned lane = threadIdx.x;
+    const auto offset = uint64_t(blockIdx.x) * (columns / 256) * 210;
+    gate += offset;
+    up += offset;
+    float g[Tile]{}, u[Tile]{};
+    const float* x[Tile];
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i) x[i] = input + uint64_t(uses[i].token) * columns;
+    for (unsigned c = 0; c < columns; c += 256, gate += 210, up += 210) {
+#pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            const float a = shared_q6_weight(gate, lane, h);
+            const float b = shared_q6_weight(up, lane, h);
+#pragma unroll
+            for (unsigned i = 0; i < Tile; ++i) {
+                const float v = x[i][c + h * 128 + lane];
+                g[i] = fmaf(a, v, g[i]);
+                u[i] = fmaf(b, v, u[i]);
+            }
+        }
+    }
+    __shared__ float gp[Tile][Threads], upart[Tile][Threads];
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i) {
+        gp[i][lane] = g[i];
+        upart[i][lane] = u[i];
+    }
+    __syncthreads();
+    const unsigned l = lane % WaveLanes;
+#pragma unroll
+    for (unsigned i = lane / WaveLanes; i < Tile; i += WavesPerBlock) {
+        const auto reduce = [&](const float* v) {
+            return reduce_wave32((v[l] + v[l + 64]) + (v[l + 32] + v[l + 96]), l);
+        };
+        const float a = reduce(gp[i]), b = reduce(upart[i]);
+        if (!l) output[uint64_t(i) * gridDim.x + blockIdx.x] = expert_activation(a, b, uses[i].scale);
+    }
+}
+#endif
+
 // The shared expert keeps float activations. Reuse each decoded Q5_K weight
 // across positions without changing the 128-lane reduction order. The down
 // projection can fit two output rows in the same block.

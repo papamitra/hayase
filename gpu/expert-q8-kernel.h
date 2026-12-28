@@ -151,7 +151,7 @@ struct Iq2Selectors {
 static __device__ const Iq2Selectors iq2_selectors{};
 #endif
 
-template <unsigned Kind, bool WideGate = false, bool ShortTile = false>
+template <unsigned Kind, bool WideGate = false, bool ShortTile = false, bool HalfLoad = false>
 __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* block, unsigned group) {
     const unsigned chunk = group / 4;
     const unsigned slice = group % 4;
@@ -165,7 +165,7 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
         };
         return {pack(group * 8), pack(group * 8 + 4), mx_scale(block[0])};
     }
-    const float base = half_value(block);
+    const float base = HalfLoad ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(block))) : half_value(block);
     if constexpr (Kind == 8) {
         return {le(block + 2 + group * 8, 4), le(block + 6 + group * 8, 4), base};
     }
@@ -174,7 +174,9 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
     float scale = 0;
     if constexpr (Kind == 16) {
         const auto* codes = block + 2 + chunk * 8;
-        const unsigned aux = le(codes + 4, 4);
+        // IQ2_XXS blocks are 66 bytes apart. Only halfword alignment is guaranteed.
+        const auto* words = reinterpret_cast<const uint16_t*>(codes + 4);
+        const unsigned aux = HalfLoad ? (words[0] | (unsigned(words[1]) << 16)) : le(codes + 4, 4);
         grid = iq2xxs_grid[codes[slice]];
         const unsigned raw = (aux >> (7 * slice)) & 127;
         scale = base * (0.5f + (aux >> 28)) * 0.25f;
@@ -552,7 +554,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
         }
 #endif
 #if defined(__HIP__)
-        // IQ1_S Gate and Up have the same row stride. Share offsets, not weights.
+        // IQ1_S and IQ2_XXS Gate and Up have the same row stride. Share offsets, not weights.
         // Only use narrow offsets when the whole matrix fits within 4 GiB.
         unsigned offsets[Outputs];
         if constexpr (Narrow) {
@@ -571,8 +573,8 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             const auto* src = m < Outputs ? weights : up;
 #if defined(__HIP__)
             if constexpr (Narrow) {
-                static_assert(Kind == 19 && Tile <= 4 && !Expanded);
-                codes[m] = expert_weight_group<19, FusedGate, true>(
+                static_assert((Kind == 19 || Kind == 16) && Tile <= 4 && !Expanded);
+                codes[m] = expert_weight_group<Kind, FusedGate, true, Kind == 16 && (!FusedGate || Tile > 1)>(
                     src + offsets[m % Outputs], group % 32);
             } else
 #endif
@@ -598,7 +600,7 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             if constexpr (Staged) x = buffer[col % 2][i];
 #endif
 #if defined(__HIP__)
-            if constexpr (Kind == 19 && Tile <= 4 && Matrices % 2 == 0) {
+            if constexpr ((Kind == 19 || Kind == 16) && Tile <= 4 && Matrices % 2 == 0) {
                 // Interleave two independent rows without reordering either reduction.
                 const auto& z = x[group / 4];
                 const unsigned j = 2 * (group % 4);

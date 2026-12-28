@@ -1605,8 +1605,8 @@ static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block
     const unsigned outputs = down ? BatchRows<Kind, false> : BatchRows<Kind, true>;
     const dim3 grid((rows - 1) / (outputs * Q8Waves) + 1, count);
 #if defined(__HIP__)
-    if constexpr (Kind == 19) {
-        // Select the index width once per launch, outside the IQ1_S inner loop.
+    if constexpr (Kind == 19 || Kind == 16) {
+        // Select the index width once per launch, outside the IQ inner loop.
         if (uint64_t(rows) * (columns / Elements) <= UINT32_MAX / Bytes) {
             if (down)
                 batched_expert_q8<Kind, Elements, Bytes, false, Batch, true>
@@ -1705,6 +1705,17 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     unsigned rows, unsigned columns, unsigned tokens) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
+    if (kind == 14 && columns % 256 == 0 && tokens <= 6) {
+        switch (tokens) {
+        case 1: shared_q6_gate<1><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        case 2: shared_q6_gate<2><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        case 3: shared_q6_gate<3><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        case 4: shared_q6_gate<4><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        case 5: shared_q6_gate<5><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        case 6: shared_q6_gate<6><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
+        }
+        return RUNTIME(GetLastError)();
+    }
     // Share the decoded weights across a short verification window while
     // keeping the single-position reduction order.
     if (kind == 13 && columns % 256 == 0 && tokens >= 2 && tokens <= 6) {
