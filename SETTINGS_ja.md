@@ -72,7 +72,9 @@ GSQ=/path/to/gsq
   --dspark /path/to/dspark.gguf
 ```
 
-`--dspark` には1214用のQ2K-Q4K版か、同じ配布元の `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf` を指定できる。MXFP4版はメモリを多く使う。R9700で試す場合は `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` を追加すると、本体からドラフターへメモリを振り分けられる。
+UnslothのQ8_0版を使うには、`--dspark` に [`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf) のパスを指定する。固定行列はQ8_0、ルーターが選ぶexpertはMXFP4で、既定のQ2K-Q4K版より多くのメモリを使う。
+
+`--dspark` には1214用のQ2K-Q4K版と `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf` も指定できる。MXFP4版はメモリを多く使う。R9700で試す場合は `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` を追加すると、本体からドラフターへメモリを振り分けられる。
 
 - `--config auto` は先頭ファイル名が上の例と同じ場合に `configs/r9700-gsq.toml` を選ぶ。ファイル名を変えた場合は `--config configs/r9700-gsq.toml` を指定する。通常配置ではDSparkの閾値は0.30で、検証時にRAM経路を上位5件に絞る。
 - `configs/r9700-gsq-resident.toml` は本体の全expertをVRAMとRAMに常駐させる。各層の交換枠は最大32個。全expertが収まらず起動できない場合は `--resident-exchange-slots`（1〜384）の値を下げるか、`configs/r9700-gsq.toml` に切り替える。DSparkの閾値は0.30で、検証時にはRAM経路を上位4件に絞る。
@@ -101,4 +103,4 @@ Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransform
 
 R9700のDeepSeekでは3種類の重みすべてで内蔵のexpert頻度表 `builtin:hayase-1214` と1214用のQ2K-Q4K版DSparkを使った。UD-IQ2_XXSには `configs/r9700.toml`、GSQ-1.75の通常配置には `configs/r9700-gsq.toml` を指定した。UD-IQ1_Sは、現行の `configs/r9700-ud-iq1-s.toml` と同じ設定で採用前の試作版を測定した。平均KLはそれぞれ `adopt` の18問、計2,080位置で評価した。
 
-READMEのGSQのベンチマークではUnslothの1214用Q2K-Q4K DSparkを使った。入力処理の速度は32Kトークンの入力10件で測った。生成速度の測定には6ターンの合成会話を使った。途中でサーバーを再起動して計2回測定し、各回で1,920トークンを生成した。平均KLは `adopt` の18問、計2,080位置で評価した。この値から長文の精度は判断できない。
+READMEのGSQのベンチマークではLuceboxの1214用Q2K-Q4K DSparkを使った。入力処理の速度は32Kトークンの入力10件で測った。生成速度の測定には6ターンの合成会話を使った。途中でサーバーを再起動して計2回測定し、各回で1,920トークンを生成した。平均KLは `adopt` の18問、計2,080位置で評価した。この値から長文の精度は判断できない。

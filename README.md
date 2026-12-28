@@ -26,7 +26,7 @@ Keep these files together under their original names and start the server with t
 
 - All six [UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/UD-IQ2_XXS) shards
 - The official [tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/tokenizer.json) (`tokenizer.json`)
-- `DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf` from [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)
+- `DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf` from [Lucebox](https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF/blob/8b218357ba980f6f20a235683ab4084b402a58a3/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf)
 
 ```sh
 cargo run --locked --release --features hip,deepseek-recipe --bin hayase-server -- \

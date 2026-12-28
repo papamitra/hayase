@@ -72,7 +72,9 @@ GSQ=/path/to/gsq
   --dspark /path/to/dspark.gguf
 ```
 
-For `--dspark`, use the 1214 Q2K-Q4K draft or the accompanying `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`. The MXFP4 draft uses more memory. On the R9700, add `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` to shift memory from the target to the drafter.
+To use Unsloth’s Q8_0 draft, pass the path to [`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/blob/main/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf) with `--dspark`. Its Q8_0 projections and MXFP4 routed experts require more memory than the default Q2K-Q4K draft.
+
+`--dspark` also accepts the 1214 Q2K-Q4K draft and `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf`. The MXFP4 draft uses more memory. On the R9700, add `--vram-cache-mib 21824 --host-expert-cache-mib 100800 --dspark-host-cache-mib 6900` to shift memory from the target to the drafter.
 
 - `--config auto` selects `configs/r9700-gsq.toml` when the first shard has the filename shown above. If you rename it, pass `--config configs/r9700-gsq.toml` explicitly. This preset uses standard placement, a DSpark threshold of 0.30 and up to five host routes during verification.
 - `configs/r9700-gsq-resident.toml` keeps all main-model experts in VRAM and RAM. Each layer reserves up to 32 replaceable VRAM slots. If startup fails because the experts do not fit, lower `--resident-exchange-slots` (1–384) or switch to the default GSQ preset. DSpark uses a confidence threshold of 0.30 and keeps up to four host routes during verification.
@@ -101,4 +103,4 @@ Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to
 
 All R9700 DeepSeek runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq.toml`. UD-IQ1_S was measured on a prototype with the same settings as `configs/r9700-ud-iq1-s.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
 
-The GSQ benchmark used Unsloth’s 1214 Q2K-Q4K DSpark draft. We measured ten 32K prompts and two six-turn synthetic conversations (1,920 generated tokens each), restarting the server between conversations. Mean KL covers 2,080 positions across 18 `adopt` prompts. It does not measure long-context accuracy.
+The GSQ benchmark used Lucebox’s 1214 Q2K-Q4K DSpark draft. We measured ten 32K prompts and two six-turn synthetic conversations (1,920 generated tokens each), restarting the server between conversations. Mean KL covers 2,080 positions across 18 `adopt` prompts. It does not measure long-context accuracy.

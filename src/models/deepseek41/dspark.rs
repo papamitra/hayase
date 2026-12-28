@@ -254,7 +254,16 @@ impl DraftCheckpoint {
             upstream::normalize(&mut model)?;
         }
         use TensorType::{Bf16, F16, F32, MxFp4, Q2K, Q4K, Q8_0};
-        let projections: &[TensorType] = if upstream { &[Bf16] } else { &[Q4K, Q8_0] };
+        // The context projection selects the batch path for all DFlash KV stages.
+        let projections: &[TensorType] = if upstream {
+            match model.tensor(CONTEXT_PROJECTION)?.kind {
+                Q8_0 => &[Q8_0],
+                Bf16 => &[Bf16],
+                _ => return Err(invalid("expected BF16 or Q8_0 DFlash projections")),
+            }
+        } else {
+            &[Q4K, Q8_0]
+        };
         let experts: &[TensorType] = if upstream { &[MxFp4] } else { &[Q2K] };
         let mix: &[TensorType] = if upstream { &[F32] } else { &[F16] };
         let markov: &[TensorType] = if upstream { &[Bf16] } else { &[F16] };
