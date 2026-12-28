@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Mistral 5 Nano reuses long documents when only the question changes. On R9700 it can also park up to eight conversations in RAM, subject to available memory. Set `HAYASE_NC_PARK_MIB=0` to disable parking. Extra prompt boundaries can change rounding and generated text.
+- Mistral 5 Nano can retry malformed JSON arguments once before returning a single tool call. The retry shares the original token budget and never executes the tool.
+- Mistral 5 Nano exposes authenticated `GET /metrics` in Prometheus text format, including queue depth, prompt reuse, draft acceptance and timings. It reports numbers only.
 - Mistral 5 Nano now enables lookup by default on GB10 with MTP depth 2. It stays off by default on R9700. Set `HAYASE_NC_LOOKUP=0` to disable it, `1` or `2` for two candidates, or `12` for the GB10 default. The latter uses about 302 MiB of extra GPU memory and can speed up repetitive edits by proposing up to 12 tokens during greedy generation. Sampling uses at most two.
 - On GB10, Mistral 5 Nano processes attention projections in 256-token tiles to reduce prefill time for long prompts.
 - On GB10, Mistral 5 Nano now uses Q8 for shared experts and dense FFNs by default. This saves about 1.28 GiB of model memory and can change generated tokens. Set `HAYASE_NC_EXTRA_Q8=0` to disable this conversion. Disabling low-bit decoding also disables it unless explicitly requested.

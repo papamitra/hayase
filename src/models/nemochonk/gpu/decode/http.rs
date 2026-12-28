@@ -1,8 +1,9 @@
 //! One resident GPU session, owned by the launch thread. No request logging.
-#[cfg(feature = "nc-hip-server")]
+#[cfg(any(test, feature = "nc-hip-server"))]
 mod host_prefix;
 #[cfg(feature = "nc-hip-server")]
 use host_prefix::Checkpoints;
+mod metrics;
 mod sampling;
 use super::*;
 use crate::models::request_queue::RequestQueue;
@@ -18,6 +19,7 @@ use axum::{
 };
 use sampling::Sampler;
 use serde_json::{Value, json};
+use std::time::Instant;
 use std::{
     convert::Infallible,
     sync::{
@@ -30,6 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 const MODEL: &str = "hayase-nemochonk-nano-95b-a7b";
 
 struct Api {
+    metrics: metrics::Metrics,
     key: String,
     tokenizer: Tekken,
     worker: mpsc::Sender<Job>,
@@ -38,6 +41,9 @@ struct Api {
     edited: bool,
 }
 struct Job {
+    started: Instant,
+    queue_seconds: f64,
+    names: Vec<String>,
     ids: Vec<u32>,
     boundary: usize,
     limit: usize,
@@ -131,6 +137,39 @@ fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool, usize)> {
     Ok((ids, tools, boundary))
 }
 
+// A short question after a long user document is likely to change on
+// the next request. Cache only complete tokens and require an exact match.
+fn document_boundary(t: &Tekken, ids: &[u32], boundary: usize, history: &[u32]) -> usize {
+    if ids.last() != Some(&4) || ids.len() < boundary + 516 {
+        return 0;
+    }
+    let end = ids.len() - 1;
+    for i in (end - 129..end).rev() {
+        if ids[i] < 1000 {
+            return 0;
+        }
+        if t.token_bytes(ids[i]).is_ok_and(|b| b.ends_with(b"\n")) {
+            let split = i + 1;
+            if split >= boundary + 513
+                && end - split >= 3
+                && ids[boundary + 1..split].iter().all(|&id| id >= 1000)
+            {
+                return split;
+            }
+            break;
+        }
+    }
+    // On the second pass learn the actual split even without a newline.
+    let common = history.iter().zip(ids).take_while(|(x, y)| x == y).count();
+    if common >= boundary + 513
+        && (1..=128).contains(&end.saturating_sub(common))
+        && ids[boundary + 1..common].iter().all(|&id| id >= 1000)
+    {
+        common
+    } else {
+        0
+    }
+}
 fn authorized(api: &Api, headers: &HeaderMap) -> bool {
     headers
         .get("authorization")
@@ -162,6 +201,7 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     if req["model"] != MODEL {
         return error(StatusCode::NOT_FOUND, "Unknown NC model");
     }
+    let started = Instant::now();
     let settings = match sampling::parse(&req) {
         Ok(value) => value,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -183,6 +223,7 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     if limit == 0 {
         return error(StatusCode::BAD_REQUEST, "No output space");
     }
+    let queued = Instant::now();
     let permit = match api.queue.acquire().await {
         Ok(permit) => permit,
         Err(response) => return response,
@@ -195,6 +236,14 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         .unwrap_or_default()
         .as_secs();
     let job = Job {
+        started,
+        queue_seconds: queued.elapsed().as_secs_f64(),
+        names: req["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
+            .collect(),
         settings,
         ids,
         boundary,
@@ -304,6 +353,17 @@ impl Output {
         }
         Ok(None)
     }
+    fn can_retry(&self, code: &str, names: &[String], remaining: usize) -> bool {
+        matches!(code, "invalid_tool_json" | "invalid_tool_object")
+            && self.arguments
+            && remaining >= 64
+            && self.calls.len() == 1
+            && names
+                .iter()
+                .filter(|n| n.as_str() == self.calls[0].0.trim())
+                .count()
+                == 1
+    }
     fn tool_delta(&self, number: u64) -> std::result::Result<Value, &'static str> {
         let mut calls = vec![];
         for (i, (name, args)) in self.calls.iter().enumerate() {
@@ -333,6 +393,7 @@ const INTERVAL: usize = 8192;
 #[cfg(not(feature = "nc-hip-server"))]
 struct Prefix {
     valid: Vec<bool>,
+    document: usize,
     ids: Vec<u32>,
     capacity: usize,
     states: Vec<(Ptr, Buffer)>,
@@ -341,7 +402,7 @@ struct Prefix {
 #[cfg(not(feature = "nc-hip-server"))]
 impl Prefix {
     fn new(session: &Session, capacity: usize) -> Result<Self> {
-        let copies = 1 + capacity / INTERVAL;
+        let copies = 2 + capacity / INTERVAL;
         let mut states = Vec::new();
         let mut rows = Vec::new();
         let mut attention = |kv, keys| -> Result<()> {
@@ -371,6 +432,7 @@ impl Prefix {
             ids: Vec::new(),
             capacity,
             valid: vec![false; copies],
+            document: 0,
             states,
             rows,
         })
@@ -388,11 +450,17 @@ impl Prefix {
         (1..=common / INTERVAL)
             .rev()
             .find(|&i| self.valid[i])
-            .unwrap_or(0)
-            * INTERVAL
+            .map_or(0, |i| i * INTERVAL)
+            .max(if self.document <= common {
+                self.document
+            } else {
+                0
+            })
     }
     fn copy(&self, restore: bool, start: usize, len: usize) -> Result<()> {
-        let slot = if len % INTERVAL == 0 {
+        let slot = if len == self.document && len != 0 {
+            self.valid.len() - 1
+        } else if len % INTERVAL == 0 {
             len / INTERVAL
         } else {
             0
@@ -431,6 +499,9 @@ impl Prefix {
     fn save(&mut self, ids: &[u32]) -> Result<()> {
         let offset = self.ids.iter().zip(ids).take_while(|(a, b)| a == b).count();
         self.valid[1 + offset / INTERVAL..].fill(false);
+        if self.document > offset {
+            self.document = 0;
+        }
         self.ids.clear();
         self.copy(false, offset, ids.len())?;
         if ids.len() % INTERVAL == 0 {
@@ -444,12 +515,20 @@ impl Prefix {
         session: &mut Session,
         ids: &[u32],
         mut start: usize,
+        document: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         while start < ids.len() {
-            let end = ids.len().min((1 + start / INTERVAL) * INTERVAL);
+            let mut end = ids.len().min((1 + start / INTERVAL) * INTERVAL);
+            if start < document {
+                end = end.min(document);
+            }
             session.prompt_until(&ids[start..end], false, cancelled)?;
             self.save(&ids[..end])?;
+            if end == document && end % INTERVAL != 0 {
+                self.document = end;
+                self.copy(false, end, end)?;
+            }
             start = end;
         }
         Ok(())
@@ -459,6 +538,7 @@ impl Prefix {
 #[cfg(not(feature = "nc-hip-server"))]
 struct Checkpoints {
     system: Option<Prefix>,
+    document: usize,
     recent: Vec<Prefix>,
 }
 #[cfg(not(feature = "nc-hip-server"))]
@@ -472,7 +552,7 @@ impl Checkpoints {
                 if available
                     > (5usize << 30)
                         + n * 9 * (512 * 4 + KEY_ROW_BYTES)
-                        + (1 + n / INTERVAL) * (32 << 20)
+                        + (2 + n / INTERVAL) * (32 << 20)
                     && let Ok(slot) = Prefix::new(session, n)
                 {
                     return Some(slot);
@@ -485,7 +565,11 @@ impl Checkpoints {
         let recent = (0..2)
             .map_while(|_| allocate(session.model.context))
             .collect();
-        Self { system, recent }
+        Self {
+            system,
+            recent,
+            document: 0,
+        }
     }
     fn prepare(
         &mut self,
@@ -528,7 +612,7 @@ impl Checkpoints {
         if let Some(slot) = &mut self.system {
             let end = boundary.min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], start, &cancelled)?;
+                slot.extend(session, &ids[..end], start, 0, &cancelled)?;
                 start = end;
             }
         }
@@ -537,7 +621,7 @@ impl Checkpoints {
         if let Some(slot) = self.recent.get_mut(index) {
             let end = (ids.len() - 1).min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], start, &cancelled)?;
+                slot.extend(session, &ids[..end], start, self.document, &cancelled)?;
                 start = end;
             }
             self.recent[index..].rotate_left(1);
@@ -559,14 +643,19 @@ impl Session {
     }
     fn respond(
         &mut self,
-        t: &Tekken,
+        api: &Api,
         job: &Job,
         history: &mut Vec<u32>,
         prefix: &mut Checkpoints,
         sampler: &mut Sampler,
     ) -> Result<()> {
+        let t = &api.tokenizer;
         let input = job.ids.len();
+        let (accepted, proposed) = (self.accepted, self.proposed);
+        let prepare = Instant::now();
+        prefix.document = document_boundary(t, &job.ids, job.boundary, history);
         let cache = prefix.prepare(self, &job.ids, job.boundary, history, || job.tx.is_closed())?;
+        let prefill = prepare.elapsed().as_secs_f64();
         history.clear();
         history.extend_from_slice(&job.ids);
         let report = |code: &'static str| {
@@ -576,12 +665,14 @@ impl Session {
             code
         };
         let mut output = Output::default();
+        let mut first = None;
+        let mut reasoning = 0;
         let greedy = job.settings.is_greedy();
         if !greedy {
             sampler.start(job.settings, &job.ids)?;
         }
         let mut draw = |s: &Session, row, pos| sampler.draw(s, row, pos);
-        let n = self.generate_chat(
+        let mut n = self.generate_chat(
             job.limit,
             job.tools,
             if greedy { None } else { Some(&mut draw) },
@@ -589,6 +680,8 @@ impl Session {
                 if job.tx.is_closed() {
                     return Err("cancelled".into());
                 }
+                first.get_or_insert_with(Instant::now);
+                reasoning += usize::from(output.thinking && id >= 1000);
                 history.push(id);
                 let bytes = if id >= 1000 { t.token_bytes(id)? } else { &[] };
                 if let Some(delta) = output.push(id, bytes).map_err(report)? {
@@ -597,21 +690,92 @@ impl Session {
                 Ok(())
             },
         )?;
-        // Only the positions consumed by the target have valid state.
+        // Calls are buffered. Retry only one unambiguous, uncommitted
+        // call, never replay streamed prose, and share the original budget.
+        let mut delta = output.tool_delta(job.number);
+        if let Err(code) = delta.as_ref()
+            && output.can_retry(code, &job.names, job.limit - n)
+            && let Some(mark) = history[input..].iter().rposition(|&id| id == 32)
+            && !job.tx.is_closed()
+        {
+            // A bare call lacks Nano's assistant reasoning boundary. Restore
+            // the empty block only in the private retry, without resending it.
+            let bare = history[input] == 9;
+            let opening = t.encode(if output.calls[0].1.starts_with("{\n") {
+                "{"
+            } else {
+                "{\n"
+            })?;
+            let split = input + mark + 1;
+            let forced = opening.len() + 2 * usize::from(bare);
+            if forced < job.limit - n && split + forced < self.model.context {
+                history.truncate(split);
+                if bare {
+                    history.splice(input..input, [34, 35]);
+                }
+                history.extend_from_slice(&opening);
+                api.metrics.retries.fetch_add(1, Ordering::Relaxed);
+                prefix.prepare(self, history, job.boundary, &[], || job.tx.is_closed())?;
+                if !greedy {
+                    sampler.start(job.settings, history)?;
+                }
+                let mut args = Vec::new();
+                for id in &opening {
+                    args.extend_from_slice(t.token_bytes(*id)?);
+                }
+                let mut draw = |s: &Session, row, pos| sampler.draw(s, row, pos);
+                n += forced;
+                n += self.generate_chat(
+                    job.limit - n,
+                    true,
+                    if greedy { None } else { Some(&mut draw) },
+                    |id| {
+                        if job.tx.is_closed() {
+                            return Err("cancelled".into());
+                        }
+                        if id < 1000 {
+                            return Err(report("invalid_tool_json").into());
+                        }
+                        history.push(id);
+                        args.extend_from_slice(t.token_bytes(id)?);
+                        Ok(())
+                    },
+                )?;
+                output.calls[0].1 =
+                    String::from_utf8(args).map_err(|_| report("invalid_output_encoding"))?;
+                delta = output.tool_delta(job.number);
+            }
+        }
         history.truncate(self.pos as usize);
+        let finished = Instant::now();
+        let first = first.unwrap_or(finished);
         let finish = if n == job.limit {
             "length"
         } else if !output.calls.is_empty() {
-            job.tx
-                .blocking_send(output.tool_delta(job.number).map_err(report)?)?;
+            job.tx.blocking_send(delta.map_err(report)?)?;
             "tool_calls"
         } else {
             "stop"
         };
         job.tx.blocking_send(json!({"finish":finish,"usage":{
             "prompt_tokens":input,"completion_tokens":n,"total_tokens":input+n,
+            "completion_tokens_details":{"reasoning_tokens":reasoning},
             "prompt_tokens_details":{"cached_tokens":cache}
         }}))?;
+        api.metrics.record(metrics::Stats {
+            input,
+            cached: cache,
+            generated: n,
+            reasoning,
+            accepted: self.accepted - accepted,
+            proposed: self.proposed - proposed,
+            queue: job.queue_seconds,
+            prefill,
+            ttft: (first - job.started).as_secs_f64(),
+            decode: (finished - first).as_secs_f64(),
+            elapsed: (finished - job.started).as_secs_f64(),
+            ..Default::default()
+        });
         Ok(())
     }
 }
@@ -655,6 +819,7 @@ pub(super) fn serve(
     }
     let (worker, mut jobs) = mpsc::channel(1);
     let api = Arc::new(Api {
+        metrics: Default::default(),
         key: format!("Bearer {key}"),
         tokenizer,
         worker,
@@ -664,6 +829,7 @@ pub(super) fn serve(
     });
     let app = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics::get_metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route(
@@ -684,15 +850,10 @@ pub(super) fn serve(
     let mut prefix = Checkpoints::new(&session);
     while let Some(job) = jobs.blocking_recv() {
         if session
-            .respond(
-                &api.tokenizer,
-                &job,
-                &mut history,
-                &mut prefix,
-                &mut sampler,
-            )
+            .respond(&api, &job, &mut history, &mut prefix, &mut sampler)
             .is_err()
         {
+            api.metrics.failed.fetch_add(1, Ordering::Relaxed);
             history.clear();
         }
     }
@@ -700,12 +861,121 @@ pub(super) fn serve(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_only_a_single_unambiguous_call() {
+        let mut output = Output::default();
+        let names = ["example".to_string()];
+        for (id, b) in [(9, ""), (1001, "example"), (32, ""), (1002, "{bad")] {
+            assert!(output.push(id, b.as_bytes()).unwrap().is_none());
+        }
+        let code = output.tool_delta(1).unwrap_err();
+        assert!(output.can_retry(code, &names, 64));
+        assert!(!output.can_retry(code, &names, 63));
+        assert!(!output.can_retry(code, &[], 64));
+        assert!(!output.can_retry(code, &[names[0].clone(), names[0].clone()], 64));
+        output.calls[0].1 = "{}".into();
+        assert!(output.tool_delta(1).is_ok());
+        output.calls.push(Default::default());
+        assert!(!output.can_retry(code, &names, 64));
+    }
+    #[test]
+    #[ignore = "requires NC_MODEL"]
+    fn nc_document_reuse() -> Result<()> {
+        unsafe extern "C" {
+            fn nc_copy_logits(s: Ptr, host: *mut f32) -> i32;
+        }
+        let path = std::env::var_os("NC_MODEL").unwrap();
+        let root = Path::new(&path);
+        let t = Tekken::load(&root.join("tekken.json"))?;
+        let make = |question: &str| {
+            prompt(
+                &t,
+                &json!({"messages":[{"role":"user","content":format!("{}\n{question}", " test".repeat(1024))}]}),
+            )
+        };
+        let (a, _, boundary) = make("What is the total count?")?;
+        let (b, _, _) = make("Which item is most frequent?")?;
+        let doc = document_boundary(&t, &a, boundary, &[]);
+        assert!(doc > 1024 && doc == document_boundary(&t, &b, boundary, &[]));
+        let mut loader = Loader::open(root)?;
+        loader.context = SERVER_CONTEXT;
+        loader.depth = 2;
+        loader.bind(None)?;
+        let mut session = Session::new(loader, None)?;
+        session.graphs = Some([None, None]);
+        let mut cache = Checkpoints::new(&session);
+        let mut run = |c: &mut Checkpoints, ids: &[u32], expected| -> Result<_> {
+            c.document = document_boundary(&t, ids, boundary, &[]);
+            let now = Instant::now();
+            let hit = c.prepare(&mut session, ids, boundary, &[], || false)?;
+            let mut logits = vec![0f32; 262144];
+            ok(unsafe { nc_copy_logits(session.scratch.0, logits.as_mut_ptr()) })?;
+            eprintln!(
+                "document tokens={} hit={hit} ms={:.2}",
+                ids.len(),
+                now.elapsed().as_secs_f64() * 1000.
+            );
+            assert_eq!(hit, expected);
+            assert!(logits.iter().all(|x| x.is_finite()));
+            Ok(logits)
+        };
+        run(&mut cache, &a, 0)?;
+        let warm = run(&mut cache, &b, doc)?;
+        drop(cache);
+        let mut cache = Checkpoints::new(&session);
+        cache.document = doc;
+        assert_eq!(cache.prepare(&mut session, &b, boundary, &[], || false)?, 0);
+        let mut cold = vec![0f32; 262144];
+        ok(unsafe { nc_copy_logits(session.scratch.0, cold.as_mut_ptr()) })?;
+        assert!(warm == cold);
+        let (worker, _) = mpsc::channel(1);
+        let api = Api {
+            metrics: Default::default(),
+            key: String::new(),
+            tokenizer: t,
+            worker,
+            queue: RequestQueue::new(),
+            serial: AtomicU64::new(1),
+            edited: false,
+        };
+        let (tx, mut rx) = mpsc::channel(256);
+        let permit = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?;
+        let job = Job {
+            started: Instant::now(),
+            queue_seconds: 0.,
+            names: vec!["example".into()],
+            ids: b,
+            boundary,
+            limit: 128,
+            settings: sampling::parse(&json!({}))?,
+            tools: true,
+            number: 1,
+            tx,
+            _permit: permit,
+        };
+        let mut sampler = Sampler::new()?;
+        session.respond(&api, &job, &mut Vec::new(), &mut cache, &mut sampler)?;
+        let mut finished = false;
+        while let Ok(event) = rx.try_recv() {
+            assert!(event.get("error").is_none());
+            if let Some(usage) = event.get("usage") {
+                assert_eq!(
+                    usage["prompt_tokens_details"]["cached_tokens"],
+                    job.ids.len() - 1
+                );
+                finished = true;
+            }
+        }
+        assert!(finished);
+        Ok(())
+    }
     #[tokio::test]
     #[ignore = "requires NC_MODEL/tekken.json only"]
     async fn nc_chat_queue() {
         let root = std::env::var_os("NC_MODEL").unwrap();
         let (worker, mut jobs) = mpsc::channel(1);
         let api = Arc::new(Api {
+            metrics: Default::default(),
             key: "Bearer test".into(),
             tokenizer: Tekken::load(&Path::new(&root).join("tekken.json")).unwrap(),
             worker,
@@ -713,6 +983,26 @@ mod tests {
             serial: AtomicU64::new(1),
             edited: false,
         });
+        assert_eq!(
+            metrics::get_metrics(State(api.clone()), HeaderMap::new())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        assert_eq!(
+            metrics::get_metrics(State(api.clone()), headers)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let mut ids = vec![1001; 640];
+        ids.push(4);
+        let mut old = ids.clone();
+        old[600] = 1002;
+        assert_eq!(document_boundary(&api.tokenizer, &ids, 1, &old), 600);
+        assert_eq!(document_boundary(&api.tokenizer, &ids, 1, &ids), 0);
         let submit = |limit| {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", "Bearer test".parse().unwrap());

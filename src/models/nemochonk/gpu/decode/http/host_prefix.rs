@@ -1,6 +1,8 @@
 //! On a discrete GPU keep only recurrent state in RAM. The attention and
 //! index rows are append-only, so checkpoints belong to ONE live KV lineage.
 use super::*;
+#[path = "parking.rs"]
+mod parking;
 use crate::models::nemochonk::gpu::cudaMemcpy;
 
 // Preserve the 16K wide HIP prefill. A 256K context needs at most 16
@@ -51,11 +53,15 @@ pub(super) struct Checkpoints {
     ids: Vec<u32>,
     saved: Vec<Snapshot>,
     bytes: usize,
+    parking: parking::Parking,
+    pub(super) document: usize,
 }
 
 impl Checkpoints {
     pub(super) fn new(session: &Session) -> Self {
         Self {
+            parking: parking::Parking::new(),
+            document: 0,
             ids: Vec::new(),
             saved: Vec::new(),
             bytes: regions(session).map(|(_, size)| size).sum(),
@@ -111,6 +117,7 @@ impl Checkpoints {
         } else {
             0
         };
+        self.switch(session, ids, boundary, live)?;
         let start = self.rewind(ids, live);
         if start == 0 {
             session.reset_chat()?;
@@ -121,11 +128,15 @@ impl Checkpoints {
         let tail = ids.len() - 1;
         // Replace the previous unaligned tail instead of retaining one
         // snapshot per conversation turn.
-        self.saved
-            .retain(|s| s.end % INTERVAL == 0 || s.end == boundary || s.end == tail);
+        self.saved.retain(|s| {
+            s.end % INTERVAL == 0 || s.end == boundary || s.end == self.document || s.end == tail
+        });
         let mut pos = start;
         while pos < tail {
             let mut end = tail.min((pos / INTERVAL + 1) * INTERVAL);
+            if pos < self.document {
+                end = end.min(self.document);
+            }
             if pos < boundary {
                 end = end.min(boundary);
             }
@@ -153,6 +164,8 @@ mod tests {
                 .map(|end| Snapshot { end, data: vec![] })
                 .collect(),
             bytes: 0,
+            parking: Default::default(),
+            document: 0,
         }
     }
 
@@ -209,6 +222,14 @@ mod tests {
         let first = run(&mut cache, &ids, 0)?;
         let again = run(&mut cache, &ids, ids.len() - 1)?;
         assert!(first == again);
+        let mut other = ids.clone();
+        other[1] = 4321;
+        run(&mut cache, &other, 0)?;
+        assert!(first == run(&mut cache, &ids, ids.len() - 1)?);
+        cache.ids.clear();
+        cache.saved.clear();
+        cache.parking = Default::default();
+        run(&mut cache, &ids, 0)?;
         ids[INTERVAL + 5] = 4321;
         let restored = run(&mut cache, &ids, INTERVAL)?;
         cache.saved.clear();
