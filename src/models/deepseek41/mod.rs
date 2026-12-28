@@ -1041,8 +1041,6 @@ impl<'a> DeepSeek41<'a> {
             &layers,
             &capacities,
         )?;
-        #[cfg(feature = "hip")]
-        self.reserve_index_windows()?;
         Ok(self)
     }
 

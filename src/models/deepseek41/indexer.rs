@@ -873,10 +873,7 @@ impl DeepSeek41<'_> {
 
     #[cfg(feature = "hip")]
     pub(super) fn reserve_index_windows(&mut self) -> io::Result<()> {
-        if self.index.is_none()
-            || self.context <= 1024
-            || std::env::var("HAYASE_INDEX_WINDOW").as_deref() != Ok("1")
-        {
+        if self.index.is_none() || self.context <= 1024 {
             return Ok(());
         }
         for (bank, &layer) in SOURCES[..4].iter().enumerate() {

@@ -3,6 +3,8 @@
 use std::{collections::BTreeMap, ffi::OsString, fs, path::Path};
 use toml::{Table, Value};
 
+pub(super) const UD_IQ1_S_SHARD: &str = "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf";
+
 type Result<T> = std::result::Result<T, String>;
 type Settings = BTreeMap<&'static str, Value>;
 
@@ -406,12 +408,7 @@ pub(super) fn resolve_for(args: Vec<OsString>, server: bool) -> Result<Action> {
                         "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf",
                     )) {
                 "r9700-gsq.toml"
-            } else if cfg!(feature = "hip")
-                && shard
-                    == Some(std::ffi::OsStr::new(
-                        "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
-                    ))
-            {
+            } else if cfg!(feature = "hip") && shard == Some(std::ffi::OsStr::new(UD_IQ1_S_SHARD)) {
                 "r9700-ud-iq1-s.toml"
             } else {
                 machine_file()?

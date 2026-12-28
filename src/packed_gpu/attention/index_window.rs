@@ -36,7 +36,7 @@ impl IndexKeys {
         // Two norms, eight uncommitted pairs and four six-row projection buffers.
         let buf = Buffer::new((640 + 8192 + 4 * 6 * 512) * 4)?;
         gpu.upload_activation(buf.address, norms)?;
-        if gpu.index_rows.is_none() && std::env::var("HAYASE_INDEX_TOP").as_deref() == Ok("1") {
+        if gpu.index_rows.is_none() && std::env::var("HAYASE_INDEX_TOP").as_deref() != Ok("0") {
             gpu.index_rows = Some(Buffer::new(128 * (TOP + 2048) * 4)?);
         }
         self.window = Some(buf);
