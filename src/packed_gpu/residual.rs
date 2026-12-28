@@ -18,6 +18,20 @@ unsafe extern "C" {
         rank: u32,
         strength: f32,
     ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_project_and_prepare_residual(
+        weights: *const c_void,
+        streams: *const c_void,
+        previous: *const c_void,
+        parameters: *const c_void,
+        scratch: *mut c_void,
+        arrivals: *mut c_void,
+        hidden: *mut c_void,
+        coefficients: *mut c_void,
+        rows: u32,
+        norm_epsilon: f32,
+        mix_epsilon: f32,
+    ) -> i32;
     fn ds_gpu_prepare_residual(
         streams: *const c_void,
         previous: *const c_void,
@@ -66,6 +80,12 @@ pub(super) struct DeviceResidual {
 }
 
 impl DeviceResidual {
+    #[cfg(feature = "hip")]
+    fn arrivals(&self) -> *mut c_void {
+        self.scores
+            .at(self.rows * (COEFFICIENTS + 1) * size_of::<f32>())
+    }
+
     fn streams(&self, row: usize) -> *mut c_void {
         self.streams
             .at(row * STREAMS * self.width * size_of::<f32>())
@@ -138,7 +158,7 @@ impl PackedMatvec {
             parameters: Buffer::new(size_of_val(parameters))?,
             streams: Buffer::new(rows * columns * size_of::<f32>())?,
             hidden: Buffer::new(rows * width * size_of::<f32>())?,
-            scores: Buffer::new(rows * COEFFICIENTS * size_of::<f32>())?,
+            scores: self.residual_scores(rows, width)?,
             coefficients: Buffer::new(2 * rows * COEFFICIENTS * size_of::<f32>())?,
             removed_directions: None,
         };
@@ -146,6 +166,20 @@ impl PackedMatvec {
         self.reserve_router_window(rows)?;
         self.residual = Some(buffers);
         Ok(())
+    }
+
+    fn residual_scores(&mut self, rows: usize, width: usize) -> io::Result<Buffer> {
+        #[cfg(feature = "hip")]
+        if width == 5120 {
+            // Each row needs one extra sum. Keep the counters beyond both
+            // score layouts so ordinary projections cannot overwrite them.
+            let scores = Buffer::new(rows * (COEFFICIENTS + 2) * size_of::<f32>())?;
+            let counters = scores.at(rows * (COEFFICIENTS + 1) * size_of::<f32>());
+            self.upload_values(counters, &vec![0u32; rows])?;
+            return Ok(scores);
+        }
+        let _ = width;
+        Buffer::new(rows * COEFFICIENTS * size_of::<f32>())
     }
 
     pub(crate) fn residual_bytes(&self) -> usize {
@@ -394,6 +428,30 @@ impl PackedMatvec {
             // Attention and FFN alternate between the two coefficient buffers.
             let previous = state.coefficients(row, part ^ 1);
             let coefficients = state.coefficients(row, part);
+            #[cfg(feature = "hip")]
+            if (2..=6).contains(&step)
+                && width == 5120
+                && projection.weights.cast::<u16>().is_aligned()
+                && state.scores.bytes >= state.rows * (COEFFICIENTS + 2) * size_of::<f32>()
+            {
+                let arrivals = state.arrivals();
+                self.launch("project and prepare GPU residuals", |_| unsafe {
+                    ds_gpu_project_and_prepare_residual(
+                        projection.weights,
+                        streams,
+                        previous,
+                        parameters,
+                        scores,
+                        arrivals,
+                        hidden,
+                        coefficients,
+                        step as u32,
+                        norm_epsilon,
+                        mix_epsilon,
+                    )
+                })?;
+                continue;
+            }
             if step > 1 {
                 self.launch("project GPU residual rows", |_| unsafe {
                     ds_gpu_batched_bf16_matvec(
@@ -541,7 +599,7 @@ mod tests {
             parameters: buffer(2 * (WIDTH + COEFFICIENTS + SCALES))?,
             streams: buffer(ROWS * columns)?,
             hidden: buffer(ROWS * WIDTH)?,
-            scores: buffer(ROWS * COEFFICIENTS)?,
+            scores: gpu.residual_scores(ROWS, WIDTH)?,
             coefficients: buffer(2 * ROWS * COEFFICIENTS)?,
             removed_directions: None,
         });
@@ -594,7 +652,7 @@ mod tests {
             );
         }
 
-        let run = |gpu: &mut PackedMatvec, batch| -> io::Result<Vec<u32>> {
+        let run = |gpu: &mut PackedMatvec, batch: usize| -> io::Result<Vec<u32>> {
             for row in 0..ROWS {
                 let streams: Vec<f32> = (0..columns)
                     .map(|i| (((i * 23 + row * 37) % 107) as f32 - 53.0) / 32.0)
@@ -605,8 +663,10 @@ mod tests {
             let mut hidden = vec![0.0; WIDTH];
             let mut coefficients = [0.0f32; COEFFICIENTS];
             for part in 0..2 {
-                if batch {
-                    gpu.prepare_residuals(1..ROWS, part, 1e-6, 1e-6)?;
+                if batch > 1 {
+                    for start in (1..ROWS).step_by(batch) {
+                        gpu.prepare_residuals(start..(start + batch).min(ROWS), part, 1e-6, 1e-6)?;
+                    }
                 } else {
                     for row in 1..ROWS {
                         gpu.prepare_residual(row, part, 1e-6, 1e-6)?;
@@ -700,9 +760,15 @@ mod tests {
                 }
             }
         }
-        let individual = run(&mut gpu, false)?;
-        for (index, (left, right)) in individual.into_iter().zip(run(&mut gpu, true)?).enumerate() {
-            assert_eq!(left, right, "residual output element {index}");
+        let individual = run(&mut gpu, 1)?;
+        for batch in [ROWS, 2, 3, 4, 5, 6, 2] {
+            let actual = run(&mut gpu, batch)?;
+            for (index, (left, right)) in individual.iter().zip(actual.iter()).enumerate() {
+                assert_eq!(
+                    left, right,
+                    "batch {batch}, residual output element {index}"
+                );
+            }
         }
         Ok(())
     }

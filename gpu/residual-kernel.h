@@ -117,17 +117,8 @@ __global__ void collapse_residual(const float* streams, const float* weights, fl
     output[i] = value;
 }
 
-// Produce the sublayer input from the previous mix, and prepare the current mix
-// for the update that will arrive after the sublayer.
-__global__ void prepare_residual(const float* streams, const float* previous,
-    const float* parameters, const float* scores, float* hidden, float* coefficients,
-    unsigned width, float norm_epsilon, float mix_epsilon) {
-    const unsigned row_index = blockIdx.x;
-    streams += row_index * ResidualStreams * width;
-    previous += 2 * row_index * ResidualCoefficients;
-    scores += row_index * ResidualCoefficients;
-    hidden += row_index * width;
-    coefficients += 2 * row_index * ResidualCoefficients;
+__device__ __forceinline__ float normalize_residual(const float* streams, const float* previous,
+    const float* parameters, float* hidden, unsigned width, float norm_epsilon) {
     __shared__ float stream_squares[ResidualThreads], hidden_squares[ResidualThreads];
     const unsigned lane = threadIdx.x;
     float stream_sum = 0.0f, hidden_sum = 0.0f;
@@ -176,12 +167,17 @@ __global__ void prepare_residual(const float* streams, const float* previous,
     for (unsigned i = lane; i < width; i += ResidualThreads) {
         hidden[i] *= parameters[i] * hidden_inv;
     }
+    return stream_squares[0];
+}
 
+__device__ __forceinline__ void finish_residual_mix(const float* parameters, const float* scores,
+    float* coefficients, unsigned width, float stream_sum, float norm_epsilon, float mix_epsilon) {
+    const unsigned lane = threadIdx.x;
     if (lane >= ResidualStreams * ResidualStreams) return;
     const auto* base = parameters + width;
     const auto* scale = base + ResidualCoefficients;
     const float stream_inv =
-        1.0f / sqrtf(stream_squares[0] / (ResidualStreams * width) + norm_epsilon);
+        1.0f / sqrtf(stream_sum / (ResidualStreams * width) + norm_epsilon);
     const auto adjusted = [&](unsigned i, unsigned group) {
         return __fadd_rn(__fmul_rn(scores[i] * stream_inv, scale[group]), base[i]);
     };
@@ -224,6 +220,72 @@ __global__ void prepare_residual(const float* streams, const float* previous,
     }
     coefficients[2 * ResidualStreams + lane] = residual;
 }
+
+// Produce the sublayer input from the previous mix, and prepare the current mix
+// for the update that will arrive after the sublayer.
+__global__ void prepare_residual(const float* streams, const float* previous,
+    const float* parameters, const float* scores, float* hidden, float* coefficients,
+    unsigned width, float norm_epsilon, float mix_epsilon) {
+    const unsigned row_index = blockIdx.x;
+    streams += row_index * ResidualStreams * width;
+    previous += 2 * row_index * ResidualCoefficients;
+    scores += row_index * ResidualCoefficients;
+    hidden += row_index * width;
+    coefficients += 2 * row_index * ResidualCoefficients;
+    float sum = normalize_residual(streams, previous, parameters, hidden, width, norm_epsilon);
+    finish_residual_mix(parameters, scores, coefficients, width, sum, norm_epsilon, mix_epsilon);
+}
+
+#if defined(__HIP__)
+// One block normalizes the input while the other 24 compute independent scores.
+// Only lane zero of each block publishes a result. The last publisher acquires
+// all 25 results before handing them to its block. No block waits for another
+// block to be scheduled, even if the grid exceeds the resident block count.
+__global__ void project_and_prepare_residual(const uint16_t* weights, const float* streams,
+    const float* previous, const float* parameters, float* scratch, unsigned* arrivals,
+    float* hidden, float* coefficients, float norm_epsilon, float mix_epsilon) {
+    constexpr unsigned width = 5120, columns = ResidualStreams * width;
+    const unsigned row = blockIdx.y, score = blockIdx.x, lane = threadIdx.x;
+    streams += row * columns;
+    scratch += row * (ResidualCoefficients + 1);
+    if (score == ResidualCoefficients) {
+        float sum = normalize_residual(streams, previous + 2 * row * ResidualCoefficients,
+            parameters, hidden + row * width, width, norm_epsilon);
+        if (!lane) scratch[score] = sum;
+    } else {
+        // Match the 128 FMA chains and reduction tree of residual_scores<20>.
+        __shared__ float partial[Threads];
+        if (lane < Threads) {
+            float sum = 0;
+            const auto* w = weights + score * columns;
+#pragma unroll 20
+            for (unsigned i = lane; i < columns; i += Threads) {
+                float value = __uint_as_float(uint32_t(w[i]) << 16);
+                sum = fmaf(value, streams[i], sum);
+            }
+            partial[lane] = sum;
+        }
+        __syncthreads();
+        if (lane < WaveLanes) {
+            float sum = (partial[lane] + partial[lane + 64])
+                      + (partial[lane + 32] + partial[lane + 96]);
+            sum = reduce_wave32(sum, lane);
+            if (!lane) scratch[score] = sum;
+        }
+    }
+
+    __shared__ unsigned ticket;
+    if (!lane) {
+        ticket = __hip_atomic_fetch_add(arrivals + row, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (ticket != ResidualCoefficients) return;
+    // The next launch reuses this workspace on the same stream.
+    if (!lane) __hip_atomic_store(arrivals + row, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    finish_residual_mix(parameters, scratch, coefficients + 2 * row * ResidualCoefficients,
+        width, scratch[ResidualCoefficients], norm_epsilon, mix_epsilon);
+}
+#endif
 
 // A thread reads and updates the same feature in every stream.
 // https://arxiv.org/abs/2505.22758 (FlashFormer). Fuse just the

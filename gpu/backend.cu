@@ -57,6 +57,17 @@ extern "C" int ds_gpu_remove_projection_directions(float* values, const float* b
     return RUNTIME(GetLastError)();
 }
 
+#if defined(__HIP__)
+extern "C" int ds_gpu_project_and_prepare_residual(const uint16_t* weights, const float* streams,
+    const float* previous, const float* parameters, float* scratch, unsigned* arrivals,
+    float* hidden, float* coefficients, unsigned rows, float norm_epsilon, float mix_epsilon) {
+    project_and_prepare_residual<<<dim3(ResidualCoefficients + 1, rows), ResidualThreads>>>(
+        weights, streams, previous, parameters, scratch, arrivals, hidden, coefficients,
+        norm_epsilon, mix_epsilon);
+    return hipGetLastError();
+}
+#endif
+
 extern "C" int ds_gpu_prepare_residual(const float* streams, const float* previous,
                                       const float* parameters, const float* scores,
                                       float* hidden, float* coefficients, unsigned width, unsigned rows,
