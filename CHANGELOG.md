@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On R9700, DeepSeek V4.1 Flash 1214 now uses aligned 16-bit reads and shares address calculations between Gate and Up to speed up IQ1_S expert decoding. Existing GGUF files work without conversion.
 - DeepSeek V4.1 Flash 1214 on R9700 accepts Unsloth’s Q8_0 DSpark draft via `--dspark`. Q2K-Q4K remains the default.
 - Mistral 5 Nano reuses long documents when only the question changes. On R9700 it can also park up to eight conversations in RAM, subject to available memory. Set `HAYASE_NC_PARK_MIB=0` to disable parking. Extra prompt boundaries can change rounding and generated text.
 - Mistral 5 Nano can retry malformed JSON arguments once before returning a single tool call. The retry shares the original token budget and never executes the tool.

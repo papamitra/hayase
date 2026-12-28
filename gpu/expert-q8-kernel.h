@@ -218,15 +218,12 @@ __device__ __forceinline__ ExpertWeightGroup expert_weight_group(const uint8_t* 
     } else if constexpr (Kind == 19 || Kind == 29) {
         const auto [code, negative, factor] = iq1_group<Kind>(block, group);
 #if defined(__HIP__)
-        // Bias each scaled level (-8, 0, 8) by 128. Adding +/-1 to
-        // all four bytes cannot carry or borrow across byte boundaries.
-        const unsigned delta = negative ? -0x01010101u : 0x01010101u;
-        grid = iq1s_grid[code];
-        auto unpack = [delta](uint32_t levels) {
-            const unsigned scaled = (levels & 0x1f1f1f1fu) << 3;
-            return ((scaled ^ 0x80808080u) + delta) ^ 0x80808080u;
-        };
-        return {unpack(uint32_t(grid)), unpack(uint32_t(grid >> 32)), factor * 0.125f};
+        // Each selector byte picks 8 * level +/- 1, exactly as in the
+        // original integer dot product. The fourth table byte is unused.
+        const uint64_t idx = iq1s_grid[code].selectors;
+        const unsigned table = negative ? 0x0007fff7u : 0x000901f9u;
+        return {__builtin_amdgcn_perm(0, table, unsigned(idx)),
+                __builtin_amdgcn_perm(0, table, unsigned(idx >> 32)), factor * 0.125f};
 #else
         // Byte lookup inspired by Basalt's packed vector dots:
         // https://github.com/jesdga95/basalt/blob/16917ab4852388d97dd2fe8da85284fef3a2c7f4/src/kernels/cuda/iq_kernels_vecdot.cuh
@@ -530,7 +527,7 @@ __global__ void tiled_q2_down(const uint8_t* weights, const ExpertQ8Block* input
 #endif
 
 // Keep the lane assignment and FMA order identical with either layout.
-template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged>
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged, bool Narrow = false>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[Tile],
     unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count,
@@ -554,12 +551,31 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             if (col + 1 < columns / 256) stage.copy(buffer, col + 1);
         }
 #endif
+#if defined(__HIP__)
+        // IQ1_S Gate and Up have the same row stride. Share offsets, not weights.
+        // Only use narrow offsets when the whole matrix fits within 4 GiB.
+        unsigned offsets[Outputs];
+        if constexpr (Narrow) {
+#pragma unroll
+            for (unsigned j = 0; j < Outputs; ++j) {
+                const unsigned r = row + j < rows ? row + j : row;
+                offsets[j] = (r * (columns / 256) + group / 32) * Bytes;
+            }
+        }
+#endif
         ExpertWeightGroup codes[Matrices];
 #pragma unroll
         for (unsigned m = 0; m < Matrices; ++m) {
             const unsigned index = row + m % Outputs;
             const unsigned r = index < rows ? index : row;
             const auto* src = m < Outputs ? weights : up;
+#if defined(__HIP__)
+            if constexpr (Narrow) {
+                static_assert(Kind == 19 && Tile <= 4 && !Expanded);
+                codes[m] = expert_weight_group<19, FusedGate, true>(
+                    src + offsets[m % Outputs], group % 32);
+            } else
+#endif
             if constexpr (Expanded) {
                 codes[m] = reinterpret_cast<const ExpertWeightGroup*>(src)[r * (columns / 8) + group];
             } else {
@@ -580,6 +596,25 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
             const auto* x = inputs + uint64_t(use[i].token) * (columns / Q8Width);
 #if !defined(__HIP__)
             if constexpr (Staged) x = buffer[col % 2][i];
+#endif
+#if defined(__HIP__)
+            if constexpr (Kind == 19 && Tile <= 4 && Matrices % 2 == 0) {
+                // Interleave two independent rows without reordering either reduction.
+                const auto& z = x[group / 4];
+                const unsigned j = 2 * (group % 4);
+#pragma unroll
+                for (unsigned m = 0; m < Matrices; m += 2) {
+                    auto l = codes[m], r = codes[m + 1];
+                    float ls = l.scale * z.scale, rs = r.scale * z.scale;
+                    int ld = dot_four_bytes(l.low, z.values[j], 0);
+                    int rd = dot_four_bytes(r.low, z.values[j], 0);
+                    ld = dot_four_bytes(l.high, z.values[j + 1], ld);
+                    rd = dot_four_bytes(r.high, z.values[j + 1], rd);
+                    sums[m][i] = fmaf(float(ld), ls, sums[m][i]);
+                    sums[m + 1][i] = fmaf(float(rd), rs, sums[m + 1][i]);
+                }
+                continue;
+            }
 #endif
 #pragma unroll
             for (unsigned m = 0; m < Matrices; ++m)
@@ -745,7 +780,7 @@ constexpr unsigned BatchRows =
 #endif
     ShortIqRows<Kind, Gate>;
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch, bool Narrow = false>
 __global__ void batched_expert_q8(
 #if !defined(__HIP__)
     const __grid_constant__
@@ -770,7 +805,7 @@ __global__ void batched_expert_q8(
                 else use[i].token = slot;
             }
             if constexpr (Outputs > 1) {
-                iq_outputs<Kind, Bytes, FusedGate, 4, Outputs, false, false>(FusedGate ? pair.gate : pair.down,
+                iq_outputs<Kind, Bytes, FusedGate, 4, Outputs, false, false, Narrow>(FusedGate ? pair.gate : pair.down,
                     pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count, nullptr, 0, !FusedGate);
             } else {
                 apply_iq_rows<Kind, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
@@ -793,11 +828,11 @@ __global__ void batched_expert_q8(
         const auto* src = FusedGate ? pair.gate : pair.down;
         if (paired) {
             const PrefillExpertUse use[] = {a, b};
-            iq_outputs<Kind, Bytes, FusedGate, 2, Outputs, false, false>(src, pair.up,
+            iq_outputs<Kind, Bytes, FusedGate, 2, Outputs, false, false, Narrow>(src, pair.up,
                 inputs, output, use, rows, columns, row_id, lane, 2, nullptr, 0, !FusedGate);
         } else {
             const PrefillExpertUse use[] = {a};
-            iq_outputs<Kind, Bytes, FusedGate, 1, Outputs, false, false>(src, pair.up,
+            iq_outputs<Kind, Bytes, FusedGate, 1, Outputs, false, false, Narrow>(src, pair.up,
                 inputs, output, use, rows, columns, row_id, lane, 1, nullptr, 0, !FusedGate);
         }
     } else {

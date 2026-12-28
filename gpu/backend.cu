@@ -1604,6 +1604,20 @@ static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block
                                 float* output, unsigned rows, unsigned columns, bool down) {
     const unsigned outputs = down ? BatchRows<Kind, false> : BatchRows<Kind, true>;
     const dim3 grid((rows - 1) / (outputs * Q8Waves) + 1, count);
+#if defined(__HIP__)
+    if constexpr (Kind == 19) {
+        // Select the index width once per launch, outside the IQ1_S inner loop.
+        if (uint64_t(rows) * (columns / Elements) <= UINT32_MAX / Bytes) {
+            if (down)
+                batched_expert_q8<Kind, Elements, Bytes, false, Batch, true>
+                    <<<grid, Threads>>>(batch, input, output, rows, columns);
+            else
+                batched_expert_q8<Kind, Elements, Bytes, true, Batch, true>
+                    <<<grid, Threads>>>(batch, input, output, rows, columns);
+            return;
+        }
+    }
+#endif
     if (down)
         batched_expert_q8<Kind, Elements, Bytes, false><<<grid, Threads>>>(batch, input, output, rows, columns);
     else

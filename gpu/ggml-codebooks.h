@@ -506,7 +506,15 @@ static __device__ const uint32_t iq3xxs_grid[256] = {
 };
 
 #if defined(__HIP__)
-using Iq1Entry = uint64_t;
+// Select one byte per signed level with v_perm_b32. Keep the literals
+// unchanged for the host codebook generator.
+struct Iq1Entry {
+    uint64_t selectors = 0;
+    constexpr Iq1Entry(uint64_t levels) {
+        for (unsigned i = 0; i < 8; ++i)
+            selectors |= uint64_t(int8_t(levels >> (8 * i)) + 1) << (8 * i);
+    }
+};
 #else
 // Pack eight levels (-1, 0, 1) into selectors for two CUDA byte permutations.
 // The source literals remain the original GGML grid for the CPU and HIP.

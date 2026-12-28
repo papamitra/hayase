@@ -108,9 +108,17 @@ struct Iq1Group {
 template <unsigned Kind>
 __device__ __forceinline__ Iq1Group iq1_group(const uint8_t* b, unsigned group) {
     if constexpr (Kind == 19) {
+#if defined(__HIP__)
+        // IQ1_S has a 50-byte stride. Both fields stay halfword aligned.
+        const auto* words = reinterpret_cast<const uint16_t*>(b);
+        const unsigned high = words[17 + group / 4];
+        const float scale = __half2float(__ushort_as_half(words[0]));
+#else
         const unsigned high = le(b + 34 + 2 * (group / 4), 2);
+        const float scale = half_value(b);
+#endif
         return {b[2 + group] | (((high >> (3 * (group % 4))) & 7) << 8),
-                bool(high & 0x8000), half_value(b) * (2 * ((high >> 12) & 7) + 1)};
+                bool(high & 0x8000), scale * (2 * ((high >> 12) & 7) + 1)};
     } else {
         const unsigned a = le(b + 48, 4), c = le(b + 52, 4);
         const unsigned bits = ((a >> 12) & 15) | ((a >> 24) & 0xf0) |
@@ -201,7 +209,7 @@ __device__ float unpack(const uint8_t* b, unsigned i) {
     if constexpr (Kind == 19 || Kind == 29) {
         const auto [code, negative, scale] = iq1_group<Kind>(b, i / 8);
 #if defined(__HIP__)
-        const auto level = int8_t(iq1s_grid[code] >> (element * 8));
+        const int level = int((iq1s_grid[code].selectors >> (element * 8)) & 3) - 1;
 #else
         const int level = int((iq1s_grid[code].selectors >> (element * 4)) & 3) - 1;
 #endif
