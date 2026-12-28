@@ -330,6 +330,8 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
             float w;
             if constexpr (Kind == 8) {
                 w = unpack<8>(weights + (index / 32) * 34, index % 32);
+            } else if constexpr (Kind == 13) {
+                w = unpack<13>(weights + (index / 256) * 176, index % 256);
             } else if constexpr (Kind == 14) {
                 w = unpack<14>(weights + (index / 256) * 210, index % 256);
             } else if constexpr (sizeof(Weight) == 2) {

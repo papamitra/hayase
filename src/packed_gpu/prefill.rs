@@ -2131,11 +2131,15 @@ mod tests {
         for (kind, elements, bytes, scale) in [
             (TensorType::Q8_0, 32, 34, 0),
             (TensorType::Q6K, 256, 210, 208),
+            (TensorType::Q5K, 256, 176, 0),
         ] {
             let mut data: Vec<u8> = (0..ROWS * WIDTH / elements * bytes)
                 .map(|_| (next() >> 24) as u8)
                 .collect();
             for block in data.chunks_exact_mut(bytes) {
+                if kind == TensorType::Q5K {
+                    block[3] = 0x24;
+                }
                 block[scale + 1] = 0x20 + (next() % 16) as u8;
             }
             let weights = Buffer::new(data.len())?;
@@ -2153,7 +2157,7 @@ mod tests {
             }
             let mut expected = vec![0.0f32; ROWS * N];
             gpu.download(&mut expected)?;
-            for batch in [2, 4, 5, 8, 15, 16, N] {
+            for batch in [1, 2, 3, 4, 5, 6, 8, 15, 16, N] {
                 let mut actual = vec![f32::NAN; ROWS * N];
                 gpu.upload_activation(gpu.output.address, &actual)?;
                 check("project index test rows", unsafe {
@@ -3433,6 +3437,19 @@ impl PackedMatvec {
             .output
             .require("projected index queries", phases.len() * 4096 * 4)?;
         let (src, dst) = (scratch.input.address, scratch.output.address);
+        #[cfg(feature = "hip")]
+        if (1..=6).contains(&phases.len()) {
+            unsafe extern "C" {
+                fn ds_gpu_rotate_short_index(
+                    queries: *mut c_void,
+                    phases: *const f32,
+                    n: u32,
+                ) -> i32;
+            }
+            return self.launch("rotate short index queries", |_| unsafe {
+                ds_gpu_rotate_short_index(dst, phases.as_ptr().cast(), phases.len() as u32)
+            });
+        }
         self.upload_activation(src, phases.as_flattened().as_flattened())?;
         self.launch("rotate index queries", |_| unsafe {
             ds_gpu_rotate_index_queries(dst, src, phases.len() as u32)
@@ -3484,7 +3501,10 @@ impl PackedMatvec {
     }
 
     fn supports_index_projection(&self, kind: TensorType, columns: usize, rows: usize) -> bool {
-        matches!(kind, TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0)
+        (matches!(kind, TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0)
+            || (cfg!(feature = "hip")
+                && kind == TensorType::Q5K
+                && (columns, rows) == (5120, 1280)))
             && !self.uses_wave32(kind, columns as u32, rows as u32)
     }
 

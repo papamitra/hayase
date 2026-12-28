@@ -2348,7 +2348,8 @@ __global__ void score_long_index(const float* keys, const float* query,
 
 // One wave per index head. The final 64 features use the same rotary
 // pairs as full attention, with separately rounded multiplies.
-__global__ void rotate_index_queries(float2* queries, const RotaryPairs* phases) {
+template<class Phases>
+__global__ void rotate_index_queries(float2* queries, Phases phases) {
     const unsigned lane = threadIdx.x % 32;
     const unsigned head = blockIdx.x * 4 + threadIdx.x / 32;
     const unsigned offset = (blockIdx.y * 32 + head) * 64 + 32 + lane;
@@ -2368,6 +2369,22 @@ __global__ void rotate_index_queries(float2* queries, const RotaryPairs* phases)
                                            AttentionWidth - AttentionRotaryWidth + 2 * lane);
 #endif
 }
+
+#if defined(__HIP__)
+struct ShortIndexPhases {
+    RotaryPairs data[6];
+    __device__ const RotaryPairs& operator[](unsigned i) const { return data[i]; }
+};
+
+// Pass the original FP32 pairs with the launch. No separate blocking upload.
+extern "C" int ds_gpu_rotate_short_index(float* queries, const float* host, unsigned n) {
+    if (!n || n > 6) return hipErrorInvalidValue;
+    ShortIndexPhases phases{};
+    std::memcpy(phases.data, host, n * sizeof(RotaryPairs));
+    rotate_index_queries<<<dim3(8, n), 128>>>(reinterpret_cast<float2*>(queries), phases);
+    return hipGetLastError();
+}
+#endif
 
 extern "C" int ds_gpu_rotate_index_queries(float* queries, const float* phases, unsigned n) {
     if (!n || n > 65535) return RUNTIME(ErrorInvalidValue);
@@ -2426,6 +2443,11 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
     if (kind == 30)
         return ds_gpu_batched_bf16_matvec(weights, input, output, rows, columns, batch);
 #if defined(__HIP__)
+    if (kind == 13 && rows == 1280 && columns == 5120) {
+        const dim3 tiles(rows / 4, (batch + 3) / 4);
+        dense_projection_tile<4, 13><<<tiles, Threads>>>(weights, input, output, columns, batch);
+        return hipGetLastError();
+    }
     // Share each decoded weight across up to eight low-rank queries. Preserve
     // the original FP32 activations and each output's reduction order.
     if (rows == 1280 && columns == 5120 && batch >= 2 && (kind == 8 || kind == 14)) {
