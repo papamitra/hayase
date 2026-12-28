@@ -10,6 +10,7 @@ fn main() {
         "gpu/quant-kernel.h",
         "gpu/attention-kernel.h",
         "gpu/tiled-attention-kernel.h",
+        "gpu/index-window.h",
         "gpu/expert-q8-kernel.h",
         "gpu/dense-q8-kernel.h",
         "cuda/q8-tensor.cuh",

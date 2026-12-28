@@ -18,7 +18,8 @@ constexpr unsigned WeightStride = KeysPerTile + 2;
 
 struct AttentionSelection {
     unsigned rows[512];
-    __device__ unsigned operator()(unsigned i) const { return rows[i]; }
+    const unsigned* device;
+    __device__ unsigned operator()(unsigned i) const { return device ? device[i] : rows[i]; }
 };
 struct LinearSelection {
     __device__ unsigned operator()(unsigned i) const { return i; }
@@ -331,7 +332,7 @@ __global__ void score_query_pairs(float* partials, const float* query, const __h
     score_tile<4, true, AttentionThreads, true, true>(
         partials + i * FullTiles * heads * WeightStride, query + i * heads * AttentionWidth,
         raw + p.start * AttentionPairs, extra, heads, p.rows, p.total, p.forward, scale, p.slots,
-        prior.slots.rows, p.start - prior.start);
+        prior.slots.device ? prior.slots.device : prior.slots.rows, p.start - prior.start);
 }
 
 // For complete 640-key batches keep the softmax statistics and the sixteen
@@ -351,7 +352,7 @@ __global__ void merge_weighted_values(float* output, const float* stats, const f
     __shared__ unsigned offsets[AttentionMaxScores];
     for (unsigned i = tid; i < H * Width; i += T) data[i] = base[i];
     for (unsigned i = tid; i < AttentionMaxScores; i += T)
-        offsets[i] = i < p.rows ? i + p.start : p.slots.rows[i - p.rows];
+        offsets[i] = i < p.rows ? i + p.start : p.slots(i - p.rows);
     __syncthreads();
 
     // One wave per head. Only the maximum is parallel. Both sums keep

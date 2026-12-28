@@ -185,11 +185,11 @@ pub(super) struct PrefillScratch {
     loan_active: bool,
     slots: Buffer,
     scales: Buffer,
-    input: Buffer,
+    pub(super) input: Buffer,
     gate: Buffer,
     pub(super) up: Buffer,
     pub(super) contributions: Buffer,
-    output: Buffer,
+    pub(super) output: Buffer,
     tokens: usize,
     chunk: usize,
     dim: usize,
@@ -253,7 +253,7 @@ struct WorkBuffers {
 impl PrefillScratch {
     // Index scoring can run before the next MoE batch reclaims the tail.
     // Its output size depends on context length as well as query count.
-    fn index_scratch_bytes(&self) -> usize {
+    pub(super) fn index_scratch_bytes(&self) -> usize {
         #[cfg(feature = "hip")]
         if self.loan_active {
             return self.contributions.bytes / self.tokens * self.loan_rows.unwrap();
@@ -3596,7 +3596,7 @@ impl PackedMatvec {
             && !self.uses_wave32(kind, columns as u32, rows as u32)
     }
 
-    fn launch_index_projection(
+    pub(super) fn launch_index_projection(
         &mut self,
         model: &Gguf,
         name: &str,

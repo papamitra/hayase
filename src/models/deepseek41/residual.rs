@@ -294,10 +294,13 @@ impl DeepSeek41<'_> {
                         )
                     },
                 )?;
-                if batch
-                    && rows.len() > 1
+                // A single residual row may complete a pair left by verification.
+                // It needs the same journal logic but no persistent rollback list.
+                let single = tokens.len() == 1 && self.gpu.has_device_selection();
+                let mut single_journal = Vec::new();
+                if ((batch && rows.len() > 1) || single)
                     && (self.ratios[layer] == 1
-                        || (snapshots.is_some()
+                        || ((snapshots.is_some() || single)
                             && self.attention[layer].pending.is_some()
                                 == ((start + first) % 2 == 1)))
                     && super::indexer::source(layer)
@@ -312,7 +315,9 @@ impl DeepSeek41<'_> {
                                 start + first,
                                 first..first + rows.len(),
                                 |i| &rows[i][1].forward,
-                                snapshots.as_deref_mut(),
+                                snapshots
+                                    .as_deref_mut()
+                                    .or_else(|| single.then_some(&mut single_journal)),
                                 false,
                             )
                         },

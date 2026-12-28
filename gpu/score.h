@@ -12,7 +12,7 @@ __global__ void score_matrix(float* out, const float* query, const __half2* raw,
     for (unsigned j = 0; j < 2; j++) {
         const unsigned i = (tile + j) * 16 + col;
         keys[j] = i < p.rows ? raw + (p.start + i) * AttentionPairs
-                             : extra + p.slots.rows[i - p.rows] * AttentionPairs;
+                             : extra + p.slots(i - p.rows) * AttentionPairs;
     }
     Float8 acc[2][2]{};
 #pragma unroll 4

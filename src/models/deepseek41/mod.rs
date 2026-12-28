@@ -430,7 +430,13 @@ impl Mix {
     }
 }
 
-type CompressionPending = Option<(Vec<f32>, Vec<f32>)>;
+#[derive(Debug, Clone, PartialEq)]
+enum PendingPair {
+    Host((Vec<f32>, Vec<f32>)),
+    #[cfg(feature = "hip")]
+    Device(usize),
+}
+type CompressionPending = Option<PendingPair>;
 
 #[derive(Default)]
 struct AttentionState {
@@ -1035,6 +1041,8 @@ impl<'a> DeepSeek41<'a> {
             &layers,
             &capacities,
         )?;
+        #[cfg(feature = "hip")]
+        self.reserve_index_windows()?;
         Ok(self)
     }
 
@@ -1408,8 +1416,11 @@ impl<'a> DeepSeek41<'a> {
             (ratio == 2).then_some((gate.as_str(), HEAD_DIM)),
         )?;
         if ratio == 2 {
-            let Some((previous, gate)) = self.attention[layer].pending.take() else {
-                self.attention[layer].pending = Some((latent, score));
+            #[cfg(feature = "hip")]
+            self.restore_pending_pair(layer)?;
+            let Some(PendingPair::Host((previous, gate))) = self.attention[layer].pending.take()
+            else {
+                self.attention[layer].pending = Some(PendingPair::Host((latent, score)));
                 return Ok(());
             };
             for i in 0..HEAD_DIM {
@@ -1843,6 +1854,7 @@ impl DeviceCompression {
             position,
             compressed_rows: self.visible,
             new_compressed: self.appended.as_deref(),
+            device_selected: self.visible > 512 && self.selected.is_none(),
             selected: self.selected.as_deref(),
             forward,
             inverse,

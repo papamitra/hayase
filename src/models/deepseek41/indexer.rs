@@ -1,7 +1,7 @@
 //! DeepSeek V4.1 two-level compressed attention index.
 use super::{
-    CONTEXT, CompressionPending, DeepSeek41, QUERY_RANK, block, invalid, meta_array, rotary,
-    rotary_sin_cos,
+    CONTEXT, CompressionPending, DeepSeek41, PendingPair, QUERY_RANK, block, invalid, meta_array,
+    rotary, rotary_sin_cos,
 };
 use crate::{
     gguf::{Gguf, Value},
@@ -34,6 +34,9 @@ pub(super) fn source(layer: usize) -> bool {
 
 #[derive(Default)]
 struct Selection {
+    device: bool,
+    #[cfg(feature = "hip")]
+    device_blocks: bool,
     candidates: Vec<bool>,
     blocks: Vec<u32>,
     rows: Vec<u32>,
@@ -197,7 +200,33 @@ fn best(scores: &[f32], candidates: &[bool], limit: usize, rows: &mut Vec<u32>) 
 }
 
 impl Selection {
+    #[cfg(feature = "hip")]
+    fn restore_blocks(
+        &mut self,
+        gpu: &mut crate::packed_gpu::PackedMatvec,
+        pos: usize,
+    ) -> io::Result<()> {
+        if self.device_blocks {
+            let mut ids = [0; BLOCKS];
+            gpu.read_candidate_blocks(pos, &mut ids)?;
+            self.candidates = vec![false; (pos + 1).div_ceil(BLOCK)];
+            for &id in &ids {
+                self.candidates[id as usize] = true;
+            }
+            if pos + 1 > COMPACT_AFTER {
+                self.blocks = ids.to_vec();
+            }
+            self.device_blocks = false;
+        }
+        Ok(())
+    }
+
     fn update_visible(&mut self, layer: usize, position: usize, ratio: usize, scores: &[f32]) {
+        self.device = false;
+        #[cfg(feature = "hip")]
+        if layer == CANDIDATE {
+            self.device_blocks = false;
+        }
         let visible = (position + 1) / ratio;
         if visible > scores.len() {
             // Compact rows follow the original time order. Discard any padding
@@ -477,6 +506,10 @@ impl DeepSeek41<'_> {
 
             let bank = self.bank(layer);
             let index = self.index.as_mut().unwrap();
+            #[cfg(feature = "hip")]
+            if layer > CANDIDATE {
+                index.slots[slot].restore_blocks(&mut self.gpu, position)?;
+            }
             let blocks = if layer > CANDIDATE && visible > COMPACT_AFTER {
                 &index.slots[slot].blocks[..]
             } else {
@@ -488,7 +521,8 @@ impl DeepSeek41<'_> {
             index.slots[slot].update_visible(layer, visible - 1, 1, &scores);
             index.refine(layer, position, 1);
         }
-        Ok(Some(self.index.as_ref().unwrap().slots[slot].rows.clone()))
+        let selection = &self.index.as_ref().unwrap().slots[slot];
+        Ok((!selection.device).then(|| selection.rows.clone()))
     }
 }
 
@@ -779,9 +813,9 @@ fn journal_pairs(
         .zip(gates.chunks_exact(HEAD_DIM))
         .enumerate()
     {
-        snapshots.push((i % 2 == offset).then(|| (v.to_vec(), g.to_vec())));
+        snapshots.push((i % 2 == offset).then(|| PendingPair::Host((v.to_vec(), g.to_vec()))));
     }
-    if let Some((v, g)) = pending.take() {
+    if let Some(PendingPair::Host((v, g))) = pending.take() {
         values.splice(..0, v);
         gates.splice(..0, g);
     }
@@ -794,7 +828,7 @@ fn paired_draft_can_roll_back_at_each_boundary() {
     let pair = |i: usize| (vec![i as f32; HEAD_DIM], vec![-(i as f32); HEAD_DIM]);
     for start in [512, 513] {
         for count in 2..=6 {
-            let mut pending = (start % 2 != 0).then(|| pair(start - 1));
+            let mut pending = (start % 2 != 0).then(|| PendingPair::Host(pair(start - 1)));
             let mut snapshots = vec![pending.clone()];
             let (mut values, mut gates) = (Vec::new(), Vec::new());
             for i in start..start + count {
@@ -809,7 +843,7 @@ fn paired_draft_can_roll_back_at_each_boundary() {
             for (n, snapshot) in snapshots.iter().enumerate() {
                 assert_eq!(
                     *snapshot,
-                    ((start + n) % 2 != 0).then(|| pair(start + n - 1))
+                    ((start + n) % 2 != 0).then(|| PendingPair::Host(pair(start + n - 1)))
                 );
             }
             assert_eq!(pending, snapshots[count]);
@@ -837,6 +871,31 @@ impl DeepSeek41<'_> {
             .index_projection(self.model, &block(layer, role), x, cols, rows)
     }
 
+    #[cfg(feature = "hip")]
+    pub(super) fn reserve_index_windows(&mut self) -> io::Result<()> {
+        if self.index.is_none()
+            || self.context <= 1024
+            || std::env::var("HAYASE_INDEX_WINDOW").as_deref() != Ok("1")
+        {
+            return Ok(());
+        }
+        for (bank, &layer) in SOURCES[..4].iter().enumerate() {
+            let mut norms = self.vector(&block(layer, "attn_compressor_norm.weight"), 512)?;
+            norms.extend(self.vector(&block(layer, "indexer.k_norm.weight"), 128)?);
+            self.index.as_mut().unwrap().keys[bank].reserve_window(&mut self.gpu, &norms)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "hip")]
+    pub(super) fn restore_pending_pair(&mut self, layer: usize) -> io::Result<()> {
+        if let Some(PendingPair::Device(pos)) = self.attention[layer].pending {
+            let pair = self.index.as_ref().unwrap().keys[self.bank(layer)]
+                .pending_pair(&mut self.gpu, pos)?;
+            self.attention[layer].pending = Some(PendingPair::Host(pair));
+        }
+        Ok(())
+    }
+
     fn compress_batch<'a>(
         &mut self,
         layer: usize,
@@ -847,6 +906,60 @@ impl DeepSeek41<'_> {
         snapshots: Option<&mut Vec<CompressionPending>>,
     ) -> io::Result<Vec<Vec<f32>>> {
         use super::{DIM, HEAD_DIM, apply_rms, sigmoid};
+        #[cfg(feature = "hip")]
+        if (ratio == 1 || snapshots.is_some())
+            && (1..=6).contains(&inputs.len())
+            && self.index.as_ref().unwrap().clusters.is_none()
+            && self.index.as_ref().unwrap().keys[self.bank(layer)].has_window()
+        {
+            let bank = &self.index.as_ref().unwrap().keys[self.bank(layer)];
+            if let Some(PendingPair::Host((v, g))) = &self.attention[layer].pending {
+                bank.seed_pending(&mut self.gpu, start - 1, v, g)?;
+            }
+            let offset = start % ratio;
+            let count = (inputs.len() + offset) / ratio;
+            let phases: Vec<_> = (0..count)
+                .map(|i| {
+                    let prev;
+                    let p = if i == 0 && offset != 0 {
+                        prev = rotary_sin_cos(start - offset, true, false);
+                        &prev
+                    } else {
+                        phase(i * ratio - offset)
+                    };
+                    p.map(|(s, c)| [s, c])
+                })
+                .collect();
+            if bank.compress_window(
+                &mut self.gpu,
+                self.model,
+                layer,
+                [
+                    &block(layer, "attn_compressor_kv.weight"),
+                    &block(layer, "attn_compressor_gate.weight"),
+                    &block(layer, "indexer.attn_k.weight"),
+                ],
+                inputs.clone(),
+                start,
+                ratio,
+                &phases,
+                super::NORM_EPS,
+            )? {
+                if ratio == 2 {
+                    let journal = snapshots.unwrap();
+                    for pos in start..start + inputs.len() {
+                        journal.push((pos % 2 == 0).then_some(PendingPair::Device(pos)));
+                    }
+                    self.attention[layer].pending = journal.last().unwrap().clone();
+                }
+                self.attention[layer]
+                    .compressed
+                    .resize_with((start + inputs.len()) / ratio, Vec::new);
+                return Ok(Vec::new());
+            }
+        }
+        #[cfg(feature = "hip")]
+        self.restore_pending_pair(layer)?;
         let mut latent = self.index_matrix(
             layer,
             "attn_compressor_kv.weight",
@@ -967,6 +1080,54 @@ impl DeepSeek41<'_> {
             .collect();
         let index = self.index.as_mut().unwrap();
         let n = inputs.len();
+        #[cfg(feature = "hip")]
+        let long = start >= BLOCKS * BLOCK;
+        #[cfg(feature = "hip")]
+        let compact = long && layer > CANDIDATE;
+        #[cfg(feature = "hip")]
+        if n <= 6
+            && (layer < CANDIDATE
+                || start + n <= BLOCKS * BLOCK
+                || (long && start % 128 + n <= 128))
+            && (!compact
+                || (start..start + n).all(|pos| index.slots[pos % index.slots.len()].device_blocks))
+            && index.clusters.is_none()
+            && index.keys[bank].select_window(
+                &mut self.gpu,
+                self.model,
+                [
+                    &qa,
+                    &block(layer, "indexer.attn_q_b.weight"),
+                    &block(layer, "indexer.proj.weight"),
+                ],
+                inputs.clone(),
+                layer,
+                long && layer == CANDIDATE,
+                compact,
+                start,
+                ratio,
+                &phases,
+                super::NORM_EPS,
+            )?
+        {
+            let len = index.slots.len();
+            for pos in start..start + n {
+                let slot = &mut index.slots[pos % len];
+                slot.device = true;
+                slot.device_blocks = long && layer >= CANDIDATE;
+                slot.rows.clear();
+                slot.blocks.clear();
+                slot.candidates.clear();
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "hip")]
+        if layer > CANDIDATE && start + n > BLOCKS * BLOCK && n <= 6 {
+            let len = index.slots.len();
+            for pos in start..start + n {
+                index.slots[pos % len].restore_blocks(&mut self.gpu, pos)?;
+            }
+        }
         let mut blocks = Vec::new();
         if layer > CANDIDATE && start >= COMPACT_AFTER {
             let width = if index.clusters.is_some() {
@@ -1115,8 +1276,9 @@ impl DeepSeek41<'_> {
         let mut result = Vec::with_capacity(rows);
         for pos in start..start + rows {
             let visible = (pos + 1) / ratio;
-            let selected = (!kv_only && visible > TOP)
-                .then(|| index.slots[pos % index.slots.len()].rows.clone());
+            let selected =
+                (!kv_only && visible > TOP && !index.slots[pos % index.slots.len()].device)
+                    .then(|| index.slots[pos % index.slots.len()].rows.clone());
             let appended = if (pos + 1).is_multiple_of(ratio) {
                 latents.next()
             } else {

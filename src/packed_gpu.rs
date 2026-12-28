@@ -533,6 +533,7 @@ pub struct PackedMatvec {
     routed: Option<RoutedWeights>,
     expert: Option<ExpertScratch>,
     router: Option<RouterScratch>,
+    index_rows: Option<Buffer>,
     query_norms: Option<QueryNorms>,
     #[cfg(feature = "cuda")]
     compact: Option<compact::Compact>,
@@ -606,6 +607,7 @@ impl PackedMatvec {
             routed: None,
             expert: None,
             router: None,
+            index_rows: None,
             query_norms: None,
             #[cfg(feature = "cuda")]
             compact: None,

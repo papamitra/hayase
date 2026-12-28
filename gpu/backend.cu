@@ -814,6 +814,7 @@ struct QueryWindow {
     const float* forward;
     const float* inverse;
     const unsigned* selected;
+    const unsigned* device;
     unsigned start, rows, compressed;
 };
 
@@ -842,7 +843,8 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
         p.total = w.rows + w.compressed;
         std::memcpy(p.forward.val, w.forward, sizeof(p.forward.val));
         std::memcpy(results.inverse[i].val, w.inverse, sizeof(results.inverse[i].val));
-        if (w.selected) std::memcpy(p.slots.rows, w.selected, w.compressed * sizeof(unsigned));
+        if (w.device) p.slots.device = w.device;
+        else if (w.selected) std::memcpy(p.slots.rows, w.selected, w.compressed * sizeof(unsigned));
         else for (unsigned j = 0; j < w.compressed; ++j) p.slots.rows[j] = j;
         results.tiles[i] = (p.total + KeysPerTile - 1) / KeysPerTile;
         if (tiles < results.tiles[i]) tiles = results.tiles[i];
@@ -910,7 +912,7 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
 extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const void* values,
     const void* compressed_values, const float* sinks, float* scratch, unsigned heads,
     unsigned rows, unsigned compressed, const float* forward, const float* inverse, float root_width,
-    const unsigned* selected, bool matrix) {
+    const unsigned* selected, bool device_selected, bool matrix) {
     if (!heads || heads % HeadsPerTile || !rows || rows > AttentionMaxRows || compressed > AttentionMaxRows
         || rows + compressed > AttentionMaxScores || values == nullptr
         || (compressed && compressed_values == nullptr) || scratch == nullptr)
@@ -946,7 +948,8 @@ extern "C" int ds_gpu_attention_tiled(float* output, const float* query, const v
     if (selected) {
         if (compressed > 512) return RUNTIME(ErrorInvalidValue);
         AttentionSelection selection{};
-        std::memcpy(selection.rows, selected, compressed * sizeof(unsigned));
+        if (device_selected) selection.device = selected;
+        else std::memcpy(selection.rows, selected, compressed * sizeof(unsigned));
         launch(selection);
     } else {
         launch(LinearSelection{});
@@ -2391,6 +2394,8 @@ extern "C" int ds_gpu_rotate_short_index(float* queries, const float* host, unsi
     rotate_index_queries<<<dim3(8, n), 128>>>(reinterpret_cast<float2*>(queries), phases);
     return hipGetLastError();
 }
+
+#include "index-window.h"
 #endif
 
 extern "C" int ds_gpu_rotate_index_queries(float* queries, const float* phases, unsigned n) {

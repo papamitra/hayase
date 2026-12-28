@@ -14,6 +14,7 @@ struct QueryWindow {
     forward: *const f32,
     inverse: *const f32,
     selected: *const u32,
+    device: *const u32,
     start: u32,
     rows: u32,
     compressed: u32,
@@ -465,7 +466,12 @@ impl PackedMatvec {
             *window = QueryWindow {
                 forward: step.forward.as_ptr().cast(),
                 inverse: step.inverse.as_ptr().cast(),
-                selected: if step.compressed_rows == 0 {
+                device: if step.device_selected {
+                    self.index_row(step.position)?.cast()
+                } else {
+                    std::ptr::null()
+                },
+                selected: if step.device_selected || step.compressed_rows == 0 {
                     std::ptr::null()
                 } else {
                     step.selection()?
@@ -874,6 +880,7 @@ mod tests {
             *w = QueryWindow {
                 forward: phases[i].as_ptr().cast(),
                 inverse: phases[B - 1 - i].as_ptr().cast(),
+                device: std::ptr::null(),
                 selected: if i < 4 {
                     std::ptr::null()
                 } else {
@@ -898,6 +905,7 @@ mod tests {
                     w.inverse,
                     root,
                     w.selected,
+                    false,
                     false,
                 )
             })?;

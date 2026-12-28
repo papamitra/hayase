@@ -7,6 +7,8 @@ use super::{
     ds_gpu_pack_dense_q8, ds_gpu_rms_norm, ds_gpu_rms_pack_dense_q8, ds_gpu_two_input_dense_q8,
 };
 
+#[cfg(feature = "hip")]
+mod index_window;
 mod tensor;
 
 const WIDTH: usize = 512;
@@ -119,6 +121,7 @@ unsafe extern "C" {
         inverse: *const f32,
         sqrt_width: f32,
         selected: *const u32,
+        device: bool,
         wmma: bool,
     ) -> i32;
 }
@@ -146,6 +149,7 @@ pub(crate) struct AttentionStep<'a> {
     pub(crate) layer: usize,
     pub(crate) position: usize,
     pub(crate) compressed_rows: usize,
+    pub(crate) device_selected: bool,
     pub(crate) selected: Option<&'a [u32]>,
     pub(crate) new_compressed: Option<&'a [f32]>,
     pub(crate) forward: &'a [[f32; 2]; ROTARY_PAIRS],
@@ -173,6 +177,7 @@ fn block_step(layer: usize, position: usize, phases: &DeviceRotaryPhases) -> Att
         position,
         compressed_rows: 0,
         selected: None,
+        device_selected: false,
         new_compressed: None,
         forward: &phases.0,
         inverse: &phases.1,
@@ -523,6 +528,7 @@ impl PackedMatvec {
             position: start,
             compressed_rows: 0,
             selected: None,
+            device_selected: false,
             new_compressed: None,
             forward: first,
             inverse: first,
@@ -934,7 +940,19 @@ impl PackedMatvec {
         } as u32;
         let mut direct = std::ptr::null();
         let [extra_keys, extra_values] = if count > 0 && work.shape.rows > TOP {
-            let selected = step.selection()?;
+            let mut host = [0u32; TOP];
+            let selected = if step.device_selected && !work.tile_partials.is_null() {
+                self.index_row(step.position)?.cast::<u32>().cast_const()
+            } else if step.device_selected {
+                self.download_bytes(
+                    self.index_row(step.position)?,
+                    host.as_mut_ptr().cast(),
+                    TOP * 4,
+                )?;
+                host.as_ptr()
+            } else {
+                step.selection()?
+            };
             let bank = self
                 .attention
                 .as_ref()
@@ -979,6 +997,7 @@ impl PackedMatvec {
                     step.inverse.as_ptr().cast(),
                     (WIDTH as f32).sqrt(),
                     direct,
+                    step.device_selected,
                     gpu.wmma_attention,
                 )
             })?;
@@ -1410,6 +1429,8 @@ impl From<usize> for IndexRows<'_> {
 
 /// Storage for 32-head sparse routing independent of the attention projections.
 pub(crate) struct IndexKeys {
+    #[cfg(feature = "hip")]
+    window: Option<Buffer>,
     half: bool,
     keys: Buffer,
     scores: Buffer,
@@ -1418,6 +1439,8 @@ impl IndexKeys {
     pub(crate) fn reserve(rows: usize, half: bool) -> io::Result<Self> {
         Ok(Self {
             half,
+            #[cfg(feature = "hip")]
+            window: None,
             keys: Buffer::new(rows * 128 * if half { 2 } else { 4 })?,
             scores: Buffer::new(rows * 4)?,
         })
@@ -1853,6 +1876,7 @@ mod tests {
                             phases.as_ptr().cast(),
                             (WIDTH as f32).sqrt(),
                             ids,
+                            false,
                             wmma,
                         )
                     })?;
@@ -2005,6 +2029,7 @@ mod tests {
             position: CAPACITY - 1,
             compressed_rows: CAPACITY,
             selected: None,
+            device_selected: false,
             new_compressed: None,
             forward: &phases,
             inverse: &phases,
@@ -2276,5 +2301,19 @@ impl PackedMatvec {
         super::check("clear upper local KV", unsafe {
             ds_gpu_zero(raw.buffer.at(offset), raw.buffer.bytes - offset)
         })
+    }
+}
+
+impl PackedMatvec {
+    pub(crate) fn has_device_selection(&self) -> bool {
+        self.index_rows.is_some()
+    }
+
+    fn index_row(&self, pos: usize) -> io::Result<*mut c_void> {
+        Ok(self
+            .index_rows
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing GPU index rows"))?
+            .at(pos % 128 * TOP * 4))
     }
 }
