@@ -168,6 +168,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.fp16_kv", "fp16-kv", Toggle),
     ("gpu.paired_attention", "paired-gpu-attention", OFF),
     ("gpu.tensor_core_prefill", "tensor-core-prefill", OFF),
+    ("gpu.k_tensor_prefill", "k-tensor-prefill", OFF),
     ("gpu.tiled_attention", "tiled-gpu-attention", OFF),
     ("gpu.residual", "gpu-residual", OFF),
     ("gpu.residual_prefill", "gpu-residual-prefill", OFF),

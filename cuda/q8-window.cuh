@@ -215,24 +215,26 @@ template<unsigned Tile>
 __global__ void q5_window(const uint8_t* weights, const float* input, float* output,
                           unsigned rows, unsigned columns, unsigned tokens) {
     const unsigned lane = threadIdx.x % 32;
-    const unsigned row = blockIdx.x * WavesPerBlock + threadIdx.x / 32;
+    const unsigned row = 2 * (blockIdx.x * WavesPerBlock + threadIdx.x / 32);
+    if (row >= rows) return;
     const unsigned first = blockIdx.y * Tile;
     const unsigned group = blockIdx.z;
     const unsigned stride = gridDim.z;
-    const auto* w = weights + uint64_t(group * rows + row) * (columns / 256) * 176;
-    float sums[Tile][4]{};
+    // Rows are a multiple of four. Each warp can share an activation
+    // between adjacent output rows without padding the last pair.
+    const unsigned pitch = (columns / 256) * 176;
+    const auto* w = weights + (uint64_t(group) * rows + row) * pitch;
+    float sums[Tile][4]{}, second[Tile][4]{};
     for (unsigned col = 0; col < columns; col += 256, w += 176) {
-        const unsigned high = w[16 + lane];
-        const float base = half_value(w), delta = half_value(w + 2);
 #pragma unroll
         for (unsigned g = 0; g < 8; ++g) {
-            const unsigned low = w[48 + g/2 * 32 + lane];
-            const unsigned q = ((low >> (4*(g%2))) & 15) | (((high >> g) & 1) << 4);
-            const float a = k_quant_weight(base, delta, w + 4, g, q);
+            const float a = unpack<13>(w, g * 32 + lane);
+            const float other = unpack<13>(w + pitch, g * 32 + lane);
 #pragma unroll
             for (unsigned t = 0; t < Tile; ++t) {
                 const auto pos = min(first + t, tokens - 1);
                 const float x = input[(uint64_t(pos)*stride + group)*columns + col + 32*g + lane];
+                second[t][g%4] = fmaf(other, x, second[t][g%4]);
                 sums[t][g%4] = fmaf(a, x, sums[t][g%4]);
             }
         }
@@ -242,17 +244,151 @@ __global__ void q5_window(const uint8_t* weights, const float* input, float* out
         if (first + t >= tokens) break;
         const auto& s = sums[t];
         const float sum = reduce_wave32((s[0]+s[2]) + (s[1]+s[3]), lane);
-        if (!lane) output[(uint64_t(first+t)*stride + group)*rows + row] = sum;
+        const auto& u = second[t];
+        const float y = reduce_wave32((u[0]+u[2]) + (u[1]+u[3]), lane);
+        if (!lane) {
+            auto* dst = output + (uint64_t(first+t)*stride + group)*rows + row;
+            dst[0] = sum;
+            dst[1] = y;
+        }
     }
 }
 
+namespace {
+__device__ __forceinline__ unsigned pack_half_pair(float a, float b) {
+    const __half2_raw v = __floats2half2_rn(a, b);
+    return unsigned(v.x) | (unsigned(v.y) << 16);
+}
+
+__device__ __forceinline__ void mma_step(float *o, unsigned a, unsigned b, unsigned c, unsigned d,
+                                         const float *x) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+        "{%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(o[0]), "+f"(o[1]), "+f"(o[2]), "+f"(o[3])
+        : "r"(a), "r"(b), "r"(c), "r"(d), "r"(pack_half_pair(x[0], x[1])),
+          "r"(pack_half_pair(x[8], x[9])));
+}
+
+// A warp multiplies 16 output rows by 32 positions, using four m16n8k16
+// fragments per K step. Read both Q5 codes in each halfword together.
+// Unroll a whole 256-column block so shifts and scale offsets are constants.
+// Q5_K prefill only. Decode and partial windows keep the FP32 path.
+__global__ void q5_mma(const uint8_t *weights, const float *input, float *output, unsigned rows,
+                       unsigned columns, unsigned groups) {
+    const unsigned lane = threadIdx.x % 32, t = lane % 4;
+    const unsigned row = (blockIdx.x * WavesPerBlock + threadIdx.x / 32) * 16 + lane / 4;
+    const unsigned group = blockIdx.y;
+    const unsigned pitch = columns / 256 * 176;
+    weights += uint64_t(rows * group + row) * pitch;
+    input += (groups * (lane / 4) + group) * columns;
+    float acc[4][4]{};
+    for (unsigned base = 0; base < columns; base += 256) {
+#pragma unroll
+        for (unsigned u = 0; u < 16; u++) {
+            const unsigned k = base + 16 * u;
+            const auto *w = weights + (k / 256) * 176;
+            const auto load = [&](const uint8_t *p, unsigned off) {
+                const unsigned i = k % 256 + t * 2 + off;
+                const unsigned g = i / 32, l = i % 32;
+                unsigned lo = le(p + 48 + g / 2 * 32 + l, 2);
+                unsigned hi = le(p + 16 + l, 2);
+                unsigned q = ((lo >> (4 * (g % 2))) & 0x0f0fu) | (((hi >> g) & 0x101u) << 4);
+                const auto s = get_k_quant_scale(p + 4, g);
+                float a = half_value(p) * s.scale, b = half_value(p + 2) * s.offset;
+                return pack_half_pair(a * (q & 31) - b, a * (q >> 8) - b);
+            };
+            unsigned a = load(w, 0), b = load(w + pitch * 8, 0);
+            unsigned c = load(w, 8), d = load(w + pitch * 8, 8);
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const float *x = input + j * 8 * groups * columns + k + t * 2;
+                float *o = acc[j];
+                mma_step(o, a, b, c, d, x);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned i = 0; i < 2; ++i) {
+            auto *y = output + ((j * 8 + 2 * t + i) * groups + group) * rows + row;
+            y[0] = acc[j][i];
+            y[8] = acc[j][i + 2];
+        }
+    }
+}
+// Q6_K shared expert. Gate gathers input token rows and fuses the up
+// projection. Down scatters to the original router slots. Pad only loads
+// in the last tile so every lane participates in the warp MMA.
+template <bool Gate>
+__global__ void shared_mma(const uint8_t *weights, const uint8_t *up, const float *input,
+                           float *output, const PrefillExpertUse *uses, unsigned rows,
+                           unsigned columns, unsigned tokens) {
+    const unsigned lane = threadIdx.x % 32, t = lane % 4;
+    const unsigned row = (blockIdx.x * WavesPerBlock + threadIdx.x / 32) * 16 + lane / 4;
+    const unsigned pitch = columns / 256 * 210;
+    unsigned first = blockIdx.y * 32;
+    unsigned idx[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned i = min(tokens - 1, first + j * 8 + lane / 4);
+        idx[j] = (Gate ? uses[i].token : i) * columns;
+    }
+    float acc[Gate ? 2 : 1][4][4]{};
+    for (unsigned base = 0; base < columns; base += 256) {
+#pragma unroll 4
+        for (unsigned u = 0; u < 16; u++) {
+            unsigned k = base + u * 16;
+            auto load = [&](const uint8_t *p, unsigned off) {
+                unsigned i = u * 16 + t * 2 + off;
+                return pack_half_pair(unpack<14>(p, i), unpack<14>(p, i + 1));
+            };
+#pragma unroll
+            for (unsigned m = 0; m < (Gate ? 2 : 1); m++) {
+                const auto *w = (m ? up : weights) + row * pitch + (base / 256) * 210;
+                unsigned a = load(w, 0), b = load(w + pitch * 8, 0);
+                unsigned c = load(w, 8), d = load(w + pitch * 8, 8);
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const float *x = input + idx[j] + k + t * 2;
+                    float *o = acc[m][j];
+                    mma_step(o, a, b, c, d, x);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned r = first + j * 8 + t * 2 + i;
+            if (r >= tokens) continue;
+            auto *y = output + uint64_t(Gate ? r : uses[r].slot) * rows + row;
+            for (unsigned h = 0; h < 2; h++) {
+                float v = acc[0][j][i + 2 * h];
+                if constexpr (Gate) v = expert_activation(v, acc[1][j][i + 2 * h], uses[r].scale);
+                y[h * 8] = v;
+            }
+        }
+    }
+}
+} // namespace
+
 // Q5_K layers use FP32 activations even when adjacent Q6_K layers use Q8_1.
 // Reuse each unpacked weight without changing matvec_pair_row's reduction.
-extern "C" int ds_gpu_window_q5_float(const uint8_t* weights, const float* input, float* output,
-    unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
+extern "C" int ds_gpu_window_q5_float(const uint8_t *weights, const float *input, float *output,
+                                      unsigned rows, unsigned columns, unsigned groups,
+                                      unsigned tokens, bool tensor) {
     if (!rows || rows % 4 || !columns || columns % 256 || !groups || !tokens)
         return cudaErrorInvalidValue;
-#define Q5_TILE(n) q5_window<n><<<dim3(rows / WavesPerBlock, (tokens+n-1)/n, groups), Threads>>>(weights, input, output, rows, columns, tokens)
+    constexpr unsigned blockRows = 2 * WavesPerBlock;
+    const unsigned blocks = (rows - 1) / blockRows + 1;
+    if (tensor && tokens == 32 && rows % (16 * WavesPerBlock) == 0) {
+        q5_mma<<<dim3(rows / (16 * WavesPerBlock), groups), Threads>>>(weights, input, output, rows,
+                                                                       columns, groups);
+        return cudaGetLastError();
+    }
+#define Q5_TILE(n)                                                                                   \
+    q5_window<n><<<dim3(blocks, (tokens + n - 1) / n, groups), Threads>>>(weights, input, output,    \
+                                                                          rows, columns, tokens)
     switch (tokens) {
         case 1: Q5_TILE(1); break;
         case 2: Q5_TILE(2); break;
@@ -260,7 +396,7 @@ extern "C" int ds_gpu_window_q5_float(const uint8_t* weights, const float* input
         case 4: Q5_TILE(4); break;
         case 5: Q5_TILE(5); break;
         case 6: Q5_TILE(6); break;
-        default: Q5_TILE(16); break;
+        default: Q5_TILE(8); break;
     }
 #undef Q5_TILE
     return cudaGetLastError();

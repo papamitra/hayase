@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- The optional CUDA backend for DeepSeek V4.1 now batches Q5_K attention projections and reuses Q6_K shared expert weights across prompt tokens. This reduces time to first token and speeds up generation on GB10 with UD-IQ1_S.
+- On GB10, the optional DeepSeek V4.1 backend now shares inputs across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. Set `gpu.k_tensor_prefill = true` to also use Tensor Cores for Q5_K attention and Q6_K shared experts during prefill. This can change outputs through FP16 rounding.
 
 ## 0.5.10 (2026-12-29)
 

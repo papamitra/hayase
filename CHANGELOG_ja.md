@@ -4,7 +4,7 @@
 
 ## 未リリース
 
-- GB10向けのDeepSeek V4.1で、Q5_KのAttentionをまとめて計算し、共通expertのQ6_K重みを複数のトークンで共有するようにした。UD-IQ1_Sで応答開始までの待ち時間が短くなり、生成も速くなった。
+- GB10向けのDeepSeek V4.1で、Q5_KのAttentionと共通expertのQ6_K重みの読み出しを減らした。入力処理で両方にTensor Coreを使うには、設定ファイルの `[gpu]` に `k_tensor_prefill = true` を指定する。FP16への丸めで生成結果が変わることがある。
 
 ## 0.5.10 (2026-12-29)
 

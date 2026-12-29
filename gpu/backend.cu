@@ -1067,12 +1067,22 @@ extern "C" int ds_gpu_gated_activation(float* gate, const float* up, unsigned wi
 
 extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, const float* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens,
-    bool down, bool wave32) {
+    bool down, bool wave32, bool tensor) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
 #if defined(__HIP__)
     const bool shared = wave32;
 #else
     const bool shared = true;
+    if (down && kind == 14 && columns % 256 == 0 && rows % 2 == 0 && tokens >= 3 && tokens <= 6) {
+        shared_k_projection<6, 2, false, 14><<<dim3(rows / 2, 1), Threads>>>(
+            weights, nullptr, input, output, uses, columns, tokens);
+        return RUNTIME(GetLastError)();
+    }
+    if (tensor && down && kind == 14 && columns % 256 == 0 && rows % 64 == 0 && tokens >= 32) {
+        shared_mma<false><<<dim3(rows / 64, (tokens + 31) / 32), Threads>>>(
+            weights, nullptr, input, output, uses, rows, columns, tokens);
+        return cudaGetLastError();
+    }
     if (down && kind == 14 && columns % 256 == 0 && rows % 4 == 0 && tokens >= 16) {
         shared_k_projection<16, 4, false, 14><<<dim3(rows / 4, (tokens + 15) / 16), Threads>>>(
             weights, nullptr, input, output, uses, columns, tokens);
@@ -1762,7 +1772,7 @@ extern "C" int ds_gpu_prefill_activation(float* gate, const float* up, const Pre
 
 extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const uint8_t* up,
     const float* input, float* hidden, const PrefillExpertUse* uses,
-    unsigned rows, unsigned columns, unsigned tokens) {
+    unsigned rows, unsigned columns, unsigned tokens, bool tensor) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
     if (kind == 14 && columns % 256 == 0 && tokens <= 6) {
         switch (tokens) {
@@ -1787,6 +1797,11 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     }
 #endif
 #if !defined(__HIP__)
+    if (tensor && kind == 14 && columns % 256 == 0 && rows % 64 == 0 && tokens >= 32) {
+        shared_mma<true><<<dim3(rows / 64, (tokens + 31) / 32), Threads>>>(
+            gate, up, input, hidden, uses, rows, columns, tokens);
+        return cudaGetLastError();
+    }
     if (kind == 14 && columns % 256 == 0 && tokens >= 16 && rows % 2 == 0) {
         shared_k_projection<16, 2, true, 14><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
             gate, up, input, hidden, uses, columns, tokens);

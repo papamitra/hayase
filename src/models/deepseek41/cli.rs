@@ -249,6 +249,7 @@ pub(in crate::models) fn run_session(
     let mut gpu_residual = false;
     let mut gpu_residual_prefill = false;
     let mut tensor_prefill = false;
+    let mut k_tensor_prefill = false;
     let mut prefill_chunk = 1;
     let mut adaptive_ngram = false;
     let mut trigram_draft = false;
@@ -353,6 +354,7 @@ pub(in crate::models) fn run_session(
             || arg == "--no-fp16-kv"
             || arg == "--paired-gpu-attention"
             || arg == "--tensor-core-prefill"
+            || arg == "--k-tensor-prefill"
             || arg == "--tiled-gpu-attention"
             || arg == "--gpu-residual"
             || arg == "--gpu-residual-prefill"
@@ -496,6 +498,8 @@ pub(in crate::models) fn run_session(
             gpu_attention = Some(arg == "--gpu-attention");
         } else if arg == "--fp16-kv" || arg == "--no-fp16-kv" {
             fp16_kv = Some(arg == "--fp16-kv");
+        } else if arg == "--k-tensor-prefill" {
+            k_tensor_prefill = true;
         } else if arg == "--tensor-core-prefill" {
             tensor_prefill = true;
             gpu_residual_prefill = true;
@@ -1247,6 +1251,14 @@ pub(in crate::models) fn run_session(
     engine.gpu.iq_reuse = iq_reuse;
     engine.gpu.wmma_experts = wmma_experts;
     engine.gpu.wmma_dense = wmma_dense;
+    if k_tensor_prefill {
+        #[cfg(feature = "hip")]
+        return Err("--k-tensor-prefill requires CUDA".into());
+        #[cfg(feature = "cuda")]
+        {
+            engine.gpu.k_tensor_prefill = true;
+        }
+    }
     engine.gpu.wmma_scores = wmma_scores;
     engine.gpu.wmma_index = wmma_index;
     engine.gpu.wmma_attention = wmma_attention;
@@ -1622,6 +1634,7 @@ pub(in crate::models) fn run_session(
             "gpu_residual_bytes": engine.gpu.residual_bytes(),
             "gpu_residual_prefill": engine.gpu_residual_prefill,
             "tensor_core_prefill": tensor_prefill,
+            "k_tensor_prefill": k_tensor_prefill,
             "gpu_residual_directions_bytes": engine.gpu.residual_directions_bytes(),
             "fp16_kv": engine.gpu.has_fp16_kv(),
             "attention_precision": attention_precision,

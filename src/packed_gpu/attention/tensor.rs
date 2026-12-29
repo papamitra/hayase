@@ -45,6 +45,7 @@ unsafe extern "C" {
         columns: u32,
         groups: u32,
         tokens: u32,
+        tensor: bool,
     ) -> i32;
     #[cfg(feature = "cuda")]
     fn ds_gpu_index_rms(
@@ -652,21 +653,21 @@ impl PackedMatvec {
         #[cfg(feature = "hip")]
         let float_q5 = false;
         #[cfg(feature = "cuda")]
+        let use_tensor = self.k_tensor_prefill;
+        #[cfg(feature = "cuda")]
         let project = |gpu: &mut Self, m: ResidentProjection, x, y, cols: usize, groups: usize| {
-            gpu.launch(
-                "project FP32 attention window with Q5_K weights",
-                |_| unsafe {
-                    ds_gpu_window_q5_float(
-                        m.weights,
-                        x,
-                        y,
-                        (m.rows / groups) as u32,
-                        cols as u32,
-                        groups as u32,
-                        n as u32,
-                    )
-                },
-            )?;
+            gpu.launch("project attention window with Q5_K weights", |_| unsafe {
+                ds_gpu_window_q5_float(
+                    m.weights,
+                    x,
+                    y,
+                    (m.rows / groups) as u32,
+                    cols as u32,
+                    groups as u32,
+                    n as u32,
+                    use_tensor,
+                )
+            })?;
             if let Some(profile) = &mut gpu.profile {
                 profile.stats.resident_weight_calls += 1;
                 profile.stats.resident_weight_bytes += m.bytes;
@@ -1197,12 +1198,17 @@ mod tests {
     #[test]
     #[ignore = "requires GB10"]
     fn q5_windows_match_float_pairs_bitwise() -> io::Result<()> {
-        const ROWS: usize = 12;
+        check_q5_windows::<12>(false)?;
+        check_q5_windows::<64>(true)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_q5_windows<const ROWS: usize>(tensor: bool) -> io::Result<()> {
         const COLS: usize = 1280;
         const GROUPS: usize = 3;
         const IN: usize = COLS * GROUPS;
-        const OUT: usize = ROWS * GROUPS;
-        let mut data: Vec<_> = (0..OUT * (COLS / 256) * 176)
+        let out = ROWS * GROUPS;
+        let mut data: Vec<_> = (0..out * (COLS / 256) * 176)
             .map(|i| (i * 23 + i / 29) as u8)
             .collect();
         for (i, b) in data.chunks_exact_mut(176).enumerate() {
@@ -1214,9 +1220,9 @@ mod tests {
             .flat_map(|i| ((i % 127) as f32 * 0.012 - 0.7).to_le_bytes())
             .collect();
         let x = upload(&input)?;
-        let y = Buffer::new(32 * OUT * 4)?;
+        let y = Buffer::new(32 * out * 4)?;
         let read = || -> io::Result<Vec<u32>> {
-            let mut bits = vec![0u32; 32 * OUT];
+            let mut bits = vec![0u32; 32 * out];
             check("download FP32 projection", unsafe {
                 ds_gpu_download(bits.as_mut_ptr().cast(), y.address, bits.len() * 4)
             })?;
@@ -1229,8 +1235,8 @@ mod tests {
                     w.address,
                     x.at(i * IN * 4),
                     x.at((i + 1) * IN * 4),
-                    y.at(i * OUT * 4),
-                    y.at((i + 1) * OUT * 4),
+                    y.at(i * out * 4),
+                    y.at((i + 1) * out * 4),
                     ROWS as u32,
                     COLS as u32,
                     GROUPS as u32,
@@ -1239,7 +1245,7 @@ mod tests {
         }
         let expected = read()?;
         for n in 1..=32 {
-            let actual = upload(&vec![0; 32 * OUT * 4])?;
+            let actual = upload(&vec![0; 32 * out * 4])?;
             check("Q5 window", unsafe {
                 ds_gpu_window_q5_float(
                     w.address,
@@ -1249,14 +1255,26 @@ mod tests {
                     COLS as u32,
                     GROUPS as u32,
                     n as u32,
+                    tensor,
                 )
             })?;
-            let mut bits = vec![0u32; 32 * OUT];
+            let mut bits = vec![0u32; 32 * out];
             check("download window", unsafe {
                 ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, bits.len() * 4)
             })?;
-            assert_eq!(&bits[..n * OUT], &expected[..n * OUT]);
-            assert!(bits[n * OUT..].iter().all(|&x| x == 0));
+            if tensor && n == 32 {
+                let mut diff = 0.;
+                let mut norm = 0.;
+                for (&got, &want) in bits.iter().zip(&expected) {
+                    let want = f32::from_bits(want);
+                    diff += (f32::from_bits(got) - want).powi(2);
+                    norm += want * want;
+                }
+                assert!(diff < norm * 1e-6, "relative RMS {}", (diff / norm).sqrt());
+            } else {
+                assert_eq!(&bits[..n * out], &expected[..n * out]);
+            }
+            assert!(bits[n * out..].iter().all(|&x| x == 0));
         }
         Ok(())
     }

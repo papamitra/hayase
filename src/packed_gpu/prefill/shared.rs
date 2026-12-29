@@ -269,6 +269,7 @@ fn side_window_preserves_slots_and_results() -> io::Result<()> {
                             width,
                             dim,
                             n,
+                            false,
                         ),
                     )?;
                     check(
@@ -284,6 +285,7 @@ fn side_window_preserves_slots_and_results() -> io::Result<()> {
                             n,
                             true,
                             true,
+                            false,
                         ),
                     )?;
                 }

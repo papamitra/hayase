@@ -132,6 +132,7 @@ unsafe extern "C" {
         tokens: u32,
         down: bool,
         wave32: bool,
+        tensor: bool,
     ) -> i32;
     fn ds_gpu_prefill_activation(
         gate: *mut c_void,
@@ -150,6 +151,7 @@ unsafe extern "C" {
         rows: u32,
         columns: u32,
         tokens: u32,
+        tensor: bool,
     ) -> i32;
     fn ds_gpu_zero(dst: *mut c_void, bytes: usize) -> i32;
     #[cfg(feature = "cuda")]
@@ -1603,7 +1605,7 @@ impl PackedMatvec {
                 self.record_q8_expert_products(u64::from(count));
             } else {
                 let wave32 = down && self.uses_wave32(kind, columns as u32, rows as u32);
-                self.launch("apply expert weights to prefill tokens", |_| unsafe {
+                self.launch("apply expert weights to prefill tokens", |gpu| unsafe {
                     ds_gpu_prefill_matvec(
                         kind as u32,
                         weights,
@@ -1615,6 +1617,7 @@ impl PackedMatvec {
                         count,
                         down,
                         wave32,
+                        gpu.k_tensor_prefill,
                     )
                 })?;
                 if wave32 && let Some(profile) = &mut self.profile {
@@ -1697,7 +1700,7 @@ impl PackedMatvec {
             })?;
             self.record_q8_expert_products(2 * u64::from(count));
         } else {
-            self.launch("apply fused gate and up to prefill tokens", |_| unsafe {
+            self.launch("apply fused gate and up to prefill tokens", |gpu| unsafe {
                 ds_gpu_prefill_gate_up(
                     kind as u32,
                     gate,
@@ -1708,6 +1711,7 @@ impl PackedMatvec {
                     buffers.width as u32,
                     buffers.dim as u32,
                     count,
+                    gpu.k_tensor_prefill,
                 )
             })?;
         }
@@ -2945,6 +2949,8 @@ mod tests {
     #[test]
     #[ignore = "requires GB10"]
     fn q6k_shared_projections_match_individual_rows() -> io::Result<()> {
+        #[cfg(feature = "cuda")]
+        check_shared_float::<64>(TensorType::Q6K)?;
         check_shared_float::<20>(TensorType::Q6K)
     }
 
@@ -3030,6 +3036,7 @@ mod tests {
                         K as u32,
                         N as u32,
                         down,
+                        false,
                         false,
                     ),
                 )?;
@@ -3126,6 +3133,7 @@ mod tests {
                             ROWS as u32,
                             K as u32,
                             width.min(N - i) as u32,
+                            width > N,
                         ),
                     )?;
                 }
@@ -3135,6 +3143,22 @@ mod tests {
                 )?;
             }
             Ok(bits)
+        };
+        // A width above N selects the optional Tensor Core path for all
+        // 48 tokens, including a partial final tile and permuted routes.
+        let check_tensor = |actual: Vec<u32>, reference: &[u32]| {
+            let mut error = 0.;
+            let mut norm = 0.;
+            for (a, &r) in actual.into_iter().zip(reference) {
+                let r = f32::from_bits(r);
+                error += (f32::from_bits(a) - r).powi(2);
+                norm += r * r;
+            }
+            assert!(
+                error < 1e-4 * norm,
+                "relative RMS {}",
+                (error / norm).sqrt()
+            );
         };
         let expected = run(1)?;
         assert!(expected.iter().any(|b| *b != 0));
@@ -3146,6 +3170,9 @@ mod tests {
         assert_eq!(expected, run(20)?);
         assert_eq!(expected, run(21)?);
         assert_eq!(expected, run(N)?);
+        if ROWS == 64 {
+            check_tensor(run(N + 1)?, &expected);
+        }
         let down = |width: usize| -> io::Result<Vec<u32>> {
             let mut bits = vec![0u32; N * ROWS];
             unsafe {
@@ -3164,6 +3191,7 @@ mod tests {
                             width.min(N - i) as u32,
                             true,
                             true,
+                            width > N,
                         ),
                     )?;
                 }
@@ -3176,9 +3204,15 @@ mod tests {
         };
         let expected = down(2)?;
         assert!(expected.iter().any(|b| *b != 0));
+        for width in 3..=6 {
+            assert_eq!(expected, down(width)?, "down width {width}");
+        }
         assert_eq!(expected, down(19)?);
         assert_eq!(expected, down(16)?);
         assert_eq!(expected, down(N)?);
+        if ROWS == 64 {
+            check_tensor(down(N + 1)?, &expected);
+        }
         Ok(())
     }
 
