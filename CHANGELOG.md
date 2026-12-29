@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.9 (2026-12-29)
+
 - GSQ-1.75 is now obsolete. Existing presets remain available, but we no longer test or benchmark this model for releases.
 - On R9700, DeepSeek V4.1 Flash 1214 uses specialized kernels for Q5_K and Q6_K attention projections (Q_B and O_B) when verifying two to six positions together. These kernels preserve the order of accumulation and require no changes to model files.
 - On R9700, DeepSeek V4.1 Flash 1214 now overlaps residual projection and normalization when verifying two to six positions together. This saves a GPU kernel launch without changing the order of floating-point operations within each reduction.
