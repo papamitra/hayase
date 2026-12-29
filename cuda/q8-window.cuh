@@ -335,12 +335,18 @@ __global__ void shared_mma(const uint8_t *weights, const uint8_t *up, const floa
     }
     float acc[Gate ? 2 : 1][4][4]{};
     for (unsigned base = 0; base < columns; base += 256) {
-#pragma unroll 4
+#pragma unroll
         for (unsigned u = 0; u < 16; u++) {
             unsigned k = base + u * 16;
             auto load = [&](const uint8_t *p, unsigned off) {
                 unsigned i = u * 16 + t * 2 + off;
-                return pack_half_pair(unpack<14>(p, i), unpack<14>(p, i + 1));
+                const unsigned g = (i / 32) % 4;
+                const unsigned low = le(p + i / 128 * 64 + g % 2 * 32 + i % 32, 2);
+                const unsigned high = le(p + 128 + i / 128 * 32 + i % 32, 2);
+                const unsigned codes = ((low >> (4 * (g / 2))) & 0x0f0fu)
+                                     | (((high >> (2 * g)) & 0x0303u) << 4);
+                const float scale = half_value(p + 208) * int8_t(p[192 + u]);
+                return pack_half_pair(scale * (int(codes & 63) - 32), scale * (int(codes >> 8) - 32));
             };
 #pragma unroll
             for (unsigned m = 0; m < (Gate ? 2 : 1); m++) {
