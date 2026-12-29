@@ -59,6 +59,13 @@ impl PackedMatvec {
         Ok(())
     }
 
+    pub(crate) fn trim_output_scratch(&mut self, bytes: usize) -> io::Result<()> {
+        if self.output_q6.is_some() && bytes < self.weights.bytes {
+            self.weights = super::Buffer::new(bytes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn project_output_q6(
         &mut self,
         name: &str,
@@ -153,8 +160,13 @@ fn split6_preserves_output_windows() -> io::Result<()> {
     let reference = run(&mut gpu, 6)?;
     let mut row = vec![0f32; COLS];
     gpu.unpack_row(&model, "head", 7, &mut row)?;
+    let row_bytes = COLS / 256 * 210;
+    gpu.trim_output_scratch(row_bytes)?;
+    assert_eq!(gpu.weights.bytes, BLOCKS * 210);
     gpu.prepare_output_q6(&model, "head", COLS, ROWS)?;
     assert!(gpu.output_q6.is_some());
+    gpu.trim_output_scratch(row_bytes)?;
+    assert_eq!(gpu.weights.bytes, row_bytes);
     for n in 1..=6 {
         assert_eq!(run(&mut gpu, n)?, reference[..n * ROWS]);
     }

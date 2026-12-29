@@ -3,7 +3,7 @@
 Collect full prefill routes on a public corpus, then change the domain or export
 format without rerunning the model. The raw JSON aggregates retain all six ranks
 and the normalized gate share. Only the final ranking is used for placement.
-The inference-time cache replacement policy stays unchanged.
+The preset determines whether placement is fixed or updates during inference.
 
 ## R9700 recipe
 
@@ -65,10 +65,10 @@ The ranking pools all tokens. The DSpark map weights the six domains equally
 and contains 2,571 layer/expert pairs. To isolate placement in a comparison,
 explicitly pass the same map file or `--dspark-cold-map none` for both runs.
 
-The HIP build embeds [this STRP file](../../src/models/deepseek41/hayase-1214.bin)
+Both GPU builds embed [this STRP file](../../src/models/deepseek41/hayase-1214.bin)
 as `builtin:hayase-1214`. The shipped SHA-256 is
 `fac817e79a5562c402a5ef49bc8d16dc26719b5a20dd718350f5074906585554`.
-The [embedded DSpark map](../../src/models/deepseek41/hayase-1214-cold.json)
+The HIP [embedded DSpark map](../../src/models/deepseek41/hayase-1214-cold.json)
 has SHA-256 `48ef32a271b317e593b4d2a8b9d182a8e579322954963128c7e386000ee0c653`.
 The R9700 presets resolve `paths.dspark_cold_map = "auto"` to
 `builtin:hayase-1214` for the matching profile with DSpark, ranked routing,
@@ -81,6 +81,39 @@ The input batches have SHA-256 digests
 Changes to inference kernels can affect routing when regenerating statistics.
 The collector explicitly uses `builtin:strata-ds` during prefill to keep the
 starting placement independent of the output.
+
+## GB10 placement for Flash 1214 UD-IQ1_S
+
+The CUDA preset `configs/gb10-ud-iq1-s.toml` uses
+[`builtin:hayase-1214-iq1-s`](../../src/models/deepseek41/hayase-1214-iq1-s.bin).
+SHA-256 is `2ce0f6096a72d1ab74ab9870abb1bec95de2ec65ae8a9d3a40751bb5ca7658bf`. Placement uses the sum of normalized router
+weights across the 405,000 tokens above. The ranking file contains only
+the order of the 15,360 layer/expert pairs and its inverse. The DSpark verification policy is configured separately.
+
+Build the CUDA CLI with `cargo build --locked --release --features cuda,deepseek-recipe --bin hayase`
+from the repository root. Set the path to the first UD-IQ1_S shard in
+`first_shard`. On an idle GB10, run the download and preparation steps
+above to populate `run` and `add`. Skip the HIP collection commands.
+Keep their `batch.jsonl` and `manifest.json` files in separate run
+directories so other checkpoints' statistics stay intact.
+
+```sh
+mkdir -p .local/iq1s-original .local/iq1s-general
+cp "$run/batch.jsonl" "$run/manifest.json" .local/iq1s-original/
+cp "$add/batch.jsonl" "$add/manifest.json" .local/iq1s-general/
+for dir in .local/iq1s-general .local/iq1s-original
+do
+  python generate.py "$dir" --recipe gb10-iq1-s \
+    --hayase ../../target/release/hayase --model "$first_shard"
+done
+python convert.py merge .local/iq1s-original/master.json .local/iq1s-general/master.json .local/iq1s.json
+python convert.py export .local/iq1s.json strp-share .local/iq1s.bin
+```
+
+Each collection has a 2,100-second timeout. It enables Tensor Core prefill
+with a 16,384-token chunk and a 98,500 MiB cache. The collector can read
+uncached experts from disk and records all six choices in every layer.
+The serving preset fixes placement after startup and skips uncached experts.
 
 ## Sampling and interpretation
 
@@ -134,9 +167,12 @@ python -m unittest
 * `--domain` selects a label prefix such as coding, coding/ja, creative or
   roleplay. `--side` selects prompt, answer or both. Combined counts are sums,
   so groups are weighted by their actual token counts.
-* `strp` writes [STRP v1](../../src/models/deepseek41/strata/README.md).
+* `strp` orders by total selections and writes [STRP v1](../../src/models/deepseek41/strata/README.md).
   Pass the file directly to Hayase with `--expert-profile PATH` for global
   placement. Use only with the same expert layout. STRP carries ranks only.
+* `strp-share` uses the same format and orders by total normalized router
+  weight. Both rankings break nonzero ties by layer, then expert ID,
+  and interleave zero scores across layers.
 * `counts` writes a layer ID and 384 space-separated hit counts on each line.
   For the older placement policy run
   `hayase --ds41-import-counts MODEL.gguf COUNTS.txt PROFILE.json`.

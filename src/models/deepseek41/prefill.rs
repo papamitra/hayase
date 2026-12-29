@@ -154,6 +154,7 @@ fn prompt_plan<'a>(
     names: &'a LayerExperts,
     choices: &[[RouterChoice; TOP_EXPERTS]],
     counts: [usize; EXPERTS],
+    mut observe: impl FnMut(&[(usize, f32)]),
 ) -> io::Result<(Vec<PrefillUse>, Vec<PrefillExpert<'a>>)> {
     let rows = choices.len();
     let stride = TOP_EXPERTS + 1;
@@ -179,7 +180,9 @@ fn prompt_plan<'a>(
             slot,
             scale: 1.,
         };
-        for (rank, (id, scale)) in DeepSeek41::weighted_routes(picks)?.into_iter().enumerate() {
+        let selected = DeepSeek41::weighted_routes(picks)?;
+        observe(&selected);
+        for (rank, (id, scale)) in selected.into_iter().enumerate() {
             uses[offsets[id + 1]] = PrefillUse {
                 token,
                 slot: slot + rank as u32 + 1,
@@ -1138,8 +1141,13 @@ impl DeepSeek41<'_> {
                 strength,
                 self.sparse_prefill || self.resident_experts_only,
             )?;
-            let (mut uses, mut experts) = prompt_plan(&names, &choices, counts)?;
-            if self.resident_experts_only || self.expert_io.is_some() {
+            let (mut uses, mut experts) = prompt_plan(&names, &choices, counts, |selected| {
+                if let Some(io) = &mut self.expert_io {
+                    io.coverage
+                        .observe(selected, |id| self.gpu.cached_route(layer, id));
+                }
+            })?;
+            if self.resident_experts_only {
                 // start_prompt_shared already cleared absent contribution slots.
                 let mut cold = 0;
                 experts.retain(|e| {
@@ -1150,15 +1158,9 @@ impl DeepSeek41<'_> {
                     if !hit {
                         cold += e.uses.len() as u64;
                     }
-                    hit || !self.resident_experts_only
+                    hit
                 });
-                if self.resident_experts_only {
-                    self.skipped_disk_routes += cold;
-                }
-                if let Some(io) = &mut self.expert_io {
-                    io.routes += (rows * TOP_EXPERTS) as u64;
-                    io.nonresident += cold;
-                }
+                self.skipped_disk_routes += cold;
             }
             if self.sparse_prefill {
                 super::sparse::prune_prompt(rows, &mut uses, &mut experts, |key| {
@@ -1310,11 +1312,8 @@ impl DeepSeek41<'_> {
             }
             let selected = &selected[..routed];
             if let Some(io) = &mut self.expert_io {
-                io.routes += selected.len() as u64;
-                io.nonresident += selected
-                    .iter()
-                    .filter(|&&(id, _)| !self.gpu.cached_route(layer, id))
-                    .count() as u64;
+                io.coverage
+                    .observe(selected, |id| self.gpu.cached_route(layer, id));
             }
             if let Some(stats) = &mut self.routing_stats {
                 stats.record(layer, selected)?;
@@ -1512,7 +1511,7 @@ mod pruning_tests {
             })
             .collect();
         let (expected, groups) = expert_plan(&names, entries);
-        let (uses, plan) = prompt_plan(&names, &picks, counts).unwrap();
+        let (uses, plan) = prompt_plan(&names, &picks, counts, |_| {}).unwrap();
         assert_eq!(uses.len(), expected.len());
         assert_eq!(groups.len(), plan.len());
         for (a, b) in expected.iter().zip(uses) {

@@ -172,11 +172,11 @@ fn resident_tensor(name: &str) -> bool {
         || (name.starts_with("ffn_") && !name.ends_with("_exps.weight"))
 }
 
-fn packed_weight_capacity(model: &Gguf) -> io::Result<usize> {
+fn packed_weight_capacity(model: &Gguf, head_rows: usize) -> io::Result<usize> {
     let head_bytes = model
         .tensor("output.weight")?
         .row_bytes
-        .checked_mul(VOCAB as u64)
+        .checked_mul(head_rows as u64)
         .ok_or_else(|| invalid("output head size overflow"))?;
     let max_projection_rows = (HEADS * HEAD_DIM).max((STREAMS + 1) * DIM) as u64;
     let mut capacity = head_bytes;
@@ -656,7 +656,8 @@ impl<'a> DeepSeek41<'a> {
             .collect::<Vec<_>>();
         let mut vectors = BTreeMap::new();
         let input_capacity = (STREAMS * DIM).max(HEADS * HEAD_DIM);
-        let mut gpu = PackedMatvec::new(packed_weight_capacity(model)?, input_capacity, VOCAB)?;
+        let mut gpu =
+            PackedMatvec::new(packed_weight_capacity(model, VOCAB)?, input_capacity, VOCAB)?;
         let engram = Engram::read(model, &mut gpu)?;
         let index = indexer::Index::reserve(model, context, &ratios, fp16_index)?;
         if budget.limit != Some(0) {

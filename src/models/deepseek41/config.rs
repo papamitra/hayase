@@ -1296,7 +1296,10 @@ mod tests {
     fn gb10_fixed_experts_are_scoped_to_iq1_s() {
         let path = "configs/gb10-ud-iq1-s.toml";
         let cfg = printed(&["--config", path, "--print-config"]);
-        assert_eq!(cfg["paths"]["expert_profile"].as_str(), Some(HAYASE_1214));
+        assert_eq!(
+            cfg["paths"]["expert_profile"].as_str(),
+            Some("builtin:hayase-1214-iq1-s")
+        );
         assert_eq!(cfg["cache"]["warm_expert_cache"].as_bool(), Some(true));
         assert_eq!(cfg["cache"]["resident_experts_only"].as_bool(), Some(true));
         assert_eq!(cfg["io"]["expert_io_stats"].as_bool(), Some(false));

@@ -1483,6 +1483,13 @@ pub(in crate::models) fn run_session(
         engine
             .gpu
             .prepare_output_q6(&model, "output.weight", super::DIM, super::VOCAB)?;
+        if resident_experts_only {
+            // The packed output projection handles every decode/verify width.
+            // Keep room for a fallback row and all non-head projections.
+            engine
+                .gpu
+                .trim_output_scratch(super::packed_weight_capacity(&model, 1)?)?;
+        }
     }
     if context > 512 && !engine.gpu.has_fp16_kv() {
         return Err("long contexts require FP16 GPU attention".into());

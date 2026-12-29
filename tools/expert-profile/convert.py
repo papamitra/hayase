@@ -97,7 +97,7 @@ def merge(base, addition):
     }
 
 
-def select(master, domain="all", side="both"):
+def select(master, domain="all", side="both", *, by_share=False):
     if (
         master["version"],
         master["num_layers"],
@@ -114,6 +114,15 @@ def select(master, domain="all", side="both"):
     if not found:
         raise ValueError("no matching samples")
     n = sum(g["tokens"] for g in found)
+    if by_share:
+        for group in found:
+            validate(group)
+        # Sum the original normalized router weights across all selected tokens.
+        # Keep STRP order-only so the score cannot be mistaken for a hit count.
+        return n, [
+            [math.fsum(g["layers"][l][e]["share"] for g in found) for e in range(E)]
+            for l in range(L)
+        ]
     counts = [
         [sum(sum(g["layers"][l][e]["ranks"]) for g in found) for e in range(E)]
         for l in range(L)
@@ -178,8 +187,8 @@ def strp(counts):
 
 
 def export(master, path, fmt, domain, side):
-    n, counts = select(master, domain, side)
-    if fmt == "strp":
+    n, counts = select(master, domain, side, by_share=fmt == "strp-share")
+    if fmt in ("strp", "strp-share"):
         path.write_bytes(strp(counts))
     elif fmt == "cold64":
         cold = [sorted(range(E), key=lambda e: (row[e], -e))[:64] for row in counts]
@@ -228,7 +237,7 @@ if __name__ == "__main__":
     )
     out = sub.add_parser("export")
     out.add_argument("master", type=Path)
-    out.add_argument("format", choices=["strp", "counts", "cold64", "csv"])
+    out.add_argument("format", choices=["strp", "strp-share", "counts", "cold64", "csv"])
     out.add_argument("output", type=Path)
     out.add_argument("--domain", default="all")
     out.add_argument("--side", default="both", choices=["both", "prompt", "answer"])

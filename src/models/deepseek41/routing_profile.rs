@@ -99,6 +99,10 @@ pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     if path == Path::new(HAYASE_1214) {
         return strata_profile(include_bytes!("hayase-1214.bin"), layout);
     }
+    #[cfg(feature = "cuda")]
+    if path == Path::new("builtin:hayase-1214-iq1-s") {
+        return strata_profile(include_bytes!("hayase-1214-iq1-s.bin"), layout);
+    }
     if path == Path::new("builtin:strata-ds") {
         return strata_profile(include_bytes!("strata/expert-profile.bin"), layout);
     }
@@ -298,8 +302,9 @@ mod tests {
     #[test]
     fn shipped_ranking_is_complete_and_consistent() {
         check_ranking(include_bytes!("strata/expert-profile.bin"));
-        #[cfg(feature = "hip")]
         check_ranking(include_bytes!("hayase-1214.bin"));
+        #[cfg(feature = "cuda")]
+        check_ranking(include_bytes!("hayase-1214-iq1-s.bin"));
     }
 
     fn check_ranking(bytes: &[u8]) {

@@ -6,7 +6,7 @@
 
 - On GB10, the optional DeepSeek V4.1 backend now shares inputs across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. Set `gpu.k_tensor_prefill = true` to also use Tensor Cores for Q5_K attention and Q6_K shared experts during prefill. This can change outputs through FP16 rounding.
 - On GB10, set `gpu.split_q6_attention = true` and `gpu.compact_q4 = false` to split Q6_K attention weights into 4-bit and 2-bit parts without changing their values. A separate copy normally costs about 2.4 GiB for Flash 1214 UD-IQ1_S.
-- The GB10 preset `configs/gb10-ud-iq1-s.toml` shares the split weights between prefill and decode and uses the freed memory for experts. It reads no target or DSpark experts from SSD after startup. Skipping nonresident experts can change the output. The preset also limits readahead on the target GGUF files after startup. Engram and token embeddings still use the SSD.
+- The GB10 preset `configs/gb10-ud-iq1-s.toml` shares the split weights between prefill and decode and shrinks the output layer's scratch buffer. Hayase fills the freed memory using a ranking calibrated on UD-IQ1_S. It reads no target or DSpark experts from SSD after startup. Skipping nonresident experts can change the output. The preset also limits readahead on the target GGUF files after startup. Engram and token embeddings still use the SSD.
 
 ## 0.5.10 (2026-12-29)
 

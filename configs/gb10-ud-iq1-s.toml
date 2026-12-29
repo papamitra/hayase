@@ -2,7 +2,8 @@
 extends = "gb10.toml"
 
 [paths]
-expert_profile = "builtin:hayase-1214"
+# Rank by the sum of normalized router weights measured on UD-IQ1_S.
+expert_profile = "builtin:hayase-1214-iq1-s"
 
 [engine]
 # Keep the original top six and omit only routes outside the fixed cache.
@@ -12,7 +13,7 @@ ssd_skip_coverage_pct = 0
 
 [cache]
 resident_experts_only = true
-vram_mib = 106572
+vram_mib = 106956
 vram_headroom_mib = 7680
 
 [gpu]

@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import generate
 from compare import compare, ranking
 from convert import E, K, L, cold_map, export, merge, select, strp, validate
 from prepare import coding_tag, general_records
@@ -85,6 +86,54 @@ class ProfileTest(unittest.TestCase):
         inverse = struct.unpack(f"<{L * E}I", data[24 + 4 * L * E :])
         for idx, (layer, expert) in enumerate(order):
             self.assertEqual(inverse[layer * E + expert], idx)
+
+    def test_recipe_selects_full_prefill_and_matching_quantization(self):
+        for recipe, cfg, quant, fmt in (
+            ([], "r9700-quality.toml", "UD-IQ2_XXS", "strp"),
+            (["--recipe", "gb10-iq1-s"], "gb10-quality.toml", "UD-IQ1_S", "strp-share"),
+        ):
+            with self.subTest(cfg=cfg), TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                batch = path / "batch.jsonl"
+                batch.touch()
+                manifest = {"sha256": generate.digest(batch), "window": 15000}
+                (path / "manifest.json").write_text(json.dumps(manifest))
+                argv = ["generate.py", tmp, "--hayase", "app", "--model", "weights", *recipe]
+                with (
+                    patch("sys.argv", argv),
+                    patch("generate.subprocess.run") as run,
+                    patch("generate.pack", return_value={}) as pack,
+                    patch("generate.export") as export_mock,
+                ):
+                    generate.main()
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--config") + 1].name, cfg)
+                self.assertIn("builtin:strata-ds", cmd)
+                self.assertNotIn("--resident-experts-only", cmd)
+                self.assertEqual("--k-tensor-prefill" in cmd, bool(recipe))
+                self.assertEqual("--wmma-experts" in cmd, not recipe)
+                pack.assert_called_once_with(path.resolve(), "DeepSeek-V4.1-Flash-1214", quant)
+                self.assertEqual(export_mock.call_args.args[2], fmt)
+
+    def test_router_share_ranking_only_changes_the_selected_export(self):
+        src = fixture()
+        # Equal hits. Only change layer 0 of the selected answer group.
+        g = src["groups"]["coding/ja/python/answer"]
+        row = [entry.copy() for entry in g["layers"][0]]
+        row[0]["share"] -= 0.25
+        row[3]["share"] += 0.25
+        g["layers"][0] = row
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ranking.bin"
+            export(src, path, "strp-share", "coding", "answer")
+            self.assertEqual(ranking(path)[0], (0, 3))
+            export(src, path, "strp-share", "coding", "prompt")
+            self.assertEqual(ranking(path)[0], (0, 0))
+            export(src, path, "strp", "coding", "answer")
+            self.assertEqual(ranking(path)[0], (0, 0))
+            row[3]["share"] = float("nan")
+            with self.assertRaises(ValueError):
+                export(src, path, "strp-share", "coding", "answer")
 
     def test_exports(self):
         with TemporaryDirectory() as tmp:
