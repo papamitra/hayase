@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
+
 ## 0.5.11 (2027-01-01)
 
 - On GB10, Mistral 5 Nano now uses native GPU instructions to unpack MXFP4 weights. Existing model files work unchanged.

@@ -15,12 +15,7 @@ pub(super) fn render(
     effort: Option<u64>,
     sampling: super::Requested,
 ) -> Result<Prompt, &'static str> {
-    // Some clients send only the trailing assistant text, without DeepSeek's flag.
-    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
-        if last.get("prefix").is_none() {
-            last["prefix"] = json!(true);
-        }
-    }
+    // A final assistant turn is history unless the caller opts into prefix continuation.
     for message in messages.iter_mut() {
         if let Some(calls) = message["tool_calls"].as_array_mut() {
             for call in calls {
@@ -148,7 +143,13 @@ mod tests {
                 }
                 data["messages"].as_array_mut().unwrap().push(last);
                 let mut p = Template::Recipe.render(data).unwrap();
-                let continuing = prefix != Some(false);
+                let continuing = prefix == Some(true);
+                if !continuing {
+                    assert!(
+                        p.text
+                            .contains("Answer: <｜end▁of▁sentence｜><｜Assistant｜>")
+                    );
+                }
                 assert_eq!(p.text.ends_with("Answer: "), continuing);
                 assert_eq!(p.parser.thinking, !continuing && effort == "high");
                 if continuing {
