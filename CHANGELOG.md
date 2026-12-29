@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.10 (2026-12-29)
+
 - DeepSeek V4.1 chat now supports stop strings and logit bias. The official recipe supports forced tool calls and JSON output validation. Responses clients can count input tokens before generation. See [API limits](SETTINGS.md#deepseek-api).
 - DeepSeek V4.1 Chat Completions with the official recipe now continues a final `assistant` message by default. Set `prefix: false` on that message to start a new answer. The recipe does not support combining prefix continuation with function calling.
 - DeepSeek V4.1 with the official recipe now accepts a final system or developer instruction in Chat Completions. This fixes HTTP 400 errors when SillyTavern requests a conversation summary.

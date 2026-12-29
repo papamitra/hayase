@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+## 0.5.10 (2026-12-29)
+
 - DeepSeek V4.1のチャットAPIで停止文字列とトークンごとの生成確率の調整に対応した。公式テンプレートでは関数の指定とJSON出力の検証もできる。Responses APIに入力トークン数を事前に調べる機能を追加した。[対応範囲と制約](SETTINGS_ja.md#deepseekのapi)を参照。
 - DeepSeek V4.1の公式テンプレートを使う場合、Chat Completionsの末尾が `assistant` なら、その回答の続きを生成する。新しい回答を始めるには末尾のメッセージに `prefix: false` を指定する。回答の継続と関数呼び出しは併用できない。
 - DeepSeek V4.1の公式テンプレートを使う場合、Chat Completionsの末尾に `system` または `developer` の指示を指定できるようにした。SillyTavernが会話の要約を求めた際にHTTP 400を返す問題を修正した。
