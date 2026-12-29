@@ -36,6 +36,24 @@ unsafe extern "C" {
         matrix_scores: bool,
     ) -> i32;
 
+    #[cfg(feature = "cuda")]
+    fn ds_gpu_window_q5_float(
+        weights: *const c_void,
+        input: *const c_void,
+        output: *mut c_void,
+        rows: u32,
+        columns: u32,
+        groups: u32,
+        tokens: u32,
+    ) -> i32;
+    #[cfg(feature = "cuda")]
+    fn ds_gpu_index_rms(
+        values: *mut c_void,
+        weights: *const c_void,
+        width: u32,
+        epsilon: f32,
+        tokens: u32,
+    ) -> i32;
     fn ds_gpu_rms_pack_batch(
         values: *mut c_void,
         weights: *const c_void,
@@ -176,6 +194,10 @@ impl PackedMatvec {
             matrices
                 .iter()
                 .all(|m| matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K))
+                || (matrices
+                    .iter()
+                    .all(|m| m.kind == TensorType::Q5K && m.rows.is_multiple_of(4))
+                    && o.grouped.rows.is_multiple_of(4 * o.groups))
         } else {
             pair.tensor_prefill
                 && tokens >= 8
@@ -625,12 +647,48 @@ impl PackedMatvec {
                 ds_gpu_pack_dense_q8(src, packed, (n * width) as u32)
             })
         };
-        pack(self, src, input)?;
+        #[cfg(feature = "cuda")]
+        let float_q5 = q.q_a.kind == TensorType::Q5K;
+        #[cfg(feature = "hip")]
+        let float_q5 = false;
+        #[cfg(feature = "cuda")]
+        let project = |gpu: &mut Self, m: ResidentProjection, x, y, cols: usize, groups: usize| {
+            gpu.launch(
+                "project FP32 attention window with Q5_K weights",
+                |_| unsafe {
+                    ds_gpu_window_q5_float(
+                        m.weights,
+                        x,
+                        y,
+                        (m.rows / groups) as u32,
+                        cols as u32,
+                        groups as u32,
+                        n as u32,
+                    )
+                },
+            )?;
+            if let Some(profile) = &mut gpu.profile {
+                profile.stats.resident_weight_calls += 1;
+                profile.stats.resident_weight_bytes += m.bytes;
+            }
+            Ok::<_, io::Error>(())
+        };
+        if !float_q5 {
+            pack(self, src, input)?;
+        }
         if kv_only && input < WIDTH {
             return Err(io::Error::other("KV batch scratch too small"));
         }
         // Small windows may share a query/KV kernel. Keep the same KV rounding.
-        if kv_only && n > 6 {
+        if float_q5 {
+            #[cfg(feature = "cuda")]
+            {
+                if !kv_only {
+                    project(self, q.q_a, src, low, input, 1)?;
+                }
+                project(self, q.kv, src, kv, input, 1)?;
+            }
+        } else if kv_only && n > 6 {
             self.tensor_project(q.kv, packed, kv, input, 1, n)?;
         } else {
             self.project_query_kv(q, packed, [low, kv], input, n)?;
@@ -674,12 +732,22 @@ impl PackedMatvec {
                     profile.stats.attention_rounding.local_kv_fp16_rows += n as u64;
                 }
             }
-            if !stored {
+            if float_q5 {
+                #[cfg(feature = "cuda")]
+                {
+                    self.launch("normalize FP32 query batch", |_| unsafe {
+                        ds_gpu_index_rms(low, q.norm, q.rank as u32, epsilon, n as u32)
+                    })?;
+                    project(self, q.q_b, low, queries, q.rank, 1)?;
+                }
+            } else if !stored {
                 self.launch("normalize and pack Q8 query batch", |_| unsafe {
                     ds_gpu_rms_pack_batch(low, q.norm, q.rank as u32, epsilon, packed, n as u32)
                 })?;
             }
-            self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
+            if !float_q5 {
+                self.tensor_project(q.q_b, packed, queries, q.rank, 1, n)?;
+            }
         }
         // Compressed rows never wrap. Each query still sees only the prefix
         // bounded by its own compressed_rows and selected indices.
@@ -763,6 +831,12 @@ impl PackedMatvec {
             return Ok(output);
         }
         // Queries are dead. Use that allocation for the narrower output of projection A.
+        #[cfg(feature = "cuda")]
+        if float_q5 {
+            project(self, o.grouped, attended, queries, o.columns, o.groups)?;
+            project(self, o.dense, queries, output, o.grouped.rows, 1)?;
+            return Ok(output);
+        }
         pack(self, attended, query)?;
         // O_A still reads packed for every group. Keep the new Q8 blocks
         // in the dead query buffer until O_B consumes them.
@@ -1117,6 +1191,74 @@ mod tests {
             ds_gpu_upload(device.address, bytes.as_ptr().cast(), bytes.len())
         })?;
         Ok(device)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn q5_windows_match_float_pairs_bitwise() -> io::Result<()> {
+        const ROWS: usize = 12;
+        const COLS: usize = 1280;
+        const GROUPS: usize = 3;
+        const IN: usize = COLS * GROUPS;
+        const OUT: usize = ROWS * GROUPS;
+        let mut data: Vec<_> = (0..OUT * (COLS / 256) * 176)
+            .map(|i| (i * 23 + i / 29) as u8)
+            .collect();
+        for (i, b) in data.chunks_exact_mut(176).enumerate() {
+            b[..2].copy_from_slice(&(0x2890u16 + (i % 31) as u16).to_le_bytes());
+            b[2..4].copy_from_slice(&0x2812u16.to_le_bytes());
+        }
+        let w = upload(&data)?;
+        let input: Vec<_> = (0..32 * IN)
+            .flat_map(|i| ((i % 127) as f32 * 0.012 - 0.7).to_le_bytes())
+            .collect();
+        let x = upload(&input)?;
+        let y = Buffer::new(32 * OUT * 4)?;
+        let read = || -> io::Result<Vec<u32>> {
+            let mut bits = vec![0u32; 32 * OUT];
+            check("download FP32 projection", unsafe {
+                ds_gpu_download(bits.as_mut_ptr().cast(), y.address, bits.len() * 4)
+            })?;
+            Ok(bits)
+        };
+        for i in (0..32).step_by(2) {
+            check("Q5 pair", unsafe {
+                ds_gpu_projection_pair(
+                    TensorType::Q5K as u32,
+                    w.address,
+                    x.at(i * IN * 4),
+                    x.at((i + 1) * IN * 4),
+                    y.at(i * OUT * 4),
+                    y.at((i + 1) * OUT * 4),
+                    ROWS as u32,
+                    COLS as u32,
+                    GROUPS as u32,
+                )
+            })?;
+        }
+        let expected = read()?;
+        for n in [1, 2, 5, 8, 13, 31, 32] {
+            let actual = upload(&vec![0; 32 * OUT * 4])?;
+            check("Q5 window", unsafe {
+                ds_gpu_window_q5_float(
+                    w.address,
+                    x.address,
+                    actual.address,
+                    ROWS as u32,
+                    COLS as u32,
+                    GROUPS as u32,
+                    n as u32,
+                )
+            })?;
+            let mut bits = vec![0u32; 32 * OUT];
+            check("download window", unsafe {
+                ds_gpu_download(bits.as_mut_ptr().cast(), actual.address, bits.len() * 4)
+            })?;
+            assert_eq!(&bits[..n * OUT], &expected[..n * OUT]);
+            assert!(bits[n * OUT..].iter().all(|&x| x == 0));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]

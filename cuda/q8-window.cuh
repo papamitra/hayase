@@ -208,3 +208,14 @@ extern "C" int ds_gpu_window_q8(unsigned kind, const uint8_t* weights, const voi
         return launch_window<14, 256, 210>(weights, x, output, rows, columns, groups, tokens);
     return cudaErrorInvalidValue;
 }
+
+// Q5_K layers use FP32 activations even when adjacent Q6_K layers use Q8_1.
+// Reuse each unpacked weight without changing matvec_pair_row's reduction.
+extern "C" int ds_gpu_window_q5_float(const uint8_t* weights, const float* input, float* output,
+    unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
+    if (!rows || rows % 4 || !columns || columns % 256 || !groups || !tokens)
+        return cudaErrorInvalidValue;
+    const dim3 grid(rows / 4, (tokens + 7) / 8, groups);
+    dense_projection_tile<8, 13, 4><<<grid, Threads>>>(weights, input, output, columns, tokens);
+    return cudaGetLastError();
+}

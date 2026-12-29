@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- The optional CUDA backend for DeepSeek V4.1 now batches Q5_K attention projections and reuses Q6_K shared expert weights across prompt tokens. This reduces the wait for the first token on GB10 with UD-IQ1_S.
+
 ## 0.5.10 (2026-12-29)
 
 - DeepSeek V4.1 chat now supports stop strings and logit bias. The official recipe supports forced tool calls and JSON output validation. Responses clients can count input tokens before generation. See [API limits](SETTINGS.md#deepseek-api).

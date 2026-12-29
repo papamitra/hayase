@@ -1073,16 +1073,21 @@ extern "C" int ds_gpu_prefill_matvec(unsigned kind, const uint8_t* weights, cons
     const bool shared = wave32;
 #else
     const bool shared = true;
+    if (down && kind == 14 && columns % 256 == 0 && rows % 4 == 0 && tokens >= 16) {
+        shared_k_projection<16, 4, false, 14><<<dim3(rows / 4, (tokens + 15) / 16), Threads>>>(
+            weights, nullptr, input, output, uses, columns, tokens);
+        return RUNTIME(GetLastError)();
+    }
 #endif
     if (down && shared && kind == 13 && columns % 256 == 0 && rows % 2 == 0 && tokens >= 16) {
 #if !defined(__HIP__)
         if (rows % 4 == 0) {
-            shared_q5k<16, 4, false><<<dim3(rows / 4, (tokens + 15) / 16), Threads>>>(
+            shared_k_projection<16, 4, false><<<dim3(rows / 4, (tokens + 15) / 16), Threads>>>(
                 weights, nullptr, input, output, uses, columns, tokens);
             return RUNTIME(GetLastError)();
         }
 #endif
-        shared_q5k<16, 2, false><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
+        shared_k_projection<16, 2, false><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
             weights, nullptr, input, output, uses, columns, tokens);
         return RUNTIME(GetLastError)();
     }
@@ -1775,24 +1780,31 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     // keeping the single-position reduction order.
     if (kind == 13 && columns % 256 == 0 && tokens >= 2 && tokens <= 6) {
         if (tokens <= 4)
-            shared_q5k<4, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+            shared_k_projection<4, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         else
-            shared_q5k<6, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+            shared_k_projection<6, 1, true><<<dim3(rows, 1), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+        return RUNTIME(GetLastError)();
+    }
+#endif
+#if !defined(__HIP__)
+    if (kind == 14 && columns % 256 == 0 && tokens >= 16 && rows % 2 == 0) {
+        shared_k_projection<16, 2, true, 14><<<dim3(rows / 2, (tokens + 15) / 16), Threads>>>(
+            gate, up, input, hidden, uses, columns, tokens);
         return RUNTIME(GetLastError)();
     }
 #endif
     if (kind == 13 && columns % 256 == 0 && tokens >= 8) {
 #if !defined(__HIP__)
         if (tokens >= 20 && rows % 2 == 0) {
-            shared_q5k<20, 2, true><<<dim3(rows / 2, (tokens + 19) / 20), Threads>>>(
+            shared_k_projection<20, 2, true><<<dim3(rows / 2, (tokens + 19) / 20), Threads>>>(
                 gate, up, input, hidden, uses, columns, tokens);
             return RUNTIME(GetLastError)();
         }
 #endif
         if (tokens >= 16)
-            shared_q5k<16, 1, true><<<dim3(rows, (tokens + 15) / 16), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+            shared_k_projection<16, 1, true><<<dim3(rows, (tokens + 15) / 16), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         else
-            shared_q5k<4, 1, true><<<dim3(rows, (tokens + 3) / 4), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
+            shared_k_projection<4, 1, true><<<dim3(rows, (tokens + 3) / 4), Threads>>>(gate, up, input, hidden, uses, columns, tokens);
         return RUNTIME(GetLastError)();
     }
     const dim3 blocks(rows, tokens);
@@ -2608,7 +2620,7 @@ extern "C" int ds_gpu_shared_window(void* stream, void* ready, void* done,
         if (status != hipSuccess) return status;
         status = run(true, down, nullptr, hidden, out, dim, width);
     } else {
-        shared_q5k<4, 1, true><<<width, Threads, 0, s>>>(gate, up, static_cast<const float*>(input),
+        shared_k_projection<4, 1, true><<<width, Threads, 0, s>>>(gate, up, static_cast<const float*>(input),
             tmp, uses, dim, n);
         status = hipGetLastError();
         if (status != hipSuccess) return status;

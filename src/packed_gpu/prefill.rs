@@ -2937,8 +2937,15 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn q5k_shared_projections_match_individual_rows() -> io::Result<()> {
         #[cfg(feature = "cuda")]
-        check_shared_q5k::<20>()?;
-        check_shared_q5k::<18>()
+        check_shared_float::<20>(TensorType::Q5K)?;
+        check_shared_float::<18>(TensorType::Q5K)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn q6k_shared_projections_match_individual_rows() -> io::Result<()> {
+        check_shared_float::<20>(TensorType::Q6K)
     }
 
     #[cfg(feature = "hip")]
@@ -3063,15 +3070,19 @@ mod tests {
         Ok(())
     }
 
-    fn check_shared_q5k<const ROWS: usize>() -> io::Result<()> {
+    fn check_shared_float<const ROWS: usize>(kind: TensorType) -> io::Result<()> {
         const N: usize = 48;
         const K: usize = 5120;
-        let bytes = ROWS * (K / 256) * 176;
+        let block = if kind == TensorType::Q6K { 210 } else { 176 };
+        let bytes = ROWS * (K / 256) * block;
         let mut w = vec![0u8; 2 * bytes];
-        for (i, b) in w.chunks_exact_mut(176).enumerate() {
+        for (i, b) in w.chunks_exact_mut(block).enumerate() {
             b[..4].copy_from_slice(&[1, 14, 17, 16]);
             for (j, v) in b[4..].iter_mut().enumerate() {
                 *v = (i * 53 + j * 47) as u8;
+            }
+            if kind == TensorType::Q6K {
+                b[208..].copy_from_slice(&0x1400u16.to_le_bytes());
             }
         }
         let w = upload(&w)?;
@@ -3106,7 +3117,7 @@ mod tests {
                     check(
                         "run shared gate",
                         ds_gpu_prefill_gate_up(
-                            13,
+                            kind as u32,
                             w.address,
                             w.at(bytes),
                             input.address,
@@ -3144,7 +3155,7 @@ mod tests {
                     check(
                         "run shared down",
                         ds_gpu_prefill_matvec(
-                            13,
+                            kind as u32,
                             w.address,
                             input.at(i * K * 4),
                             out.address,

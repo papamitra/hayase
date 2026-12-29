@@ -313,7 +313,7 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
                                      unsigned columns, unsigned batch) {
     static_assert(Tile % WavesPerBlock == 0);
     const unsigned first = blockIdx.y * Tile;
-    const unsigned row = blockIdx.x * Rows;
+    const unsigned row = (blockIdx.z * gridDim.x + blockIdx.x) * Rows;
     const unsigned t = threadIdx.x;
     float sums[Rows][Tile]{};
 #pragma unroll 2
@@ -322,7 +322,7 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
 #pragma unroll
         for (unsigned i = 0; i < Tile; ++i) {
             const unsigned p = first + i < batch ? first + i : first;
-            x[i] = input[uint64_t(p) * columns + col];
+            x[i] = input[(uint64_t(p) * gridDim.z + blockIdx.z) * columns + col];
         }
 #pragma unroll
         for (unsigned j = 0; j < Rows; ++j) {
@@ -358,7 +358,7 @@ __global__ void dense_projection_tile(const Weight* weights, const float* input,
         for (unsigned j = 0; j < Rows; ++j) {
             const auto* v = partial[j][i] + lane;
             const float sum = reduce_wave32((v[0] + v[64]) + (v[32] + v[96]), lane);
-            if (lane == 0) output[uint64_t(first + i) * (gridDim.x * Rows) + row + j] = sum;
+            if (lane == 0) output[uint64_t(first + i) * (gridDim.z * gridDim.x * Rows) + row + j] = sum;
         }
     }
 }
@@ -622,11 +622,11 @@ __global__ void shared_q6_gate(const uint8_t* gate, const uint8_t* up,
 }
 #endif
 
-// The shared expert keeps float activations. Reuse each decoded Q5_K weight
+// The shared expert keeps float activations. Reuse each decoded Q5_K or Q6_K weight
 // across positions without changing the 128-lane reduction order. The down
 // projection can fit two output rows in the same block.
-template <unsigned Tile, unsigned Outputs, bool Gate>
-__global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
+template <unsigned Tile, unsigned Outputs, bool Gate, unsigned Kind = 13>
+__global__ void shared_k_projection(const uint8_t* weights, const uint8_t* up,
     const float* input, float* output, const PrefillExpertUse* uses, unsigned columns, unsigned tokens) {
     constexpr unsigned Count = Outputs * (Gate ? 2 : 1);
     const unsigned lane = threadIdx.x;
@@ -645,8 +645,9 @@ __global__ void shared_q5k(const uint8_t* weights, const uint8_t* up,
         for (unsigned i = 0; i < Tile; ++i) x[i] = rows[i][col];
 #pragma unroll
         for (unsigned r = 0; r < Count; ++r) {
-            const auto offset = (uint64_t(row + r % Outputs) * (columns / 256) + col / 256) * 176;
-            const float w = unpack<13>((r < Outputs ? weights : up) + offset, col % 256);
+            constexpr unsigned Bytes = Kind == 14 ? 210 : 176;
+            const auto offset = (uint64_t(row + r % Outputs) * (columns / 256) + col / 256) * Bytes;
+            const float w = unpack<Kind>((r < Outputs ? weights : up) + offset, col % 256);
 #pragma unroll
             for (unsigned i = 0; i < Tile; ++i) sums[r][i] = fmaf(w, x[i], sums[r][i]);
         }
