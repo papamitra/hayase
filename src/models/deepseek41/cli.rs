@@ -228,6 +228,7 @@ pub(in crate::models) fn run_session(
     let mut direct_expert_reads = false;
     let mut warm_expert_cache = false;
     let mut resident_experts_only = false;
+    let mut compact_cold_experts = false;
     let mut expert_io_stats = false;
     let mut weight_read_threads = None;
     let mut parallel_attention = false;
@@ -332,6 +333,7 @@ pub(in crate::models) fn run_session(
             || arg == "--expert-read-ahead"
             || arg == "--direct-expert-reads"
             || arg == "--resident-experts-only"
+            || arg == "--compact-cold-experts"
             || arg == "--expert-io-stats"
             || arg == "--warm-expert-cache"
             || arg == "--parallel-weight-reads"
@@ -446,6 +448,8 @@ pub(in crate::models) fn run_session(
             direct_expert_reads = true;
         } else if arg == "--resident-experts-only" {
             resident_experts_only = true;
+        } else if arg == "--compact-cold-experts" {
+            compact_cold_experts = true;
         } else if arg == "--expert-io-stats" {
             expert_io_stats = true;
         } else if arg == "--warm-expert-cache" {
@@ -995,6 +999,13 @@ pub(in crate::models) fn run_session(
     if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
         return Err("--max-cold-share requires Q8 with all six routes".into());
     }
+    if compact_cold_experts
+        && (!resident_experts_only
+            || placements.as_deref().map(Path::new)
+                != Some(Path::new(crate::models::config::IQ1_S_PROFILE)))
+    {
+        return Err("--compact-cold-experts requires resident-only mode and the builtin:hayase-1214-iq1-s profile".into());
+    }
     if resident_experts_only
         && (!cfg!(feature = "cuda")
             || !warm_expert_cache
@@ -1202,6 +1213,10 @@ pub(in crate::models) fn run_session(
     }
     cache_profile.resident_exchange_slots = resident_exchange_slots;
     cache_profile.warm = warm_expert_cache;
+    #[cfg(feature = "cuda")]
+    if compact_cold_experts {
+        cache_profile.cold_steps = Some(routing_profile::IQ1_S_STEPS);
+    }
     #[cfg(feature = "cuda")]
     if warm_expert_cache && draft_weights.is_some() {
         use crate::packed_gpu::WarmPolicy;
@@ -2581,6 +2596,26 @@ impl Acceptance {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_experts_do_not_end_option_parsing() {
+        let args = [
+            "missing.gguf",
+            "1",
+            "--resident-experts-only",
+            "--compact-cold-experts",
+            "--warm-expert-cache",
+            "--expert-mode",
+            "invalid",
+        ];
+        let error = super::run(
+            args.into_iter().map(std::ffi::OsString::from),
+            super::InputMode::TokenIds,
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--expert-mode requires"));
+    }
+
     #[test]
     fn adaptive_width_probes_after_rejections() {
         let mut a = super::Acceptance::default();

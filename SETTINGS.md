@@ -109,13 +109,14 @@ export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
   --dspark /path/to/dspark.gguf
 ```
 
-This preset sets `cache.resident_experts_only = true`. The [UD-IQ1_S ranking](tools/expert-profile/README.md#gb10-placement-for-flash-1214-ud-iq1_s) orders experts by the sum of router weights measured on public data. Hayase loads the highest-ranked experts first. Of the six experts the router selects, Hayase runs only those loaded at startup, with their original coefficients. It leaves missing contributions at zero. This can change the output.
+This preset enables `cache.resident_experts_only` and `cache.compact_cold_experts`. Hayase keeps all 15,360 target experts in memory and uses the router's original coefficients for all six choices in each active layer. For less frequently used experts, Hayase keeps one eighth or one quarter of the neurons in groups of eight. The other neurons contribute zero. This can change the output. The GGUF files stay intact.
 
-Engram and token embeddings still use the SSD. After loading the weights, Hayase asks Linux to suppress readahead on its open GGUF files for the target model.
+At startup, Hayase chooses which experts to compress using the available memory and a [UD-IQ1_S profile](tools/expert-profile/README.md#gb10-placement-for-flash-1214-ud-iq1_s) based on the sum of router weights measured on public data. It stops if it cannot keep at least 80% of the target experts and all DSpark experts unmodified. After loading the weights, Hayase asks Linux to suppress readahead on the target GGUF files. Engram and token embeddings still use the SSD.
 
-Startup requires at least 80% of the target experts overall, at least six per layer and all DSpark experts. To allow expert reads from SSD, set `cache.resident_experts_only = false` in the preset. In that case, also setting `gpu.split_q6_attention = false` avoids a separate copy of about 2.4 GiB.
+- Set `cache.compact_cold_experts = false` to load the highest-ranked experts and skip those that do not fit. This requires space for at least six target experts per layer and 80% of the total.
+- Also set `cache.resident_experts_only = false` to allow expert reads from SSD after startup. In this mode, setting `gpu.split_q6_attention = false` avoids a separate copy of about 2.4 GiB.
 
-Add `--expert-io-stats` to log the resident counts at startup and bytes read during prefill and decode to stderr. The counts for target experts, draft experts, Engram and token embeddings measure logical requests to GGUF files. Process-wide storage reads are reported separately.
+Add `--expert-io-stats` to log the resident counts, counts by fraction of neurons retained, and bytes read during prefill and decode to stderr. The counts for target experts, draft experts, Engram and token embeddings measure logical requests to GGUF files. Process-wide storage reads are reported separately.
 
 Divide `nonresident_weight` by `route_weight` to find the fraction of selected router weight outside the target cache. `routed_rows` counts token and layer pairs. `first_nonresident_rows` counts pairs where the first choice was absent and `all_nonresident_rows` counts pairs where every choice was absent. Decode includes speculative verification.
 

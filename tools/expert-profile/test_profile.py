@@ -115,6 +115,23 @@ class ProfileTest(unittest.TestCase):
                 pack.assert_called_once_with(path.resolve(), "DeepSeek-V4.1-Flash-1214", quant)
                 self.assertEqual(export_mock.call_args.args[2], fmt)
 
+    def test_iq1s_steps_cover_only_supported_reductions(self):
+        from convert import iq1s_steps
+
+        scores = [[float(i + 1) for i in range(E)] for _ in range(L)]
+        scores[20][0] = 0.0
+        data = iq1s_steps(scores)
+        self.assertEqual(len(data), 50_688)
+        self.assertEqual(struct.unpack_from("<H", data)[0], 20 * E)
+        levels = [8] * (L * E)
+        for (item,) in struct.iter_unpack("<H", data):
+            index = item & 0x7FFF
+            keep = 1 + (item >> 15)
+            self.assertLess(keep, levels[index])
+            self.assertLess(index, L * E)
+            levels[index] = keep
+        self.assertTrue(all(n == 1 for n in levels))
+
     def test_router_share_ranking_only_changes_the_selected_export(self):
         src = fixture()
         # Equal hits. Only change layer 0 of the selected answer group.

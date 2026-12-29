@@ -25,6 +25,7 @@
 #include "../cuda/compact-q4.cuh"
 #include "../cuda/output-q6.cuh"
 #include "../cuda/iq1-short.cuh"
+#include "../cuda/iq-cold.cuh"
 #endif
 #include "tiled-attention-kernel.h"
 // The compact grid contains sorted eight-key blocks for each query.

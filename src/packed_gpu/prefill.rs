@@ -1164,6 +1164,8 @@ impl PackedMatvec {
                     }
                     return Err(io::Error::other("Q8 expert has no cache slot"));
                 };
+                #[cfg(feature = "cuda")]
+                let claim = claim.expand(index)?;
                 protected[index] = Some(claim);
                 if !claim.hit {
                     outstanding[uploads] = Some(claim);
@@ -1381,6 +1383,8 @@ impl PackedMatvec {
         let claim = expert
             .routed
             .and_then(|(layer, id)| self.routed.as_mut()?.claim(layer, id));
+        #[cfg(feature = "cuda")]
+        let claim = claim.map(|c| c.expand(0)).transpose()?;
         if let Some(claim) = claim {
             self.record_expert_claim(claim);
         }

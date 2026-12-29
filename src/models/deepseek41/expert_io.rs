@@ -1,6 +1,7 @@
 //! Static routing and opt-in accounting start after the last preload.
 use super::{DeepSeek41, EXPERTS, LAYERS, TOP_EXPERTS, dspark, invalid};
 use crate::gguf::RowAudit;
+use crate::packed_gpu::ExpertStorage;
 use serde_json::json;
 use std::{io, sync::Arc};
 
@@ -16,8 +17,8 @@ pub(super) struct ExpertIo {
     pub(super) coverage: Coverage,
 }
 
-// Counts describe selected routes before optional pruning. With fixed
-// placement these are the routes that cannot contribute after preload.
+// Count router choices before any optional pruning. A compact route
+// contributes part of its original computation and is not a cache miss.
 #[derive(Default)]
 pub(super) struct Coverage {
     rows: u64,
@@ -27,19 +28,34 @@ pub(super) struct Coverage {
     first_missing: u64,
     weight: f64,
     missing_weight: f64,
+    compact: u64,
+    first_compact: u64,
+    compact_weight: f64,
 }
 
 impl Coverage {
-    pub(super) fn observe(&mut self, routes: &[(usize, f32)], resident: impl Fn(usize) -> bool) {
+    pub(super) fn observe(
+        &mut self,
+        routes: &[(usize, f32)],
+        storage: impl Fn(usize) -> ExpertStorage,
+    ) {
         let before = self.nonresident;
         self.rows += 1;
         self.routes += routes.len() as u64;
         for (rank, &(id, weight)) in routes.iter().enumerate() {
             self.weight += f64::from(weight);
-            if !resident(id) {
-                self.nonresident += 1;
-                self.first_missing += u64::from(rank == 0);
-                self.missing_weight += f64::from(weight);
+            match storage(id) {
+                ExpertStorage::Missing => {
+                    self.nonresident += 1;
+                    self.first_missing += u64::from(rank == 0);
+                    self.missing_weight += f64::from(weight);
+                }
+                ExpertStorage::Compact => {
+                    self.compact += 1;
+                    self.first_compact += u64::from(rank == 0);
+                    self.compact_weight += f64::from(weight);
+                }
+                ExpertStorage::Full => {}
             }
         }
         self.fully_missing +=
@@ -74,6 +90,8 @@ impl ExpertIo {
                 "routes": c.routes, "nonresident": c.nonresident,
                 "routed_rows": c.rows, "all_nonresident_rows": c.fully_missing,
                 "first_nonresident_rows": c.first_missing,
+                "compact_routes": c.compact, "first_compact_rows": c.first_compact,
+                "compact_weight": c.compact_weight,
                 "route_weight": c.weight, "nonresident_weight": c.missing_weight,
             })
         );
@@ -124,6 +142,8 @@ impl DeepSeek41<'_> {
                 "{}",
                 json!({
                     "event": "expert_residency", "target": loaded,
+                    "experts_kept_one_eighth": self.gpu.partial_expert_counts()[0],
+                    "experts_kept_one_quarter": self.gpu.partial_expert_counts()[1],
                     "draft": drafter.as_ref().map_or(0, |d| d.preloaded_experts()),
                     "routed_bytes": self.gpu.routed_cache_bytes(),
                     "dense_bytes": self.gpu.resident_weight_bytes(),
@@ -147,12 +167,18 @@ mod tests {
     #[test]
     fn distinguishes_first_choice_from_weight_and_all_missing() {
         let mut c = Coverage::default();
-        c.observe(&[(1, 0.25), (4, 0.75)], |id| id == 4);
-        c.observe(&[(2, 0.5), (3, 0.5)], |_| false);
-        c.observe(&[(0, 1.)], |_| true);
+        use ExpertStorage::*;
+        c.observe(&[(1, 0.25), (4, 0.75)], |id| {
+            if id == 4 { Compact } else { Missing }
+        });
+        c.observe(&[(2, 0.5), (3, 0.5)], |_| Missing);
+        c.observe(&[(0, 1.)], |_| Full);
         assert_eq!((c.rows, c.routes, c.nonresident), (3, 5, 3));
         assert_eq!((c.first_missing, c.fully_missing), (2, 1));
         assert_eq!((c.weight, c.missing_weight), (3., 1.25));
+        c.observe(&[(0, 1.)], |_| Compact);
+        assert_eq!((c.compact, c.first_compact, c.compact_weight), (2, 1, 1.75));
+        assert_eq!((c.nonresident, c.fully_missing), (3, 1));
     }
 
     #[test]

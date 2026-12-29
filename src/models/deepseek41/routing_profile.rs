@@ -13,6 +13,13 @@ use crate::models::config::HAYASE_1214;
 use crate::packed_gpu::{ExpertLayerPlacement, RoutedCacheProfile};
 
 const VERSION: u32 = 1;
+
+// Each little-endian u16 identifies an expert in the low 15 bits.
+// Bit 15 selects the intermediate (1/4) step before the final 1/8.
+// All 40 layers have a final step, and 26 also have an intermediate one.
+#[cfg(feature = "cuda")]
+pub(super) const IQ1_S_STEPS: &[u8; 2 * (LAYERS + 26) * EXPERTS] =
+    include_bytes!("hayase-1214-iq1-s.steps");
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -100,7 +107,7 @@ pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
         return strata_profile(include_bytes!("hayase-1214.bin"), layout);
     }
     #[cfg(feature = "cuda")]
-    if path == Path::new("builtin:hayase-1214-iq1-s") {
+    if path == Path::new(crate::models::config::IQ1_S_PROFILE) {
         return strata_profile(include_bytes!("hayase-1214-iq1-s.bin"), layout);
     }
     if path == Path::new("builtin:strata-ds") {
@@ -297,6 +304,20 @@ mod tests {
         assert_eq!(sizes.iter().sum::<usize>(), 2571);
         assert_eq!(sizes.iter().min(), Some(&28));
         assert_eq!(sizes.iter().max(), Some(&107));
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn shipped_reductions_decrease_and_cover_every_expert() {
+        let mut remaining = vec![8; LAYERS * EXPERTS];
+        for pair in IQ1_S_STEPS.chunks_exact(2) {
+            let step = u16::from_le_bytes([pair[0], pair[1]]);
+            let i = usize::from(step & 0x7fff);
+            let keep = 1 + (step >> 15);
+            assert!(keep < remaining[i]);
+            remaining[i] = keep;
+        }
+        assert!(remaining.iter().all(|&k| k == 1));
     }
 
     #[test]

@@ -479,6 +479,14 @@ pub(crate) struct RouterChoice {
     pub logit: f32,
 }
 
+/// Storage of a selected route at the time the router ran, for I/O statistics.
+pub(crate) enum ExpertStorage {
+    Missing,
+    #[cfg_attr(feature = "hip", allow(dead_code))]
+    Compact,
+    Full,
+}
+
 pub(crate) enum RouterResult {
     Disabled,
     Ambiguous,
@@ -785,6 +793,10 @@ impl PackedMatvec {
         }
         self.resident = ResidentWeights::load(model, resident, bytes, round_bf16)?;
         let remaining = bytes.saturating_sub(self.resident_weight_bytes());
+        #[cfg(feature = "cuda")]
+        if profile.cold_steps.is_some() && budget.direct_threads.is_none() {
+            return Err(io::Error::other("compact cold experts need direct preload"));
+        }
         let mut cache = RoutedWeights::new(model, routed, profile, remaining)?;
         #[cfg(feature = "cuda")]
         if let Some(threads) = budget.direct_threads {
@@ -805,6 +817,12 @@ impl PackedMatvec {
                         self.flush_direct_preload(model, &mut pending)?;
                     }
                     return Ok(());
+                }
+                #[cfg(feature = "cuda")]
+                if claim.is_compact() {
+                    return Err(io::Error::other(
+                        "cold expert blocks require a direct preload",
+                    ));
                 }
                 for (i, (name, first)) in expert.sources.iter().copied().enumerate() {
                     staging.resize(claim.sizes[i], 0);
@@ -918,6 +936,14 @@ impl PackedMatvec {
 
     pub fn preloaded_experts(&self) -> usize {
         self.routed.as_ref().map_or(0, RoutedWeights::preloaded)
+    }
+
+    pub(crate) fn partial_expert_counts(&self) -> [usize; 2] {
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = self.routed.as_ref() {
+            return cache.partial_counts();
+        }
+        [0; 2]
     }
 
     pub(crate) fn pin_preloaded_experts(&mut self, min_per_layer: usize) -> io::Result<()> {
@@ -2937,7 +2963,7 @@ impl PackedMatvec {
             down: std::ptr::null(),
             scale: 0.,
         }; MAX_EXPERT_BATCH];
-        for (item, expert) in items.iter_mut().zip(&experts[..count]) {
+        for (_index, (item, expert)) in items.iter_mut().zip(&experts[..count]).enumerate() {
             let (layer, id) = expert.routed.expect("resident batch must have a route");
             let claim = self
                 .routed
@@ -2947,6 +2973,8 @@ impl PackedMatvec {
                 .ok_or_else(|| {
                     io::Error::other("resident expert batch no longer matches its cache slot")
                 })?;
+            #[cfg(feature = "cuda")]
+            let claim = claim.expand(_index)?;
             self.record_expert_claim(claim);
             let [gate, up, down] = claim.addresses.map(|address| address.cast_const());
             *item = ResidentExpert {
@@ -3035,6 +3063,8 @@ impl PackedMatvec {
             scale,
         } = *expert;
         let claim = routed.and_then(|(layer, expert)| self.routed.as_mut()?.claim(layer, expert));
+        #[cfg(feature = "cuda")]
+        let claim = claim.map(|c| c.expand(0)).transpose()?;
         if let Some(claim) = claim {
             self.record_expert_claim(claim);
         }
@@ -3402,6 +3432,12 @@ impl PackedMatvec {
         } else {
             self.matrix_address(model, source, tensor, columns, rows, true)
         }
+    }
+
+    pub(crate) fn expert_storage(&self, layer: usize, id: usize) -> ExpertStorage {
+        self.routed
+            .as_ref()
+            .map_or(ExpertStorage::Missing, |r| r.storage_kind(layer, id))
     }
 
     pub(crate) fn cached_route(&self, layer: usize, id: usize) -> bool {

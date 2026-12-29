@@ -6,13 +6,14 @@ extends = "gb10.toml"
 expert_profile = "builtin:hayase-1214-iq1-s"
 
 [engine]
-# Keep the original top six and omit only routes outside the fixed cache.
+# Keep all six routes. Low-frequency experts retain selected neuron groups.
 decode_experts = 6
 ssd_tail_keep = 0
 ssd_skip_coverage_pct = 0
 
 [cache]
 resident_experts_only = true
+compact_cold_experts = true
 vram_mib = 106956
 vram_headroom_mib = 7680
 

@@ -65,6 +65,7 @@ use Kind::*;
 const SSD_COVERAGE: &str = "engine.ssd_skip_coverage_pct";
 const COLD_MAP: &str = "paths.dspark_cold_map";
 pub(super) const HAYASE_1214: &str = "builtin:hayase-1214";
+pub(super) const IQ1_S_PROFILE: &str = "builtin:hayase-1214-iq1-s";
 const MIB: Kind = Number(0, (usize::MAX >> 20) as i64);
 pub(super) const DEFAULT_TAIL_SKIP_W: f64 = if cfg!(feature = "hip") { 0.02 } else { 0.0 };
 pub(super) const MAX_PREFILL_CHUNK: usize = 16384;
@@ -132,6 +133,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         OFF,
     ),
     ("cache.resident_experts_only", "resident-experts-only", OFF),
+    ("cache.compact_cold_experts", "compact-cold-experts", OFF),
     ("io.expert_io_stats", "expert-io-stats", OFF),
     ("cache.warm_expert_cache", "warm-expert-cache", OFF),
     (
@@ -586,6 +588,14 @@ fn defaults(values: &mut Settings) -> Result<bool> {
         if let Switch(default) = kind {
             values.entry(key).or_insert(Value::Boolean(default));
         }
+    }
+    if values["cache.compact_cold_experts"].as_bool() == Some(true)
+        && (values["cache.resident_experts_only"].as_bool() != Some(true)
+            || values.get("paths.expert_profile").and_then(Value::as_str) != Some(IQ1_S_PROFILE))
+    {
+        return Err(
+            "compact_cold_experts requires resident_experts_only and the GB10 IQ1_S profile".into(),
+        );
     }
     let adaptive = values["speculative.adaptive_ngram"].as_bool() == Some(true);
     let trigram = values["speculative.trigram_draft"].as_bool() == Some(true);
@@ -1324,7 +1334,35 @@ mod tests {
             };
             assert!(args.iter().any(|a| a == "--expert-io-stats"));
             assert_eq!(args.iter().any(|a| a == "--resident-experts-only"), enabled);
+            assert_eq!(args.iter().any(|a| a == "--compact-cold-experts"), enabled);
         }
+    }
+
+    #[test]
+    fn compact_experts_need_the_fixed_iq1_s_recipe() {
+        for preset in ["configs/gb10.toml", "configs/r9700.toml"] {
+            assert!(
+                run(&[
+                    "--config",
+                    preset,
+                    "--model",
+                    "test",
+                    "--compact-cold-experts"
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            run(&[
+                "--config",
+                "configs/gb10-ud-iq1-s.toml",
+                "--model",
+                "test",
+                "--expert-profile",
+                "builtin:strata-ds"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -109,13 +109,14 @@ export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
   --dspark /path/to/dspark.gguf
 ```
 
-この設定では `cache.resident_experts_only = true` として、起動時に読み込んだexpertだけを使う。[UD-IQ1_S専用の順位表](tools/expert-profile/README.md#gb10-placement-for-flash-1214-ud-iq1_s)は、公開データを処理したときのルーター係数の合計で並べた。順位の高いexpertからメモリに置く。本体のルーターが選んだ6件のうち、メモリにないexpertは別のexpertで補わずに省く。残りは元の係数で計算する。生成結果が変わることがある。
+この設定では `cache.resident_experts_only = true` と `cache.compact_cold_experts = true` を指定している。本体のexpertは全15,360件をメモリに置く。計算対象の各層でルーターが選んだ6件を元の係数で使う。ただし、低頻度のexpertではニューロンを8個単位で選び、そのexpertの1/8か1/4だけを残す。残りの寄与をゼロにするため、生成結果が変わることがある。GGUFファイルは変更しない。
 
-起動後もEngramとトークン埋め込みはSSDから読み出す。重みを読み込んだ後は、本体のGGUFファイルに限ってOSの先読みを抑える。
+起動時の空きメモリと[UD-IQ1_S専用の表](tools/expert-profile/README.md#gb10-placement-for-flash-1214-ud-iq1_s)から、圧縮するexpertを決める。この表は、公開データで集計したルーター係数の合計を使って作成した。本体の80%以上とDSparkの全件を元のまま保持できなければ起動を中止する。起動後は本体のGGUFファイルの先読みを抑える。Engramとトークン埋め込みは引き続きSSDから読み出す。
 
-本体のexpertを全体の80%以上かつ各層6件以上、DSparkのexpertを全件読み込めなければ起動を中止する。SSDからの読み出しを許可するには、設定ファイルで `cache.resident_experts_only` を `false` にする。その場合は `gpu.split_q6_attention` も `false` にすると、約2.4 GiBの重みの複製を避けられる。
+- `cache.compact_cold_experts = false` にすると、順位の高いexpertからメモリに置き、収まらないexpertは丸ごと省く。本体は各層で最低6件、全体の80%以上をメモリに置く必要がある。
+- さらに `cache.resident_experts_only = false` にすると、起動後もexpertをSSDから読み出せる。この場合は `gpu.split_q6_attention = false` も指定すると、約2.4 GiBの重みの複製を避けられる。
 
-`--expert-io-stats` を付けると、起動時の常駐数と、入力処理・生成ごとの読み出し量を標準エラーに出力する。本体のexpert、DSparkのexpert、Engram、トークン埋め込みの各値はGGUFへの要求量を表す。プロセス全体のストレージ読み出し量も別に表示する。
+`--expert-io-stats` を付けると、起動時の常駐数とニューロンを残した割合ごとの件数、入力処理と生成での読み出し量を標準エラーに出力する。本体のexpert、DSparkのexpert、Engram、トークン埋め込みの各値はGGUFへの要求量を表す。プロセス全体のストレージ読み出し量も別に表示する。
 
 `nonresident_weight` を `route_weight` で割ると、本体が選んだ経路の係数のうち、メモリにないexpertの分が占める割合が分かる。`routed_rows` はトークンと層の組の数を表す。選んだexpertのうち先頭の1件がメモリになかった組を `first_nonresident_rows`、全件がなかった組を `all_nonresident_rows` に数える。生成時は投機検証の候補も含む。
 

@@ -331,10 +331,27 @@ impl PackedMatvec {
         model: &Gguf,
         pending: &mut Vec<(Expert<'_>, Claim)>,
     ) -> io::Result<()> {
-        self.upload_direct_experts(
-            model,
-            pending.iter().map(|(expert, claim)| (expert, *claim)),
-        )?;
+        if pending.iter().any(|(_, claim)| claim.is_compact()) {
+            for chunk in pending.chunks(super::MAX_Q8_BATCH) {
+                let raw = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, claim))| claim.raw_slot(i))
+                    .collect::<io::Result<Vec<_>>>()?;
+                self.upload_direct_experts(
+                    model,
+                    chunk.iter().zip(&raw).map(|((e, _), c)| (e, *c)),
+                )?;
+                for ((_, claim), stage) in chunk.iter().zip(raw) {
+                    claim.pack(stage)?;
+                }
+            }
+        } else {
+            self.upload_direct_experts(
+                model,
+                pending.iter().map(|(expert, claim)| (expert, *claim)),
+            )?;
+        }
         pending.clear();
         Ok(())
     }

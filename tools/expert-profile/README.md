@@ -108,12 +108,22 @@ do
 done
 python convert.py merge .local/iq1s-original/master.json .local/iq1s-general/master.json .local/iq1s.json
 python convert.py export .local/iq1s.json strp-share .local/iq1s.bin
+python convert.py export .local/iq1s.json iq1s-steps .local/iq1s.steps
 ```
 
 Each collection has a 2,100-second timeout. It enables Tensor Core prefill
 with a 16,384-token chunk and a 98,500 MiB cache. The collector can read
 uncached experts from disk and records all six choices in every layer.
-The serving preset fixes placement after startup and skips uncached experts.
+The serving preset keeps all experts in memory, pruning some neurons
+in less frequently used experts. It uses the [reduction order](../../src/models/deepseek41/hayase-1214-iq1-s.steps)
+with SHA-256 `bea751c20a5d153f964cb82eccaeb3b656e5ea91a00e390aef3fdab479a4b442`.
+For a retained fraction `p`, the placement heuristic estimates lost
+contribution as `sum_of_router_weights * (1 - p**0.8)`. It orders
+reductions by estimated additional loss per byte saved for the 1214
+UD-IQ1_S tensor layout. The loader stops when the weights and the
+expansion buffer fit. Each little-endian 16-bit entry stores
+`layer * 384 + expert_id` in bits 0–14. Bit 15 selects one quarter
+when set and one eighth when clear. An expert can appear twice.
 
 ## Sampling and interpretation
 

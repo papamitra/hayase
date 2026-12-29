@@ -6,6 +6,8 @@ use crate::gguf::Gguf;
 
 use super::{Buffer, resident::ALIGNMENT};
 
+#[cfg(feature = "cuda")]
+mod cold;
 mod eviction;
 use eviction::Eviction;
 
@@ -41,6 +43,8 @@ pub(crate) struct RoutedCacheProfile<'a> {
     pub(crate) global_order: Option<&'a [(usize, usize)]>,
     #[cfg(feature = "cuda")]
     pub(crate) warm_policy: WarmPolicy,
+    #[cfg(feature = "cuda")]
+    pub(crate) cold_steps: Option<&'a [u8]>,
 }
 
 impl RoutedCacheProfile<'_> {
@@ -279,6 +283,8 @@ impl Layer {
 
 #[derive(Clone, Copy)]
 pub(super) struct Claim {
+    #[cfg(feature = "cuda")]
+    cold: Option<cold::Slot>,
     pub(super) addresses: [*mut c_void; 3],
     pub(super) sizes: [usize; 3],
     pub(super) hit: bool,
@@ -289,6 +295,11 @@ pub(super) struct Claim {
 }
 
 impl Claim {
+    #[cfg(feature = "cuda")]
+    pub(super) fn is_compact(self) -> bool {
+        self.cold.is_some()
+    }
+
     pub(super) fn route(self) -> (usize, usize) {
         (self.layer, self.expert)
     }
@@ -297,6 +308,8 @@ impl Claim {
 /// Each slot contains all three matrices of one expert. Pinned-at-startup experts
 /// and the LRU share one fixed device allocation.
 pub(super) struct RoutedWeights {
+    #[cfg(feature = "cuda")]
+    cold: Option<cold::Plan>,
     memory: Buffer,
     layers: Vec<Layer>,
     clock: u64,
@@ -438,6 +451,47 @@ impl RoutedWeights {
                 "routing profile geometry does not match model",
             ));
         }
+        #[cfg(feature = "cuda")]
+        if let Some(steps) = profile.cold_steps {
+            if !profile.warm
+                || profile.global_order.is_none()
+                || placement.is_some()
+                || counts.is_none()
+            {
+                return Err(io::Error::other(
+                    "compact experts require a full warm preload",
+                ));
+            }
+            cold::Plan::validate(model, names)?;
+            loop {
+                let plan = cold::Plan::build(&layouts, steps, budget)?;
+                match Buffer::new(plan.bytes()) {
+                    Ok(memory) => {
+                        return Ok(Some(Self {
+                            memory,
+                            cold: Some(plan),
+                            layers: layouts
+                                .into_iter()
+                                .map(|l| {
+                                    let n = l.experts;
+                                    Layer::new(l, n, 0)
+                                })
+                                .collect(),
+                            clock: 0,
+                            completed_clock: 0,
+                            preloaded: 0,
+                            eviction: Eviction::default(),
+                            profile_placement: false,
+                            global_order: profile.global_order.map(<[_]>::to_vec),
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                        budget = plan.bytes().saturating_sub(512 << 20);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let planned = placement
             .map(|placement| placement_bytes(&layouts, placement).map(|bytes| (placement, bytes)))
             .transpose()?;
@@ -492,6 +546,8 @@ impl RoutedWeights {
             })
             .collect();
         let cache = Self {
+            #[cfg(feature = "cuda")]
+            cold: None,
             memory,
             layers,
             clock: 0,
@@ -615,6 +671,11 @@ impl RoutedWeights {
         self.memory.bytes
     }
 
+    #[cfg(feature = "cuda")]
+    pub(super) fn partial_counts(&self) -> [usize; 2] {
+        self.cold.as_ref().map_or([0; 2], |p| p.counts)
+    }
+
     pub(super) fn preloaded(&self) -> usize {
         self.preloaded
     }
@@ -650,6 +711,21 @@ impl RoutedWeights {
 
     pub(super) fn capacity(&self) -> usize {
         self.layers.iter().map(|layer| layer.slots).sum()
+    }
+
+    pub(super) fn storage_kind(&self, layer: usize, expert: usize) -> super::ExpertStorage {
+        if !self.is_resident(layer, expert) {
+            return super::ExpertStorage::Missing;
+        }
+        #[cfg(feature = "cuda")]
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|p| p.is_compact(layer, expert))
+        {
+            return super::ExpertStorage::Compact;
+        }
+        super::ExpertStorage::Full
     }
 
     pub(super) fn is_resident(&self, layer: usize, expert: usize) -> bool {
@@ -712,8 +788,15 @@ impl RoutedWeights {
                 .expect("borrowed slot must have a backing buffer")
                 .wrapping_byte_add((slot - bank.slots) * bank.layout.stride)
         };
+        let addresses = bank.layout.offsets.map(|part| base.wrapping_byte_add(part));
+        #[cfg(feature = "cuda")]
+        let (addresses, cold) = self.cold.as_ref().map_or((addresses, None), |plan| {
+            plan.storage(&self.memory, layer, expert)
+        });
         Some(Claim {
-            addresses: bank.layout.offsets.map(|part| base.wrapping_byte_add(part)),
+            #[cfg(feature = "cuda")]
+            cold,
+            addresses,
             sizes: bank.layout.sizes,
             layer,
             expert,
@@ -830,6 +913,8 @@ mod tests {
     #[ignore = "requires the configured GPU"]
     fn suffix_reset_keeps_pins_and_copy_fences() -> io::Result<()> {
         let mut cache = RoutedWeights {
+            #[cfg(feature = "cuda")]
+            cold: None,
             memory: Buffer::new(4 * 3 * ALIGNMENT)?,
             layers: (0..2)
                 .map(|i| {
@@ -876,6 +961,8 @@ mod tests {
 
     fn two_slots() -> io::Result<RoutedWeights> {
         Ok(RoutedWeights {
+            #[cfg(feature = "cuda")]
+            cold: None,
             memory: Buffer::new(2 * 3 * ALIGNMENT)?,
             layers: vec![Layer::new(
                 Layout {
@@ -948,6 +1035,8 @@ mod tests {
         gpu.enable_profile()?;
         let claim = Claim {
             addresses: [std::ptr::null_mut(); 3],
+            #[cfg(feature = "cuda")]
+            cold: None,
             sizes: [16, 8, 32],
             hit: false,
             copy_safe: true,

@@ -1144,7 +1144,7 @@ impl DeepSeek41<'_> {
             let (mut uses, mut experts) = prompt_plan(&names, &choices, counts, |selected| {
                 if let Some(io) = &mut self.expert_io {
                     io.coverage
-                        .observe(selected, |id| self.gpu.cached_route(layer, id));
+                        .observe(selected, |id| self.gpu.expert_storage(layer, id));
                 }
             })?;
             if self.resident_experts_only {
@@ -1313,7 +1313,7 @@ impl DeepSeek41<'_> {
             let selected = &selected[..routed];
             if let Some(io) = &mut self.expert_io {
                 io.coverage
-                    .observe(selected, |id| self.gpu.cached_route(layer, id));
+                    .observe(selected, |id| self.gpu.expert_storage(layer, id));
             }
             if let Some(stats) = &mut self.routing_stats {
                 stats.record(layer, selected)?;

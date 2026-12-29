@@ -18,6 +18,7 @@ fn main() {
         "cuda/compact-q4.cuh",
         "cuda/output-q6.cuh",
         "cuda/iq1-short.cuh",
+        "cuda/iq-cold.cuh",
         "cuda/expert-graph.cuh",
         "gpu/gumbel.h",
         "gpu/residual-kernel.h",

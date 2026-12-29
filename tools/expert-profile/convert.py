@@ -186,9 +186,42 @@ def strp(counts):
     )
 
 
+def iq1s_steps(shares):
+    """Order reductions by estimated loss per saved byte for 1214 UD-IQ1_S."""
+    # Per-layer GGUF bytes per 256 weights (gate/up use the same type).
+    iq1, mixed, iq2 = (50, 50), (50, 66), (66, 66)
+    shapes = [iq1] * 20 + [mixed] * 10 + [iq2] * 5 + [mixed] * 4 + [iq2]
+    # The loss of retaining p of the largest groups is approximated by
+    # 1 - p**0.8. For these layouts only 1, 2 and 8 eighths lie on the
+    # efficient frontier. The mixed layout goes directly from 8 to 1.
+    steps = []
+    for layer, (gate, down) in enumerate(shapes):
+        raw = (2 * gate + down) * 46080
+        group_bytes = 2 if down == 50 else 3
+
+        def compact(k):
+            return 512 + 2 * gate * k * 5760 + (2 + 4 * k * group_bytes) * 46080
+
+        levels = (1,) if gate != down else (2, 1)
+        previous, prev_size = 8, raw
+        for k in levels:
+            size = compact(k)
+            cost = ((previous / 8) ** 0.8 - (k / 8) ** 0.8) / (prev_size - size)
+            for expert, share in enumerate(shares[layer]):
+                steps.append((share * cost, layer * E + expert, -k))
+            previous, prev_size = k, size
+
+    # A sequence of little-endian u16s. High bit means retain two
+    # eighths, clear means one. The low 15 bits identify the expert.
+    return b"".join(struct.pack("<H", i | ((-neg_k - 1) << 15))
+                    for _, i, neg_k in sorted(steps))
+
+
 def export(master, path, fmt, domain, side):
-    n, counts = select(master, domain, side, by_share=fmt == "strp-share")
-    if fmt in ("strp", "strp-share"):
+    n, counts = select(master, domain, side, by_share=fmt in ("strp-share", "iq1s-steps"))
+    if fmt == "iq1s-steps":
+        path.write_bytes(iq1s_steps(counts))
+    elif fmt in ("strp", "strp-share"):
         path.write_bytes(strp(counts))
     elif fmt == "cold64":
         cold = [sorted(range(E), key=lambda e: (row[e], -e))[:64] for row in counts]
@@ -237,7 +270,7 @@ if __name__ == "__main__":
     )
     out = sub.add_parser("export")
     out.add_argument("master", type=Path)
-    out.add_argument("format", choices=["strp", "strp-share", "counts", "cold64", "csv"])
+    out.add_argument("format", choices=["strp", "strp-share", "iq1s-steps", "counts", "cold64", "csv"])
     out.add_argument("output", type=Path)
     out.add_argument("--domain", default="all")
     out.add_argument("--side", default="both", choices=["both", "prompt", "answer"])
