@@ -109,11 +109,13 @@ export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
   --dspark /path/to/dspark.gguf
 ```
 
-This preset sets `cache.resident_experts_only = true`. Of the six experts the router selects, Hayase runs only those loaded at startup. It leaves missing contributions at zero without substituting other experts. This can change the output. Engram still reads from SSD.
+This preset sets `cache.resident_experts_only = true`. Of the six experts the router selects, Hayase runs only those loaded at startup. It leaves missing contributions at zero without substituting other experts. This can change the output.
+
+Engram and token embeddings still use the SSD. After loading the weights, Hayase asks Linux to suppress readahead on its open GGUF files for the target model.
 
 Startup requires at least 80% of the target experts overall, at least six per layer and all DSpark experts. To allow expert reads from SSD, set `cache.resident_experts_only = false` in the preset. In that case, also setting `gpu.split_q6_attention = false` avoids a separate copy of about 2.4 GiB.
 
-Add `--expert-io-stats` to log the resident counts at startup and bytes read during prefill and decode to stderr. The counts for target experts, draft experts and Engram measure logical requests to GGUF files. Process-wide storage reads are reported separately.
+Add `--expert-io-stats` to log the resident counts at startup and bytes read during prefill and decode to stderr. The counts for target experts, draft experts, Engram and token embeddings measure logical requests to GGUF files. Process-wide storage reads are reported separately.
 
 ## Benchmark methodology
 

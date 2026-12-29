@@ -109,11 +109,13 @@ export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
   --dspark /path/to/dspark.gguf
 ```
 
-この設定では `cache.resident_experts_only = true` として、起動時に読み込んだexpertだけを使う。本体のルーターが選んだ6件のうち、メモリにないexpertは別のexpertで補わずに省く。生成結果が変わることがある。Engramは引き続きSSDから読み出す。
+この設定では `cache.resident_experts_only = true` として、起動時に読み込んだexpertだけを使う。本体のルーターが選んだ6件のうち、メモリにないexpertは別のexpertで補わずに省く。生成結果が変わることがある。
+
+起動後もEngramとトークン埋め込みはSSDから読み出す。重みを読み込んだ後は、本体のGGUFファイルに限ってOSの先読みを抑える。
 
 本体のexpertを全体の80%以上かつ各層6件以上、DSparkのexpertを全件読み込めなければ起動を中止する。SSDからの読み出しを許可するには、設定ファイルで `cache.resident_experts_only` を `false` にする。その場合は `gpu.split_q6_attention` も `false` にすると、約2.4 GiBの重みの複製を避けられる。
 
-`--expert-io-stats` を付けると、起動時の常駐数と、入力処理・生成ごとの読み出し量を標準エラーに出力する。本体のexpert、DSparkのexpert、Engramの各値はGGUFへの要求量で、プロセス全体のストレージ読み出し量とは異なる。
+`--expert-io-stats` を付けると、起動時の常駐数と、入力処理・生成ごとの読み出し量を標準エラーに出力する。本体のexpert、DSparkのexpert、Engram、トークン埋め込みの各値はGGUFへの要求量を表す。プロセス全体のストレージ読み出し量も別に表示する。
 
 ## ベンチマークの測定条件
 

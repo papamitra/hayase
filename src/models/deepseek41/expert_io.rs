@@ -12,6 +12,7 @@ pub(super) struct ExpertIo {
     target: Arc<RowAudit>,
     draft: Option<Arc<RowAudit>>,
     engram: Arc<RowAudit>,
+    embedding: Arc<RowAudit>,
     pub(super) routes: u64,
     pub(super) nonresident: u64,
 }
@@ -26,6 +27,7 @@ impl ExpertIo {
             draft.take_bytes();
         }
         self.engram.take_bytes();
+        self.embedding.take_bytes();
     }
 
     pub(super) fn report(&mut self, phase: &str, wait: Option<u64>, storage: Option<u64>) {
@@ -36,6 +38,7 @@ impl ExpertIo {
                 "target_bytes": self.target.take_bytes(),
                 "draft_bytes": self.draft.as_ref().map_or(0, |m| m.take_bytes()),
                 "engram_bytes": self.engram.take_bytes(),
+                "embedding_bytes": self.embedding.take_bytes(),
                 "target_wait_ns": wait,
                 "process_storage_read_bytes": storage,
                 "routes": std::mem::take(&mut self.routes),
@@ -63,6 +66,10 @@ impl DeepSeek41<'_> {
             }
             self.gpu.pin_preloaded_experts(TOP_EXPERTS)?;
             self.resident_experts_only = true;
+            // Once expert streaming stops, the remaining target reads are
+            // scattered embedding rows. Keep sequential readahead for startup.
+            #[cfg(feature = "cuda")]
+            self.model.advise_random_reads();
         }
         let target = self.model.audit_rows(is_expert_weight, sealed)?;
         let draft = drafter
@@ -73,10 +80,12 @@ impl DeepSeek41<'_> {
             let engram = self
                 .model
                 .audit_rows(|n| n == "per_layer_token_embd.weight", false)?;
+            let embedding = self.model.audit_rows(|n| n == "token_embd.weight", false)?;
             self.expert_io = Some(ExpertIo {
                 target,
                 draft,
                 engram,
+                embedding,
                 routes: 0,
                 nonresident: 0,
             });

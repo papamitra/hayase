@@ -518,6 +518,18 @@ impl Gguf {
         self.files.iter().map(|file| file.try_clone()).collect()
     }
 
+    /// Hint only on this model's open file descriptions, including their
+    /// duplicates used by gather. This does not discard cached pages.
+    #[cfg(all(feature = "model-deepseek41", feature = "cuda"))]
+    pub(crate) fn advise_random_reads(&self) {
+        use std::os::fd::AsRawFd;
+        for file in &self.files {
+            // SAFETY: the descriptor stays live and length zero covers the
+            // entire shard. Unsupported hints do not affect correctness.
+            let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        }
+    }
+
     #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
     pub(crate) fn audit_rows(
         &self,
@@ -618,6 +630,8 @@ fn external_tensor_checks_shard_index_and_preserves_main_metadata() -> io::Resul
         assert!(model.attach_tensor(ple.path(), "wrong").is_err());
         assert_eq!(model.shard_count(), 1);
         model.attach_tensor(ple.path(), "ple")?;
+        #[cfg(all(feature = "model-deepseek41", feature = "cuda"))]
+        model.advise_random_reads();
         assert_eq!(model.shard_count(), 2);
         assert!(model.attach_tensor(ple.path(), "ple").is_err());
         assert_eq!(model.metadata["split.count"].as_u64(), Some(1));
