@@ -59,6 +59,17 @@ export HAYASE_CHAT_BACKEND=recipe
 
 For UD-IQ1_S, pass the path to `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` as `--model` above. With that filename, `--config auto` selects `configs/r9700-ud-iq1-s.toml` to keep all experts in VRAM and RAM. If memory is insufficient, use `--config configs/r9700.toml`.
 
+### DeepSeek API
+
+These options apply to the official recipe. Use the server and GPU library from the same build.
+
+- Chat Completions accepts a `stop` string or up to 64 strings of 1–1024 bytes each. Generation stops before the first match in answer text. Reasoning and tool arguments are excluded. Usage includes tokens computed to detect the stop.
+- Set `logit_bias` to a map of token IDs to additive values from −100 to 100. Use `"thinking":{"type":"disabled"}` to disable thinking. The `xhigh` reasoning effort maps to `max`.
+- Use `"tool_choice":"required"` or select a function with `"tool_choice":{"type":"function","function":{"name":"lookup"}}`. Responses uses `{"type":"function","name":"lookup"}`. Forced calls disable thinking and reject an explicit request to enable it with HTTP 400. With `parallel_tool_calls` set to `false`, only the first call is returned.
+- Specify `json_object` or `json_schema` in Chat Completions `response_format` or Responses `text.format`. Validation runs after generation. Even streaming requests receive the answer in one chunk after validation. Invalid output returns an error. If the output limit interrupts JSON, the server reports the limit and withholds the incomplete text.
+- Send a Responses request to `POST /v1/responses/input_tokens` to count tokens after template rendering without generating an answer. Generation returns HTTP 400 with `context_length_exceeded` when the input reaches the context limit.
+- Responses is stateless. Send the full history each time. Automatic compaction, multiple candidates and token log probabilities are unsupported.
+
 ### GSQ-1.75 on R9700 (Obsolete)
 
 The following instructions are for existing installations. GSQ-1.75 is no longer maintained or benchmarked.

@@ -43,11 +43,12 @@ struct Scratch {
     }
 };
 
-__global__ void prepare(const float* logits, Scratch s, unsigned n, Options opt) {
+__global__ void prepare(const float* logits, Scratch s, unsigned n, Options opt, const float* bias) {
     unsigned i = blockIdx.x * Tile + threadIdx.x;
     if (i >= n) return;
     unsigned seen = s.counts[i], count = seen & ~Prompt;
     float score = logits[i];
+    if (bias) score += bias[i];
     if (seen) score = score < 0 ? score * opt.repetition : score / opt.repetition;
     if (count) score -= opt.frequency * count + opt.presence;
     s.scores[i] = isfinite(score) ? score : INFINITY;
@@ -121,12 +122,12 @@ extern "C" int ds_gpu_sample_workspace(unsigned n, size_t* bytes) {
     return status;
 }
 
-extern "C" int ds_gpu_sample(const float* logits, unsigned* data, size_t bytes, unsigned n,
-                             const sampling::Options* opts) {
+static int sample_with_bias(const float* logits, unsigned* data, size_t bytes, unsigned n,
+                             const sampling::Options* opts, const float* bias) {
     using namespace sampling;
     Scratch s(data,n);
     if (s.offset >= bytes) return RUNTIME(ErrorInvalidValue);
-    prepare<<<(n+Tile-1)/Tile,Tile>>>(logits,s,n,*opts);
+    prepare<<<(n+Tile-1)/Tile,Tile>>>(logits,s,n,*opts,bias);
     auto status = RUNTIME(GetLastError)();
     if (status != RUNTIME(Success)) return status;
     size_t tmp = bytes - s.offset;
@@ -141,4 +142,16 @@ extern "C" int ds_gpu_sample(const float* logits, unsigned* data, size_t bytes, 
     return RUNTIME(GetLastError)();
 }
 
+extern "C" int ds_gpu_sample(const float* logits, unsigned* data, size_t bytes, unsigned n,
+                             const sampling::Options* opts) {
+    return sample_with_bias(logits, data, bytes, n, opts, nullptr);
+}
+
+// Nano aliases the original entry point and has its own sampler.
+#ifndef ds_gpu_sample
+extern "C" int ds_gpu_sample_biased(const float* logits, unsigned* data, size_t bytes, unsigned n,
+                                    const sampling::Options* opts, const float* bias) {
+    return sample_with_bias(logits, data, bytes, n, opts, bias);
+}
+#endif
 #include "gumbel.h"

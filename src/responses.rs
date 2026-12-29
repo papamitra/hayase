@@ -21,6 +21,9 @@ fn error(code: StatusCode, msg: &str) -> Response {
     (code,Json(json!({"error":{"type":if code.is_server_error(){"server_error"}else{"invalid_request_error"},"message":msg}}))).into_response()
 }
 
+#[derive(Clone)]
+pub struct ExtendedChat;
+
 pub async fn serve(req: Request, next: Next) -> Response {
     let (mut parts, body) = req.into_parts();
     let request = Request::from_parts(parts.clone(), body);
@@ -32,6 +35,17 @@ pub async fn serve(req: Request, next: Next) -> Response {
         Ok(v) => v,
         Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
     };
+    if parts.extensions.get::<ExtendedChat>().is_none()
+        && (!input.chat["response_format"].is_null()
+            || input.chat["tool_choice"] == "required"
+            || input.chat["tool_choice"].is_object())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "This backend does not support forced tools or structured output",
+        );
+    }
+    let count_only = parts.uri.path() == "/v1/responses/input_tokens";
     let mut output = output::Output::new(&input.chat["model"], input.tools);
     parts.headers.remove(header::CONTENT_LENGTH);
     let chat = next
@@ -40,7 +54,7 @@ pub async fn serve(req: Request, next: Next) -> Response {
             Body::from(input.chat.to_string()),
         ))
         .await;
-    if !chat.status().is_success() {
+    if count_only || !chat.status().is_success() {
         return chat;
     }
     let mut chunks = chat.into_body().into_data_stream();

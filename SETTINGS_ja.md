@@ -59,6 +59,17 @@ export HAYASE_CHAT_BACKEND=recipe
 
 UD-IQ1_Sでは、上のコマンドの `--model` に `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` のパスを指定する。`--config auto` が全expertをVRAMとRAMに配置する `configs/r9700-ud-iq1-s.toml` を選ぶ。メモリが足りない場合は `--config configs/r9700.toml` に切り替える。
 
+### DeepSeekのAPI
+
+公式テンプレートを使う場合の指定方法を示す。サーバーとGPUライブラリは同じビルドのものを使う。
+
+- Chat Completionsの `stop` には文字列または最大64件の配列を指定する。各文字列は1〜1024バイト。回答本文で一致すると、その直前までを返して生成を止める。推論欄とツール引数は対象外。使用量には停止の判定までに計算したトークンも含む。
+- `logit_bias` にはトークンIDをキー、−100〜100の加算値を値とするオブジェクトを指定する。思考を無効にするには `"thinking":{"type":"disabled"}` を使う。`reasoning_effort` の `xhigh` は `max` と同じ強度になる。
+- 関数を必ず呼ぶには `"tool_choice":"required"`、特定の関数を呼ぶには `"tool_choice":{"type":"function","function":{"name":"lookup"}}` を使う。Responsesでは `{"type":"function","name":"lookup"}` を指定する。強制時は思考を使わない。思考を明示的に有効にするとHTTP 400になる。`parallel_tool_calls` が `false` のときは最初の呼び出しだけを返す。
+- Chat Completionsの `response_format` とResponsesの `text.format` で `json_object` と `json_schema` を指定できる。生成後に検証するため、ストリーミングでも本文は検証後にまとめて届く。検証に失敗するとエラーを返す。出力上限でJSONが途切れた場合は不完全な本文を渡さず、上限に達したことを通知する。
+- `POST /v1/responses/input_tokens` にResponsesと同じ入力を送ると、生成せずにテンプレート適用後のトークン数を返す。入力がコンテキスト上限に達すると、生成要求にはHTTP 400と `context_length_exceeded` を返す。
+- Responsesは会話履歴を保存しない。毎回履歴を送る。自動圧縮、複数候補の同時生成、トークンごとの対数確率の取得には対応していない。
+
 ### R9700のGSQ-1.75（Obsolete）
 
 GSQ-1.75は保守と性能測定の対象から外した。以下に既存環境向けの手順を残す。

@@ -7,6 +7,7 @@ use deepseek_recipe::{
 use deepseek_recipe_encoding::{PromptEncoding, dsv41::DeepseekV41Encoding};
 
 pub(super) fn render(
+    params: &Json,
     mut messages: Vec<Json>,
     tools: Vec<Json>,
     images: Vec<String>,
@@ -34,6 +35,18 @@ pub(super) fn render(
         "disabled"
     };
     let mut data = json!({"model":"DeepSeek-V4.1-Flash", "thinking":{"type":mode}});
+    if !params["response_format"].is_null() && params["response_format"]["type"] != "text" {
+        if params["response_format"]["type"] == "json_object" {
+            messages.insert(
+                0,
+                json!({"role":"system","content":"Return only a valid JSON object."}),
+            );
+        }
+        data["response_format"] = params["response_format"].clone();
+    }
+    if !params["tool_choice"].is_null() {
+        data["tool_choice"] = params["tool_choice"].clone();
+    }
     data["messages"] = Json::Array(messages);
     if !tools.is_empty() {
         data["tools"] = Json::Array(tools);
@@ -49,6 +62,9 @@ pub(super) fn render(
         .parsing_options
         .thinking_initial_stage
         .is_some_and(|stage| stage.starts_in_reasoning());
+    if converted.parsing_options.starts_in_tool_calls {
+        parser.tail.push_str(super::OPEN);
+    }
     let options = converted.inference_options;
     let mut sampling = sampling.resolve(
         options.temperature.ok_or("missing recipe temperature")?,
@@ -193,6 +209,50 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn thinking_aliases() {
+        let mut data = request(json!("xhigh"));
+        let p = Template::Recipe.render(data.clone()).unwrap();
+        assert!(p.parser.thinking && p.text.contains("Reasoning Effort: 100 "));
+        data["thinking"] = json!({"type":"disabled"});
+        assert!(!Template::Recipe.render(data).unwrap().parser.thinking);
+    }
+
+    #[test]
+    fn forced_tools_and_formats() {
+        let mut data = request(json!("auto"));
+        data["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"other","parameters":{"type":"object","properties":{}}}}]);
+        for choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"lookup"}}),
+        ] {
+            data["tool_choice"] = choice;
+            let mut p = Template::Recipe.render(data.clone()).unwrap();
+            assert!(p.text.trim_end().ends_with(super::super::OPEN));
+            assert!(!p.parser.thinking);
+            if data["tool_choice"].is_object() {
+                assert!(!p.parser.names.contains("other"));
+            }
+            p.parser.push(
+                "<｜DSML｜ invoke name=\"lookup\"></｜DSML｜ invoke></｜DSML｜ calls>",
+                &mut |_, _| panic!(),
+            );
+            let calls = p.parser.finish(1, &mut |_, _| panic!());
+            assert_eq!(calls[0]["function"]["name"], "lookup");
+        }
+        data["reasoning_effort"] = json!("high");
+        assert!(Template::Recipe.render(data).is_err());
+        for format in [
+            json!({"type":"json_object"}),
+            json!({"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object","properties":{"value":{"type":"string"}}}}}),
+        ] {
+            let mut data = request(json!("none"));
+            data["response_format"] = format;
+            let p = Template::Recipe.render(data).unwrap();
+            assert!(p.text.contains("json_object") || p.text.contains("value"));
+        }
     }
 
     #[test]

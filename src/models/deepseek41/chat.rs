@@ -150,7 +150,28 @@ impl Template {
         .into_iter()
         .find(|v| !v.is_null())
         .unwrap_or(&Json::Null);
-        let (thinking, effort) = if kwargs["enable_thinking"] == false {
+        let disabled = match data["thinking"]["type"].as_str() {
+            Some("disabled") => true,
+            Some("enabled") | None => false,
+            _ => return Err("invalid thinking.type"),
+        };
+        let forced = data["tool_choice"] == "required" || data["tool_choice"].is_object();
+        // The V4.1 recipe starts forced tool calls immediately after the answer marker.
+        if forced
+            && !disabled
+            && kwargs["enable_thinking"] != false
+            && (data["thinking"]["type"] == "enabled"
+                || kwargs["enable_thinking"] == true
+                || !requested.is_null()
+                    && requested != false
+                    && !matches!(
+                        requested.as_str(),
+                        Some("none" | "off" | "minimal" | "disabled" | "false" | "auto" | "")
+                    ))
+        {
+            return Err("forced tool choice requires thinking disabled");
+        }
+        let (thinking, effort) = if disabled || forced || kwargs["enable_thinking"] == false {
             (false, None)
         } else {
             match requested {
@@ -162,7 +183,7 @@ impl Template {
                     "low" => (true, Some(50)),
                     "medium" => (true, Some(62)),
                     "high" => (true, Some(75)),
-                    "max" => (true, Some(100)),
+                    "max" | "xhigh" => (true, Some(100)),
                     _ => return Err("invalid reasoning_effort"),
                 },
                 v => (
@@ -175,18 +196,37 @@ impl Template {
                 ),
             }
         };
-        let tools = match data["tool_choice"].as_str() {
-            Some("none") => vec![],
-            None | Some("auto")
-                if data["tool_choice"].is_null() || data["tool_choice"] == "auto" =>
-            {
-                match data.get_mut("tools").map(Json::take).unwrap_or_default() {
-                    Json::Null => vec![],
-                    Json::Array(a) => a,
-                    _ => return Err("invalid tools"),
-                }
+        let choice = &data["tool_choice"];
+        let named = if choice.is_object() && choice["type"] == "function" {
+            Some(
+                choice["function"]["name"]
+                    .as_str()
+                    .ok_or("invalid function choice")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if !choice.is_null()
+            && !matches!(choice.as_str(), Some("none" | "auto" | "required"))
+            && named.is_none()
+        {
+            return Err("invalid tool_choice");
+        }
+        if let Self::Jinja(_) = self
+            && (forced
+                || !data["response_format"].is_null() && data["response_format"]["type"] != "text")
+        {
+            return Err("forced tools and structured output require the recipe backend");
+        }
+        let tools = if choice == "none" {
+            vec![]
+        } else {
+            match data.get_mut("tools").map(Json::take).unwrap_or_default() {
+                Json::Null => vec![],
+                Json::Array(a) => a,
+                _ => return Err("invalid tools"),
             }
-            _ => return Err("invalid tool_choice"),
         };
         let mut names = HashSet::new();
         for t in &tools {
@@ -197,6 +237,15 @@ impl Template {
             if t["type"] != "function" || !names.insert(name.to_owned()) {
                 return Err("invalid tool");
             }
+        }
+        if forced && names.is_empty() {
+            return Err("tool_choice requires tools");
+        }
+        if let Some(name) = named {
+            if !names.contains(&name) {
+                return Err("unknown tool_choice function");
+            }
+            names.retain(|n| n == &name);
         }
         let messages = data
             .get_mut("messages")
@@ -259,14 +308,8 @@ impl Template {
             Self::Jinja(env) => env,
             #[cfg(feature = "deepseek-recipe")]
             Self::Recipe => {
-                return recipe::render(
-                    std::mem::take(messages),
-                    tools,
-                    images,
-                    parser,
-                    effort,
-                    sampling,
-                );
+                let messages = std::mem::take(messages);
+                return recipe::render(&data, messages, tools, images, parser, effort, sampling);
             }
         };
         let text = env

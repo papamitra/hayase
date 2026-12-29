@@ -113,24 +113,50 @@ pub(super) fn convert(req: Value) -> Checked<Request> {
     {
         return Err("Stateless responses only; use store=false and send the full input");
     }
-    if !req["text"]["format"].is_null() && req["text"]["format"]["type"] != "text" {
-        return Err("Only text output is supported");
-    }
+
     let stream = match req.get("stream") {
         None => false,
         Some(v) => v.as_bool().ok_or("Expected boolean stream")?,
     };
     let mut chat = json!({"model":string(&req,"model")?,"messages":messages(&req)?,
         "stream":true,"stream_options":{"include_usage":true}});
-    for key in ["temperature", "top_p", "top_k", "seed", "tool_choice"] {
+    for key in [
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "tool_choice",
+        "parallel_tool_calls",
+    ] {
         if !req[key].is_null() {
             chat[key] = req[key].clone();
         }
     }
-    if !matches!(chat["tool_choice"].as_str(), Some("auto" | "none"))
-        && !chat["tool_choice"].is_null()
-    {
-        return Err("Use auto or none for tool_choice");
+    let format = &req["text"]["format"];
+    match format["type"].as_str() {
+        Some("text") => {}
+        None if format.is_null() => {}
+        Some("json_object") => chat["response_format"] = format.clone(),
+        Some("json_schema") => {
+            let mut schema = format.clone();
+            schema.as_object_mut().unwrap().remove("type");
+            chat["response_format"] = json!({"type":"json_schema","json_schema":schema});
+        }
+        _ => return Err("Unsupported text format"),
+    }
+    match req["tool_choice"].as_str() {
+        Some("auto" | "none" | "required") => {}
+        None if req["tool_choice"].is_null() => {}
+        None if matches!(
+            req["tool_choice"]["type"].as_str(),
+            Some("function" | "custom")
+        ) =>
+        {
+            let choice = &req["tool_choice"];
+            let name = qualified(choice["namespace"].as_str(), string(choice, "name")?);
+            chat["tool_choice"] = json!({"type":"function","function":{"name":name}});
+        }
+        _ => return Err("Unsupported tool_choice"),
     }
     if !req["max_output_tokens"].is_null() {
         chat["max_tokens"] = req["max_output_tokens"]

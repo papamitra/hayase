@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 pub(super) struct Job {
+    pub count_only: bool,
     pub admit: oneshot::Sender<()>,
     pub permit: tokio::sync::OwnedSemaphorePermit,
     pub id: u64,
@@ -17,6 +18,9 @@ pub(super) struct Job {
 }
 pub(super) enum Part {
     Started,
+    InputTokens(usize),
+    Length(usize),
+    Failed(&'static str),
     Invalid(&'static str),
     Text(&'static str, String),
     Done {
@@ -27,6 +31,10 @@ pub(super) enum Part {
 }
 
 struct Active {
+    stops: stop::Stops,
+    parallel: bool,
+    required: bool,
+    format: Option<format::Structured>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     id: u64,
     parser: Box<dyn OutputParser>,
@@ -77,9 +85,13 @@ fn deliver(runtime: &Handle, tx: &mpsc::Sender<Part>, cancel: &AtomicBool, part:
     }
 }
 impl Session for Worker {
+    fn stop_requested(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.stops.matched)
+    }
     fn receive(&mut self) -> Option<(Request, Arc<AtomicBool>)> {
         self.active = None;
         while let Some(Job {
+            count_only,
             admit,
             permit,
             id,
@@ -92,6 +104,29 @@ impl Session for Worker {
             if tx.is_closed() || cancel.load(Ordering::Acquire) || admit.send(()).is_err() {
                 continue;
             }
+            let stops = match stop::Stops::parse(&data["stop"]) {
+                Ok(s) => s,
+                Err(msg) => {
+                    let _ = tx.try_send(Part::Invalid(msg));
+                    continue;
+                }
+            };
+            let logit_bias = match bias(&data["logit_bias"]) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.try_send(Part::Invalid(e));
+                    continue;
+                }
+            };
+            let format = match format::Structured::parse(&data["response_format"]) {
+                Ok(format) => format,
+                Err(e) => {
+                    let _ = tx.try_send(Part::Invalid(e));
+                    continue;
+                }
+            };
+            let required = data["tool_choice"] == "required" || data["tool_choice"].is_object();
+            let parallel = data["parallel_tool_calls"] != false;
             let result = self.runtime.block_on(async {
                 tokio::select! {
                     _ = tx.closed() => None,
@@ -110,6 +145,10 @@ impl Session for Worker {
                 continue;
             }
             self.active = Some(Active {
+                stops,
+                parallel,
+                required,
+                format,
                 _permit: permit,
                 id,
                 parser: prompt.parser,
@@ -120,6 +159,8 @@ impl Session for Worker {
             });
             return Some((
                 Request {
+                    count_only,
+                    logit_bias,
                     sampling: prompt.sampling,
                     request_id: Some(id),
                     prompt: prompt.text,
@@ -141,10 +182,25 @@ impl Session for Worker {
         }
         let a = self.active.as_mut().expect("active inference");
         let send = |part| deliver(&self.runtime, &a.tx, &a.cancel, part);
-        let mut text = |key, s: &str| send(Part::Text(key, s.to_owned()));
+        let mut content = |piece: &str| {
+            if let Some(f) = a.format.as_mut() {
+                f.text.push_str(piece);
+            } else if !a.required {
+                send(Part::Text("content", piece.to_owned()));
+            }
+        };
+        let mut text = |key, s: &str| {
+            if key == "content" {
+                a.stops.push(s, &mut content);
+            } else if !a.stops.matched {
+                send(Part::Text(key, s.to_owned()));
+            }
+        };
         match event {
             Event::Ready { .. } => unreachable!(),
-            Event::Error { error } | Event::Length { error, .. } => send(Part::Invalid(error)),
+            Event::InputTokens { input_tokens } => send(Part::InputTokens(input_tokens)),
+            Event::Length { prompt_tokens, .. } => send(Part::Length(prompt_tokens)),
+            Event::Error { error } => send(Part::Invalid(error)),
             Event::Prefill { reused, .. } => {
                 a.files = None;
                 a.cached = reused;
@@ -157,7 +213,29 @@ impl Session for Worker {
                 prompt_tokens,
                 completion_tokens,
             } => {
-                let calls = a.parser.finish(a.id, &mut text);
+                let mut calls = a.parser.finish(a.id, &mut text);
+                a.stops.finish(content);
+                if calls.is_empty() && finish_reason != "length" && a.required {
+                    return send(Part::Failed("invalid_tool_call"));
+                }
+                if calls.is_empty()
+                    && let Some(f) = a.format.take()
+                {
+                    if f.valid() {
+                        send(Part::Text("content", f.text));
+                    } else if finish_reason != "length" || a.stops.matched {
+                        return send(Part::Failed("invalid_structured_output"));
+                    }
+                }
+                if !a.parallel {
+                    calls.truncate(1);
+                }
+                let finish_reason = if a.stops.matched {
+                    calls.clear();
+                    "stop"
+                } else {
+                    finish_reason
+                };
                 let reason = if calls.is_empty() {
                     finish_reason
                 } else {
@@ -172,4 +250,21 @@ impl Session for Worker {
             }
         }
     }
+}
+
+fn bias(value: &Value) -> Result<Vec<(u32, f32)>, &'static str> {
+    if value.is_null() {
+        return Ok(vec![]);
+    }
+    let obj = value.as_object().ok_or("Expected logit_bias object")?;
+    obj.iter()
+        .map(|(id, v)| {
+            let token = id.parse::<u32>().map_err(|_| "Invalid logit_bias token")?;
+            let amount = v
+                .as_f64()
+                .filter(|x| (-100.0..=100.0).contains(x))
+                .ok_or("Invalid logit_bias value")?;
+            Ok((token, amount as f32))
+        })
+        .collect()
 }

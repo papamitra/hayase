@@ -1763,15 +1763,16 @@ pub(in crate::models) fn run_session(
                 input?
             };
             index += 1;
-            let mut emit = |output: &mut dyn Write, event: Event<'_>| -> io::Result<()> {
+            let mut emit = |output: &mut dyn Write, event: Event<'_>| -> io::Result<bool> {
                 if let Some(worker) = session.as_deref_mut() {
                     worker.send(event);
+                    return Ok(worker.stop_requested());
                 } else {
                     serde_json::to_writer(&mut *output, &event)?;
                     writeln!(output)?;
                     output.flush()?;
                 }
-                Ok(())
+                Ok(false)
             };
             let mut prompt = bos_policy.start(bos);
             let mut request = GenerationSettings { ..settings };
@@ -1783,6 +1784,22 @@ pub(in crate::models) fn run_session(
                 }
                 BatchInput::Stream(job, cancelled) => {
                     engine.cancelled = cancelled;
+                    if job
+                        .logit_bias
+                        .iter()
+                        .any(|&(id, _)| id as usize >= super::VOCAB)
+                    {
+                        emit(
+                            &mut output,
+                            Event::Error {
+                                error: "logit_bias token outside vocabulary",
+                            },
+                        )?;
+                        continue;
+                    }
+                    if let Some(sampler) = engine.gpu.sampler.as_mut() {
+                        sampler.set_bias(&job.logit_bias)?;
+                    }
                     request.sampling = job.sampling;
                     let tokenizer = stream_tokenizer.as_ref().expect("stream tokenizer");
                     let legacy = |prompt: &mut Vec<u32>| {
@@ -1816,6 +1833,15 @@ pub(in crate::models) fn run_session(
                             continue;
                         }
                     };
+                    if job.count_only {
+                        emit(
+                            &mut output,
+                            Event::InputTokens {
+                                input_tokens: prompt.len(),
+                            },
+                        )?;
+                        continue;
+                    }
                     if prompt.len() >= context || job.max_tokens == 0 {
                         emit(
                             &mut output,
@@ -2037,7 +2063,7 @@ struct GenerationSettings {
     max_draft_backoff: usize,
 }
 
-type StreamFn<'a> = dyn FnMut(&mut dyn Write, Event<'_>) -> io::Result<()> + 'a;
+type StreamFn<'a> = dyn FnMut(&mut dyn Write, Event<'_>) -> io::Result<bool> + 'a;
 struct GenerationInput<'a> {
     prefix: Option<&'a mut super::prefix::Prefix>,
     stream: Option<&'a mut StreamFn<'a>>,
@@ -2215,25 +2241,28 @@ fn generate(
     let mut decoder = tokenizer
         .filter(|_| stream.is_some())
         .map(|t| t.decode_stream(true));
-    let mut send = |ids: &[u32]| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut send = |ids: &[u32]| -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(decoder) = &mut decoder {
             for &id in ids {
                 if let Some(delta) = decoder.step(id)? {
-                    stream.as_mut().unwrap()(&mut output, Event::Delta { delta: &delta })?;
+                    if stream.as_mut().unwrap()(&mut output, Event::Delta { delta: &delta })? {
+                        return Ok(true);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(false)
     };
+    let mut stopped = false;
     if token != eos {
         generated.push(token);
-        send(&generated)?;
+        stopped = send(&generated)?;
     }
     let mut lookup = if ngram_draft != 0 { prompt } else { Vec::new() };
     if ngram_draft != 0 {
         lookup.push(token);
     }
-    while token != eos && generated.len() < limit {
+    while !stopped && token != eos && generated.len() < limit {
         let started = trace.as_ref().map(|_| Instant::now());
         let position = engine.history.len();
         let remaining = limit - generated.len() - 1;
@@ -2335,7 +2364,7 @@ fn generate(
         }
         let start = generated.len();
         generated.extend(tokens.into_iter().take_while(|&token| token != eos));
-        send(&generated[start..])?;
+        stopped = send(&generated[start..])?;
         if let (Some(trace), Some(started)) = (trace.as_mut(), started) {
             decode_ns += trace.step(engine, started, (position, count), phase, true)?;
         }

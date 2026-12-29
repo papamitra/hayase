@@ -30,17 +30,20 @@ unsafe extern "C" {
         position: u64,
     ) -> i32;
     fn ds_gpu_sample_workspace(n: u32, bytes: *mut usize) -> i32;
-    fn ds_gpu_sample(
+    fn ds_gpu_sample_biased(
         logits: *const c_void,
         scratch: *mut c_void,
         bytes: usize,
         n: u32,
         opts: *const Options,
+        bias: *const c_void,
     ) -> i32;
 }
 
 pub(crate) struct Sampler {
     workspace: Buffer,
+    bias: Buffer,
+    biased: bool,
     vocab: u32,
     options: Option<Options>,
     pub(crate) shared_gumbel: bool,
@@ -57,15 +60,36 @@ impl Sampler {
         })?;
         Ok(Self {
             workspace: Buffer::new(bytes)?,
+            bias: Buffer::new(vocab * size_of::<f32>())?,
+            biased: false,
             vocab: vocab as u32,
             options: None,
             shared_gumbel: false,
         })
     }
 
+    pub(crate) fn set_bias(&mut self, entries: &[(u32, f32)]) -> io::Result<()> {
+        self.biased = !entries.is_empty();
+        if !self.biased {
+            return Ok(());
+        }
+        let mut values = vec![0f32; self.vocab as usize];
+        for &(id, bias) in entries {
+            *values
+                .get_mut(id as usize)
+                .ok_or_else(|| io::Error::other("invalid bias token"))? = bias;
+        }
+        check("upload logit bias", unsafe {
+            ds_gpu_upload(
+                self.bias.address,
+                values.as_ptr().cast(),
+                size_of_val(&values[..]),
+            )
+        })
+    }
     fn reset(&mut self, policy: Sampling, prompt: &[u32]) -> io::Result<()> {
         self.options = None;
-        if policy.is_greedy() {
+        if policy.is_greedy() && !self.biased {
             return Ok(());
         }
         // High bit marks prompt membership for repetition penalty. Low bits
@@ -121,7 +145,11 @@ impl PackedMatvec {
     }
 
     fn unfiltered_options(&self) -> Option<Options> {
-        let o = self.sampler.as_ref()?.options?;
+        let sampler = self.sampler.as_ref()?;
+        if sampler.biased {
+            return None;
+        }
+        let o = sampler.options?;
         if o.temperature != 1.
             || o.top_p != 1.
             || o.top_k != 0
@@ -233,8 +261,13 @@ impl PackedMatvec {
         state.position += 1;
         let scratch = sampler.workspace.address;
         let bytes = sampler.workspace.bytes;
+        let bias = if sampler.biased {
+            sampler.bias.address as *const c_void
+        } else {
+            std::ptr::null()
+        };
         self.launch("sample output", |_| unsafe {
-            ds_gpu_sample(logits, scratch, bytes, vocab as u32, &options)
+            ds_gpu_sample_biased(logits, scratch, bytes, vocab as u32, &options, bias)
         })?;
         let mut id = 0u32;
         self.download_bytes(result, (&mut id as *mut u32).cast(), size_of::<u32>())?;
@@ -260,6 +293,12 @@ mod tests {
         let mut scores = vec![0.; 2 * N];
         gpu.upload_activation(gpu.output.address, &scores)?;
         bias.upload_activation(bias.output.address, &scores[..N])?;
+        gpu.sampler.as_mut().unwrap().set_bias(&[(543, 100.)])?;
+        gpu.start_sampling(Default::default(), &[])?;
+        assert_eq!(gpu.select_output(N, 0)?, 543);
+        gpu.sampler.as_mut().unwrap().set_bias(&[])?;
+        gpu.start_sampling(Default::default(), &[])?;
+        assert!(!gpu.sampling());
         let policy = Sampling {
             temperature: 1.,
             seed: Some(1214),

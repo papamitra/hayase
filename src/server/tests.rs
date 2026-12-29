@@ -348,9 +348,13 @@ fn server_discovers_adjacent_files_and_respects_overrides() {
 }
 
 async fn responses_request(addr: SocketAddr, key: &str, body: Value) -> TcpStream {
+    post_request(addr, key, "/v1/responses", body).await
+}
+
+async fn post_request(addr: SocketAddr, key: &str, path: &str, body: Value) -> TcpStream {
     let mut s = TcpStream::connect(addr).await.unwrap();
     let data = body.to_string();
-    s.write_all(format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
     s
 }
 
@@ -478,4 +482,42 @@ async fn responses_stateless_and_incomplete() {
         }));
         assert!(!s.contains("response.completed"));
     }
+}
+
+#[tokio::test]
+async fn count_and_context_errors() {
+    let (addr, mut jobs) = start().await;
+    let req = json!({"model":"test","input":"a","text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}});
+    let path = "/v1/responses/input_tokens";
+    assert!(
+        read(post_request(addr, "bad", path, req.clone()).await)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let s = post_request(addr, "test", path, req.clone()).await;
+    let job = next(&mut jobs).await;
+    assert!(job.count_only);
+    assert_eq!(job.data["response_format"]["json_schema"]["name"], "x");
+    job.admit.send(()).unwrap();
+    job.tx.send(Part::InputTokens(37)).await.unwrap();
+    assert!(read(s).await.contains(r#""input_tokens":37"#));
+    let s = responses_request(addr, "test", req).await;
+    let job = next(&mut jobs).await;
+    assert!(!job.count_only);
+    job.admit.send(()).unwrap();
+    job.tx.send(Part::Length(262145)).await.unwrap();
+    let response = read(s).await;
+    assert!(response.contains("context_length_exceeded") && response.contains("262145"));
+}
+
+#[tokio::test]
+async fn named_tool_response() {
+    let (addr, mut jobs) = start().await;
+    let s=responses_request(addr,"test",json!({"model":"test","input":"a","tools":[{"type":"function","name":"f"}],"tool_choice":{"type":"function","name":"f"},"parallel_tool_calls":false})).await;
+    let job = next(&mut jobs).await;
+    assert_eq!(job.data["tool_choice"]["function"]["name"], "f");
+    assert_eq!(job.data["parallel_tool_calls"], false);
+    job.admit.send(()).unwrap();
+    job.tx.send(Part::Invalid("end")).await.unwrap();
+    assert!(read(s).await.starts_with("HTTP/1.1 400"));
 }

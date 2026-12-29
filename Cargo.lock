@@ -726,6 +726,7 @@ dependencies = [
  "futures-util",
  "image",
  "io-uring",
+ "jsonschema",
  "libc",
  "minijinja",
  "minijinja-contrib",

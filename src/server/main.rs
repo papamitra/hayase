@@ -1,5 +1,7 @@
 //! Single-worker OpenAI-compatible server. No HTTP request bodies are logged.
 use hayase::service;
+mod format;
+mod stop;
 mod worker;
 use axum::serve::Listener;
 use axum::{
@@ -162,6 +164,11 @@ fn router(state: Api) -> Router {
             "/v1/responses",
             post(chat).route_layer(axum::middleware::from_fn(hayase::responses::serve)),
         )
+        .route(
+            "/v1/responses/input_tokens",
+            post(chat).route_layer(axum::middleware::from_fn(hayase::responses::serve)),
+        )
+        .route_layer(axum::Extension(hayase::responses::ExtendedChat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(24 << 20))
@@ -173,6 +180,14 @@ async fn health(State(api): State<Api>) -> Json<Value> {
         json!({"status":"ok","busy":api.activity.available_permits()<CAPACITY,"context":api.context}),
     )
 }
+fn constraint_error(code: &str) -> Value {
+    json!({"error":{
+        "code":code,
+        "message":"Requested output constraint was not satisfied",
+        "type":"server_error"
+    }})
+}
+
 fn error(status: StatusCode, message: &str) -> Response {
     let kind = match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -217,7 +232,11 @@ impl Drop for Cancel {
     }
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
-async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) -> Response {
+async fn chat(
+    State(api): State<Api>,
+    uri: axum::http::Uri,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
     let data = match body {
         Ok(Json(v)) => v,
         Err(e) => return error(e.status(), "Invalid request body"),
@@ -228,9 +247,19 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
     {
         return error(StatusCode::BAD_REQUEST, "Invalid model");
     }
+    if data["logprobs"] == true || !data["top_logprobs"].is_null() {
+        return error(StatusCode::BAD_REQUEST, "logprobs are not supported");
+    }
+    if !data["parallel_tool_calls"].is_null() && !data["parallel_tool_calls"].is_boolean() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Expected boolean parallel_tool_calls",
+        );
+    }
     let max_tokens = data
-        .get("max_tokens")
-        .or_else(|| data.get("max_completion_tokens"))
+        .get("max_completion_tokens")
+        .filter(|n| !n.is_null())
+        .or_else(|| data.get("max_tokens").filter(|n| !n.is_null()))
         .map_or(Some(usize::MAX), |n| n.as_u64().map(|n| n as usize));
     let Some(limit) = max_tokens.filter(|&n| n > 0) else {
         return error(StatusCode::BAD_REQUEST, "Invalid token limit");
@@ -254,6 +283,7 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
     };
     let (admit, waiting) = oneshot::channel();
     let job = Job {
+        count_only: uri.path() == "/v1/responses/input_tokens",
         admit,
         permit,
         id,
@@ -278,6 +308,21 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
     }
     match rx.recv().await {
         Some(Part::Started) => {}
+        Some(Part::InputTokens(tokens)) => {
+            return Json(json!({"object":"response.input_tokens","input_tokens":tokens}))
+                .into_response();
+        }
+        Some(Part::Length(tokens)) => {
+            let detail = json!({
+                "message":format!("Input has {tokens} tokens, context limit is {}", api.context),
+                "type":"invalid_request_error",
+                "code":"context_length_exceeded",
+                "param":"messages",
+                "prompt_tokens":tokens,
+                "context_length":api.context
+            });
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":detail}))).into_response();
+        }
         Some(Part::Invalid(msg)) => return error(StatusCode::BAD_REQUEST, msg),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
     }
@@ -307,6 +352,10 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
                             yield Ok(Event::default().data(base.to_string()));
                         }
                         yield Ok(Event::default().data("[DONE]"));
+                        break;
+                    }
+                    Some(Part::Failed(code)) => {
+                        yield Ok(Event::default().data(constraint_error(code).to_string()));
                         break;
                     }
                     _ => {
@@ -342,6 +391,13 @@ async fn chat(State(api): State<Api>, body: Result<Json<Value>, JsonRejection>) 
                 result["choices"] = json!([{"index":0,"message":msg,"finish_reason":reason}]);
                 result["usage"] = counts;
                 return Json(result).into_response();
+            }
+            Part::Failed(code) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(constraint_error(code)),
+                )
+                    .into_response();
             }
             _ => break,
         }
