@@ -529,7 +529,8 @@ __global__ void tiled_q2_down(const uint8_t* weights, const ExpertQ8Block* input
 #endif
 
 // Keep the lane assignment and FMA order identical with either layout.
-template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged, bool Narrow = false>
+template <unsigned Kind, unsigned Bytes, bool FusedGate, unsigned Tile, unsigned Outputs, bool Expanded, bool Staged, bool Narrow = false,
+          bool ScalarOffset = false>
 __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t* up,
     const ExpertQ8Block* inputs, float* output, const PrefillExpertUse (&use)[Tile],
     unsigned rows, unsigned columns, unsigned row, unsigned lane, unsigned count,
@@ -574,8 +575,12 @@ __device__ __forceinline__ void iq_outputs(const uint8_t* weights, const uint8_t
 #if defined(__HIP__)
             if constexpr (Narrow) {
                 static_assert((Kind == 19 || Kind == 16) && Tile <= 4 && !Expanded);
+                // A wave processes one row pair and one 256-element block.
+                // Broadcast only the block offset. Each lane still decodes its own group.
                 codes[m] = expert_weight_group<Kind, FusedGate, true, Kind == 16 && (!FusedGate || Tile > 1)>(
-                    src + offsets[m % Outputs], group % 32);
+                    src + (ScalarOffset ? __builtin_amdgcn_readfirstlane(offsets[m % Outputs])
+                                        : offsets[m % Outputs]),
+                    group % 32);
             } else
 #endif
             if constexpr (Expanded) {
@@ -782,7 +787,8 @@ constexpr unsigned BatchRows =
 #endif
     ShortIqRows<Kind, Gate>;
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch, bool Narrow = false>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool FusedGate, typename Batch, bool Narrow = false,
+          bool ScalarOffset = false>
 __global__ void batched_expert_q8(
 #if !defined(__HIP__)
     const __grid_constant__
@@ -807,7 +813,7 @@ __global__ void batched_expert_q8(
                 else use[i].token = slot;
             }
             if constexpr (Outputs > 1) {
-                iq_outputs<Kind, Bytes, FusedGate, 4, Outputs, false, false, Narrow>(FusedGate ? pair.gate : pair.down,
+                iq_outputs<Kind, Bytes, FusedGate, 4, Outputs, false, false, Narrow, ScalarOffset>(FusedGate ? pair.gate : pair.down,
                     pair.up, inputs, output, use, rows, columns, row_id, lane, pair.count, nullptr, 0, !FusedGate);
             } else {
                 apply_iq_rows<Kind, Bytes, FusedGate>(FusedGate ? pair.gate : pair.down,
@@ -830,11 +836,11 @@ __global__ void batched_expert_q8(
         const auto* src = FusedGate ? pair.gate : pair.down;
         if (paired) {
             const PrefillExpertUse use[] = {a, b};
-            iq_outputs<Kind, Bytes, FusedGate, 2, Outputs, false, false, Narrow>(src, pair.up,
+            iq_outputs<Kind, Bytes, FusedGate, 2, Outputs, false, false, Narrow, ScalarOffset>(src, pair.up,
                 inputs, output, use, rows, columns, row_id, lane, 2, nullptr, 0, !FusedGate);
         } else {
             const PrefillExpertUse use[] = {a};
-            iq_outputs<Kind, Bytes, FusedGate, 1, Outputs, false, false, Narrow>(src, pair.up,
+            iq_outputs<Kind, Bytes, FusedGate, 1, Outputs, false, false, Narrow, ScalarOffset>(src, pair.up,
                 inputs, output, use, rows, columns, row_id, lane, 1, nullptr, 0, !FusedGate);
         }
     } else {

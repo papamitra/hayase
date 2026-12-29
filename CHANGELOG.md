@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- On R9700, DeepSeek V4.1 Flash 1214 shares the Gate and Up weight offsets across each wave when `wide_iq_gate` is enabled. UD-IQ1_S enables this by default. The UD-IQ2_XXS preset keeps its existing kernel.
+
 ## 0.5.9 (2026-12-29)
 
 - GSQ-1.75 is now obsolete. Existing presets remain available, but we no longer test or benchmark this model for releases.

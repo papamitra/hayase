@@ -1653,7 +1653,7 @@ extern "C" int ds_gpu_prefill_expert_q8(unsigned kind, const uint8_t* weights, c
 
 template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Batch>
 static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block* input,
-                                float* output, unsigned rows, unsigned columns, bool down) {
+                                float* output, unsigned rows, unsigned columns, bool down, bool wide_iq_gate) {
     const unsigned outputs = down ? BatchRows<Kind, false> : BatchRows<Kind, true>;
     const dim3 grid((rows - 1) / (outputs * Q8Waves) + 1, count);
 #if defined(__HIP__)
@@ -1662,6 +1662,9 @@ static void launch_expert_batch(Batch batch, unsigned count, const ExpertQ8Block
         if (uint64_t(rows) * (columns / Elements) <= UINT32_MAX / Bytes) {
             if (down)
                 batched_expert_q8<Kind, Elements, Bytes, false, Batch, true>
+                    <<<grid, Threads>>>(batch, input, output, rows, columns);
+            else if (wide_iq_gate)
+                batched_expert_q8<Kind, Elements, Bytes, true, Batch, true, true>
                     <<<grid, Threads>>>(batch, input, output, rows, columns);
             else
                 batched_expert_q8<Kind, Elements, Bytes, true, Batch, true>
@@ -1700,7 +1703,7 @@ static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const
             }
         }
         if (groups < count) {
-            launch_expert_batch<Kind, Elements, Bytes>(batch, groups, input, output, rows, columns, down);
+            launch_expert_batch<Kind, Elements, Bytes>(batch, groups, input, output, rows, columns, down, wide_iq_gate);
             return;
         }
     }
@@ -1712,7 +1715,7 @@ static void launch_expert_pairs(const Q8ExpertPair* items, unsigned count, const
             launch_iq1_short_gate(batch, count, input, output)) return;
     }
 #endif
-    launch_expert_batch<Kind, Elements, Bytes>(batch, count, input, output, rows, columns, down);
+    launch_expert_batch<Kind, Elements, Bytes>(batch, count, input, output, rows, columns, down, wide_iq_gate);
 }
 
 extern "C" int ds_gpu_batched_expert_q8(unsigned kind, const void* pairs, unsigned count,
