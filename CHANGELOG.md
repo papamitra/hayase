@@ -5,6 +5,7 @@
 ## Unreleased
 
 - On GB10, the optional DeepSeek V4.1 backend now shares inputs across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. Set `gpu.k_tensor_prefill = true` to also use Tensor Cores for Q5_K attention and Q6_K shared experts during prefill. This can change outputs through FP16 rounding.
+- On GB10, set `gpu.split_q6_attention = true` to read Q6_K attention weights from a lossless copy during decoding. This requires `compact_q4 = false` and about 2.4 GiB of extra memory for Flash 1214 UD-IQ1_S.
 
 ## 0.5.10 (2026-12-29)
 

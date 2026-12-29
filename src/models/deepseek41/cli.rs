@@ -254,6 +254,7 @@ pub(in crate::models) fn run_session(
     let mut adaptive_ngram = false;
     let mut trigram_draft = false;
     let mut compact_q4 = false;
+    let mut split_q6 = false;
     let mut dspark_gumbel = false;
     let mut dspark_resident_only = false;
     let mut auto_verify = false;
@@ -363,6 +364,7 @@ pub(in crate::models) fn run_session(
             || arg == "--trigram-draft"
             || arg == "--adaptive-ngram"
             || arg == "--compact-q4"
+            || arg == "--split-q6-attention"
             || arg == "--dspark-gumbel"
             || arg == "--dspark-skip-lone-ssd"
             || arg == "--dspark-resident-only"
@@ -613,6 +615,8 @@ pub(in crate::models) fn run_session(
             trigram_draft = true;
         } else if arg == "--adaptive-ngram" {
             adaptive_ngram = true;
+        } else if arg == "--split-q6-attention" {
+            split_q6 = true;
         } else if arg == "--compact-q4" {
             compact_q4 = true;
         } else if arg == "--dspark-gumbel" {
@@ -829,7 +833,10 @@ pub(in crate::models) fn run_session(
     if draft_host_cache.is_some() && draft_path.is_none() {
         return Err("--dspark-host-cache-mib requires --dspark".into());
     }
-    if compact_q4
+    if compact_q4 && split_q6 {
+        return Err("--split-q6-attention conflicts with --compact-q4".into());
+    }
+    if (compact_q4 || split_q6)
         && (!cfg!(feature = "cuda")
             || cache_limit == Some(0)
             || gpu_attention == Some(false)
@@ -837,7 +844,7 @@ pub(in crate::models) fn run_session(
             || q8_attention_input == Some(false)
             || q8_attention_output == Some(false))
     {
-        return Err("--compact-q4 requires CUDA and resident Q8_1 attention".into());
+        return Err("attention repacking requires CUDA and resident Q8_1 attention".into());
     }
     if dspark_gumbel && (draft_path.is_none() || !serving) {
         return Err("--dspark-gumbel requires the server and --dspark".into());
@@ -1190,7 +1197,7 @@ pub(in crate::models) fn run_session(
         .then(|| crate::packed_gpu::Sampler::reserve(super::VOCAB))
         .transpose()?;
     #[cfg(feature = "cuda")]
-    let compact_plan = if compact_q4 {
+    let compact_plan = if compact_q4 || split_q6 {
         let mut names: Vec<_> = (0..super::LAYERS)
             .flat_map(|layer| {
                 [
@@ -1201,12 +1208,20 @@ pub(in crate::models) fn run_session(
                 .map(|role| super::block(layer, role))
             })
             .collect();
-        let head = (drafter.is_some() && q8_output_head).then_some("output.weight");
+        let split = split_q6;
+        if split {
+            names.retain(|name| {
+                model
+                    .tensor(name)
+                    .is_ok_and(|t| t.kind == crate::gguf::TensorType::Q6K)
+            });
+        }
+        let head = (!split && drafter.is_some() && q8_output_head).then_some("output.weight");
         if let Some(name) = head {
             names.push(name.to_string());
         }
         Some((
-            crate::packed_gpu::compact::Compact::reserve(&model, &names)?,
+            crate::packed_gpu::compact::Compact::reserve(&model, &names, split)?,
             names,
             head,
         ))
@@ -1433,7 +1448,7 @@ pub(in crate::models) fn run_session(
     #[cfg(feature = "cuda")]
     if let Some((plan, names, head)) = compact_plan {
         if engine.gpu.attention_cache_bytes() == 0 {
-            return Err("--compact-q4 requires resident attention".into());
+            return Err("attention repacking requires resident attention".into());
         }
         engine.gpu.install_compact(plan, &model, &names, head)?;
     }
@@ -1692,6 +1707,7 @@ pub(in crate::models) fn run_session(
             "prefill_experts": prefill_experts,
             "decode_experts": decode_experts,
             "compact_q4": compact_q4,
+            "split_q6_attention": split_q6,
             "ssd_tail_keep": ssd_tail_keep,
             "host_tail_keep": host_tail_keep,
             "ssd_skip_coverage_pct":ssd_skip_coverage_pct,

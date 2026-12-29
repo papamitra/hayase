@@ -159,6 +159,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("gpu.q8_attention_input", "q8-attention-input", Toggle),
     ("gpu.bf16_residual_mix", "bf16-residual-mix", ON),
     ("gpu.q8_output_head", "q8-output-head", ON),
+    ("gpu.split_q6_attention", "split-q6-attention", OFF),
     ("gpu.compact_q4", "compact-q4", OFF),
     ("gpu.q8_engram", "q8-engram", ON),
     ("gpu.paired_attention_input", "paired-attention-input", ON),
