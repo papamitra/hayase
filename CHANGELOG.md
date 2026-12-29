@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- The optional CUDA backend for DeepSeek V4.1 now batches Q5_K attention projections and reuses Q6_K shared expert weights across prompt tokens. This reduces the wait for the first token on GB10 with UD-IQ1_S.
+- The optional CUDA backend for DeepSeek V4.1 now batches Q5_K attention projections and reuses Q6_K shared expert weights across prompt tokens. This reduces time to first token and speeds up generation on GB10 with UD-IQ1_S.
 
 ## 0.5.10 (2026-12-29)
 

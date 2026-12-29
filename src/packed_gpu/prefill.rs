@@ -3138,7 +3138,6 @@ mod tests {
         };
         let expected = run(1)?;
         assert!(expected.iter().any(|b| *b != 0));
-        #[cfg(feature = "hip")]
         for width in 2..=6 {
             assert_eq!(expected, run(width)?, "gate width {width}");
         }

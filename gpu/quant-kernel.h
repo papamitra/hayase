@@ -568,7 +568,6 @@ __global__ void packed_prefill_gate_up(const uint8_t* gate, const uint8_t* up,
         hidden + uint64_t(blockIdx.y) * gridDim.x, columns, item.scale);
 }
 
-#if defined(__HIP__)
 // One lane visits the same position in both halves of every Q6_K block.
 // Keep the original per-lane FMA order across all verification positions.
 __device__ __forceinline__ float shared_q6_weight(const uint8_t* b, unsigned lane, unsigned half) {
@@ -620,7 +619,6 @@ __global__ void shared_q6_gate(const uint8_t* gate, const uint8_t* up,
         if (!l) output[uint64_t(i) * gridDim.x + blockIdx.x] = expert_activation(a, b, uses[i].scale);
     }
 }
-#endif
 
 // The shared expert keeps float activations. Reuse each decoded Q5_K or Q6_K weight
 // across positions without changing the 128-lane reduction order. The down

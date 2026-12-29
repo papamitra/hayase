@@ -209,13 +209,59 @@ extern "C" int ds_gpu_window_q8(unsigned kind, const uint8_t* weights, const voi
     return cudaErrorInvalidValue;
 }
 
+// Each lane owns four of the original 128 partial sums, so the reduction
+// order stays identical without a shared-memory round trip per output.
+template<unsigned Tile>
+__global__ void q5_window(const uint8_t* weights, const float* input, float* output,
+                          unsigned rows, unsigned columns, unsigned tokens) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned row = blockIdx.x * WavesPerBlock + threadIdx.x / 32;
+    const unsigned first = blockIdx.y * Tile;
+    const unsigned group = blockIdx.z;
+    const unsigned stride = gridDim.z;
+    const auto* w = weights + uint64_t(group * rows + row) * (columns / 256) * 176;
+    float sums[Tile][4]{};
+    for (unsigned col = 0; col < columns; col += 256, w += 176) {
+        const unsigned high = w[16 + lane];
+        const float base = half_value(w), delta = half_value(w + 2);
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const unsigned low = w[48 + g/2 * 32 + lane];
+            const unsigned q = ((low >> (4*(g%2))) & 15) | (((high >> g) & 1) << 4);
+            const float a = k_quant_weight(base, delta, w + 4, g, q);
+#pragma unroll
+            for (unsigned t = 0; t < Tile; ++t) {
+                const auto pos = min(first + t, tokens - 1);
+                const float x = input[(uint64_t(pos)*stride + group)*columns + col + 32*g + lane];
+                sums[t][g%4] = fmaf(a, x, sums[t][g%4]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < Tile; ++t) {
+        if (first + t >= tokens) break;
+        const auto& s = sums[t];
+        const float sum = reduce_wave32((s[0]+s[2]) + (s[1]+s[3]), lane);
+        if (!lane) output[(uint64_t(first+t)*stride + group)*rows + row] = sum;
+    }
+}
+
 // Q5_K layers use FP32 activations even when adjacent Q6_K layers use Q8_1.
 // Reuse each unpacked weight without changing matvec_pair_row's reduction.
 extern "C" int ds_gpu_window_q5_float(const uint8_t* weights, const float* input, float* output,
     unsigned rows, unsigned columns, unsigned groups, unsigned tokens) {
     if (!rows || rows % 4 || !columns || columns % 256 || !groups || !tokens)
         return cudaErrorInvalidValue;
-    const dim3 grid(rows / 4, (tokens + 7) / 8, groups);
-    dense_projection_tile<8, 13, 4><<<grid, Threads>>>(weights, input, output, columns, tokens);
+#define Q5_TILE(n) q5_window<n><<<dim3(rows / WavesPerBlock, (tokens+n-1)/n, groups), Threads>>>(weights, input, output, rows, columns, tokens)
+    switch (tokens) {
+        case 1: Q5_TILE(1); break;
+        case 2: Q5_TILE(2); break;
+        case 3: Q5_TILE(3); break;
+        case 4: Q5_TILE(4); break;
+        case 5: Q5_TILE(5); break;
+        case 6: Q5_TILE(6); break;
+        default: Q5_TILE(16); break;
+    }
+#undef Q5_TILE
     return cudaGetLastError();
 }

@@ -1764,7 +1764,6 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
     const float* input, float* hidden, const PrefillExpertUse* uses,
     unsigned rows, unsigned columns, unsigned tokens) {
     if (rows == 0 || columns == 0 || tokens == 0) return RUNTIME(ErrorInvalidValue);
-#if defined(__HIP__)
     if (kind == 14 && columns % 256 == 0 && tokens <= 6) {
         switch (tokens) {
         case 1: shared_q6_gate<1><<<rows, Threads>>>(gate, up, input, hidden, uses, columns); break;
@@ -1776,6 +1775,7 @@ extern "C" int ds_gpu_prefill_gate_up(unsigned kind, const uint8_t* gate, const 
         }
         return RUNTIME(GetLastError)();
     }
+#if defined(__HIP__)
     // Share the decoded weights across a short verification window while
     // keeping the single-position reduction order.
     if (kind == 13 && columns % 256 == 0 && tokens >= 2 && tokens <= 6) {

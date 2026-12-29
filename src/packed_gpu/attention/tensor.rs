@@ -1238,7 +1238,7 @@ mod tests {
             })?;
         }
         let expected = read()?;
-        for n in [1, 2, 5, 8, 13, 31, 32] {
+        for n in 1..=32 {
             let actual = upload(&vec![0; 32 * OUT * 4])?;
             check("Q5 window", unsafe {
                 ds_gpu_window_q5_float(
