@@ -94,6 +94,27 @@ To use Unsloth’s Q8_0 draft, pass the path to [`dspark-DeepSeek-V4.1-Flash-121
 
 Both GSQ presets use wider integer dot products and WMMA attention scores. For prompt batches of at least 512 tokens, they may skip up to three of six routes per token. This can change generated text. Use `--config configs/r9700.toml` to restore the previous `auto` behavior with all six routes in computed prompt layers. DSpark verification can still skip routes.
 
+## DeepSeek V4.1 Flash 1214 UD-IQ1_S on GB10
+
+Build the optional DeepSeek backend and select the preset explicitly. Specify the first GGUF shard, the official `tokenizer.json` and the Q2K-Q4K DSpark draft for 1214.
+
+```sh
+cargo build --locked --release --features cuda,deepseek-recipe --bin hayase-server
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+export HAYASE_CHAT_BACKEND=recipe
+export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
+./target/release/hayase-server --config configs/gb10-ud-iq1-s.toml \
+  --model /path/to/first-shard.gguf \
+  --stream-json /path/to/tokenizer.json \
+  --dspark /path/to/dspark.gguf
+```
+
+This preset sets `cache.resident_experts_only = true`. Of the six experts the router selects, Hayase runs only those loaded at startup. It leaves missing contributions at zero without substituting other experts. This can change the output. Engram still reads from SSD.
+
+Startup requires at least 80% of the target experts overall, at least six per layer and all DSpark experts. To allow expert reads from SSD, set `cache.resident_experts_only = false` in the preset. In that case, also setting `gpu.split_q6_attention = false` avoids a separate copy of about 2.4 GiB.
+
+Add `--expert-io-stats` to log the resident counts at startup and bytes read during prefill and decode to stderr. The counts for target experts, draft experts and Engram measure logical requests to GGUF files. Process-wide storage reads are reported separately.
+
 ## Benchmark methodology
 
 Prefill uses fresh prompts. Decode excludes the wait for each first token. Muse-Glimmer decode uses DFlash-2 over two synthetic conversations of 1,920 generated tokens each.

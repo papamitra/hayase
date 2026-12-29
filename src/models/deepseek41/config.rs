@@ -131,6 +131,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "host-expert-file-pages",
         OFF,
     ),
+    ("cache.resident_experts_only", "resident-experts-only", OFF),
+    ("io.expert_io_stats", "expert-io-stats", OFF),
     ("cache.warm_expert_cache", "warm-expert-cache", OFF),
     (
         "io.weight_read_threads",
@@ -640,6 +642,7 @@ fn defaults(values: &mut Settings) -> Result<bool> {
     }
     if values.contains_key("paths.expert_stats_out")
         && (!q8
+            || values["cache.resident_experts_only"].as_bool() == Some(true)
             || [
                 "paths.stream_json",
                 "paths.expert_profile_out",
@@ -1286,6 +1289,38 @@ mod tests {
                         .any(|w| w == ["--decode-experts", if tuned { "5" } else { "6" }])
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gb10_fixed_experts_are_scoped_to_iq1_s() {
+        let path = "configs/gb10-ud-iq1-s.toml";
+        let cfg = printed(&["--config", path, "--print-config"]);
+        assert_eq!(cfg["paths"]["expert_profile"].as_str(), Some(HAYASE_1214));
+        assert_eq!(cfg["cache"]["warm_expert_cache"].as_bool(), Some(true));
+        assert_eq!(cfg["cache"]["resident_experts_only"].as_bool(), Some(true));
+        assert_eq!(cfg["io"]["expert_io_stats"].as_bool(), Some(false));
+        assert_eq!(cfg["gpu"]["split_q6_attention"].as_bool(), Some(true));
+        assert_eq!(cfg["engine"]["ssd_tail_keep"].as_integer(), Some(0));
+        assert_eq!(cfg["engine"]["ssd_skip_coverage_pct"].as_integer(), Some(0));
+        for key in ["prefill_experts", "decode_experts", "disk_keep"] {
+            assert_eq!(cfg["engine"][key].as_integer(), Some(6));
+        }
+        for (preset, enabled) in [(path, true), ("configs/gb10.toml", false)] {
+            let Action::Run(args) = run(&[
+                "--config",
+                preset,
+                "--model",
+                "test",
+                "--dspark",
+                "draft",
+                "--expert-io-stats",
+            ])
+            .unwrap() else {
+                panic!()
+            };
+            assert!(args.iter().any(|a| a == "--expert-io-stats"));
+            assert_eq!(args.iter().any(|a| a == "--resident-experts-only"), enabled);
         }
     }
 

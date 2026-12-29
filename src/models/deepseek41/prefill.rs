@@ -307,6 +307,12 @@ fn cap_ranked_routes(entries: &mut Vec<(usize, PrefillUse)>, limit: usize) {
     }
 }
 
+// Key 0 is the shared expert. Keep slots (including gaps) and scales
+// exactly as selected so the GPU reduces in the same order.
+fn keep_resident(entries: &mut Vec<(usize, PrefillUse)>, resident: impl Fn(usize) -> bool) {
+    entries.retain(|&(key, _)| key == 0 || resident(key - 1));
+}
+
 // Router output is ordered by the bias-adjusted score, not by scale.
 // In a verification window use the best rank across all rows, then apply
 // the optional SSD cutoff per row. Keep original slots and weights, including gaps.
@@ -1130,9 +1136,30 @@ impl DeepSeek41<'_> {
                 &names.expert(None, 1.0),
                 rows,
                 strength,
-                self.sparse_prefill,
+                self.sparse_prefill || self.resident_experts_only,
             )?;
             let (mut uses, mut experts) = prompt_plan(&names, &choices, counts)?;
+            if self.resident_experts_only || self.expert_io.is_some() {
+                // start_prompt_shared already cleared absent contribution slots.
+                let mut cold = 0;
+                experts.retain(|e| {
+                    let hit = e
+                        .expert
+                        .routed
+                        .is_none_or(|(l, id)| self.gpu.cached_route(l, id));
+                    if !hit {
+                        cold += e.uses.len() as u64;
+                    }
+                    hit || !self.resident_experts_only
+                });
+                if self.resident_experts_only {
+                    self.skipped_disk_routes += cold;
+                }
+                if let Some(io) = &mut self.expert_io {
+                    io.routes += (rows * TOP_EXPERTS) as u64;
+                    io.nonresident += cold;
+                }
+            }
             if self.sparse_prefill {
                 super::sparse::prune_prompt(rows, &mut uses, &mut experts, |key| {
                     self.gpu.has_cached_expert(key)
@@ -1282,6 +1309,13 @@ impl DeepSeek41<'_> {
                 selected.copy_within(weakest + 1.., weakest);
             }
             let selected = &selected[..routed];
+            if let Some(io) = &mut self.expert_io {
+                io.routes += selected.len() as u64;
+                io.nonresident += selected
+                    .iter()
+                    .filter(|&&(id, _)| !self.gpu.cached_route(layer, id))
+                    .count() as u64;
+            }
             if let Some(stats) = &mut self.routing_stats {
                 stats.record(layer, selected)?;
             }
@@ -1336,6 +1370,9 @@ impl DeepSeek41<'_> {
                 prune_lone_ssd(&mut entries, |id| self.gpu.has_cached_expert((layer, id)));
             }
         }
+        if self.resident_experts_only {
+            keep_resident(&mut entries, |id| self.gpu.cached_route(layer, id));
+        }
         let (mut uses, mut experts) = expert_plan(&names, entries);
         if !verification {
             self.observe_prompt(layer, tokens, &experts);
@@ -1373,6 +1410,19 @@ impl DeepSeek41<'_> {
 #[cfg(test)]
 mod pruning_tests {
     use super::*;
+
+    #[test]
+    fn resident_only_allows_a_shared_only_row_and_preserves_gaps() {
+        let mut entries = vec![];
+        append_routes(&mut entries, 0, &[(0, 1.), (1, 0.5)], 0., |_| false);
+        append_routes(&mut entries, 1, &[(0, 1.), (2, 0.5)], 0., |_| false);
+        keep_resident(&mut entries, |id| id == 2);
+        let kept = entries
+            .iter()
+            .map(|(k, u)| (*k, u.slot, u.scale))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [(0, 0, 1.), (0, 3, 1.), (3, 5, 0.5)]);
+    }
 
     #[test]
     fn only_one_weak_disk_use_in_a_well_covered_row_can_be_omitted() {

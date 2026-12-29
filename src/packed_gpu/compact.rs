@@ -1,10 +1,11 @@
 //! Optional CUDA-only Q4 or lossless split Q6 copies of selected resident Q6_K matrices.
-//! The original allocations stay live for prefill and target logits.
+//! With a fixed expert cache, all Q6_K attention windows share one packed layout.
 use super::{Buffer, PackedMatvec, ResidentProjection, check};
 use crate::gguf::{Gguf, TensorType};
 use std::{collections::HashMap, ffi::c_void, io, ptr};
 
 unsafe extern "C" {
+    fn ds_cuda_split6(w: *mut c_void, scratch: *mut c_void, blocks: u32) -> i32;
     fn ds_cuda_pack_attention(w: *const c_void, dst: *mut c_void, blocks: u32) -> i32;
     fn ds_cuda_project_split_attention(
         w: *const c_void,
@@ -14,6 +15,7 @@ unsafe extern "C" {
         cols: u32,
         n: u32,
         groups: u32,
+        second: *mut c_void,
     ) -> i32;
     fn ds_gpu_compact_q6(src: *const c_void, dst: *mut c_void, blocks: u32) -> i32;
     fn ds_gpu_project_q4(
@@ -30,7 +32,7 @@ unsafe extern "C" {
 
 pub(crate) struct Compact {
     split: bool,
-    storage: Buffer,
+    storage: Option<Buffer>,
     offsets: HashMap<usize, usize>,
     draft: Option<usize>,
 }
@@ -46,7 +48,12 @@ fn layout(bytes: usize) -> io::Result<(u32, usize)> {
 
 impl Compact {
     // Reserve first so the routed cache can shrink around this allocation.
-    pub(crate) fn reserve(model: &Gguf, names: &[String], split: bool) -> io::Result<Self> {
+    pub(crate) fn reserve(
+        model: &Gguf,
+        names: &[String],
+        split: bool,
+        in_place: bool,
+    ) -> io::Result<Self> {
         let mut total = 0usize;
         for name in names {
             let t = model.tensor(name)?;
@@ -62,7 +69,11 @@ impl Compact {
         }
         Ok(Self {
             split,
-            storage: Buffer::new(total)?,
+            storage: if split && in_place {
+                None
+            } else {
+                Some(Buffer::new(total)?)
+            },
             offsets: HashMap::new(),
             draft: None,
         })
@@ -77,9 +88,17 @@ impl PackedMatvec {
         names: &[String],
         draft: Option<&str>,
     ) -> io::Result<()> {
+        // In-place matrices must always pass through the packed Q8 paths.
+        if plan.storage.is_none()
+            && (self.query_q8_input.is_none()
+                || !self.q8_attention_output
+                || self.dense_q8_input.is_none())
+        {
+            return Err(io::Error::other("in-place Q6_K needs packed Q8 attention"));
+        }
         let resident = self
             .resident
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| io::Error::other("attention packing requires resident weights"))?;
         let mut offset = 0;
         for name in names {
@@ -91,14 +110,25 @@ impl PackedMatvec {
                     io::Error::other(format!("attention packing needs resident {name}"))
                 })?;
             let size = if plan.split { t.bytes as usize } else { size };
-            plan.storage.require("attention copy", offset + size)?;
-            check("pack Q6_K projection", unsafe {
-                if plan.split {
-                    ds_cuda_pack_attention(src, plan.storage.at(offset), blocks)
-                } else {
-                    ds_gpu_compact_q6(src, plan.storage.at(offset), blocks)
-                }
-            })?;
+            if let Some(storage) = &plan.storage {
+                storage.require("attention copy", offset + size)?;
+                check("pack Q6_K projection", unsafe {
+                    if plan.split {
+                        ds_cuda_pack_attention(src, storage.at(offset), blocks)
+                    } else {
+                        ds_gpu_compact_q6(src, storage.at(offset), blocks)
+                    }
+                })?;
+            } else {
+                self.weights.require("split attention scratch", size)?;
+                // Attention already holds these addresses. Remove the GGUF
+                // mapping so generic readers never see the changed layout.
+                let weights = resident.take_matrix(name, size)?;
+                debug_assert_eq!(weights.cast_const(), src);
+                check("split Q6_K in place", unsafe {
+                    ds_cuda_split6(weights, self.weights.address, blocks)
+                })?;
+            }
             if Some(name.as_str()) == draft {
                 plan.draft = Some(offset);
             } else {
@@ -122,7 +152,7 @@ impl PackedMatvec {
         let Some(plan) = &self.compact else {
             return Ok(false);
         };
-        if n > 6 || m.kind != TensorType::Q6K {
+        if (n > 6 && plan.storage.is_some()) || m.kind != TensorType::Q6K {
             return Ok(false);
         }
         let Some(&offset) = plan.offsets.get(&(m.weights as usize)) else {
@@ -131,9 +161,18 @@ impl PackedMatvec {
         if columns % 256 != 0 || m.rows % groups != 0 || m.rows * (columns / 256) * 210 != m.bytes {
             return Err(io::Error::other("invalid compact attention shape"));
         }
-        let w = plan.storage.at(offset);
+        let w = plan
+            .storage
+            .as_ref()
+            .map_or(m.weights, |buf| buf.at(offset).cast_const());
         if plan.split {
-            if !output[1].is_null() || !(m.rows / groups).is_multiple_of(4) {
+            if !output[1].is_null() && plan.storage.is_some() {
+                return Ok(false);
+            }
+            if !(m.rows / groups).is_multiple_of(4) {
+                if plan.storage.is_none() {
+                    return Err(io::Error::other("unsupported split attention rows"));
+                }
                 return Ok(false);
             }
             self.launch("split attention projection", |_| unsafe {
@@ -145,6 +184,7 @@ impl PackedMatvec {
                     columns as u32,
                     n as u32,
                     groups as u32,
+                    output[1],
                 )
             })?;
             return Ok(true);
@@ -180,9 +220,12 @@ impl PackedMatvec {
         if !(1..=6).contains(&n) || input.len() != n * columns {
             return Ok(false);
         }
-        plan.storage
-            .require("compact draft", offset + rows * (columns / 256) * 144)?;
-        let w = plan.storage.at(offset);
+        let storage = plan
+            .storage
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing compact draft"))?;
+        storage.require("compact draft", offset + rows * (columns / 256) * 144)?;
+        let w = storage.at(offset);
         self.output
             .require("compact draft output", n * rows * size_of::<f32>())?;
         self.pack_dense_q8_rows(input)?;
@@ -222,6 +265,97 @@ mod tests {
         // Exercise both a single block and the odd, five-block Q query rank.
         for blocks in [1, 5] {
             check_grid(blocks)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn split_attention_matches_every_prompt_and_verification_width() -> io::Result<()> {
+        const GROUPS: usize = 2;
+        const ROWS: usize = 32;
+        const WIDTH: usize = ROWS * GROUPS;
+        const N: usize = 32;
+        for blocks in [1usize, 5, 32] {
+            let columns = blocks * 256;
+            let mut src = vec![0u8; WIDTH * blocks * 210];
+            // Exercise all six code bits as well as positive and negative scales.
+            for (i, b) in src.chunks_exact_mut(210).enumerate() {
+                for (j, v) in b[..208].iter_mut().enumerate() {
+                    *v = (i * 73 + j * 39 + 11) as u8;
+                }
+                b[208..].copy_from_slice(&(0x1c00u16 + (i % 1024) as u16).to_le_bytes());
+            }
+            let inputs: Vec<_> = (0..N * GROUPS * columns)
+                .map(|i| (i * 73 % 255) as f32 - 127.)
+                .collect();
+            let mut gpu = PackedMatvec::new(src.len(), inputs.len(), N * WIDTH)?;
+            gpu.reserve_dense_q8_input(inputs.len())?;
+            gpu.pack_dense_q8_rows(&inputs)?;
+            let x = gpu.dense_q8_input.as_ref().unwrap();
+            let w = Buffer::new(src.len())?;
+            check("upload Q6_K", unsafe {
+                ds_gpu_upload(w.address, src.as_ptr().cast(), src.len())
+            })?;
+            for i in 0..N {
+                check("project standard Q6_K", unsafe {
+                    ds_gpu_grouped_dense_q8(
+                        TensorType::Q6K as u32,
+                        w.address,
+                        x.at(i * blocks * 8 * GROUPS * 36),
+                        gpu.output.at(i * WIDTH * 4),
+                        ROWS as u32,
+                        columns as u32,
+                        GROUPS as u32,
+                    )
+                })?;
+            }
+            let mut expected = [0u32; N * WIDTH];
+            check("read reference", unsafe {
+                ds_gpu_download(
+                    expected.as_mut_ptr().cast(),
+                    gpu.output.address,
+                    expected.len() * 4,
+                )
+            })?;
+            check("split Q6_K in place", unsafe {
+                ds_cuda_split6(w.address, gpu.weights.address, (src.len() / 210) as u32)
+            })?;
+            for n in 1..=N {
+                // Put the second row in a disjoint region for the two-output API.
+                let out = Buffer::new((N + 1) * WIDTH * 4)?;
+                let second = if n == 2 {
+                    out.at(N * WIDTH * 4)
+                } else {
+                    ptr::null_mut()
+                };
+                check("project split Q6_K", unsafe {
+                    ds_cuda_project_split_attention(
+                        w.address,
+                        x.address,
+                        out.address,
+                        ROWS as u32,
+                        columns as u32,
+                        n as u32,
+                        GROUPS as u32,
+                        second,
+                    )
+                })?;
+                let mut actual = [0u32; N * WIDTH];
+                check("read split", unsafe {
+                    ds_gpu_download(actual.as_mut_ptr().cast(), out.address, n * WIDTH * 4)
+                })?;
+                if n == 2 {
+                    check("read second row", unsafe {
+                        ds_gpu_download(actual[WIDTH..].as_mut_ptr().cast(), second, WIDTH * 4)
+                    })?;
+                }
+                assert_eq!(
+                    actual[..n * WIDTH],
+                    expected[..n * WIDTH],
+                    "blocks={blocks}, n={n}"
+                );
+            }
         }
         Ok(())
     }
@@ -308,6 +442,7 @@ mod tests {
                     columns as u32,
                     n as u32,
                     2,
+                    ptr::null_mut(),
                 )
             })?;
             let mut bits = [0u32; 48];

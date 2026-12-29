@@ -23,7 +23,7 @@ __global__ void split6(const uint8_t *src, uint8_t *dst, unsigned blocks) {
 }
 template <int T>
 __global__ void project_split6(const uint8_t *w, const DenseQ8Block *x, float *out, unsigned rows,
-                               unsigned cols) {
+                               unsigned cols, float *second) {
     unsigned r = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x % 32;
     const unsigned group = blockIdx.y;
     rows *= gridDim.y;
@@ -33,16 +33,8 @@ __global__ void project_split6(const uint8_t *w, const DenseQ8Block *x, float *o
     constexpr int U = T <= 2 ? 2 : 1;
 #pragma unroll U
     for (unsigned j = 0; j < cols / 256; j++) {
-        unsigned k = r * (cols / 256) + j, i = k * 32 + l;
-        // Reconstruct signed bytes scaled by four. Compensate in FP32 before DP4A accumulation.
-        unsigned hi = reinterpret_cast<const unsigned *>(w)[i];
-        unsigned low = reinterpret_cast<const unsigned short *>(w + blocks * 128)[i];
-        low = __byte_perm(low, 0, 0x1100);
-        low = (low & 0x000f000fu) | ((low >> 4) & 0x0f000f00u);
-        float scale = __half2float(reinterpret_cast<const __half *>(w + blocks * 208)[k]) *
-                      int8_t(w[blocks * 192 + i / 2]);
-        DenseQ8WeightChunk chunk = {(hi & 0xf0f0f0f0u) | ((low << 2) & 0x0c0c0c0cu),
-                                    ((hi << 4) & 0xf0f0f0f0u) | (low & 0x0c0c0c0cu), scale * 0.25f};
+        unsigned k = r * (cols / 256) + j;
+        DenseQ8WeightChunk chunk = split_q6_chunk(w, blocks, k, l);
 #pragma unroll
         for (int t = 0; t < T; t++)
             s[t] = chunk.accumulate(x[(t * gridDim.y + group) * (cols / 32) + j * 8 + l / 4], l % 4 * 2, s[t]);
@@ -52,9 +44,14 @@ __global__ void project_split6(const uint8_t *w, const DenseQ8Block *x, float *o
         for (int t = 0; t < T; t++)
             s[t] += q8_xor(s[t], d);
     }
-    if (!l)
-        for (int t = 0; t < T; t++)
-            out[t * rows + r] = s[t];
+    if (!l) {
+        if constexpr (T == 2) {
+            out[r] = s[0];
+            (second ? second : out + rows)[r] = s[1];
+        } else {
+            for (int t = 0; t < T; t++) out[t * rows + r] = s[t];
+        }
+    }
 }
 } // namespace
 extern "C" int ds_cuda_split6(uint8_t *w, uint8_t *scratch, unsigned blocks) {
@@ -68,13 +65,18 @@ extern "C" int ds_cuda_split6(uint8_t *w, uint8_t *scratch, unsigned blocks) {
 }
 extern "C" int ds_cuda_project_split_attention(const uint8_t *w, const void *packed, float *output,
                                                unsigned rows, unsigned cols, unsigned tokens,
-                                               unsigned groups) {
+                                               unsigned groups, float *second) {
     if (!rows || rows % 4 || !cols || cols % 256)
         return cudaErrorInvalidValue;
     auto *x = static_cast<const DenseQ8Block *>(packed);
+    if (!groups || (second && tokens != 2)) return cudaErrorInvalidValue;
+    if (tokens > 6) {
+        if (tokens > 32) return cudaErrorInvalidValue;
+        return launch_window<14, 256, 210, true>(w, x, output, rows, cols, groups, tokens);
+    }
 #define HEAD(T)                                                                                      \
     case T:                                                                                          \
-        project_split6<T><<<dim3(rows / 4, groups), 128>>>(w, x, output, rows, cols);                \
+        project_split6<T><<<dim3(rows / 4, groups), 128>>>(w, x, output, rows, cols, second);         \
         break
     switch (tokens) {
         HEAD(1);
@@ -98,5 +100,5 @@ extern "C" int ds_cuda_pack_attention(const uint8_t *w, uint8_t *dst, unsigned b
 }
 extern "C" int ds_cuda_project_split6(const uint8_t *w, const void *packed, float *output,
                                       unsigned rows, unsigned cols, unsigned tokens) {
-    return ds_cuda_project_split_attention(w, packed, output, rows, cols, tokens, 1);
+    return ds_cuda_project_split_attention(w, packed, output, rows, cols, tokens, 1, nullptr);
 }

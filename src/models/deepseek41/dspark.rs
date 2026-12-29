@@ -805,6 +805,23 @@ pub struct Drafter<'a> {
 }
 
 impl Drafter<'_> {
+    pub(super) fn audit_experts(
+        &mut self,
+        sealed: bool,
+    ) -> io::Result<std::sync::Arc<crate::gguf::RowAudit>> {
+        if sealed && self.preloaded_experts() != STAGES * EXPERTS {
+            return Err(invalid(
+                "resident experts require all DSpark experts in the device cache",
+            ));
+        }
+        if sealed {
+            self.context.gpu.pin_preloaded_experts(EXPERTS)?;
+        }
+        self.context
+            .model
+            .audit_rows(super::expert_io::is_expert_weight, sealed)
+    }
+
     pub(super) fn resident_expert_batch_bytes(&self) -> usize {
         self.context.gpu.resident_expert_batch_bytes()
     }

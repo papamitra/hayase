@@ -120,13 +120,13 @@ impl Gather {
                 .is_some_and(|f| Arc::ptr_eq(f, &model.files[tensor.shard]))
             && indices.len() <= self.offsets.len()
         {
-            let first = model.row_location(table, indices[0], stride)?.1;
+            let first = tensor.checked_offset(indices[0], stride)?;
             for (i, window) in self.offsets.windows(indices.len()).enumerate() {
                 if window[0] == first
                     && window.iter().zip(indices).all(|(&offset, &row)| {
-                        model
-                            .row_location(table, row, stride)
-                            .is_ok_and(|(_, at)| at == offset)
+                        tensor
+                            .checked_offset(row, stride)
+                            .is_ok_and(|at| at == offset)
                     })
                 {
                     output.copy_from_slice(&self.scratch[i * stride..][..output.len()]);
@@ -174,6 +174,8 @@ mod tests {
         let bytes: Vec<_> = (0..176 * 100 + 13).map(|i| (i % 251) as u8).collect();
         file.write_all(&bytes)?;
         let tensor = Tensor {
+            #[cfg(feature = "model-deepseek41")]
+            audit: Default::default(),
             dimensions: vec![256, 100],
             kind: TensorType::Q5K,
             row_bytes: 176,

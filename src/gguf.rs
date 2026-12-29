@@ -104,13 +104,49 @@ impl Value {
     }
 }
 
+#[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+/// Counts logical GGUF byte requests before buffering, alignment and retries.
+/// Can also forbid reads once a caller has finished preloading a tensor set.
+#[derive(Default)]
+pub(crate) struct RowAudit {
+    bytes: std::sync::atomic::AtomicU64,
+    sealed: bool,
+}
+
+#[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+impl RowAudit {
+    pub(crate) fn take_bytes(&self) -> u64 {
+        self.bytes.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 pub struct Tensor {
+    #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+    audit: std::sync::OnceLock<std::sync::Arc<RowAudit>>,
     pub dimensions: Vec<u64>,
     pub kind: TensorType,
     pub row_bytes: u64,
     pub bytes: u64,
     shard: usize,
     offset: u64,
+}
+
+impl Tensor {
+    // Matching an already gathered window needs the offset but does not
+    // issue a new request, so it must not charge the row audit.
+    fn checked_offset(&self, first_row: u64, bytes: usize) -> io::Result<u64> {
+        let bytes = bytes as u64;
+        if !bytes.is_multiple_of(self.row_bytes) {
+            return Err(invalid("row read needs a whole number of packed rows"));
+        }
+        let start = first_row
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| invalid("GGUF row offset overflow"))?;
+        if start.checked_add(bytes).is_none_or(|end| end > self.bytes) {
+            return Err(invalid("row read extends past tensor"));
+        }
+        Ok(self.offset + start)
+    }
 }
 
 pub struct Gguf {
@@ -255,6 +291,11 @@ impl Header {
                 .insert(
                     name,
                     Tensor {
+                        #[cfg(all(
+                            feature = "model-deepseek41",
+                            any(feature = "hip", feature = "cuda")
+                        ))]
+                        audit: Default::default(),
                         dimensions,
                         kind,
                         row_bytes,
@@ -477,22 +518,45 @@ impl Gguf {
         self.files.iter().map(|file| file.try_clone()).collect()
     }
 
+    #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+    pub(crate) fn audit_rows(
+        &self,
+        selected: impl Fn(&str) -> bool,
+        sealed: bool,
+    ) -> io::Result<std::sync::Arc<RowAudit>> {
+        let audit = std::sync::Arc::new(RowAudit {
+            sealed,
+            ..Default::default()
+        });
+        let mut count = 0;
+        for (name, tensor) in &self.tensors {
+            if selected(name) {
+                tensor
+                    .audit
+                    .set(audit.clone())
+                    .map_err(|_| invalid("tensor already monitored"))?;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err(invalid("no tensors selected for row audit"));
+        }
+        Ok(audit)
+    }
+
     fn row_location(&self, name: &str, first_row: u64, bytes: usize) -> io::Result<(usize, u64)> {
         let tensor = self.tensor(name)?;
-        let bytes = bytes as u64;
-        if !bytes.is_multiple_of(tensor.row_bytes) {
-            return Err(invalid("row read needs a whole number of packed rows"));
+        let offset = tensor.checked_offset(first_row, bytes)?;
+        #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+        if let Some(audit) = tensor.audit.get() {
+            if audit.sealed {
+                return Err(invalid("attempt to read a preloaded tensor from disk"));
+            }
+            audit
+                .bytes
+                .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        let start = first_row
-            .checked_mul(tensor.row_bytes)
-            .ok_or_else(|| invalid("GGUF row offset overflow"))?;
-        if start
-            .checked_add(bytes)
-            .is_none_or(|end| end > tensor.bytes)
-        {
-            return Err(invalid("row read extends past tensor"));
-        }
-        Ok((tensor.shard, tensor.offset + start))
+        Ok((tensor.shard, offset))
     }
 }
 
@@ -562,6 +626,20 @@ fn external_tensor_checks_shard_index_and_preserves_main_metadata() -> io::Resul
         assert_eq!(row, [13; 18]);
         model.read_rows("base", 0, &mut row)?;
         assert_eq!(row, [9; 18]);
+
+        #[cfg(all(feature = "model-deepseek41", any(feature = "hip", feature = "cuda")))]
+        {
+            let tracked = model.audit_rows(|name| name == "ple", false)?;
+            let sealed = model.audit_rows(|name| name == "base", true)?;
+            model.read_rows("ple", 0, &mut row)?;
+            assert_eq!(tracked.take_bytes(), 18);
+            assert_eq!(tracked.take_bytes(), 0);
+            assert!(model.read_rows("base", 0, &mut row).is_err());
+            assert!(model.row_read("base", 0, 18).is_err());
+            assert_eq!(sealed.take_bytes(), 0);
+            assert!(model.audit_rows(|_| false, true).is_err());
+            assert!(model.audit_rows(|n| n == "base", false).is_err());
+        }
     }
     Ok(())
 }

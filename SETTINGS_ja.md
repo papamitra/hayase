@@ -94,6 +94,27 @@ UnslothのQ8_0版を使うには、`--dspark` に [`dspark-DeepSeek-V4.1-Flash-1
 
 両GSQ設定とも整数内積の幅を広げ、Attentionのスコア計算にWMMAを使う。512トークン以上の入力バッチでは各トークンの6経路のうち最大3経路を省略するため、生成内容が変わり得る。従来の `auto` と同じ設定で入力処理の各層の全6経路を使うには `--config configs/r9700.toml` を指定する。DSparkの検証時には経路を省略することがある。
 
+## DeepSeek V4.1 Flash 1214 UD-IQ1_Sの設定（GB10）
+
+GB10でDeepSeekを使う場合は、次のようにビルドして設定ファイルを指定する。モデル本体の先頭ファイル、公式の `tokenizer.json`、1214用のDSpark Q2K-Q4Kを用意する。
+
+```sh
+cargo build --locked --release --features cuda,deepseek-recipe --bin hayase-server
+export HAYASE_API_KEY="$(openssl rand -hex 32)"
+export HAYASE_CHAT_BACKEND=recipe
+export HAYASE_MODEL_ID=hayase-deepseek-v4.1-flash-1214
+./target/release/hayase-server --config configs/gb10-ud-iq1-s.toml \
+  --model /path/to/first-shard.gguf \
+  --stream-json /path/to/tokenizer.json \
+  --dspark /path/to/dspark.gguf
+```
+
+この設定では `cache.resident_experts_only = true` として、起動時に読み込んだexpertだけを使う。本体のルーターが選んだ6件のうち、メモリにないexpertは別のexpertで補わずに省く。生成結果が変わることがある。Engramは引き続きSSDから読み出す。
+
+本体のexpertを全体の80%以上かつ各層6件以上、DSparkのexpertを全件読み込めなければ起動を中止する。SSDからの読み出しを許可するには、設定ファイルで `cache.resident_experts_only` を `false` にする。その場合は `gpu.split_q6_attention` も `false` にすると、約2.4 GiBの重みの複製を避けられる。
+
+`--expert-io-stats` を付けると、起動時の常駐数と、入力処理・生成ごとの読み出し量を標準エラーに出力する。本体のexpert、DSparkのexpert、Engramの各値はGGUFへの要求量で、プロセス全体のストレージ読み出し量とは異なる。
+
 ## ベンチマークの測定条件
 
 入力処理は先頭部分を再利用せずに測定した。生成速度には応答開始までの待ち時間を含めない。Muse-Glimmerの生成速度はDFlash-2を使った合成会話2回（各1,920トークン）の合計から算出した。

@@ -24,6 +24,7 @@ pub mod dspark;
 #[cfg(feature = "hip")]
 mod engram_batch;
 mod engram_prefetch;
+mod expert_io;
 mod indexer;
 mod prefill;
 mod prefix;
@@ -531,6 +532,8 @@ pub struct DeepSeek41<'a> {
     ssd_skip_coverage_pct: u32,
     tail_skip_w: f32,
     disk_tail: Option<prefill::DiskTail>,
+    resident_experts_only: bool,
+    expert_io: Option<expert_io::ExpertIo>,
     skipped_disk_routes: u64,
     context: usize,
     gpu_residual_prefill: bool,
@@ -732,6 +735,8 @@ impl<'a> DeepSeek41<'a> {
             ssd_skip_coverage_pct: 0,
             tail_skip_w: effective_tail_skip(tail_skip_w, gpu_slots),
             disk_tail: None,
+            resident_experts_only: false,
+            expert_io: None,
             skipped_disk_routes: 0,
             context,
             gpu_residual_prefill: false,

@@ -2,9 +2,25 @@
 #include <cuda.h>
 
 namespace {
+// Read a lane from the same lossless Q6_K layout used during verification.
+// One matrix contains all groups. Each lane owns eight successive values.
+__device__ __forceinline__ DenseQ8WeightChunk split_q6_chunk(
+        const uint8_t* w, unsigned blocks, unsigned k, unsigned lane) {
+    const unsigned i = k * 32 + lane;
+    // Reconstruct signed bytes scaled by four. Compensate in FP32 before DP4A accumulation.
+    unsigned hi = reinterpret_cast<const unsigned *>(w)[i];
+    unsigned low = reinterpret_cast<const unsigned short *>(w + blocks * 128)[i];
+    low = __byte_perm(low, 0, 0x1100);
+    low = (low & 0x000f000fu) | ((low >> 4) & 0x0f000f00u);
+    float scale = __half2float(reinterpret_cast<const __half *>(w + blocks * 208)[k]) *
+                  int8_t(w[blocks * 192 + i / 2]);
+    return {(hi & 0xf0f0f0f0u) | ((low << 2) & 0x0c0c0c0cu),
+            ((hi << 4) & 0xf0f0f0f0u) | (low & 0x0c0c0c0cu), scale * 0.25f};
+}
+
 // One warp per output row. Keep the lane assignment, FMA order and XOR
 // reduction of grouped_dense_q8 while reusing each chunk across positions.
-template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Tokens>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Tokens, bool Split = false>
 __global__ void window_projection(const uint8_t* weights, const DenseQ8Block* input,
                                   float* output, unsigned rows, unsigned columns) {
     const unsigned row = blockIdx.x * Q8Waves + threadIdx.x / Q8Width;
@@ -22,7 +38,12 @@ __global__ void window_projection(const uint8_t* weights, const DenseQ8Block* in
 #pragma unroll Unroll
     for (unsigned col = lane * 8; col < columns; col += Q8Width * 8) {
         const auto* block = w + (col / Elements) * Bytes;
-        const auto chunk = dense_q8_weight_chunk<Kind, Elements>(block, col);
+        DenseQ8WeightChunk chunk;
+        if constexpr (Split)
+            chunk = split_q6_chunk(weights, gridDim.y * rows * (columns / 256),
+                                   unsigned(index) * (columns / 256) + col / 256, lane);
+        else
+            chunk = dense_q8_weight_chunk<Kind, Elements>(block, col);
 #pragma unroll
         for (unsigned t = 0; t < Tokens; ++t) {
             const auto& x = input[t * stride + col / Q8Width];
@@ -65,7 +86,7 @@ __device__ __forceinline__ void fetch_tile(const CUtensorMap* map, unsigned dest
                  :: "r"(dest), "l"(map), "r"(tile * TileWords), "r"(blockIdx.y), "r"(barrier) : "memory");
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Scatter>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Scatter, bool Split = false>
 __global__ void staged_window(const uint8_t* weights, const __grid_constant__ CUtensorMap map,
                               float* output, unsigned rows, unsigned columns) {
     __shared__ __align__(128) DenseQ8Block data[2][32][TileBlocks];
@@ -93,7 +114,11 @@ __global__ void staged_window(const uint8_t* weights, const __grid_constant__ CU
 #pragma unroll
         for (unsigned j = 0; j < 2; ++j) {
             const auto* block = w + (col / Elements + j * (columns / Elements)) * Bytes;
-            chunks[j] = dense_q8_weight_chunk<Kind, Elements>(block, col);
+            if constexpr (Split)
+                chunks[j] = split_q6_chunk(weights, gridDim.y * rows * (columns / 256),
+                                           (unsigned(index) + j) * (columns / 256) + tile, lane);
+            else
+                chunks[j] = dense_q8_weight_chunk<Kind, Elements>(block, col);
         }
         // Everyone must finish reading the previous slot before it is reused.
         if (tile) __syncthreads();
@@ -146,7 +171,7 @@ __global__ void staged_window(const uint8_t* weights, const __grid_constant__ CU
     }
 }
 
-template <unsigned Kind, unsigned Elements, unsigned Bytes>
+template <unsigned Kind, unsigned Elements, unsigned Bytes, bool Split = false>
 int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned rows,
                   unsigned columns, unsigned groups, unsigned tokens) {
     const dim3 grid((rows - 1) / Q8Waves + 1, groups);
@@ -157,22 +182,22 @@ int launch_window(const uint8_t* w, const DenseQ8Block* x, float* y, unsigned ro
         if (activation_map(map, x, columns, groups)) {
             const dim3 tiles(grid.x / 2, groups);
             if ((Kind == 8 || columns <= 5120) && uintptr_t(y) % alignof(float2) == 0)
-                staged_window<Kind, Elements, Bytes, true><<<tiles, Threads>>>(w, map, y, rows, columns);
+                staged_window<Kind, Elements, Bytes, true, Split><<<tiles, Threads>>>(w, map, y, rows, columns);
             else
-                staged_window<Kind, Elements, Bytes, false><<<tiles, Threads>>>(w, map, y, rows, columns);
+                staged_window<Kind, Elements, Bytes, false, Split><<<tiles, Threads>>>(w, map, y, rows, columns);
             return cudaGetLastError();
         }
     }
     // Reuse the short specializations for incomplete 32-position windows.
     if (tokens > 16 && tokens < 32) {
-        window_projection<Kind, Elements, Bytes, 16><<<grid, Threads>>>(w, x, y, rows, columns);
+        window_projection<Kind, Elements, Bytes, 16, Split><<<grid, Threads>>>(w, x, y, rows, columns);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) return status;
         x += 16 * groups * (columns / Q8Width);
         y += 16 * groups * rows;
         tokens -= 16;
     }
-#define WINDOW(n) case n: window_projection<Kind, Elements, Bytes, n><<<grid, Threads>>>(w, x, y, rows, columns); break
+#define WINDOW(n) case n: window_projection<Kind, Elements, Bytes, n, Split><<<grid, Threads>>>(w, x, y, rows, columns); break
     switch (tokens) {
         WINDOW(1);
         WINDOW(2);

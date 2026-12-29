@@ -227,6 +227,8 @@ pub(in crate::models) fn run_session(
     let mut expert_mirror = None;
     let mut direct_expert_reads = false;
     let mut warm_expert_cache = false;
+    let mut resident_experts_only = false;
+    let mut expert_io_stats = false;
     let mut weight_read_threads = None;
     let mut parallel_attention = false;
     let mut grouped_attention_heads = true;
@@ -329,6 +331,8 @@ pub(in crate::models) fn run_session(
             || arg == "--expert-mirror"
             || arg == "--expert-read-ahead"
             || arg == "--direct-expert-reads"
+            || arg == "--resident-experts-only"
+            || arg == "--expert-io-stats"
             || arg == "--warm-expert-cache"
             || arg == "--parallel-weight-reads"
             || arg == "--weight-read-threads"
@@ -440,6 +444,10 @@ pub(in crate::models) fn run_session(
             gpu_router = true;
         } else if arg == "--direct-expert-reads" {
             direct_expert_reads = true;
+        } else if arg == "--resident-experts-only" {
+            resident_experts_only = true;
+        } else if arg == "--expert-io-stats" {
+            expert_io_stats = true;
         } else if arg == "--warm-expert-cache" {
             warm_expert_cache = true;
         } else if arg == "--prefetch-engram" {
@@ -915,6 +923,7 @@ pub(in crate::models) fn run_session(
             || serving
             || stream_tokenizer.is_some()
             || counts_output.is_some()
+            || resident_experts_only
             || draft_path.is_some()
             || ngram_draft > 0
             || prompt_skip
@@ -985,6 +994,18 @@ pub(in crate::models) fn run_session(
     let disk_skip_below = disk_skip_below.unwrap_or(1.0);
     if max_cold_share > 0.0 && expert_mode != ExpertMode::Q8 {
         return Err("--max-cold-share requires Q8 with all six routes".into());
+    }
+    if resident_experts_only
+        && (!cfg!(feature = "cuda")
+            || !warm_expert_cache
+            || !gpu_residual
+            || expert_mode != ExpertMode::Q8
+            || layer_lookahead
+            || host_cache_limit > 0
+            || draft_host_cache.is_some_and(|n| n > 0)
+            || rebuild_upper_cache)
+    {
+        return Err("--resident-experts-only requires CUDA warm preload, Q8 and GPU residual, without host experts, layer lookahead or upper cache rebuild".into());
     }
     if warm_expert_cache && (!direct_expert_reads || placements.is_none()) {
         return Err(
@@ -1221,7 +1242,12 @@ pub(in crate::models) fn run_session(
             names.push(name.to_string());
         }
         Some((
-            crate::packed_gpu::compact::Compact::reserve(&model, &names, split)?,
+            crate::packed_gpu::compact::Compact::reserve(
+                &model,
+                &names,
+                split,
+                resident_experts_only,
+            )?,
             names,
             head,
         ))
@@ -1583,6 +1609,9 @@ pub(in crate::models) fn run_session(
     if capacity >= super::engram_batch::MIN_ROWS && engine.gpu.wmma_dense && engine.q8_engram {
         engine.engram.batch_values =
             super::engram_batch::reserve(crate::packed_gpu::host_available());
+    }
+    if resident_experts_only || expert_io_stats {
+        engine.monitor_expert_io(drafter.as_mut(), resident_experts_only, expert_io_stats)?;
     }
     if let Some(trace) = &mut trace {
         if trace.detail {
@@ -2164,11 +2193,15 @@ fn generate(
     }
     #[cfg(feature = "hip")]
     engine.gpu.set_route_decode(false);
-    engine.gpu.read_wait_ns = trace.as_ref().map(|_| 0);
-    let prefill_read_bytes = trace.as_mut().and_then(|trace| {
-        trace.read_bytes = process_read_bytes();
-        trace.read_bytes
-    });
+    let monitor_io = trace.is_some() || engine.expert_io.is_some();
+    engine.gpu.read_wait_ns = monitor_io.then_some(0);
+    let prefill_read_bytes = monitor_io.then(process_read_bytes).flatten();
+    if let Some(trace) = trace.as_mut() {
+        trace.read_bytes = prefill_read_bytes;
+    }
+    if let Some(io) = &mut engine.expert_io {
+        io.reset();
+    }
     let split = prefix
         .as_ref()
         .map_or(reused, |p| p.split(reused, prompt_tokens));
@@ -2265,8 +2298,14 @@ fn generate(
     let mut verification_ns = 0;
     let mut verification_rounds = 0;
     let prefill_wait = engine.gpu.read_wait_ns;
+    let decode_read_bytes = monitor_io.then(process_read_bytes).flatten();
+    let prefill_storage_bytes = decode_read_bytes
+        .zip(prefill_read_bytes)
+        .and_then(|(after, before)| after.checked_sub(before));
+    if let Some(io) = &mut engine.expert_io {
+        io.report("prefill", prefill_wait, prefill_storage_bytes);
+    }
     engine.gpu.read_wait_ns = prefill_wait.map(|_| 0);
-    let decode_read_bytes = trace.as_ref().and_then(|_| process_read_bytes());
     let mut decoder = tokenizer
         .filter(|_| stream.is_some())
         .map(|t| t.decode_stream(true));
@@ -2398,11 +2437,11 @@ fn generate(
             decode_ns += trace.step(engine, started, (position, count), phase, true)?;
         }
     }
-    let prefill_storage_bytes = decode_read_bytes
-        .zip(prefill_read_bytes)
-        .and_then(|(after, before)| after.checked_sub(before));
     let decode_storage_bytes =
         decode_read_bytes.and_then(|before| process_read_bytes()?.checked_sub(before));
+    if let Some(io) = &mut engine.expert_io {
+        io.report("decode", engine.gpu.read_wait_ns, decode_storage_bytes);
+    }
     let output_text = tokenizer
         .filter(|_| stream.is_none() || trace.as_ref().is_some_and(|t| t.content))
         .map(|tokenizer| tokenizer.decode(&generated, true))

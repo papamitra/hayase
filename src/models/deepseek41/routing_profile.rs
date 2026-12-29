@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{EXPERTS, LAYERS, expert_tensor_names, invalid};
 use crate::gguf::{Gguf, Value};
-#[cfg(feature = "hip")]
 use crate::models::config::HAYASE_1214;
 use crate::packed_gpu::{ExpertLayerPlacement, RoutedCacheProfile};
 
@@ -97,7 +96,6 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 
 pub(super) fn read(model: &Gguf, path: &Path) -> io::Result<Profile> {
     let layout = routing_layout(model)?;
-    #[cfg(feature = "hip")]
     if path == Path::new(HAYASE_1214) {
         return strata_profile(include_bytes!("hayase-1214.bin"), layout);
     }

@@ -346,6 +346,27 @@ impl RoutedWeights {
 }
 
 impl RoutedWeights {
+    /// Convert the initial warm set to pinned slots. No misses or eviction
+    /// are allowed once the model has committed to a fixed working set.
+    pub(super) fn pin_preload(&mut self, min_per_layer: usize) -> io::Result<()> {
+        if self.preloaded != self.capacity()
+            || self.layers.iter().any(|layer| {
+                layer.slots < min_per_layer
+                    || !layer.free.is_empty()
+                    || layer.by_expert.iter().flatten().count() != layer.slots
+            })
+        {
+            return Err(io::Error::other("incomplete routed expert preload"));
+        }
+        for layer in &mut self.layers {
+            for (_, age) in layer.by_expert.iter_mut().flatten() {
+                *age = None;
+            }
+            layer.oldest.clear();
+        }
+        Ok(())
+    }
+
     // Between batches only. Pinned slots have no age and never enter
     // oldest. Preserve the last use of each released slot for copy safety.
     pub(super) fn reset_suffix(&mut self, first: usize) {
@@ -853,10 +874,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires the configured GPU"]
-    fn expert_batch_yields_before_reusing_its_own_slot() -> io::Result<()> {
-        let mut cache = RoutedWeights {
+    fn two_slots() -> io::Result<RoutedWeights> {
+        Ok(RoutedWeights {
             memory: Buffer::new(2 * 3 * ALIGNMENT)?,
             layers: vec![Layer::new(
                 Layout {
@@ -874,7 +893,33 @@ mod tests {
             eviction: Eviction::default(),
             profile_placement: false,
             global_order: None,
-        };
+        })
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn pinned_preload_cannot_be_evicted_or_reset() -> io::Result<()> {
+        let mut cache = two_slots()?;
+        assert!(cache.pin_preload(1).is_err());
+        for id in [0, 2] {
+            let claim = cache.claim(0, id).unwrap();
+            cache.complete(claim, true);
+            cache.preloaded += 1;
+        }
+        assert!(cache.pin_preload(3).is_err());
+        cache.pin_preload(2)?;
+        assert_eq!(cache.claimable_slots(0), 0);
+        cache.reset_suffix(0);
+        assert!(cache.claim(0, 0).unwrap().hit);
+        assert!(cache.claim(0, 2).unwrap().hit);
+        assert!(cache.claim(0, 1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the configured GPU"]
+    fn expert_batch_yields_before_reusing_its_own_slot() -> io::Result<()> {
+        let mut cache = two_slots()?;
         let first = cache.claim(0, 0).expect("first slot is free");
         cache.complete(first, true);
         let second = cache.claim(0, 1).expect("second slot is free");

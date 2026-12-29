@@ -920,6 +920,21 @@ impl PackedMatvec {
         self.routed.as_ref().map_or(0, RoutedWeights::preloaded)
     }
 
+    pub(crate) fn pin_preloaded_experts(&mut self, min_per_layer: usize) -> io::Result<()> {
+        self.routed
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing routed cache"))?
+            .pin_preload(min_per_layer)?;
+        // Called once after all startup uploads and before submitting any
+        // requests. The copy stream must be destroyed before the pinned slots.
+        self.pipeline = None;
+        #[cfg(feature = "cuda")]
+        {
+            self.direct = None;
+        }
+        Ok(())
+    }
+
     pub fn pinned_weight_staging_bytes(&self) -> usize {
         let bytes = self.pipeline.as_ref().map_or(0, Pipeline::bytes);
         #[cfg(feature = "cuda")]

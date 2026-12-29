@@ -2,10 +2,18 @@
 extends = "gb10.toml"
 
 [paths]
-expert_profile = "builtin:strata-ds"
+expert_profile = "builtin:hayase-1214"
+
+[engine]
+# Keep the original top six and omit only routes outside the fixed cache.
+decode_experts = 6
+ssd_tail_keep = 0
+ssd_skip_coverage_pct = 0
 
 [cache]
-vram_mib = 101196
+resident_experts_only = true
+vram_mib = 106572
+vram_headroom_mib = 7680
 
 [gpu]
 compact_q4 = false

@@ -5,7 +5,8 @@
 ## 未リリース
 
 - GB10向けのDeepSeek V4.1で、Q5_KのAttentionと共通expertのQ6_K重みの読み出しを減らした。入力処理で両方にTensor Coreを使うには、設定ファイルの `[gpu]` に `k_tensor_prefill = true` を指定する。FP16への丸めで生成結果が変わることがある。
-- GB10では、生成時にQ6_KのAttention重みを4ビットと2ビットに分けて読み出せる。重みの値は変わらない。`[gpu]` で `split_q6_attention = true` と `compact_q4 = false` を指定する。Flash 1214 UD-IQ1_Sでは追加で約2.4 GiBのメモリを使う。
+- GB10向けのDeepSeek V4.1では、`gpu.split_q6_attention = true` と `gpu.compact_q4 = false` を指定すると、Q6_KのAttention重みを4ビットと2ビットに分けて使える。重みの値は変わらない。通常はFlash 1214 UD-IQ1_Sで約2.4 GiBの追加メモリが必要になる。
+- GB10の `configs/gb10-ud-iq1-s.toml` では、入力処理と生成で分割後の重みを共有し、空いたメモリにexpertを置く。起動後は本体とDSparkのexpertをSSDから読み出さない。メモリにないexpertを省くため、生成結果が変わることがある。Engramの読み出しは続く。
 
 ## 0.5.10 (2026-12-29)
 
