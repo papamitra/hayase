@@ -202,11 +202,13 @@ impl Template {
             .get_mut("messages")
             .and_then(Json::as_array_mut)
             .ok_or("invalid messages")?;
-        if !matches!(
-            messages.last().and_then(|m| m["role"].as_str()),
-            Some("user" | "tool")
-        ) {
-            return Err("expected user or tool message");
+        match messages.last().and_then(|m| m["role"].as_str()) {
+            Some("user" | "tool") => {}
+            // SillyTavern appends its summary instruction after the conversation.
+            // The official renderer adds the assistant marker after a system turn.
+            #[cfg(feature = "deepseek-recipe")]
+            Some("system" | "developer") if matches!(self, Self::Recipe) => {}
+            _ => return Err("expected user or tool message"),
         }
         let mut images = vec![];
         for m in messages.iter_mut() {

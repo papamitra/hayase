@@ -110,6 +110,22 @@ mod tests {
     }
 
     #[test]
+    fn trailing_summary_instruction() {
+        for role in ["system", "developer"] {
+            let mut data = request(json!("none"));
+            let messages = data["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":"Answer."}));
+            messages.push(json!({"role":role,"content":"Summarize."}));
+            let p = Template::Recipe.render(data).unwrap();
+            assert!(p.text.contains("Answer."));
+            assert!(
+                p.text
+                    .ends_with("<｜System｜>Summarize.<｜Assistant｜></think>")
+            );
+        }
+    }
+
+    #[test]
     fn effort_and_control_tokens() {
         for (effort, score) in [
             (json!("auto"), 75),

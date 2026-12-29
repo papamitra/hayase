@@ -4,6 +4,7 @@
 
 ## 未リリース
 
+- DeepSeek V4.1の公式テンプレートを使う場合、Chat Completionsの末尾に `system` または `developer` の指示を指定できるようにした。SillyTavernが会話の要約を求めた際にHTTP 400を返す問題を修正した。
 - R9700のDeepSeek V4.1 Flash 1214で、`wide_iq_gate` が有効なときはGateとUpの重みの読み出し位置をウェーブ内で共有するようにした。UD-IQ1_Sでは既定で有効になり、UD-IQ2_XXSの既定設定では従来のカーネルを使う。
 
 ## 0.5.9 (2026-12-29)
