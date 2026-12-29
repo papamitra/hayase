@@ -92,9 +92,8 @@ wire_api = "responses"
 
 | GPU・モデル | 入力処理の長さ | 入力処理 | 生成速度 | 平均KL |
 |---|---:|---:|---:|---:|
-| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,027.50 tok/s | 34.40 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
-| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,151.43 tok/s | 44.68 tok/s | 0.1545 nats |
-| R9700・DeepSeek V4.1 Flash 1214 (GSQ-1.75、通常配置) | 32K | 1,257.16 tok/s | 45.11 tok/s | 0.2104 nats |
+| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,021.38 tok/s | 35.21 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
+| R9700・DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,171.70 tok/s | 50.21 tok/s | 0.1545 nats |
 | R9700・Mistral 5 Nano | 32K | 2,096.50 tok/s | 89.10 tok/s | 0.004552 nats[^nc-kl] |
 | GB10・Mistral 5 Nano | 32K | 1,311.92 tok/s | 69.82 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |

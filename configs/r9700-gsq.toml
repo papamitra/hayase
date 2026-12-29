@@ -1,3 +1,4 @@
+# Obsolete. Retained for existing installations only.
 # GSQ-RCO IQ1_M on R9700. Pass the Engram file via --ple.
 # Sparse prefill can change outputs. Keep the standard cache placement.
 extends = "r9700.toml"

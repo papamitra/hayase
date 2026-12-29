@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- GSQ-1.75 is now obsolete. Existing presets remain available, but we no longer test or benchmark this model for releases.
 - On R9700, DeepSeek V4.1 Flash 1214 uses specialized kernels for Q5_K and Q6_K attention projections (Q_B and O_B) when verifying two to six positions together. These kernels preserve the order of accumulation and require no changes to model files.
 - On R9700, DeepSeek V4.1 Flash 1214 now overlaps residual projection and normalization when verifying two to six positions together. This saves a GPU kernel launch without changing the order of floating-point operations within each reduction.
 - On R9700, DeepSeek V4.1 Flash 1214 UD-IQ1_S and UD-IQ2_XXS now run KV compression and sparse attention selection on the GPU by default during decode windows of one to six positions. The published shard names enable this automatically. Set `HAYASE_INDEX_WINDOW=0` to disable it.

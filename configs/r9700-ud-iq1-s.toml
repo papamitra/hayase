@@ -1,8 +1,12 @@
-extends = "r9700-gsq.toml"
+extends = "r9700.toml"
 [cache]
 resident_exchange_slots = 32
 [engine]
+sparse_prefill = true
 host_tail_keep = 4
+[gpu]
+wide_iq_gate = true
+wmma_scores = true
 [speculative]
 dspark_width = 5
 dspark_confidence = 0.25

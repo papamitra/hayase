@@ -1,3 +1,4 @@
+# Obsolete. Retained for existing installations only.
 # Requires enough combined VRAM and host cache for every main-model expert.
 extends = "r9700-gsq.toml"
 

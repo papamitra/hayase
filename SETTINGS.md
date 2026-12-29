@@ -59,7 +59,9 @@ export HAYASE_CHAT_BACKEND=recipe
 
 For UD-IQ1_S, pass the path to `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` as `--model` above. With that filename, `--config auto` selects `configs/r9700-ud-iq1-s.toml` to keep all experts in VRAM and RAM. If memory is insufficient, use `--config configs/r9700.toml`.
 
-### Run GSQ-1.75 on R9700
+### GSQ-1.75 on R9700 (Obsolete)
+
+The following instructions are for existing installations. GSQ-1.75 is no longer maintained or benchmarked.
 
 Place all five [ISTA-DASLab GSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) shards (GSQ-1.75) and the separate IQ4_NL Engram file in one directory. After the build and exports above, run the following command. Pass the first shard to `--model` and the Engram file to `--ple` (`paths.ple` in TOML).
 
@@ -101,6 +103,6 @@ Muse-Glimmer KL compares Transformers 5.17.0 (official NVFP4 weights unpacked to
 
 ### DeepSeek
 
-All R9700 DeepSeek runs used the `builtin:hayase-1214` expert frequency map and the 1214 Q2K-Q4K DSpark draft. UD-IQ2_XXS used `configs/r9700.toml` and GSQ-1.75 used `configs/r9700-gsq.toml`. UD-IQ1_S was measured on a prototype with the same settings as `configs/r9700-ud-iq1-s.toml`. Mean KL covers 2,080 positions across 18 `adopt` prompts for each model.
+On R9700, UD-IQ2_XXS uses `configs/r9700.toml` and UD-IQ1_S uses `configs/r9700-ud-iq1-s.toml`. Both use the built-in `builtin:hayase-1214` expert frequency table and Lucebox’s Q2K-Q4K DSpark draft for 1214.
 
-The GSQ benchmark used Lucebox’s 1214 Q2K-Q4K DSpark draft. We measured ten 32K prompts and two six-turn synthetic conversations (1,920 generated tokens each), restarting the server between conversations. Mean KL covers 2,080 positions across 18 `adopt` prompts. It does not measure long-context accuracy.
+We measured prefill on ten 32,768-token prompts after warm-up. For decode, we ran two six-turn synthetic conversations with a server restart between runs. We divided the 3,840 generated tokens by the combined decode time. Mean KL covers 2,080 positions across 18 `adopt` prompts with refusal suppression disabled. It does not measure long-context accuracy.

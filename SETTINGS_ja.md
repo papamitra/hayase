@@ -59,7 +59,9 @@ export HAYASE_CHAT_BACKEND=recipe
 
 UD-IQ1_Sでは、上のコマンドの `--model` に `DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf` のパスを指定する。`--config auto` が全expertをVRAMとRAMに配置する `configs/r9700-ud-iq1-s.toml` を選ぶ。メモリが足りない場合は `--config configs/r9700.toml` に切り替える。
 
-### R9700でGSQ-1.75を使う
+### R9700のGSQ-1.75（Obsolete）
+
+GSQ-1.75は保守と性能測定の対象から外した。以下に既存環境向けの手順を残す。
 
 [ISTA-DASLabのGSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)（GSQ-1.75）は本体5ファイルと別配布のIQ4_NL Engramを同じディレクトリに置く。上のビルドと環境変数の設定を済ませ、次のコマンドで起動する。`--model` には先頭ファイル、`--ple`（設定では `paths.ple`）にはEngramを指定する。
 
@@ -101,6 +103,6 @@ Muse-Glimmerの平均KLは、公式のNVFP4重みをBF16に展開したTransform
 
 ### DeepSeek
 
-R9700のDeepSeekでは3種類の重みすべてで内蔵のexpert頻度表 `builtin:hayase-1214` と1214用のQ2K-Q4K版DSparkを使った。UD-IQ2_XXSには `configs/r9700.toml`、GSQ-1.75の通常配置には `configs/r9700-gsq.toml` を指定した。UD-IQ1_Sは、現行の `configs/r9700-ud-iq1-s.toml` と同じ設定で採用前の試作版を測定した。平均KLはそれぞれ `adopt` の18問、計2,080位置で評価した。
+R9700ではUD-IQ2_XXSに `configs/r9700.toml`、UD-IQ1_Sに `configs/r9700-ud-iq1-s.toml` を使った。どちらも内蔵のexpert頻度表 `builtin:hayase-1214` とLuceboxの1214用Q2K-Q4K版DSparkを使った。
 
-READMEのGSQのベンチマークではLuceboxの1214用Q2K-Q4K DSparkを使った。入力処理の速度は32Kトークンの入力10件で測った。生成速度の測定には6ターンの合成会話を使った。途中でサーバーを再起動して計2回測定し、各回で1,920トークンを生成した。平均KLは `adopt` の18問、計2,080位置で評価した。この値から長文の精度は判断できない。
+入力処理はウォームアップ後に32,768トークンの入力10件で測った。生成速度は6ターンの合成会話を2回実行し、合計3,840トークンを生成時間の合計で割って求めた。2回目の前にサーバーを再起動した。平均KLは拒否抑制を無効にし、`adopt` の18問、計2,080位置で評価した。この値から長文の精度は判断できない。
