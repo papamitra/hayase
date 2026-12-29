@@ -1,0 +1,17 @@
+# Flash 1214 UD-IQ1_S with DSpark on GB10. Set paths.model and paths.dspark locally.
+extends = "gb10.toml"
+
+[paths]
+expert_profile = "builtin:strata-ds"
+
+[cache]
+vram_mib = 101196
+
+[gpu]
+compact_q4 = false
+k_tensor_prefill = true
+split_q6_attention = true
+
+[speculative]
+dspark_cumulative = true
+dspark_confidence = 0.25
