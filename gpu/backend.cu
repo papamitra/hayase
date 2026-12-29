@@ -644,10 +644,41 @@ extern "C" int ds_gpu_hip_project_pack_q8(unsigned kind, const uint8_t* weights,
     return hipGetLastError();
 }
 
+template <unsigned Kind, unsigned Columns>
+static void launch_short_dense(const uint8_t* weights, const DenseQ8Block* input, float* output,
+                               unsigned tokens) {
+    constexpr unsigned Rows = Columns == 1280 ? 32768 : 5120;
+#define PROJECT(n) case n: { \
+    constexpr unsigned blocks = Rows / (ProjectionOutputs<Kind, Columns, n> * Q8Waves); \
+    short_dense_projection<Kind, Columns, n><<<blocks, Threads>>>(weights, input, output); \
+    break; \
+}
+    switch (tokens) {
+        PROJECT(2)
+        PROJECT(3)
+        PROJECT(4)
+        PROJECT(5)
+        PROJECT(6)
+    }
+#undef PROJECT
+}
+
 extern "C" int ds_gpu_hip_batch_q8(unsigned kind, const uint8_t* weights, const void* packed,
     float* output, unsigned rows, unsigned columns, unsigned groups, unsigned tokens, bool wmma) {
     if (!rows || !groups || !columns || !tokens) return hipErrorInvalidValue;
     auto* x = static_cast<const DenseQ8Block*>(packed);
+    if (groups == 1 && tokens >= 2 && tokens <= 6 && (kind == 13 || kind == 14)) {
+        if (rows == 32768 && columns == 1280) {
+            if (kind == 13) launch_short_dense<13, 1280>(weights, x, output, tokens);
+            else launch_short_dense<14, 1280>(weights, x, output, tokens);
+            return hipGetLastError();
+        }
+        if (rows == 5120 && columns == 8192) {
+            if (kind == 13) launch_short_dense<13, 8192>(weights, x, output, tokens);
+            else launch_short_dense<14, 8192>(weights, x, output, tokens);
+            return hipGetLastError();
+        }
+    }
     if (wmma && kind == 13 && tokens % 16 == 0 && rows % 16 == 0 && columns % 256 == 0) {
         const auto grid = [&](unsigned span) { return dim3(rows / 16, groups, tokens / span); };
         // 64-token tiles use half the shared

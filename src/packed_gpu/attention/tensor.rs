@@ -950,18 +950,27 @@ mod tests {
     #[cfg(feature = "hip")]
     #[test]
     #[ignore = "requires GPU"]
-    fn q5_short_windows_keep_scalar_reduction_order() -> io::Result<()> {
-        for (rows, columns) in [(32768usize, 1280usize), (5120, 8192)] {
-            let mut data = vec![0u8; rows * (columns / 256) * 176];
-            for (i, b) in data.chunks_exact_mut(176).enumerate() {
-                b[..4].copy_from_slice(&[11, 0x2b, 37, 0x24]);
-                for (j, v) in b[4..].iter_mut().enumerate() {
+    fn q5_q6_short_windows_keep_scalar_reduction_order() -> io::Result<()> {
+        for (rows, columns, kind, bytes) in [
+            (32768usize, 1280usize, TensorType::Q5K, 176),
+            (5120, 8192, TensorType::Q5K, 176),
+            (32768, 1280, TensorType::Q6K, 210),
+            (5120, 8192, TensorType::Q6K, 210),
+        ] {
+            let mut data = vec![0u8; rows * (columns / 256) * bytes];
+            for (i, b) in data.chunks_exact_mut(bytes).enumerate() {
+                for (j, v) in b.iter_mut().enumerate() {
                     *v = (i * 47 + j * 113) as u8;
+                }
+                if kind == TensorType::Q5K {
+                    b[..4].copy_from_slice(&[11, 0x2b, 37, 0x24]);
+                } else {
+                    b[208..].copy_from_slice(&[11, 0x2b]);
                 }
             }
             let weights = upload(&data)?;
             let stride = columns / 32 * 36;
-            let mut packed = vec![0u8; 5 * stride];
+            let mut packed = vec![0u8; 6 * stride];
             for (i, b) in packed.chunks_exact_mut(36).enumerate() {
                 b[..2].copy_from_slice(&(0x2900u16 + (i % 512) as u16).to_le_bytes());
                 for (j, v) in b[4..].iter_mut().enumerate() {
@@ -969,11 +978,11 @@ mod tests {
                 }
             }
             let input = upload(&packed)?;
-            let out = Buffer::new(rows * 5 * 4)?;
+            let out = Buffer::new(rows * 6 * 4)?;
             let project = |first: usize, n: usize| -> io::Result<Vec<u32>> {
-                check("Q5_K window", unsafe {
+                check("short projection", unsafe {
                     ds_gpu_hip_batch_q8(
-                        TensorType::Q5K as u32,
+                        kind as u32,
                         weights.address,
                         input.at(first * stride),
                         out.address,
@@ -985,19 +994,19 @@ mod tests {
                     )
                 })?;
                 let mut bits = vec![0u32; rows * n];
-                check("read Q5_K window", unsafe {
+                check("read short projection", unsafe {
                     ds_gpu_download(bits.as_mut_ptr().cast(), out.address, bits.len() * 4)
                 })?;
                 Ok(bits)
             };
             let mut reference = Vec::new();
-            for first in 0..5 {
+            for first in 0..6 {
                 reference.extend(project(first, 1)?);
             }
-            for n in 2..=5 {
+            for n in 2..=6 {
                 assert!(
                     project(0, n)? == reference[..n * rows],
-                    "{rows} rows, {n} positions"
+                    "{kind:?}, {rows} rows, {n} positions"
                 );
             }
         }

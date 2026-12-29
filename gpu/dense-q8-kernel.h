@@ -283,6 +283,72 @@ __global__ void query_kv_window(const DenseQ8Block* input, unsigned query_kind, 
 }
 
 #if defined(__HIP__)
+// Q6_K stores eight adjacent low and high fields at offsets that need
+// not be aligned to a uint2. Load each span once without assuming alignment.
+__device__ __forceinline__ DenseQ8WeightChunk projection_q6(const uint8_t* block, unsigned col) {
+    const unsigned half = col / 128, group = col / 32 % 4, lane = col % 32;
+    uint2 low, high;
+    __builtin_memcpy(&low, block + half * 64 + (group % 2) * 32 + lane, sizeof(low));
+    __builtin_memcpy(&high, block + 128 + half * 32 + lane, sizeof(high));
+    const auto unpack = [&](unsigned lo, unsigned hi) {
+        const unsigned codes = ((lo >> (4 * (group / 2))) & 0x0f0f0f0fu)
+                             | (((hi >> (2 * group)) & 0x03030303u) << 4);
+        // [0,63] + 96 never carries between bytes. Flip the sign bit to
+        // obtain four signed values in [-32,31] for the integer dot product.
+        return (codes + 0x60606060u) ^ 0x80808080u;
+    };
+    return {unpack(low.x, high.x), unpack(low.y, high.y),
+            half_value(block + 208) * int8_t(block[192 + col / 16])};
+}
+
+template <unsigned Kind, unsigned Columns, unsigned Tile>
+constexpr unsigned ProjectionOutputs = Kind == 14 ? (Tile == 2 ? 2 : 4)
+        : Columns == 1280 ? (Tile >= 3 && Tile <= 5 ? 4 : 2) : (Tile <= 3 ? 1 : 2);
+
+// Q_B and O_B have the same number of weights. Keep offsets within
+// one matrix and the activation stride known at compile time.
+template <unsigned Kind, unsigned Columns, unsigned Tile>
+__global__ void short_dense_projection(const uint8_t* weights, const DenseQ8Block* input, float* output) {
+    static_assert((Kind == 13 || Kind == 14) && (Columns == 1280 || Columns == 8192));
+    constexpr unsigned Rows = Columns == 1280 ? 32768 : 5120;
+    constexpr unsigned Blocks = Columns / 256, Bytes = Kind == 13 ? 176 : 210;
+    constexpr unsigned Outputs = ProjectionOutputs<Kind, Columns, Tile>;
+    static_assert(Rows % (Outputs * Q8Waves) == 0);
+    const unsigned row = (blockIdx.x * Q8Waves + threadIdx.x / Q8Width) * Outputs;
+    const unsigned lane = threadIdx.x % Q8Width;
+    weights += row * Blocks * Bytes;
+    float sums[Outputs][Tile]{};
+    constexpr unsigned Unroll = Kind == 13 && Columns == 8192 ? 2 : 1;
+#pragma unroll Unroll
+    for (unsigned b = 0; b < Blocks; ++b) {
+        decltype(dense_q8_weight_chunk<Kind, 256>(weights, 0)) chunks[Outputs];
+#pragma unroll
+        for (unsigned r = 0; r < Outputs; ++r) {
+            const auto* w = weights + (r * Blocks + b) * Bytes;
+            if constexpr (Kind == 14) chunks[r] = projection_q6(w, lane * 8);
+            else chunks[r] = dense_q8_weight_chunk<Kind, 256>(w, lane * 8);
+        }
+#pragma unroll
+        for (unsigned i = 0; i < Tile; ++i) {
+            const auto& x = input[(i * Blocks + b) * 8 + lane / 4];
+#pragma unroll
+            for (unsigned r = 0; r < Outputs; ++r)
+                sums[r][i] = chunks[r].accumulate(x, lane % 4 * 2, sums[r][i]);
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < Tile; ++i) {
+        for (unsigned d = Q8Width / 2; d; d /= 2) {
+#pragma unroll
+            for (unsigned r = 0; r < Outputs; ++r) sums[r][i] += q8_xor(sums[r][i], d);
+        }
+        if (!lane) {
+#pragma unroll
+            for (unsigned r = 0; r < Outputs; ++r) output[i * Rows + row + r] = sums[r][i];
+        }
+    }
+}
+
 // Q8_0 fits four outputs per wave. Q6_K needs more registers to unpack,
 // so keep two. Preserve the column order and shuffle tree of two_input_dense_q8.
 template <unsigned Kind, unsigned Elements, unsigned Bytes, unsigned Outputs, unsigned Tile = 8, bool Pack = false>
