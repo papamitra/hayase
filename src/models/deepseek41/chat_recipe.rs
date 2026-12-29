@@ -10,10 +10,16 @@ pub(super) fn render(
     mut messages: Vec<Json>,
     tools: Vec<Json>,
     images: Vec<String>,
-    parser: Parser,
+    mut parser: Parser,
     effort: Option<u64>,
     sampling: super::Requested,
 ) -> Result<Prompt, &'static str> {
+    // Some clients send only the trailing assistant text, without DeepSeek's flag.
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
+        if last.get("prefix").is_none() {
+            last["prefix"] = json!(true);
+        }
+    }
     for message in messages.iter_mut() {
         if let Some(calls) = message["tool_calls"].as_array_mut() {
             for call in calls {
@@ -38,6 +44,11 @@ pub(super) fn render(
     let converted = request
         .convert(ConversionOptions::default())
         .map_err(|_| "recipe rejected conversation")?;
+    // The renderer may have closed the thinking block before the supplied answer.
+    parser.thinking = converted
+        .parsing_options
+        .thinking_initial_stage
+        .is_some_and(|stage| stage.starts_in_reasoning());
     let options = converted.inference_options;
     let mut sampling = sampling.resolve(
         options.temperature.ok_or("missing recipe temperature")?,
@@ -102,11 +113,38 @@ pub(super) fn render(
 mod tests {
     use super::super::Template;
     use super::*;
+    use crate::models::chat::OutputParser;
     use deepseek_recipe_encoding::{PromptTokenizer, TokenizerEncoder};
     use tokenizers::Tokenizer;
 
     fn request(effort: Json) -> Json {
         json!({"messages":[{"role":"system","content":"Test."},{"role":"user","content":"こんにちは"}],"reasoning_effort":effort})
+    }
+
+    #[test]
+    fn assistant_prefill() {
+        for effort in ["none", "high"] {
+            for prefix in [None, Some(true), Some(false)] {
+                let mut data = request(json!(effort));
+                let mut last = json!({"role":"assistant","content":"Answer: "});
+                if let Some(flag) = prefix {
+                    last["prefix"] = json!(flag);
+                }
+                data["messages"].as_array_mut().unwrap().push(last);
+                let mut p = Template::Recipe.render(data).unwrap();
+                let continuing = prefix != Some(false);
+                assert_eq!(p.text.ends_with("Answer: "), continuing);
+                assert_eq!(p.parser.thinking, !continuing && effort == "high");
+                if continuing {
+                    let mut out = String::new();
+                    p.parser.push("42", &mut |field, text| {
+                        assert_eq!(field, "content");
+                        out.push_str(text);
+                    });
+                    assert_eq!(out, "42");
+                }
+            }
+        }
     }
 
     #[test]

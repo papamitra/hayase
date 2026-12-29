@@ -207,8 +207,8 @@ impl Template {
             // SillyTavern appends its summary instruction after the conversation.
             // The official renderer adds the assistant marker after a system turn.
             #[cfg(feature = "deepseek-recipe")]
-            Some("system" | "developer") if matches!(self, Self::Recipe) => {}
-            _ => return Err("expected user or tool message"),
+            Some("system" | "developer" | "assistant") if matches!(self, Self::Recipe) => {}
+            _ => return Err("unsupported final message role"),
         }
         let mut images = vec![];
         for m in messages.iter_mut() {
