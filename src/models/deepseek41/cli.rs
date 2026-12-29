@@ -1402,12 +1402,14 @@ pub(in crate::models) fn run_session(
     {
         engine = engine.with_attention_cache_precision(fp16_kv.unwrap_or(true))?;
         #[cfg(feature = "hip")]
-        if engine.gpu.attention_cache_bytes() != 0 && !cluster_index {
-            let ud = Path::new(&path).file_name()
-                == Some(std::ffi::OsStr::new(crate::models::config::UD_IQ1_S_SHARD));
-            if std::env::var("HAYASE_INDEX_WINDOW").map_or(ud, |s| s == "1") {
-                engine.reserve_index_windows()?;
-            }
+        if engine.gpu.attention_cache_bytes() != 0
+            && !cluster_index
+            && crate::models::config::use_index_windows(
+                Path::new(&path),
+                std::env::var("HAYASE_INDEX_WINDOW").ok().as_deref(),
+            )
+        {
+            engine.reserve_index_windows()?;
         }
         if fp16_kv == Some(true) && !engine.gpu.has_fp16_kv() {
             return Err("FP16 KV requires resident GPU attention".into());

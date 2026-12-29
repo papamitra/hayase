@@ -5,6 +5,20 @@ use toml::{Table, Value};
 
 pub(super) const UD_IQ1_S_SHARD: &str = "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf";
 
+#[cfg(feature = "hip")]
+const UD_IQ2_XXS_SHARD: &str = "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf";
+
+#[cfg(feature = "hip")]
+pub(super) fn use_index_windows(path: &Path, setting: Option<&str>) -> bool {
+    match setting {
+        Some(value) => value == "1",
+        None => matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(UD_IQ1_S_SHARD | UD_IQ2_XXS_SHARD)
+        ),
+    }
+}
+
 type Result<T> = std::result::Result<T, String>;
 type Settings = BTreeMap<&'static str, Value>;
 
@@ -1633,6 +1647,33 @@ mod tests {
         assert_eq!(
             printed(&["--config", "auto", "--model", other, "--print-config"]),
             printed(&["--config", normal, "--model", other, "--print-config"])
+        );
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn ud_index_windows_follow_first_shard_and_explicit_override() {
+        for name in [UD_IQ1_S_SHARD, UD_IQ2_XXS_SHARD] {
+            let first = Path::new("/models").join(name);
+            assert!(use_index_windows(&first, None));
+            assert!(!use_index_windows(&first, Some("0")));
+            let second = Path::new("/models").join(name.replace("00001", "00002"));
+            assert!(!use_index_windows(&second, None));
+        }
+        let other = Path::new("other.gguf");
+        assert!(!use_index_windows(other, None));
+        assert!(use_index_windows(other, Some("1")));
+        let config = printed(&[
+            "--model",
+            UD_IQ2_XXS_SHARD,
+            "--config",
+            "auto",
+            "--print-config",
+        ]);
+        assert_eq!(config["speculative"]["dspark_width"].as_integer(), Some(4));
+        assert_eq!(
+            config["speculative"]["dspark_confidence"].as_float(),
+            Some(0.35)
         );
     }
 
