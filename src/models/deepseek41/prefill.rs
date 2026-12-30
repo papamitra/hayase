@@ -568,10 +568,7 @@ impl DeepSeek41<'_> {
         self.validate_tokens(tokens)?;
         let start = self.history.len();
         self.history.extend_from_slice(tokens);
-        #[cfg(feature = "hip")]
         self.warm_engram(start, |model| model.ordered_prefill(start, tokens, true))?;
-        #[cfg(not(feature = "hip"))]
-        self.ordered_prefill(start, tokens, true)?;
         Ok(true)
     }
 
@@ -788,11 +785,8 @@ impl DeepSeek41<'_> {
         if pending.is_none() && self.ordered_batch(tokens.len()) {
             // Only verification consumes intermediate states and it always
             // supplies a compression journal.
-            #[cfg(feature = "hip")]
             let last =
                 self.warm_engram(start, |model| model.ordered_prefill(start, tokens, false))?;
-            #[cfg(not(feature = "hip"))]
-            let last = self.ordered_prefill(start, tokens, false)?;
             return Ok(vec![last.expect("complete prefill")]);
         }
         let mut states = tokens

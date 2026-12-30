@@ -1317,15 +1317,16 @@ mod tests {
     #[test]
     #[ignore = "requires GB10"]
     fn q5_windows_match_float_pairs_bitwise() -> io::Result<()> {
-        check_q5_windows::<12>(false)?;
-        check_q5_windows::<64>(true)
+        check_q5_windows::<12, 1280>(false)?;
+        check_q5_windows::<12, 8192>(false)?;
+        check_q5_windows::<12, 4096>(false)?;
+        check_q5_windows::<64, 1280>(true)
     }
 
     #[cfg(feature = "cuda")]
-    fn check_q5_windows<const ROWS: usize>(tensor: bool) -> io::Result<()> {
-        const COLS: usize = 1280;
+    fn check_q5_windows<const ROWS: usize, const COLS: usize>(tensor: bool) -> io::Result<()> {
         const GROUPS: usize = 3;
-        const IN: usize = COLS * GROUPS;
+        let stride = COLS * GROUPS;
         let out = ROWS * GROUPS;
         let mut data: Vec<_> = (0..out * (COLS / 256) * 176)
             .map(|i| (i * 23 + i / 29) as u8)
@@ -1335,7 +1336,7 @@ mod tests {
             b[2..4].copy_from_slice(&0x2812u16.to_le_bytes());
         }
         let w = upload(&data)?;
-        let input: Vec<_> = (0..32 * IN)
+        let input: Vec<_> = (0..32 * stride)
             .flat_map(|i| ((i % 127) as f32 * 0.012 - 0.7).to_le_bytes())
             .collect();
         let x = upload(&input)?;
@@ -1352,8 +1353,8 @@ mod tests {
                 ds_gpu_projection_pair(
                     TensorType::Q5K as u32,
                     w.address,
-                    x.at(i * IN * 4),
-                    x.at((i + 1) * IN * 4),
+                    x.at(i * stride * 4),
+                    x.at((i + 1) * stride * 4),
                     y.at(i * out * 4),
                     y.at((i + 1) * out * 4),
                     ROWS as u32,
@@ -1364,7 +1365,7 @@ mod tests {
         }
         let expected = read()?;
         if tensor {
-            let workspace = Buffer::new((out * COLS + 32 * IN) * 2)?;
+            let workspace = Buffer::new((out * COLS + 32 * stride) * 2)?;
             check("wide Q5_K projection", unsafe {
                 ds_cuda_prefill_projection(
                     TensorType::Q5K as u32,

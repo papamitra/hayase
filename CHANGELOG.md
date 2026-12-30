@@ -4,7 +4,8 @@
 
 ## Unreleased
 
-- On GB10, the optional DeepSeek V4.1 backend now shares inputs across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. It also restores infrequently used IQ1_S experts in parallel. Set `gpu.k_tensor_prefill = true` to use Tensor Cores for attention, indexing, Engram and experts during prefill. The UD-IQ1_S preset enables this by default. FP16 rounding and changes in accumulation order can affect the output.
+- On GB10, DeepSeek V4.1 shares more input data across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. It also restores infrequently used IQ1_S experts in parallel.
+- On GB10, set `gpu.k_tensor_prefill = true` to use Tensor Cores for attention, indexing, Engram and experts during DeepSeek V4.1 prefill. Engram gates also run on the GPU. The UD-IQ1_S preset enables this by default. FP16 rounding and changes in accumulation order can affect the output.
 - On GB10, set `gpu.split_q6_attention = true` and `gpu.compact_q4 = false` to split Q6_K attention weights into 4-bit and 2-bit parts without changing their values. A separate copy normally costs about 2.4 GiB for Flash 1214 UD-IQ1_S.
 - The GB10 preset `configs/gb10-ud-iq1-s.toml` shares the split weights between prefill and decode and shrinks the output layer's scratch buffer. It prunes some neurons in less frequently used experts to keep all experts in memory. This can change the output. After startup, Hayase reads no target or DSpark experts from the SSD and limits readahead on the target GGUF files. Engram and token embeddings still use the SSD.
 

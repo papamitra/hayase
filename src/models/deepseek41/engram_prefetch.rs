@@ -152,14 +152,17 @@ impl DeepSeek41<'_> {
             Err(_) => self.engram.hints = None,
         }
     }
-}
 
-#[cfg(feature = "hip")]
-impl DeepSeek41<'_> {
     // The two tables depend only on input history. Touch each unique row
     // once while earlier layers run. The normal lookup remains authoritative.
     pub(super) fn warm_engram<T>(&mut self, start: usize, run: impl FnOnce(&mut Self) -> T) -> T {
         use std::sync::atomic::{AtomicBool, Ordering};
+        // On GB10, overlap this extra table traffic only when no expert
+        // reads will compete for the same drive during prefill.
+        #[cfg(feature = "cuda")]
+        if !self.resident_experts_only {
+            return run(self);
+        }
         let n = self.history.len() - start;
         if !(512..=self.prefill_capacity()).contains(&n)
             || !self.q8_engram

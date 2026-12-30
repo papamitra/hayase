@@ -1332,14 +1332,27 @@ static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, c
         if (wmma && tokens >= 16 && rows % (16 * Q8Waves) == 0 && (up || down)) {
             // Longer tiles amortize IQ1_S decoding. Short expert groups
             // need the extra independent warps of a 32-position tile.
-            if (Kind == 19 && tokens >= (up ? 192u : 128u)) {
-                if (up)
-                    submit(route_mma<Kind, Bytes, true, 8>,
-                           dim3(rows / (8 * Q8Waves), (tokens + 63) / 64));
-                else
-                    submit(route_mma<Kind, Bytes, false, 8>,
-                           dim3(rows / (16 * Q8Waves), (tokens + 63) / 64));
-            } else if (up) {
+            if constexpr (Kind == 19) {
+                if (up && tokens > 64) {
+                    if (tokens >= 192)
+                        submit(route_mma<Kind, Bytes, true, 8, 2>,
+                               dim3(rows / (16 * Q8Waves), (tokens + 63) / 64));
+                    else
+                        submit(route_mma<Kind, Bytes, true, 4, 2>,
+                               dim3(rows / (16 * Q8Waves), (tokens + 31) / 32));
+                    return;
+                }
+                if (!up && tokens > 32 && rows % (32 * Q8Waves) == 0) {
+                    if (tokens >= 128)
+                        submit(route_mma<Kind, Bytes, false, 8, 2>,
+                               dim3(rows / (32 * Q8Waves), (tokens + 63) / 64));
+                    else
+                        submit(route_mma<Kind, Bytes, false, 4, 2>,
+                               dim3(rows / (32 * Q8Waves), (tokens + 31) / 32));
+                    return;
+                }
+            }
+            if (up) {
                 submit(route_mma<Kind, Bytes, true, 4>,
                        dim3(rows / (8 * Q8Waves), (tokens + 31) / 32));
             } else {

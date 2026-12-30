@@ -234,6 +234,53 @@ extern "C" int ds_gpu_window_q8(unsigned kind, const uint8_t* weights, const voi
     return cudaErrorInvalidValue;
 }
 
+// Assign a half warp to one output row and keep two adjacent lanes'
+// running sums together. XOR 16/8/4/2 become 8/4/2/1, then add the pair.
+template<unsigned Tile>
+__global__ void q5_dual(const uint8_t *weights, const float *input, float *output,
+                        unsigned rows, unsigned columns) {
+    const unsigned lane = threadIdx.x % 16;
+    const unsigned row = blockIdx.x * (Threads / 16) + threadIdx.x / 16;
+    if (row >= rows) return;
+    const unsigned group = blockIdx.z;
+    const auto* w = weights + (uint64_t(group) * rows + row) * (columns / 256) * 176;
+    float2 sums[Tile][4]{};
+    for (unsigned col = 0; col < columns; col += 256, w += 176) {
+        const float2 scales = __half22float2(*reinterpret_cast<const __half2 *>(w));
+        const unsigned hi = reinterpret_cast<const uint16_t *>(w + 16)[lane];
+#pragma unroll
+        for (unsigned g = 0; g < 8; ++g) {
+            const auto scale = get_k_quant_scale(w + 4, g);
+            const float mul = scales.x * scale.scale;
+            const float off = scales.y * scale.offset;
+            const unsigned lo = reinterpret_cast<const uint16_t *>(w + 48 + (g / 2) * 32)[lane];
+            const unsigned code = ((lo >> (4 * (g % 2))) & 0x0f0fu) | (((hi >> g) & 0x0101u) << 4);
+            const float a = mul * (code & 31) - off;
+            const float b = mul * (code >> 8) - off;
+#pragma unroll
+            for (unsigned t = 0; t < Tile; ++t) {
+                const auto *x = input + (uint64_t(t) * gridDim.z + group) * columns + col + 32 * g;
+                const auto v = reinterpret_cast<const float2 *>(x)[lane];
+                auto &p = sums[t][g % 4];
+                p.x = fmaf(a, v.x, p.x);
+                p.y = fmaf(b, v.y, p.y);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < Tile; ++t) {
+        const auto &s = sums[t];
+        float a = (s[0].x+s[2].x) + (s[1].x+s[3].x);
+        float b = (s[0].y+s[2].y) + (s[1].y+s[3].y);
+#pragma unroll
+        for (int d = 8; d; d >>= 1) {
+            a += __shfl_xor_sync(~0u, a, d, 16);
+            b += __shfl_xor_sync(~0u, b, d, 16);
+        }
+        if (!lane) output[(uint64_t(t) * gridDim.z + group) * rows + row] = a + b;
+    }
+}
+
 // Each lane owns four of the original 128 partial sums, so the reduction
 // order stays identical without a shared-memory round trip per output.
 template<unsigned Tile>
@@ -415,6 +462,19 @@ extern "C" int ds_gpu_window_q5_float(const uint8_t *weights, const float *input
     if (tensor && tokens == 32 && rows % (16 * WavesPerBlock) == 0) {
         q5_mma<<<dim3(rows / (16 * WavesPerBlock), groups), Threads>>>(weights, input, output, rows,
                                                                        columns, groups);
+        return cudaGetLastError();
+    }
+    // A pair of adjacent activations per lane amortizes scale decoding.
+    // Limit the extra accumulators to verification shapes that benefit.
+    if (tokens == 3 || (tokens >= 4 && tokens <= 6 && columns == 1280) ||
+        (columns == 8192 && tokens == 4)) {
+        const dim3 grid(blocks, 1, groups);
+        switch (tokens) {
+        case 3: q5_dual<3><<<grid, Threads>>>(weights, input, output, rows, columns); break;
+        case 4: q5_dual<4><<<grid, Threads>>>(weights, input, output, rows, columns); break;
+        case 5: q5_dual<5><<<grid, Threads>>>(weights, input, output, rows, columns); break;
+        case 6: q5_dual<6><<<grid, Threads>>>(weights, input, output, rows, columns); break;
+        }
         return cudaGetLastError();
     }
 #define Q5_TILE(n)                                                                                   \

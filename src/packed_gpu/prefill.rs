@@ -3226,6 +3226,8 @@ mod tests {
         check_expert_rows::<13>(false)?;
         check_expert_rows::<16>(false)?;
         check_expert_rows::<64>(true)?;
+        #[cfg(feature = "cuda")]
+        check_expert_rows::<128>(true)?;
         Ok(())
     }
     fn check_expert_rows<const ROWS: usize>(wmma: bool) -> io::Result<()> {
