@@ -534,7 +534,6 @@ impl DeepSeek41<'_> {
             self.check_cancelled()?;
             let count = batch.min(n - first);
             let rows = &mut inputs[..count * WIDTH];
-            self.gpu.read_residual_streams(first, rows)?;
             if batched {
                 // Repeated n-grams share only the table projection. Every
                 // position still evaluates its own residual-dependent gate.
@@ -564,6 +563,20 @@ impl DeepSeek41<'_> {
                 if hits == 0 && !short {
                     keys.resize(keys.len().next_multiple_of(8), keys[0]);
                 }
+                #[cfg(feature = "cuda")]
+                if window == ENGRAM_BATCH && keys.len() > ORDERED_ROWS {
+                    self.gpu.apply_gathered_engram(
+                        self.model,
+                        &name,
+                        &keys,
+                        &self.engram.gate_weights[module],
+                        first..first + count,
+                        &indices,
+                        NORM_EPS,
+                    )?;
+                    continue;
+                }
+                self.gpu.read_residual_streams(first, rows)?;
                 projections.resize(keys.len() * PROJECTED, 0.);
                 // The 8/24-row tails stay on their original kernel.
                 // Complete tiles can share more weight decodes.
@@ -608,6 +621,7 @@ impl DeepSeek41<'_> {
                     rows.chunks_exact_mut(WIDTH).zip(indices).for_each(gate);
                 }
             } else {
+                self.gpu.read_residual_streams(first, rows)?;
                 for (i, streams) in rows.chunks_exact_mut(WIDTH).enumerate() {
                     self.apply_engram(layer, module, start + first + i, streams)?;
                 }

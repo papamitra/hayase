@@ -9,6 +9,16 @@ const COEFFICIENTS: usize = STREAMS * (STREAMS + 2);
 const SCALES: usize = 3;
 
 unsafe extern "C" {
+    #[cfg(feature = "cuda")]
+    fn ds_cuda_engram_gate(
+        streams: *mut c_void,
+        projection: *const c_void,
+        weights: *const c_void,
+        indices: *const c_void,
+        width: u32,
+        count: u32,
+        eps: f32,
+    ) -> i32;
     fn ds_gpu_remove_projection_directions(
         values: *mut c_void,
         basis: *const c_void,
@@ -282,6 +292,51 @@ impl PackedMatvec {
     ) -> io::Result<()> {
         self.write_residual_streams(row, streams)?;
         self.upload_activation(self.residual().coefficients(row, 1), pre)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn apply_gathered_engram<const N: usize>(
+        &mut self,
+        model: &Gguf,
+        projection: &str,
+        keys: &[[u64; N]],
+        weights: &[f32],
+        positions: Range<usize>,
+        indices: &[usize],
+        eps: f32,
+    ) -> io::Result<()> {
+        let width = self.residual_width();
+        if weights.len() != STREAMS * width
+            || positions.end > self.residual_rows()
+            || positions.len() != indices.len()
+            || positions.is_empty()
+            || indices.iter().any(|&i| i >= keys.len())
+        {
+            return Err(io::Error::other("invalid Engram gate geometry"));
+        }
+        let dst = self.gathered_projection(
+            model,
+            "per_layer_token_embd.weight",
+            keys,
+            projection,
+            keys.len() * (STREAMS + 1) * width,
+        )?;
+        // The projection has finished using the MoE workspace. Only the
+        // four gate vectors and a short token-to-key map cross from the host.
+        let map: Vec<_> = indices.iter().map(|&i| i as u32).collect();
+        let scratch = &self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing Engram workspace"))?
+            .contributions;
+        scratch.require("Engram gate", size_of_val(weights) + size_of_val(&map[..]))?;
+        let (w, ids) = (scratch.address, scratch.at(size_of_val(weights)));
+        self.upload_values(w, weights)?;
+        self.upload_values(ids, &map)?;
+        let x = self.residual().streams(positions.start);
+        self.launch("Engram gate", |_| unsafe {
+            ds_cuda_engram_gate(x, dst, w, ids, width as u32, map.len() as u32, eps)
+        })
     }
 
     pub(crate) fn read_residual_streams(
@@ -565,6 +620,67 @@ impl PackedMatvec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn engram_reuses_keys_but_computes_independent_gates() -> io::Result<()> {
+        const D: usize = 5120;
+        const EPS: f32 = 1e-20;
+        let map = [1u32, 0, 1];
+        let values = |n: usize, stride: usize| {
+            (0..n)
+                .map(|i| ((i * stride % 503) as f32 - 251.0) / 256.0)
+                .collect::<Vec<_>>()
+        };
+        let streams = values(map.len() * STREAMS * D, 43);
+        let keys = values(2 * (STREAMS + 1) * D, 31);
+        let weights = values(STREAMS * D, 73);
+        let mut gpu = PackedMatvec::new(4, D, streams.len())?;
+        let mut copy = |values: &[f32]| -> io::Result<Buffer> {
+            let b = Buffer::new(size_of_val(values))?;
+            gpu.upload_activation(b.address, values)?;
+            Ok(b)
+        };
+        let x = copy(&streams)?;
+        let k = copy(&keys)?;
+        let w = copy(&weights)?;
+        let ids = Buffer::new(size_of_val(&map))?;
+        gpu.upload_values(ids.address, &map)?;
+        gpu.launch("test Engram gate", |_| unsafe {
+            ds_cuda_engram_gate(
+                x.address,
+                k.address,
+                w.address,
+                ids.address,
+                D as u32,
+                map.len() as u32,
+                EPS,
+            )
+        })?;
+        let mut result = vec![0f32; streams.len()];
+        gpu.download_bytes(x.address, result.as_mut_ptr().cast(), x.bytes)?;
+        for (i, row) in streams.chunks_exact(D).enumerate() {
+            let start = map[i / STREAMS] as usize * (STREAMS + 1) * D;
+            let off = (i % STREAMS) * D;
+            let key = &keys[start + off..start + off + D];
+            let inv = |v: &[f32]| {
+                (v.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
+                    .sqrt()
+                    .recip()
+            };
+            let dot = (0..D)
+                .map(|j| row[j] * weights[off + j] * key[j])
+                .sum::<f32>();
+            let v = dot * inv(row) * inv(key) / (D as f32).sqrt();
+            let gate = (1. + (-v.abs().max(1e-6).sqrt().copysign(v)).exp()).recip();
+            for j in 0..D {
+                let expected = row[j] + gate * keys[start + STREAMS * D + j];
+                assert!((result[i * D + j] - expected).abs() < 1e-5);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the configured GPU"]

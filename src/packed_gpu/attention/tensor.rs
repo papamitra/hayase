@@ -282,6 +282,19 @@ impl PackedMatvec {
         projection: &str,
         output: &mut [f32],
     ) -> io::Result<()> {
+        let dst = self.gathered_projection(model, table, indices, projection, output.len())?;
+        self.download_bytes(dst, output.as_mut_ptr().cast(), size_of_val(output))
+    }
+
+    // The result lives in the attention pair workspace until its next use.
+    pub(in crate::packed_gpu) fn gathered_projection<const N: usize>(
+        &mut self,
+        model: &Gguf,
+        table: &str,
+        indices: &[[u64; N]],
+        projection: &str,
+        output_len: usize,
+    ) -> io::Result<*mut c_void> {
         use crate::packed_gpu::matrix_bytes;
         let n = indices.len();
         let tensor = model.tensor(table)?;
@@ -297,14 +310,14 @@ impl PackedMatvec {
         if n == 0
             || n > scratch.capacity
             || (!short && !n.is_multiple_of(8))
-            || !output.len().is_multiple_of(n)
+            || !output_len.is_multiple_of(n)
             || !columns.is_multiple_of(256)
             || !Self::supports_engram_batch(matrix.kind)
             || self.dense_q8_input_for(matrix.kind).is_none()
         {
             return Err(io::Error::other("invalid gathered batch"));
         }
-        let rows = output.len() / n;
+        let rows = output_len / n;
         let bytes = matrix_bytes(matrix, columns, rows)?;
         let packed_bytes = matrix_bytes(tensor, width, indices.as_flattened().len())?;
         let elements = u32::try_from(
@@ -316,7 +329,7 @@ impl PackedMatvec {
         let input_bytes = elements as usize * size_of::<f32>();
         scratch.buffer.require(
             "gathered projection",
-            input_bytes + size_of_val(output).max(packed_bytes),
+            input_bytes + (output_len * size_of::<f32>()).max(packed_bytes),
         )?;
         scratch
             .q8
@@ -342,7 +355,7 @@ impl PackedMatvec {
             1,
             n,
         )?;
-        self.download_bytes(dst, output.as_mut_ptr().cast(), size_of_val(output))
+        Ok(dst)
     }
 
     pub(in crate::packed_gpu) fn tensor_project(

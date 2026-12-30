@@ -101,3 +101,42 @@ static int tensor_attention(float *out, const float *query, const __half2 *raw,
     return cudaGetLastError();
 }
 } // namespace
+
+namespace {
+// One warp per residual stream. Tokens with identical n-grams can share
+// a projected key/value row, but the gate depends on each token's state.
+__global__ void engram_gate_batch(float *streams, const float *projection, const float *weight,
+                                  const uint32_t *map, unsigned width, float eps) {
+    const unsigned lane = threadIdx.x % 32, stream = threadIdx.x / 32;
+    const float *base = projection + size_t(map[blockIdx.x]) * 5 * width;
+    const float *key = base + stream * width;
+    const float *w = weight + stream * width;
+    float *x = streams + (size_t(blockIdx.x) * 4 + stream) * width;
+    float dot = 0, xx = 0, kk = 0;
+    for (unsigned j = lane; j < width; j += 32) {
+        const float a = x[j], b = key[j];
+        dot = fmaf(a * w[j], b, dot);
+        xx = fmaf(a, a, xx);
+        kk = fmaf(b, b, kk);
+    }
+#pragma unroll
+    for (unsigned d = 16; d; d >>= 1) {
+        dot += __shfl_xor_sync(0xffffffff, dot, d);
+        xx += __shfl_xor_sync(0xffffffff, xx, d);
+        kk += __shfl_xor_sync(0xffffffff, kk, d);
+    }
+    const float v = dot * rsqrtf(xx / width + eps) * rsqrtf(kk / width + eps) * rsqrtf(float(width));
+    const float gate = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(v), 1.e-6f)), v)));
+    for (unsigned j = lane; j < width; j += 32)
+        x[j] = fmaf(gate, base[4 * width + j], x[j]);
+}
+} // namespace
+
+extern "C" int ds_cuda_engram_gate(float *streams, const float *projection, const float *weights,
+                                    const uint32_t *indices, unsigned width, unsigned count,
+                                    float eps) {
+    if (!width || !count)
+        return cudaErrorInvalidValue;
+    engram_gate_batch<<<count, 128>>>(streams, projection, weights, indices, width, eps);
+    return cudaGetLastError();
+}
