@@ -112,34 +112,38 @@ __global__ void restore(const uint8_t *gate, const uint8_t *up, const uint8_t *d
         reinterpret_cast<uint4 *>(uout)[i] =
             group < 4 * k ? reinterpret_cast<const uint4 *>(up)[src] : zero;
     }
-    if (i < Blocks) {
-        auto *q = dout + i * D;
-        auto *p = down + Header + i * (2 + 4 * k * W);
-        q[0] = p[0];
-        q[1] = p[1];
-        for (unsigned a = 0; a < 8; ++a) {
-            unsigned aux = 0;
+    // Decode one quartet per thread. Adjacent lanes own consecutive
+    // fields of one Down block, including its shared scale bits.
+    unsigned block = i / 8;
+    if (block >= Blocks)
+        return;
+    unsigned a = i % 8;
+    auto *q = reinterpret_cast<uint16_t *>(dout + block * D);
+    auto *p = down + Header + block * (2 + 4 * k * W);
+    if (a == 0)
+        q[0] = *reinterpret_cast<const uint16_t *>(p);
+    unsigned aux = 0, codes = 0;
 #pragma unroll
-            for (unsigned b = 0; b < 4; ++b) {
-                unsigned o = a * 4 + b;
-                unsigned j = down[(i % Tiles) * 32 + o];
-                if constexpr (D == 50) {
-                    q[2 + o] = j < 4 * k ? p[2 + j * W] : 0;
-                    unsigned h = j < 4 * k ? p[3 + j * W] : 0;
-                    aux |= ((h & 7) << (3 * b)) | ((h >> 3) << 12);
-                } else {
-                    q[2 + a * 8 + b] = j < 4 * k ? p[2 + j * W] : 0;
-                    if (j < 4 * k)
-                        aux |= (unsigned(p[3 + j * W]) << (7 * b)) | (unsigned(p[4 + j * W]) << 28);
-                }
-            }
+    for (unsigned b = 0; b < 4; ++b) {
+        unsigned j = down[(block % Tiles) * 32 + a * 4 + b];
+        if (j < 4 * k) {
+            codes |= unsigned(p[2 + j * W]) << (8 * b);
             if constexpr (D == 50) {
-                q[34 + a * 2] = aux;
-                q[35 + a * 2] = aux >> 8;
-            } else
-                for (int z = 0; z < 4; ++z)
-                    q[6 + a * 8 + z] = aux >> (z * 8);
+                unsigned h = p[3 + j * W];
+                aux |= ((h & 7) << (3 * b)) | ((h >> 3) << 12);
+            } else {
+                aux |= (unsigned(p[3 + j * W]) << (7 * b)) | (unsigned(p[4 + j * W]) << 28);
+            }
         }
+    }
+    unsigned pos = 1 + a * (D == 50 ? 2 : 4);
+    q[pos] = codes;
+    q[pos + 1] = codes >> 16;
+    if constexpr (D == 50)
+        q[17 + a] = aux;
+    else {
+        q[pos + 2] = aux;
+        q[pos + 3] = aux >> 16;
     }
 }
 template <int G, int D>
@@ -156,8 +160,7 @@ static int invoke(uint8_t *const *a, uint8_t *const *b, uint8_t *tmp, unsigned k
         const unsigned n = words > Blocks ? words : Blocks;
         pack<G, D><<<(n + 255) / 256, 256>>>(a[0], a[1], a[2], b[0], b[1], b[2], order, k);
     } else {
-        restore<G, D>
-            <<<(G * Blocks / 16 + 255) / 256, 256>>>(a[0], a[1], a[2], b[0], b[1], b[2], k);
+        restore<G, D><<<(8 * Blocks + 255) / 256, 256>>>(a[0], a[1], a[2], b[0], b[1], b[2], k);
     }
     return cudaGetLastError();
 }

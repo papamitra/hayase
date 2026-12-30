@@ -22,12 +22,17 @@
 #if !defined(__HIP__)
 #include "../cuda/q8-tensor.cuh"
 #include "../cuda/q8-window.cuh"
+#include "../cuda/q6-prefill.cuh"
 #include "../cuda/compact-q4.cuh"
 #include "../cuda/output-q6.cuh"
 #include "../cuda/iq1-short.cuh"
+#include "../cuda/iq-prefill.cuh"
 #include "../cuda/iq-cold.cuh"
 #endif
 #include "tiled-attention-kernel.h"
+#if !defined(__HIP__)
+#include "../cuda/attention-prefill.cuh"
+#endif
 // The compact grid contains sorted eight-key blocks for each query.
 // Clamp padding in a partial block to that query's last committed key.
 __device__ inline unsigned index_key(unsigned row, unsigned rows,
@@ -36,6 +41,9 @@ __device__ inline unsigned index_key(unsigned row, unsigned rows,
     unsigned block = blocks[blockIdx.y * (rows / 8) + row / 8];
     return min(block * 8 + row % 8, visible - gridDim.y + blockIdx.y);
 }
+#if !defined(__HIP__)
+#include "../cuda/index-prefill.cuh"
+#endif
 #include "wmma.h"
 #include "score.h"
 #include "residual-kernel.h"
@@ -424,7 +432,10 @@ extern "C" int ds_gpu_batched_bf16_matvec(const uint8_t* weights, const float* i
         return hipGetLastError();
     }
 #else
-    if (rows == 24 && batch >= 128 && columns % Threads == 0 && uintptr_t(weights) % alignof(uint16_t) == 0) {
+    const bool index_tile = batch >= 8 && ((rows == 4096 && columns == 1280)
+                                         || (rows == 512 && columns == 5120));
+    if (((rows == 24 && batch >= 128) || index_tile) && columns % Threads == 0
+        && uintptr_t(weights) % alignof(uint16_t) == 0) {
         const dim3 tiles(rows / 8, (batch - 1) / 8 + 1);
         dense_projection_tile<8><<<tiles, Threads>>>(reinterpret_cast<const uint16_t*>(weights),
             input, output, columns, batch);
@@ -931,6 +942,13 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
             scratch, queries, raw, compressed, heads, 1.0f / root_width, batch);
     } else
 #else
+    // Half keys, queries and probabilities plus FP32 scores share the tile scratch.
+    const auto width = tiles * KeysPerTile;
+    const size_t tensor_bytes = count * (sizeof(__half) * (width * 512 + 64 * 512 + 64 * width)
+                                         + sizeof(float) * 64 * width);
+    if (matrix_scores && heads == 64 && count == QueryBatch && tiles >= 4 && bytes >= tensor_bytes)
+        return tensor_attention(output, queries, raw, compressed, sinks, scratch, count, width,
+                                1.0f / root_width, batch, results);
     // For full query batches with short KV histories, share each half2
     // conversion across four heads while retaining 16 heads per block.
     if (heads == 64 && count == QueryBatch && tiles >= 2 && tiles <= 8) {
@@ -1309,6 +1327,29 @@ template <unsigned Kind, unsigned Elements, unsigned Bytes, typename Submit>
 static void dispatch_prefill_expert(const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input,
     float* output, const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down,
     void* scratch, size_t scratch_bytes, Submit submit, bool wmma = false, bool reuse = false, bool wide_gate = false) {
+#if !defined(__HIP__)
+    if constexpr (Kind == 19 || Kind == 16 || Kind == 8) {
+        if (wmma && tokens >= 16 && rows % (16 * Q8Waves) == 0 && (up || down)) {
+            // Longer tiles amortize IQ1_S decoding. Short expert groups
+            // need the extra independent warps of a 32-position tile.
+            if (Kind == 19 && tokens >= (up ? 192u : 128u)) {
+                if (up)
+                    submit(route_mma<Kind, Bytes, true, 8>,
+                           dim3(rows / (8 * Q8Waves), (tokens + 63) / 64));
+                else
+                    submit(route_mma<Kind, Bytes, false, 8>,
+                           dim3(rows / (16 * Q8Waves), (tokens + 63) / 64));
+            } else if (up) {
+                submit(route_mma<Kind, Bytes, true, 4>,
+                       dim3(rows / (8 * Q8Waves), (tokens + 31) / 32));
+            } else {
+                submit(route_mma<Kind, Bytes, false, 4>,
+                       dim3(rows / (16 * Q8Waves), (tokens + 31) / 32));
+            }
+            return;
+        }
+    }
+#endif
 #if defined(__HIP__)
     if constexpr (Kind == 10) {
         if (down && tokens >= 8 && rows % 4 == 0) {
@@ -2527,11 +2568,11 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
     const dim3 grid(rows, batch);
     if (kind == 30)
         return ds_gpu_batched_bf16_matvec(weights, input, output, rows, columns, batch);
-#if defined(__HIP__)
+
     if (kind == 13 && rows == 1280 && columns == 5120) {
         const dim3 tiles(rows / 4, (batch + 3) / 4);
         dense_projection_tile<4, 13><<<tiles, Threads>>>(weights, input, output, columns, batch);
-        return hipGetLastError();
+        return RUNTIME(GetLastError)();
     }
     // Share each decoded weight across up to eight low-rank queries. Preserve
     // the original FP32 activations and each output's reduction order.
@@ -2542,16 +2583,16 @@ extern "C" int ds_gpu_index_projection(unsigned kind, const uint8_t* weights, co
                 dense_projection_tile<8, 8, 4><<<tiles, Threads>>>(weights, input, output, columns, batch);
             else
                 dense_projection_tile<8, 14, 4><<<tiles, Threads>>>(weights, input, output, columns, batch);
-            return hipGetLastError();
+            return RUNTIME(GetLastError)();
         }
         const dim3 tiles(rows / 4, (batch + 3) / 4);
         if (kind == 8)
             dense_projection_tile<4, 8><<<tiles, Threads>>>(weights, input, output, columns, batch);
         else
             dense_projection_tile<4, 14><<<tiles, Threads>>>(weights, input, output, columns, batch);
-        return hipGetLastError();
+        return RUNTIME(GetLastError)();
     }
-#endif
+
     if (kind == 8 && columns % 32 == 0)
         packed_matvec<8, 32, 34, false, false, true><<<grid, Threads>>>(weights, input, output, columns, false);
     else if (kind == 14 && columns % 256 == 0)
@@ -2575,6 +2616,11 @@ extern "C" int ds_gpu_index_scores(const float* keys, const float* q, const floa
 #if defined(__HIP__)
         if (matrix) {
             matrix_index<<<dim3((rows+15)/16,batch),64>>>(ptr,q,w,output,rows,map,visible);
+            return;
+        }
+#else
+        if (matrix && batch >= 8) {
+            prefill_index<<<dim3((rows+63)/64,batch),128>>>(ptr,q,w,output,rows,map,visible);
             return;
         }
 #endif

@@ -140,6 +140,12 @@ impl PackedMatvec {
         Ok(())
     }
 
+    pub(super) fn split_in_place(&self, m: ResidentProjection) -> bool {
+        self.compact.as_ref().is_some_and(|p| {
+            p.split && p.storage.is_none() && p.offsets.contains_key(&(m.weights as usize))
+        })
+    }
+
     pub(super) fn compact_attention(
         &mut self,
         m: ResidentProjection,

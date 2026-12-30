@@ -19,6 +19,7 @@ unsafe extern "C" {
         rows: u32,
         columns: u32,
         tokens: u32,
+        tensor: bool,
     ) -> i32;
 }
 
@@ -102,6 +103,7 @@ impl PackedMatvec {
                 buffers.width as u32,
                 buffers.dim as u32,
                 count,
+                self.k_tensor_prefill,
             )
         })?;
         Ok(true)
@@ -135,12 +137,15 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
     check("upload activations", unsafe {
         ds_gpu_upload(x.address, input.as_ptr().cast(), input.len())
     })?;
-    for (kind, bytes, n) in [
-        (22, 82, 8),
-        (16, 66, 25),
-        (8, 34, 3),
-        (19, 50, 12),
-        (22, 82, 6),
+    for (kind, bytes, n, tensor) in [
+        (22, 82, 8, false),
+        (16, 66, 25, false),
+        (8, 34, 3, false),
+        (19, 50, 12, false),
+        (19, 50, 25, true),
+        (16, 66, 17, true),
+        (8, 34, 24, true),
+        (22, 82, 6, false),
     ] {
         let stride = DIM * WIDTH / if kind == 8 { 32 } else { 256 } * bytes;
         let mut data = vec![0u8; stride * 3];
@@ -194,7 +199,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     false,
                     std::ptr::null_mut(),
                     0,
-                    false,
+                    tensor,
                     false,
                     false,
                 ),
@@ -218,7 +223,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     true,
                     std::ptr::null_mut(),
                     0,
-                    false,
+                    tensor,
                     false,
                     false,
                 ),
@@ -248,6 +253,7 @@ fn changing_expert_nodes_match_individual_launches() -> io::Result<()> {
                     rows,
                     cols,
                     count,
+                    tensor,
                 ),
             )?;
             assert_eq!(read()?, expected);

@@ -1601,7 +1601,7 @@ impl PackedMatvec {
                         down,
                         if down { up } else { std::ptr::null_mut() },
                         up_bytes,
-                        gpu.wmma_experts,
+                        gpu.wmma_experts || gpu.k_tensor_prefill,
                         gpu.iq_reuse,
                         gpu.wide_iq_gate,
                     )
@@ -1697,7 +1697,7 @@ impl PackedMatvec {
                     false,
                     buffers.up,
                     buffers.up_bytes,
-                    gpu.wmma_experts,
+                    gpu.wmma_experts || gpu.k_tensor_prefill,
                     gpu.iq_reuse,
                     gpu.wide_iq_gate,
                 )
@@ -3222,10 +3222,9 @@ mod tests {
 
     #[test]
     #[ignore = "requires the configured GPU"]
-    fn iq_tiled_rows_match_pairs_bitwise() -> io::Result<()> {
+    fn iq_tiled_rows_match_pairs_and_tensor_tolerance() -> io::Result<()> {
         check_expert_rows::<13>(false)?;
         check_expert_rows::<16>(false)?;
-        #[cfg(feature = "hip")]
         check_expert_rows::<64>(true)?;
         Ok(())
     }
@@ -3341,7 +3340,12 @@ mod tests {
                     };
                     let run = |width| launch(width, wmma);
                     let expected = run(2)?;
-                    if wmma && fused && n > 128 && matches!(kind, 16 | 17 | 19 | 22) {
+                    if cfg!(feature = "hip")
+                        && wmma
+                        && fused
+                        && n > 128
+                        && matches!(kind, 16 | 17 | 19 | 22)
+                    {
                         assert_eq!(
                             launch(n, false)?,
                             expected,
@@ -3357,7 +3361,11 @@ mod tests {
                     }
                     assert!(expected.iter().any(|&b| b != 0));
                     let got = run(n)?;
-                    if wmma && kind != 10 {
+                    if wmma
+                        && kind != 10
+                        && (cfg!(feature = "hip")
+                            || matches!(kind, 8 | 16 | 19) && (fused || down) && n >= 16)
+                    {
                         if down && n > 128 && matches!(kind, 17 | 22) {
                             assert_eq!(got, expected, "ordered down kind={kind} n={n}");
                         } else if down && n >= 32 {
@@ -3638,9 +3646,7 @@ impl PackedMatvec {
 
     fn supports_index_projection(&self, kind: TensorType, columns: usize, rows: usize) -> bool {
         (matches!(kind, TensorType::Bf16 | TensorType::Q6K | TensorType::Q8_0)
-            || (cfg!(feature = "hip")
-                && kind == TensorType::Q5K
-                && (columns, rows) == (5120, 1280)))
+            || (kind == TensorType::Q5K && (columns, rows) == (5120, 1280)))
             && !self.uses_wave32(kind, columns as u32, rows as u32)
     }
 
@@ -3815,7 +3821,7 @@ impl PackedMatvec {
                     rows as u32,
                     queries as u32,
                     half,
-                    gpu.wmma_index,
+                    gpu.wmma_index || (cfg!(feature = "cuda") && gpu.k_tensor_prefill),
                     blocks,
                     visible,
                 )

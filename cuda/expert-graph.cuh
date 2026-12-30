@@ -5,7 +5,7 @@
 // submission changes: graph nodes receive fresh arguments before each replay.
 static cudaError_t expert_node(cudaKernelNodeParams& node, unsigned kind,
     const uint8_t* weights, const uint8_t* up, const ExpertQ8Block* input, float* output,
-    const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down) {
+    const PrefillExpertUse* uses, unsigned rows, unsigned columns, unsigned tokens, bool down, bool tensor) {
     auto select = [&](auto kernel, dim3 grid) {
         node.func = reinterpret_cast<void*>(kernel);
         node.gridDim = grid;
@@ -14,7 +14,7 @@ static cudaError_t expert_node(cudaKernelNodeParams& node, unsigned kind,
     case id: \
         if (columns % elements) return cudaErrorInvalidValue; \
         dispatch_prefill_expert<id, elements, bytes>(weights, up, input, output, uses, \
-            rows, columns, tokens, down, nullptr, 0, select); \
+            rows, columns, tokens, down, nullptr, 0, select, tensor); \
         return cudaSuccess
     switch (kind) {
         Q8_EXPERT_TYPES(SELECT);
@@ -36,7 +36,7 @@ struct ExpertGraph {
     cudaError_t prepare(unsigned kind, unsigned dk, const uint8_t* gate, const uint8_t* up,
                         const uint8_t* down, const ExpertQ8Block* x, float* hidden,
                         ExpertQ8Block* z, float* out, const PrefillExpertUse* uses,
-                        unsigned rows, unsigned columns, unsigned n) {
+                        unsigned rows, unsigned columns, unsigned n, bool tensor) {
         unsigned blocks = rows / Q8Width;
         bool yes = true, no = false;
         const uint8_t* single = nullptr;
@@ -44,9 +44,9 @@ struct ExpertGraph {
         void* pack[] = {&hidden, &z, &blocks};
         void* dn[] = {&down, &single, &z, &out, &uses, &columns, &rows, &n, &yes};
         cudaKernelNodeParams p[3]{};
-        auto status = expert_node(p[0], kind, gate, up, x, hidden, uses, rows, columns, n, false);
+        auto status = expert_node(p[0], kind, gate, up, x, hidden, uses, rows, columns, n, false, tensor);
         if (status != cudaSuccess) return status;
-        status = expert_node(p[2], dk, down, nullptr, z, out, uses, columns, rows, n, true);
+        status = expert_node(p[2], dk, down, nullptr, z, out, uses, columns, rows, n, true, tensor);
         if (status != cudaSuccess) return status;
         p[0].kernelParams = ga;
         p[1].func = (void*)quantize_expert_q8<true>;
@@ -72,7 +72,7 @@ extern "C" int ds_gpu_expert_graph_create(ExpertGraph** out) {
     auto status = cudaGraphCreate(&g->graph, 0);
     if (status == cudaSuccess)
         status = g->prepare(22, 22, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                            nullptr, nullptr, 256, 256, 8);
+                            nullptr, nullptr, 256, 256, 8, false);
     if (status == cudaSuccess) status = cudaGraphInstantiate(&g->executable, g->graph, 0);
     if (status != cudaSuccess) delete g;
     else *out = g;
@@ -84,11 +84,11 @@ extern "C" void ds_gpu_expert_graph_destroy(ExpertGraph* g) { delete g; }
 extern "C" int ds_gpu_expert_graph_run(ExpertGraph* g, unsigned kind, unsigned dk,
     const uint8_t* gate, const uint8_t* up, const uint8_t* down, const void* x,
     float* hidden, void* z, float* out, const void* uses,
-    unsigned rows, unsigned columns, unsigned n) {
+    unsigned rows, unsigned columns, unsigned n, bool tensor) {
     if (!rows || !columns || !n || rows % Q8Width || columns % Q8Width) return cudaErrorInvalidValue;
     auto status = g->prepare(kind, dk, gate, up, down, static_cast<const ExpertQ8Block*>(x),
         hidden, static_cast<ExpertQ8Block*>(z), out, static_cast<const PrefillExpertUse*>(uses),
-        rows, columns, n);
+        rows, columns, n, tensor);
     if (status != cudaSuccess) return status;
     return cudaGraphLaunch(g->executable, nullptr);
 }

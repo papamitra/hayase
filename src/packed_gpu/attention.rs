@@ -390,7 +390,11 @@ impl PackedMatvec {
         capacity: usize,
         tensor_prefill: bool,
     ) -> io::Result<()> {
-        let max = if cfg!(feature = "hip") { 512 } else { 128 };
+        let max = if cfg!(feature = "cuda") && tensor_prefill {
+            128
+        } else {
+            512
+        };
         if !(2..=max).contains(&capacity) {
             return Err(io::Error::other("invalid attention window capacity"));
         }
@@ -1676,6 +1680,50 @@ mod tests {
                         assert_eq!(a.to_bits(), b.to_bits());
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn tensor_index_handles_half_keys_and_trailing_blocks() -> io::Result<()> {
+        let mut gpu = PackedMatvec::new(4, 4096, 512)?.with_expert_scratch(4096, 128, 7)?;
+        gpu.reserve_prefill(16, 4096, false)?;
+        const ROWS: usize = 139;
+        let mut seed = 29u32;
+        let mut data = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed as i32 as f32 / 2147483648.
+                })
+                .collect::<Vec<_>>()
+        };
+        let keys = data(ROWS * 128);
+        let q = data(16 * 4096);
+        let w = data(16 * 32);
+        let blocks = (0..16).flat_map(|i| [0, i + 1, 17]).collect::<Vec<u32>>();
+        for half in [false, true] {
+            let bank = IndexKeys::reserve(ROWS, half)?;
+            bank.store_batch(&mut gpu, 0, &keys)?;
+            for plan in [ROWS.into(), IndexRows::new(ROWS, &blocks)] {
+                gpu.k_tensor_prefill = false;
+                let reference = bank.score_batch(&mut gpu, &q, &w, plan)?;
+                gpu.k_tensor_prefill = true;
+                let actual = bank.score_batch(&mut gpu, &q, &w, plan)?;
+                let diff = actual
+                    .iter()
+                    .zip(&reference)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>();
+                let norm = reference.iter().map(|v| v * v).sum::<f32>();
+                assert!(
+                    diff < norm * 1e-6,
+                    "relative index error {}",
+                    (diff / norm).sqrt()
+                );
             }
         }
         Ok(())

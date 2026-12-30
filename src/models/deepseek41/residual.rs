@@ -481,6 +481,19 @@ impl DeepSeek41<'_> {
             );
         let batch = (inputs.len() / WIDTH).min(if batched { ENGRAM_BATCH } else { 32 });
         let window = ORDERED_ROWS;
+        #[cfg(feature = "cuda")]
+        let window = if batched
+            && !short
+            && self.gpu.can_project_engram(
+                self.model.tensor(&name)?.kind,
+                PROJECTED,
+                super::ENGRAM_WIDTH * super::ENGRAM_ROWS,
+                ENGRAM_BATCH,
+            ) {
+            ENGRAM_BATCH
+        } else {
+            window
+        };
         #[cfg(feature = "hip")]
         let window =
             if batched && self.gpu.wmma_dense && self.gpu.supports_projection_batch(layer, 128) {
@@ -553,7 +566,7 @@ impl DeepSeek41<'_> {
                 }
                 projections.resize(keys.len() * PROJECTED, 0.);
                 // The 8/24-row tails stay on their original kernel.
-                // Complete tiles can share more weight decodes on HIP.
+                // Complete tiles can share more weight decodes.
                 for range in projection_ranges(keys.len(), window) {
                     let dst = &mut projections[range.start * PROJECTED..range.end * PROJECTED];
                     self.gpu.project_gathered_batch(
@@ -675,6 +688,14 @@ impl DeepSeek41<'_> {
                         .as_ref()
                         .map_or(0., |e| e.strength(layer, Output::Attention));
                     let window = ORDERED_ROWS;
+                    #[cfg(feature = "cuda")]
+                    let window = if model.gpu.k_tensor_prefill
+                        && model.gpu.supports_projection_batch(layer, 512)
+                    {
+                        512
+                    } else {
+                        window
+                    };
                     #[cfg(feature = "hip")]
                     let window = if model.gpu.wmma_dense {
                         PROJECTION_WINDOWS

@@ -15,5 +15,5 @@ else
     cuda_root=${CUDA_HOME:-/usr/local/cuda}
     "$cuda_root/bin/nvcc" -std=c++17 -O3 -arch=sm_121 -shared -Xcompiler=-fPIC \
         "-Xlinker=-rpath" "-Xlinker=$cuda_root/lib64" \
-        gpu/backend.cu -lcuda -o "$out/libinference_packed_gpu.so"
+        gpu/backend.cu -lcuda -lcublas -o "$out/libinference_packed_gpu.so"
 fi

@@ -116,6 +116,20 @@ unsafe extern "C" {
         wmma: bool,
     ) -> i32;
     #[cfg(feature = "cuda")]
+    fn ds_cuda_prefill_projection(
+        kind: u32,
+        w: *const c_void,
+        x: *const c_void,
+        y: *mut c_void,
+        rows: u32,
+        cols: u32,
+        groups: u32,
+        n: u32,
+        split: bool,
+        scratch: *mut c_void,
+        bytes: usize,
+    ) -> i32;
+    #[cfg(feature = "cuda")]
     fn ds_gpu_window_q8(
         kind: u32,
         weights: *const c_void,
@@ -199,6 +213,25 @@ impl PackedMatvec {
                     .iter()
                     .all(|m| m.kind == TensorType::Q5K && m.rows.is_multiple_of(4))
                     && o.grouped.rows.is_multiple_of(4 * o.groups))
+        } else if self.k_tensor_prefill
+            && tokens > 32
+            && tokens.is_multiple_of(32)
+            && matches!(q.q_a.kind, TensorType::Q5K | TensorType::Q6K)
+            && matrices.iter().all(|m| m.kind == q.q_a.kind)
+        {
+            self.prefill.as_ref().is_some_and(|b| {
+                let block_size = if q.q_a.kind == TensorType::Q6K {
+                    210
+                } else {
+                    176
+                };
+                let max_weights = matrices
+                    .iter()
+                    .map(|m| m.bytes / block_size * 256)
+                    .max()
+                    .unwrap();
+                b.contributions.bytes >= (max_weights + tokens * pair.query) * 2
+            })
         } else {
             pair.tensor_prefill
                 && tokens >= 8
@@ -220,6 +253,23 @@ impl PackedMatvec {
     pub(crate) fn supports_engram_batch(kind: TensorType) -> bool {
         matches!(kind, TensorType::Q8_0 | TensorType::Q6K)
             || (cfg!(feature = "hip") && kind == TensorType::Q5K)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn can_project_engram(
+        &self,
+        kind: TensorType,
+        rows: usize,
+        columns: usize,
+        n: usize,
+    ) -> bool {
+        self.k_tensor_prefill
+            && kind == TensorType::Q6K
+            && self.attention_pair_scratch().is_ok_and(|s| s.capacity >= n)
+            && self
+                .prefill
+                .as_ref()
+                .is_some_and(|s| s.contributions.bytes >= 2 * (rows + n) * columns)
     }
 
     // Before the attention projections start, reuse their scratch to
@@ -323,7 +373,30 @@ impl PackedMatvec {
         let window = tokens <= crate::packed_gpu::MAX_OUTPUT_WINDOW
             || tokens <= self.attention_pair_scratch()?.exact_capacity();
         #[cfg(feature = "cuda")]
-        if window {
+        if tokens > 32 && matrix.kind == TensorType::Q6K && self.k_tensor_prefill {
+            let split = self.split_in_place(matrix);
+            let temp = &self
+                .prefill
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing attention workspace"))?
+                .contributions;
+            let (ptr, bytes) = (temp.address, temp.bytes);
+            self.launch("wide Q6_K attention", |_| unsafe {
+                ds_cuda_prefill_projection(
+                    TensorType::Q6K as u32,
+                    matrix.weights,
+                    packed,
+                    output,
+                    (matrix.rows / groups) as u32,
+                    columns as u32,
+                    groups as u32,
+                    tokens as u32,
+                    split,
+                    ptr,
+                    bytes,
+                )
+            })?;
+        } else if window {
             if !self.compact_attention(
                 matrix,
                 packed,
@@ -518,7 +591,7 @@ impl PackedMatvec {
                 windows.as_ptr(),
                 steps.len() as u32,
                 (WIDTH as f32).sqrt(),
-                gpu.wmma_scores,
+                gpu.wmma_scores || (cfg!(feature = "cuda") && gpu.k_tensor_prefill),
             )
         })?;
         if let Some(profile) = &mut self.profile {
@@ -656,18 +729,42 @@ impl PackedMatvec {
         let use_tensor = self.k_tensor_prefill;
         #[cfg(feature = "cuda")]
         let project = |gpu: &mut Self, m: ResidentProjection, x, y, cols: usize, groups: usize| {
-            gpu.launch("project attention window with Q5_K weights", |_| unsafe {
-                ds_gpu_window_q5_float(
-                    m.weights,
-                    x,
-                    y,
-                    (m.rows / groups) as u32,
-                    cols as u32,
-                    groups as u32,
-                    n as u32,
-                    use_tensor,
-                )
-            })?;
+            if n > 32 && use_tensor {
+                let temp = &gpu
+                    .prefill
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing attention workspace"))?
+                    .contributions;
+                let (ptr, bytes) = (temp.address, temp.bytes);
+                gpu.launch("wide Q5_K attention", |_| unsafe {
+                    ds_cuda_prefill_projection(
+                        TensorType::Q5K as u32,
+                        m.weights,
+                        x,
+                        y,
+                        (m.rows / groups) as u32,
+                        cols as u32,
+                        groups as u32,
+                        n as u32,
+                        false,
+                        ptr,
+                        bytes,
+                    )
+                })?;
+            } else {
+                gpu.launch("project attention window with Q5_K weights", |_| unsafe {
+                    ds_gpu_window_q5_float(
+                        m.weights,
+                        x,
+                        y,
+                        (m.rows / groups) as u32,
+                        cols as u32,
+                        groups as u32,
+                        n as u32,
+                        use_tensor,
+                    )
+                })?;
+            }
             if let Some(profile) = &mut gpu.profile {
                 profile.stats.resident_weight_calls += 1;
                 profile.stats.resident_weight_bytes += m.bytes;
@@ -915,6 +1012,14 @@ mod tests {
         compare_tile_windows(64, [512; MAX_KV_STORE_ROWS], true)
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn tensor_scores_match_causal_and_padded_windows() -> io::Result<()> {
+        compare_tile_windows(64, [512; MAX_KV_STORE_ROWS], true)?;
+        compare_tile_windows(64, [0, 1, 31, 32, 33, 63, 96, 129], true)
+    }
+
     fn compare_tile_windows(
         heads: usize,
         compressed: [u32; MAX_KV_STORE_ROWS],
@@ -1010,7 +1115,8 @@ mod tests {
             if matrix_scores && matches!(count, 8 | 16) {
                 for (&a, &b) in got.iter().zip(&expected) {
                     let error = (f32::from_bits(a) - f32::from_bits(b)).abs();
-                    assert!(error < 1e-5, "{count} positions: {error}");
+                    let tolerance = if cfg!(feature = "cuda") { 1e-4 } else { 1e-5 };
+                    assert!(error < tolerance, "{count} positions: {error}");
                 }
                 continue;
             }
@@ -1244,6 +1350,38 @@ mod tests {
             })?;
         }
         let expected = read()?;
+        if tensor {
+            let workspace = Buffer::new((out * COLS + 32 * IN) * 2)?;
+            check("wide Q5_K projection", unsafe {
+                ds_cuda_prefill_projection(
+                    TensorType::Q5K as u32,
+                    w.address,
+                    x.address,
+                    y.address,
+                    ROWS as u32,
+                    COLS as u32,
+                    GROUPS as u32,
+                    32,
+                    false,
+                    workspace.address,
+                    workspace.bytes,
+                )
+            })?;
+            let diff = read()?
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).powi(2))
+                .sum::<f32>();
+            let norm = expected
+                .iter()
+                .map(|&x| f32::from_bits(x).powi(2))
+                .sum::<f32>();
+            assert!(
+                diff < norm * 1e-6,
+                "relative Q5_K error {}",
+                (diff / norm).sqrt()
+            );
+        }
         for n in 1..=32 {
             let actual = upload(&vec![0; 32 * out * 4])?;
             check("Q5 window", unsafe {
@@ -1338,6 +1476,62 @@ mod tests {
                     size_of_val(expected.as_slice()),
                 )
             })?;
+            if kind == TensorType::Q6K {
+                // Exercise the same grouped strides as the output projection,
+                // including the in-place split layout used by resident experts.
+                let temp = Buffer::new((data.len() / 210 * 256 + inputs.len()) * 2)?;
+                let mut got = vec![0.0f32; expected.len()];
+                for split in [false, true] {
+                    if split {
+                        unsafe extern "C" {
+                            fn ds_cuda_split6(
+                                w: *mut c_void,
+                                temp: *mut c_void,
+                                blocks: u32,
+                            ) -> i32;
+                        }
+                        check("transform Q6_K", unsafe {
+                            ds_cuda_split6(weights.address, temp.address, (data.len() / 210) as u32)
+                        })?;
+                    }
+                    check("Q6_K prefill", unsafe {
+                        ds_cuda_prefill_projection(
+                            TensorType::Q6K as u32,
+                            weights.address,
+                            packed.address,
+                            out,
+                            ROWS as u32,
+                            COLUMNS as u32,
+                            GROUPS as u32,
+                            32,
+                            split,
+                            temp.address,
+                            temp.bytes,
+                        )
+                    })?;
+                    check("read Q6_K prefill", unsafe {
+                        ds_gpu_download(got.as_mut_ptr().cast(), out, size_of_val(got.as_slice()))
+                    })?;
+                    let diff = got
+                        .iter()
+                        .zip(&expected)
+                        .map(|(&a, &b)| (a - f32::from_bits(b)).powi(2))
+                        .sum::<f32>();
+                    let norm = expected
+                        .iter()
+                        .map(|&b| f32::from_bits(b).powi(2))
+                        .sum::<f32>();
+                    assert!(
+                        diff < norm * 1e-6,
+                        "relative Q6_K error {}",
+                        (diff / norm).sqrt()
+                    );
+                }
+                // Restore the original GGUF input for the scalar-path tests.
+                check("restore Q6_K", unsafe {
+                    ds_gpu_upload(weights.address, data.as_ptr().cast(), data.len())
+                })?;
+            }
             for n in 1..=32 {
                 let actual = upload(&vec![0; size_of_val(expected.as_slice())])?;
                 check("project window", unsafe {

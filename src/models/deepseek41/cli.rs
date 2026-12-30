@@ -1561,6 +1561,15 @@ pub(in crate::models) fn run_session(
             engine.gpu.reserve_attention_window(prefill_chunk, true)?;
         } else if paired_gpu_attention && engine.prefill_capacity() > 1 {
             engine = engine.with_paired_gpu_attention()?;
+            #[cfg(feature = "cuda")]
+            if engine.gpu.k_tensor_prefill && prefill_chunk >= 4096 {
+                // On tighter budgets keep the smaller paired workspace.
+                if let Err(e) = engine.gpu.reserve_attention_window(512, false) {
+                    if e.kind() != io::ErrorKind::OutOfMemory {
+                        return Err(e.into());
+                    }
+                }
+            }
             #[cfg(feature = "hip")]
             if prefill_chunk > CONTEXT {
                 // Prefer wider projections for 16K prompts. Retry the smaller
@@ -2380,7 +2389,7 @@ fn generate(
         };
         let mut proposed = Vec::new();
         let candidates: &[u32] = if let Some(draft) = drafter.as_mut().filter(|_| from_dspark) {
-            let started = trace.as_ref().map(|_| Instant::now());
+            let started = monitor_io.then(Instant::now);
             dspark_attempts += 1;
             draft.commit_target(engine)?;
             dspark_commit_ns += started.map_or(0, |time| time.elapsed().as_nanos() as u64);
@@ -2400,10 +2409,8 @@ fn generate(
         } else {
             repeated
         };
-        let target_start = trace
-            .as_ref()
-            .filter(|_| from_dspark || !candidates.is_empty())
-            .map(|_| Instant::now());
+        let target_start =
+            (monitor_io && (from_dspark || !candidates.is_empty())).then(Instant::now);
         let (tokens, count, phase, accepted_now) = if candidates.is_empty() {
             (vec![engine.forward_pick(token)?], 1, "decode", 0)
         } else {
@@ -2463,6 +2470,12 @@ fn generate(
         decode_read_bytes.and_then(|before| process_read_bytes()?.checked_sub(before));
     if let Some(io) = &mut engine.expert_io {
         io.report("decode", engine.gpu.read_wait_ns, decode_storage_bytes);
+        if dspark_attempts != 0 {
+            eprintln!(
+                "{}",
+                json!({"event": "draft_cost", "by_width": dspark_by_width})
+            );
+        }
     }
     let output_text = tokenizer
         .filter(|_| stream.is_none() || trace.as_ref().is_some_and(|t| t.content))

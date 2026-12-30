@@ -783,7 +783,8 @@ constexpr unsigned BatchRows =
     // Reuse IQ1_S activations across two gate/up rows or four down rows.
     Kind == 19 ? (Gate ? 2u : 4u) :
 #else
-    !Gate && (Kind == 16 || Kind == 19) ? 2u :
+    !Gate && Kind == 19 ? 4u :
+    !Gate && Kind == 16 ? 2u :
 #endif
     ShortIqRows<Kind, Gate>;
 
