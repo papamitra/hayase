@@ -85,9 +85,20 @@ extern "C" int ds_cuda_prefill_projection(unsigned kind, const uint8_t *w, const
     if (status != cudaSuccess)
         return status;
     float alpha = 1, beta = 0;
-    auto result = cublasGemmStridedBatchedEx(
-        blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, a, CUDA_R_16F, cols,
-        rows * cols, b, CUDA_R_16F, cols * groups, cols, &beta, out, CUDA_R_32F, rows * groups,
-        rows, groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    return result == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorUnknown;
+    // Reuse the expanded weights across windows. Keep the earlier GEMM
+    // geometry, including the final partial window: changing N can select
+    // a different reduction in cuBLAS and change subsequent routing.
+    constexpr unsigned Window = 512;
+    for (unsigned first = 0; first < n; first += Window) {
+        const unsigned count = n - first < Window ? n - first : Window;
+        auto result = cublasGemmStridedBatchedEx(
+            blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, count, cols, &alpha,
+            a, CUDA_R_16F, cols, rows * cols,
+            b + size_t(first) * cols * groups, CUDA_R_16F, cols * groups, cols, &beta,
+            out + size_t(first) * rows * groups, CUDA_R_32F, rows * groups, rows,
+            groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (result != CUBLAS_STATUS_SUCCESS)
+            return cudaErrorUnknown;
+    }
+    return cudaSuccess;
 }

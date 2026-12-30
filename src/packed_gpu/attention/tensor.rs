@@ -159,6 +159,24 @@ impl PairScratch {
     fn exact_capacity(&self) -> usize {
         self.capacity.min(if self.tensor_prefill { 6 } else { 32 })
     }
+
+    // MoE runs after attention on the same stream. For larger windows put
+    // the two FP32 query-sized arrays at the end of the idle MoE buffer.
+    // The front remains available for matrix expansion and score tiles.
+    fn projection_space(&self, bytes: usize, rows: usize) -> Option<usize> {
+        if rows <= self.capacity {
+            return Some(bytes);
+        }
+        if rows > 1024 || self.tensor_prefill {
+            return None;
+        }
+        let cols = self.query.max(self.input).max(self.rank);
+        let compact = (self.input + self.rank + WIDTH) * size_of::<f32>() + cols.div_ceil(32) * 36;
+        if self.buffer.bytes / rows < compact {
+            return None;
+        }
+        bytes.checked_sub(2 * rows * self.query * size_of::<f32>())
+    }
 }
 
 impl PackedMatvec {
@@ -199,6 +217,7 @@ impl PackedMatvec {
         let matrices = [q.q_a, q.kv, q.q_b, o.grouped, o.dense];
         #[cfg(feature = "hip")]
         let supported = tokens > 0
+            && tokens <= pair.capacity
             && matrices.iter().all(|m| {
                 matches!(m.kind, TensorType::Q8_0 | TensorType::Q6K | TensorType::Q5K)
                     && m.rows.is_multiple_of(64)
@@ -230,10 +249,15 @@ impl PackedMatvec {
                     .map(|m| m.bytes / block_size * 256)
                     .max()
                     .unwrap();
-                b.contributions.bytes >= (max_weights + tokens * pair.query) * 2
+                pair.projection_space(b.contributions.bytes, tokens)
+                    .is_some_and(|bytes| {
+                        let width = pair.query.max(pair.input).max(pair.rank);
+                        bytes >= (max_weights + tokens * width) * 2
+                    })
             })
         } else {
             pair.tensor_prefill
+                && tokens <= pair.capacity
                 && tokens >= 8
                 && matrices
                     .iter()
@@ -241,13 +265,26 @@ impl PackedMatvec {
                 && o.grouped.rows.is_multiple_of(64 * o.groups)
         };
         supported
-            && tokens <= pair.capacity
             && q.rank == pair.rank
             && self.query_q8_input.is_some()
             && self.q8_attention_output
             && [shape.input, q.rank, o.columns, o.grouped.rows]
                 .iter()
                 .all(|n| n.is_multiple_of(32))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn projection_workspace(&self, rows: usize) -> io::Result<(&Buffer, usize)> {
+        let temp = &self
+            .prefill
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing attention workspace"))?
+            .contributions;
+        let space = self
+            .attention_pair_scratch()?
+            .projection_space(temp.bytes, rows)
+            .ok_or_else(|| io::Error::other("insufficient attention workspace"))?;
+        Ok((temp, space))
     }
 
     pub(crate) fn supports_engram_batch(kind: TensorType) -> bool {
@@ -388,12 +425,8 @@ impl PackedMatvec {
         #[cfg(feature = "cuda")]
         if tokens > 32 && matrix.kind == TensorType::Q6K && self.k_tensor_prefill {
             let split = self.split_in_place(matrix);
-            let temp = &self
-                .prefill
-                .as_ref()
-                .ok_or_else(|| io::Error::other("missing attention workspace"))?
-                .contributions;
-            let (ptr, bytes) = (temp.address, temp.bytes);
+            let (temp, bytes) = self.projection_workspace(tokens)?;
+            let ptr = temp.address;
             self.launch("wide Q6_K attention", |_| unsafe {
                 ds_cuda_prefill_projection(
                     TensorType::Q6K as u32,
@@ -539,6 +572,7 @@ impl PackedMatvec {
         &mut self,
         work: AttentionRun,
         steps: &[AttentionStep<'_>],
+        _projection_rows: usize,
         queries: *const c_void,
         output: *mut c_void,
     ) -> io::Result<bool> {
@@ -555,16 +589,19 @@ impl PackedMatvec {
         }
         // The expert phase starts after attention on the same stream. Reuse
         // its idle scratch for independent partials without increasing VRAM.
-        let Some(batch) = self.prefill.as_ref() else {
+        let Some(_batch) = self.prefill.as_ref() else {
             return Ok(false);
         };
         let required =
             unsafe { ds_gpu_tiled_attention_bytes(shape.heads as u32, LOCAL_ROWS as u32) };
         #[cfg(feature = "hip")]
-        let buffer = &batch.up;
+        let (scratch, bytes) = (_batch.up.address, _batch.up.bytes);
         #[cfg(feature = "cuda")]
-        let buffer = &batch.contributions;
-        let (scratch, bytes) = (buffer.address, buffer.bytes);
+        let (scratch, bytes) = {
+            // A score tile only sees a subset of the projection's queries.
+            let (temp, space) = self.projection_workspace(_projection_rows)?;
+            (temp.address, space)
+        };
         if required == 0 || bytes / steps.len() < required {
             return Ok(false);
         }
@@ -723,9 +760,23 @@ impl PackedMatvec {
         let output = take(input);
         let low = take(q.rank);
         let kv = take(WIDTH);
-        let queries = take(query);
-        let attended = take(query);
-        let packed = scratch.q8.address;
+        let mut standard = || (take(query), take(query), scratch.q8.address);
+        #[cfg(feature = "hip")]
+        let (queries, attended, packed) = standard();
+        #[cfg(feature = "cuda")]
+        let (queries, attended, packed) = if n > scratch.capacity {
+            let (temp, space) = self.projection_workspace(n)?;
+            let packed = scratch
+                .buffer
+                .at(n * (input + q.rank + WIDTH) * size_of::<f32>());
+            (
+                temp.at(space),
+                temp.at(space + n * query * size_of::<f32>()),
+                packed,
+            )
+        } else {
+            standard()
+        };
         let row = |ptr: *mut c_void, i: usize, width: usize| {
             ptr.wrapping_add(i * width * size_of::<f32>())
         };
@@ -743,12 +794,8 @@ impl PackedMatvec {
         #[cfg(feature = "cuda")]
         let project = |gpu: &mut Self, m: ResidentProjection, x, y, cols: usize, groups: usize| {
             if n > 32 && use_tensor {
-                let temp = &gpu
-                    .prefill
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("missing attention workspace"))?
-                    .contributions;
-                let (ptr, bytes) = (temp.address, temp.bytes);
+                let (temp, bytes) = gpu.projection_workspace(n)?;
+                let ptr = temp.address;
                 gpu.launch("wide Q5_K attention", |_| unsafe {
                     ds_cuda_prefill_projection(
                         TensorType::Q5K as u32,
@@ -919,6 +966,7 @@ impl PackedMatvec {
             if self.score_query_batch(
                 work,
                 chunk,
+                n,
                 row(queries, base, query),
                 row(attended, base, query),
             )? {
@@ -993,6 +1041,93 @@ impl PackedMatvec {
 mod tests {
     use super::*;
     use crate::packed_gpu::{check, ds_gpu_download, ds_gpu_upload};
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires GB10"]
+    fn wide_grouped_projection_reuses_weights_without_changing_gemm_windows() -> io::Result<()> {
+        const COLS: usize = 256;
+        const ROWS: usize = 64;
+        const GROUPS: usize = 3;
+        let stride = COLS * GROUPS;
+        let out = ROWS * GROUPS;
+        let mut data = (0..out * 176)
+            .map(|i| (i * 29 + i / 7) as u8)
+            .collect::<Vec<_>>();
+        for block in data.chunks_exact_mut(176) {
+            block[..4].copy_from_slice(&[11, 0x2b, 37, 0x24]);
+        }
+        let w = upload(&data)?;
+        let input = (0..1024 * stride)
+            .flat_map(|i| ((i % 997) as f32 * 0.002 - 1.).to_le_bytes())
+            .collect::<Vec<_>>();
+        let x = upload(&input)?;
+        let scratch = Buffer::new(2 * (out * COLS + 1024 * stride))?;
+        let project = |n: usize, window: usize| -> io::Result<Vec<u32>> {
+            let y = Buffer::new(4 * n * out)?;
+            for first in (0..n).step_by(window) {
+                check("grouped Q5_K prefill", unsafe {
+                    ds_cuda_prefill_projection(
+                        TensorType::Q5K as u32,
+                        w.address,
+                        x.at(first * stride * 4),
+                        y.at(first * out * 4),
+                        ROWS as u32,
+                        COLS as u32,
+                        GROUPS as u32,
+                        window.min(n - first) as u32,
+                        false,
+                        scratch.address,
+                        scratch.bytes,
+                    )
+                })?;
+            }
+            let mut bits = vec![0u32; n * out];
+            check("download grouped windows", unsafe {
+                ds_gpu_download(bits.as_mut_ptr().cast(), y.address, bits.len() * 4)
+            })?;
+            Ok(bits)
+        };
+        for n in [544, 992, 1024] {
+            assert!(
+                project(n, n)? == project(n, 512)?,
+                "different projection at {n}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn extended_projection_reserves_both_query_arrays_before_using_moe_scratch() {
+        let buffer = |bytes| Buffer {
+            address: std::ptr::null_mut(),
+            bytes,
+        };
+        let mut pair = PairScratch {
+            tensor_prefill: false,
+            capacity: 512,
+            buffer: buffer(512 * (5120 + 1280 + WIDTH + 65536) * 4),
+            q8: buffer(512 * 1024 * 36),
+            rank: 1280,
+            query: 32768,
+            input: 5120,
+        };
+        let bytes = 560 << 20;
+        assert_eq!(pair.projection_space(bytes, 512), Some(bytes));
+        assert_eq!(pair.projection_space(bytes, 544), Some(bytes - (136 << 20)));
+        assert_eq!(
+            pair.projection_space(bytes, 1024),
+            Some(bytes - (256 << 20))
+        );
+        assert_eq!(pair.projection_space((256 << 20) - 1, 1024), None);
+        assert_eq!(pair.projection_space(bytes, 1056), None);
+        pair.tensor_prefill = true;
+        assert_eq!(pair.projection_space(bytes, 1024), None);
+        pair.tensor_prefill = false;
+        pair.buffer.bytes = 1024 * (4 * (5120 + 1280 + WIDTH) + 1024 * 36) - 1;
+        assert_eq!(pair.projection_space(bytes, 1024), None);
+    }
 
     #[test]
     #[ignore = "requires GPU"]

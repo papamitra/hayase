@@ -66,15 +66,17 @@ fn wider_projections_keep_the_same_fallback_tiles() {
         1, 16, 31, 32, 33, 63, 96, 127, 128, 129, 7000, 7001, 8192, 16384,
     ] {
         let original = projection_ranges(n, ORDERED_ROWS).collect::<Vec<_>>();
-        let mut tiles = Vec::new();
-        for range in projection_ranges(n, 128) {
-            assert!(range.len() <= 128);
-            assert!(range.len().is_multiple_of(ORDERED_ROWS) || range.len() < ORDERED_ROWS);
-            for first in range.clone().step_by(ORDERED_ROWS) {
-                tiles.push(first..(first + ORDERED_ROWS).min(range.end));
+        for window in [128, 512, 1024] {
+            let mut tiles = Vec::new();
+            for range in projection_ranges(n, window) {
+                assert!(range.len() <= window);
+                assert!(range.len().is_multiple_of(ORDERED_ROWS) || range.len() < ORDERED_ROWS);
+                for first in range.clone().step_by(ORDERED_ROWS) {
+                    tiles.push(first..(first + ORDERED_ROWS).min(range.end));
+                }
             }
+            assert_eq!(tiles, original);
         }
-        assert_eq!(tiles, original);
     }
 }
 
@@ -703,10 +705,11 @@ impl DeepSeek41<'_> {
                         .map_or(0., |e| e.strength(layer, Output::Attention));
                     let window = ORDERED_ROWS;
                     #[cfg(feature = "cuda")]
-                    let window = if model.gpu.k_tensor_prefill
-                        && model.gpu.supports_projection_batch(layer, 512)
-                    {
-                        512
+                    let window = if model.gpu.k_tensor_prefill {
+                        [1024, 512]
+                            .into_iter()
+                            .find(|&size| model.gpu.supports_projection_batch(layer, size))
+                            .unwrap_or(window)
                     } else {
                         window
                     };
