@@ -1084,6 +1084,32 @@ struct Session {
     attention_rows: [usize; 2],
     pos: u32,
 }
+// MTP and the recurrent state consume only real tokens. The CUDA projection
+// kernels still need a full final tile, including space for its KV writes.
+fn projection_rows(width: usize) -> usize {
+    if cfg!(feature = "cuda") && width >= 96 {
+        width.next_multiple_of(256)
+    } else {
+        width
+    }
+}
+
+fn prompt_chunk(tokens: usize, capacity: usize, remaining: usize) -> usize {
+    let n = tokens.min(capacity);
+    let rows = projection_rows(n);
+    if n % 256 >= 96 && rows > n && rows <= capacity.min(remaining) {
+        n
+    } else if n >= 256 {
+        n / 256 * 256
+    } else if n >= 32 {
+        32
+    } else if n >= 16 {
+        16
+    } else {
+        4
+    }
+}
+
 // Reuse staging headroom only after the model has its original expert budget.
 fn prefill_width(free: usize, row: usize, context: usize) -> (usize, usize) {
     // The router, feed and mixer reuse a tile of 256 full rows. Only
@@ -1239,19 +1265,20 @@ impl Session {
     }
     fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
+        let rows = projection_rows(width);
         if !(matches!(width, 4 | 16 | 32)
-            || ((256..=16384).contains(&width) && width.is_multiple_of(256))
+            || ((256..=16384).contains(&rows) && rows.is_multiple_of(256))
             || (width >= 2 && width <= self.model.depth + 1))
-            || width > self.token.1 / 4
-            || self.pos as usize + width > self.model.context
+            || rows > self.token.1 / 4
+            || self.pos as usize + rows > self.model.context
             || ids.iter().any(|&v| v >= 262144)
         {
             return Err("invalid NC prompt batch".into());
         }
-        self.token.put(
-            0,
-            &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
-        )?;
+        let mut bytes = Vec::with_capacity(rows * 4);
+        bytes.extend(ids.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.resize(rows * 4, 0);
+        self.token.put(0, &bytes)?;
         self.run_batch(width, false, cancelled)
     }
     fn run_batch(
@@ -1322,12 +1349,12 @@ impl Session {
                 self.model.embedding,
                 self.token.0,
                 self.streams.0,
-                width as u32,
+                projection_rows(width) as u32,
                 self.model.embed8,
             ))?;
             for stage in &self.model.stages {
                 // A wide tile lasts several seconds. Stop queuing layers on disconnect.
-                if width >= 256 && cancelled() {
+                if projection_rows(width) >= 256 && cancelled() {
                     return Err("cancelled".into());
                 }
                 ok(nc_prompt_stage(
@@ -1359,39 +1386,33 @@ impl Session {
         predict: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
-        // Share expert grouping and weight expansion across all complete
-        // 256-token tiles, even when the prompt is just short of a power of two.
-        for width in (1..=(self.token.1 / 4 / 256))
-            .rev()
-            .map(|n| n * 256)
-            .chain([32, 16, 4])
-        {
-            if width > self.token.1 / 4 {
-                continue;
+        while ids.len() >= 4 {
+            let width = prompt_chunk(
+                ids.len(),
+                self.token.1 / 4,
+                self.model.context.saturating_sub(self.pos as usize),
+            );
+            if cancelled() {
+                return Err("cancelled".into());
             }
-            while ids.len() >= width {
-                if cancelled() {
-                    return Err("cancelled".into());
-                }
-                self.prompt_batch(&ids[..width], &cancelled)?;
-                ids = &ids[width..];
-                if predict && ids.is_empty() {
-                    // The batch already updated the recurrent and MTP state. Project
-                    // the last residual directly instead of splitting off a token.
-                    let m = &self.model;
-                    return ok(unsafe {
-                        nc_finish(
-                            m.read,
-                            m.norm,
-                            m.head,
-                            m.head_q8,
-                            null_mut(),
-                            self.scratch.0,
-                            self.streams.0.byte_add((width - 1) * 9216 * 4),
-                            self.token.0,
-                        )
-                    });
-                }
+            self.prompt_batch(&ids[..width], &cancelled)?;
+            ids = &ids[width..];
+            if predict && ids.is_empty() {
+                // The batch already updated the recurrent and MTP state. Project
+                // the last residual directly instead of splitting off a token.
+                let m = &self.model;
+                return ok(unsafe {
+                    nc_finish(
+                        m.read,
+                        m.norm,
+                        m.head,
+                        m.head_q8,
+                        null_mut(),
+                        self.scratch.0,
+                        self.streams.0.byte_add((width - 1) * 9216 * 4),
+                        self.token.0,
+                    )
+                });
             }
         }
         for (i, id) in ids.iter().enumerate() {
@@ -1844,6 +1865,26 @@ mod tests {
             }
         }
         u
+    }
+
+    #[test]
+    fn prompt_tiles_respect_scratch_and_context() {
+        let choose = |n| prompt_chunk(n, 4096, 8192);
+        assert_eq!(choose(8191), 4096);
+        assert_eq!(choose(4096), 4096);
+        assert_eq!(choose(257), 256);
+        assert_eq!(choose(32), 32);
+        assert_eq!(choose(15), 4);
+        assert_eq!(prompt_chunk(511, 4096, 511), 256);
+        assert_eq!(prompt_chunk(125, 32, 8192), 32);
+        if cfg!(feature = "cuda") {
+            assert_eq!(choose(4091), 4091);
+            assert_eq!(projection_rows(4091), 4096);
+            assert_eq!(choose(125), 125);
+        } else {
+            assert_eq!(choose(4091), 3840);
+            assert_eq!(choose(125), 32);
+        }
     }
 
     #[test]

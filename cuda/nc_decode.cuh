@@ -119,7 +119,7 @@ __device__ void delta(const float* state,float* next,const float* q,const float*
 }
 // During verification each prefix state is also the next step's input.
 // Write it directly to the rollback slot, and the last one to the live state.
-template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc::B* k,const nc::B* v,History* h) {
+template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc::B* k,const nc::B* v,History* h,int valid) {
     int i=blockIdx.x*256+threadIdx.x;
     if constexpr(Batch>=32){
         // Only the final three raw activations survive a prompt convolution.
@@ -129,7 +129,7 @@ template<int Batch> __global__ void conv_scan(Scratch* s,const nc::B* q,const nc
         auto w=(i<3072?q:i<12288?k:v)+4*d;
         float a=tail[0],b=tail[1],c=tail[2];
         #pragma unroll 8
-        for(int j=0;j<Batch;j++){
+        for(int j=0;j<valid;j++){
             float& z=x[j*(sizeof(Scratch)/4)];
             float t=z*__bfloat162float(w[3]);
             t+=a*__bfloat162float(w[0]);
@@ -178,7 +178,7 @@ __global__ void delta_factors(Scratch* s,const B* a,const B* bias){
 // channels of a head. Preserve the state update order and lane reduction.
 template<int Batch>
 __global__ void prompt_delta(const Scratch* __restrict__ s,History* __restrict__ h,
-                             float* __restrict__ attention){
+                             float* __restrict__ attention,int valid){
     int channel=blockIdx.x*4+threadIdx.x/32,head=channel/64,lane=threadIdx.x%32;
     float state[4];
     for(int i=0;i<4;i++)state[i]=h->state[channel*128+i*32+lane];
@@ -189,7 +189,7 @@ __global__ void prompt_delta(const Scratch* __restrict__ s,History* __restrict__
 #else
     #pragma unroll 1
 #endif
-    for(int j=0;j<Batch;j++){
+    for(int j=0;j<valid;j++){
         const auto& f=s[j].factors[head];
         for(int i=0;i<4;i++)state[i]*=f.forget;
         #pragma unroll
@@ -209,6 +209,10 @@ __global__ void prompt_delta(const Scratch* __restrict__ s,History* __restrict__
         float result=warp_all(dot)*f.query;
         float gate=s[j].gate[channel];
         if(!lane)attention[j*(sizeof(Scratch)/4)+channel]=result*gate*sigmoid(gate);
+    }
+    // Padded lanes participate in the output projection, never in history.
+    if constexpr(Batch==256){
+        for(int j=valid+lane;j<Batch;j+=32)attention[j*(sizeof(Scratch)/4)+channel]=0;
     }
     for(int i=0;i<4;i++)h->state[channel*128+i*32+lane]=state[i];
 }
@@ -1776,7 +1780,7 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
-                         float* streams,float* memory,unsigned pos,nc::Scratch* pages=nullptr) {
+                         float* streams,float* memory,unsigned pos,nc::Scratch* pages=nullptr,int valid=Batch) {
     using namespace nc;
     if constexpr(Batch==1) m->residual.input(streams,s->x);
     else read_streams<<<Batch,256>>>(streams,m->residual.read,m->residual.scale,s->x);
@@ -1821,10 +1825,10 @@ template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scra
             batch_mv<Batch,72,3072,true>(m->beta,s->x,s->beta);
             batch_mv<Batch,24,3072,true>(m->decay,s->x,s->decay);
         }
-        conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h);
+        conv_scan<Batch><<<66,256>>>(s,m->cq,m->ck,m->cv,h,valid);
         if constexpr(Batch>=32){
             delta_factors<<<dim3(24,Batch),128>>>(s,m->a,m->bias);
-            prompt_delta<Batch><<<384,128>>>(s,h,s->attention);
+            prompt_delta<Batch><<<384,128>>>(s,h,s->attention,valid);
         }
         else delta_scan<Batch><<<384,128>>>(s,m->a,m->bias,h);
         group_norm<<<dim3(24,Batch),32>>>(s->attention,m->norm);
@@ -1993,8 +1997,12 @@ extern "C" int nc_down_counter(unsigned long long* value,int enabled) {
     trace_down=enabled!=0;
     return cudaMemcpyFromSymbol(value,skipped_down,sizeof(*value));
 }
-template<int Stride,bool Compact,bool Trace=false>
+template<int Stride,bool Compact,bool Trace=false,int Columns=1>
 __global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
+    // Two columns per warp let GB10 schedule more blocks while waiting
+    // for sparse loads. Keep the same 32 partial sums and reduction order.
+    static_assert(Columns==1 || Columns==2);
+    constexpr int warps=32/Columns;
     Fp4Unpack fp4;
     unsigned index=blockIdx.y;
     int t=index/10,slot=index%10;
@@ -2005,48 +2013,61 @@ __global__ void sparse_down(const unsigned char* bank,const int* ids,const float
     __shared__ unsigned scales[Compact?2048:1];
     if constexpr(Compact){
         unsigned r=threadIdx.x%128;
-        for(unsigned tile=threadIdx.x/128;tile<16;tile+=8)
+        for(unsigned tile=threadIdx.x/128;tile<16;tile+=warps/4)
             scales[tile*128+r/4+(r%4)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*128+r];
         __syncthreads();
     }
     auto s=w+Payload/4;
     auto a=(const float2*)(x+t*Stride+slot*4096);
-    float acc[4]={};
-    // All lanes in the warp need the same activation pair. Fetch all
-    // 64 pairs before the loop, then visit only set bits, in dot order.
-    float2 lo=a[lane*32+col],hi=a[(lane+32)*32+col];
-    unsigned masks[]={(unsigned)__ballot_sync(NC_MASK,lo.x!=0 || lo.y!=0),
-                      (unsigned)__ballot_sync(NC_MASK,hi.x!=0 || hi.y!=0)};
-    if constexpr(Trace){
-        if(!blockIdx.x && !lane)
-            atomicAdd(&skipped_down,768ull*(64-__popc(masks[0])-__popc(masks[1])));
-    }
+    float2 low[Columns],high[Columns];
     #pragma unroll
-    for(int half=0;half<2;half++){
-      float2 source=half?hi:lo;
-      for(unsigned mask=masks[half];mask;mask&=mask-1){
-        unsigned j=__ffs(mask)-1;
-        unsigned i=(half*32+j)*32+col;
-        float2 v={__shfl_sync(NC_MASK,source.x,j),__shfl_sync(NC_MASK,source.y,j)};
-        unsigned pair=w[i*192],sc=Compact?0:s[i/16*192];
-        #pragma unroll
-        for(int k=0;k<4;k++){
-            auto p=fp4.decode(pair>>(8*k));
-            unsigned e=(sc>>(8*k))&255;
-            if constexpr(Compact){
-                unsigned code=scales[i/128*128+k*32+lane];
-                e=(code>>24)+((code>>(i/16%8*3))&7);
-            }
-            acc[k]=fmaf(fmaf(p.y,v.y,__fmul_rn(p.x,v.x)),__uint_as_float(e?e<<23:0x00400000u),acc[k]);
+    for(int part=0;part<Columns;part++){
+        unsigned c=col+part*warps;
+        low[part]=a[lane*32+c];
+        high[part]=a[(lane+32)*32+c];
+    }
+    float partial[Columns][4]={};
+    #pragma unroll
+    for(int part=0;part<Columns;part++){
+        unsigned c=col+part*warps;
+        float2 lo=low[part],hi=high[part];
+        auto acc=partial[part];
+        unsigned masks[]={(unsigned)__ballot_sync(NC_MASK,lo.x!=0 || lo.y!=0),
+                          (unsigned)__ballot_sync(NC_MASK,hi.x!=0 || hi.y!=0)};
+        if constexpr(Trace){
+            if(!blockIdx.x && !lane)
+                atomicAdd(&skipped_down,768ull*(64-__popc(masks[0])-__popc(masks[1])));
         }
-      }
+        #pragma unroll
+        for(int half=0;half<2;half++){
+          float2 source=half?hi:lo;
+          for(unsigned mask=masks[half];mask;mask&=mask-1){
+            unsigned j=__ffs(mask)-1;
+            unsigned i=(half*32+j)*32+c;
+            float2 v={__shfl_sync(NC_MASK,source.x,j),__shfl_sync(NC_MASK,source.y,j)};
+            unsigned pair=w[i*192],sc=Compact?0:s[i/16*192];
+            #pragma unroll
+            for(int k=0;k<4;k++){
+                auto p=fp4.decode(pair>>(8*k));
+                unsigned e=(sc>>(8*k))&255;
+                if constexpr(Compact){
+                    unsigned code=scales[i/128*128+k*32+lane];
+                    e=(code>>24)+((code>>(i/16%8*3))&7);
+                }
+                acc[k]=fmaf(fmaf(p.y,v.y,__fmul_rn(p.x,v.x)),__uint_as_float(e?e<<23:0x00400000u),acc[k]);
+            }
+          }
+        }
     }
     __shared__ float tmp[128][33];
-    for(int k=0;k<4;k++)tmp[lane*4+k][col]=acc[k];
+    #pragma unroll
+    for(int part=0;part<Columns;part++)
+        for(int k=0;k<4;k++)tmp[lane*4+k][col+part*warps]=partial[part][k];
     __syncthreads();
-    for(int k=0;k<4;k++){
-        float sum=warp_sum(tmp[col*4+k][lane]);
-        if(!lane)y[t*Stride+slot*768+blockIdx.x*128+col*4+k]=sum;
+    for(int k=0;k<4*Columns;k++){
+        unsigned out=col*(4*Columns)+k;
+        float sum=warp_sum(tmp[out][lane]);
+        if(!lane)y[t*Stride+slot*768+blockIdx.x*128+out]=sum;
     }
 }
 #ifdef __HIP__
@@ -2100,7 +2121,13 @@ void expert_project(dim3 grid,cudaStream_t stream,const unsigned char* bank,bool
         if(trace_down) {
             if(compact) sparse_down<Stride,true,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
             else sparse_down<Stride,false,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
-        } else if(compact) sparse_down<Stride,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
+        } else if(compact) {
+#ifdef __HIP__
+            sparse_down<Stride,true><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
+#else
+            sparse_down<Stride,true,false,2><<<dim3(6,grid.y),512,0,stream>>>(bank,ids,input,output);
+#endif
+        }
         else sparse_down<Stride,false><<<dim3(6,grid.y),1024,0,stream>>>(bank,ids,input,output);
         return;
     }
@@ -2908,7 +2935,11 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     using namespace nc;
     constexpr int step=sizeof(Scratch)/4;
     constexpr int tile=256;
-    if(width<tile || width>(Split?16384:4096) || width%tile)return cudaErrorInvalidValue;
+    // Only the last tile can be partial. Causal attention can overwrite
+    // unused future KV rows, but GDP must stop at the logical prompt end.
+    const int actual=width;
+    width=(width+tile-1)/tile*tile;
+    if(width<tile || width>(Split?16384:4096))return cudaErrorInvalidValue;
     auto rows=[&](){
         if constexpr(Split)return reinterpret_cast<ExpertRow*>(s+expert_offset(width));
         else return s;
@@ -3009,7 +3040,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     }
     // Finish the mixer before its scratch pages become feed weights.
     if(m)for(int i=0;i<width;i+=tile)
-        if(int err=mixer<tile>(m,e,window(i),r+i*9216,memory,pos+i,s))return err;
+        if(int err=mixer<tile>(m,e,window(i),r+i*9216,memory,pos+i,s,min(tile,actual-i)))return err;
     auto project_up=[&](Scratch* w){
 #ifdef __HIP__
         observe<768>(w->narrow,f->gram_up);
@@ -3042,7 +3073,7 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
                                 nc::Scratch* s,float* r,float* memory,unsigned pos,unsigned width) {
     if(width>2048 && width<=16384)return wide_stage<true>(m,f,e,s,r,memory,pos,width);
-    if(width>=256 && width<=2048)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
+    if(width>=96 && width<=2048)return wide_stage<false>(m,f,e,s,r,memory,pos,width);
     switch(width) {
     case 2: return prompt_stage<2>(m,f,e,s,r,memory,pos);
     case 5: return prompt_stage<5>(m,f,e,s,r,memory,pos);

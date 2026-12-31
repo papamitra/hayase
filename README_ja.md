@@ -95,7 +95,7 @@ wire_api = "responses"
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ2_XXS) | 32K | 1,021.38 tok/s | 35.21 tok/s | [0.0667 nats](https://huggingface.co/datasets/anoane/anemone-ds41f1214-golden) |
 | R9700・DeepSeek V4.1 Flash 1214 (UD-IQ1_S) | 32K | 1,171.70 tok/s | 50.21 tok/s | 0.1545 nats |
 | R9700・Mistral 5 Nano | 32K | 2,096.50 tok/s | 89.10 tok/s | 0.004552 nats[^nc-kl] |
-| GB10・Mistral 5 Nano | 32K | 1,311.92 tok/s | 69.82 tok/s | — |
+| GB10・Mistral 5 Nano | 32K | 1,680.46 tok/s | 70.91 tok/s | — |
 | GB10・Muse-Glimmer 1.5 30B (NVFP4) | 32K | 1,050.9 tok/s | 50.63 tok/s | 0.000523 nats |
 
 各モデルと重みの組み合わせごとに、既定の推論設定で測定した。入力処理では先頭部分を再利用せず、生成速度には最初のトークンが届くまでの時間を含めない。KLはモデルごとに比較基準が異なる。

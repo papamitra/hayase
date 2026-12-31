@@ -55,7 +55,7 @@ int main(){
         CHECK(cudaGetLastError());
         switch(op){
         case 0: project<4096,768,Stride,true,true><<<dim3(16,Slots,64),128>>>(bank,s->ids,s->narrow,s->hidden); break;
-        case 1: sparse_down<Stride,true><<<dim3(6,Slots),1024>>>(bank,s->ids,s->hidden,s->parts); break;
+        case 1: sparse_down<Stride,true,false,2><<<dim3(6,Slots),512>>>(bank,s->ids,s->hidden,s->parts); break;
         case 2: nc::four<Width,true><<<4632,128>>>(w,s->x,s->q,{q(3072),q(12288),q(16896),q(18432),q(18504),s}); break;
         case 3: nc::eight<Width,4096,3072><<<1024,128>>>(w,s->x,s->ffn); break;
         case 4: nc::packed_dense<Width,3072,1536><<<768,128>>>(w,s->attention,s->update); break;
