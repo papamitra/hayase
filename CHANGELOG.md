@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.11 (2027-01-01)
+
 - On GB10, Mistral 5 Nano now uses native GPU instructions to unpack MXFP4 weights. Existing model files work unchanged.
 - Mistral 5 Nano on GB10 starts responding sooner when a prompt ends with a large partial batch. Grouping these tokens can change rounding and the generated text. During generation, the GPU also processes two columns of sparse expert weights per warp.
 - On GB10, Mistral 5 Nano can use cuBLASLt for selected BF16 projections during long prompts. The new `nc-cublaslt` build feature is optional.
