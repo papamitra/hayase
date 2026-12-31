@@ -102,11 +102,8 @@ fn main() {
                 .args([
                     "-std=c++17",
                     "-O3",
-                    if source == "muse" {
-                        "-arch=sm_121a"
-                    } else {
-                        "-arch=sm_121"
-                    },
+                    // Enable native E2M1 unpacking on GB10 for both FP4 models.
+                    "-arch=sm_121a",
                     "-Xcompiler=-fPIC",
                     "--default-stream=per-thread",
                     "--lib",

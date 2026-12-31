@@ -4,6 +4,8 @@
 
 ## 未リリース
 
+- GB10版のMistral 5 Nanoでは、GPUの専用命令でMXFP4の重みを展開する。従来の重みファイルをそのまま使える。
+
 - GB10向けのDeepSeek V4.1で、投機デコード中にQ5_KのAttentionと共通expertのQ6_K重みを読み出す回数を減らした。IQ1_Sでは低頻度のexpertを並列に復元する。
 - GB10で設定ファイルの `[gpu]` に `k_tensor_prefill = true` を指定すると、入力処理でAttention、索引、Engram、expertの計算にTensor Coreを使う。Engramのゲート計算もGPUで行う。UD-IQ1_S用の設定では既定で有効。FP16への丸めや加算順の違いで生成結果が変わることがある。
 - GB10向けのDeepSeek V4.1では、`gpu.split_q6_attention = true` と `gpu.compact_q4 = false` を指定すると、Q6_KのAttention重みを4ビットと2ビットに分けて使える。重みの値は変わらない。通常はFlash 1214 UD-IQ1_Sで約2.4 GiBの追加メモリが必要になる。

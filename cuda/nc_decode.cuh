@@ -1945,7 +1945,7 @@ __global__ void shared_sparse_down(const unsigned char* bank,nc::Scratch* s){
     for(unsigned tile=threadIdx.x/128;tile<16;tile+=8)
         scales[tile*128+r/4+(r%4)*32]=reinterpret_cast<const unsigned*>(base+Payload)[tile*768+blockIdx.x*128+r];
     __syncthreads();
-    Fp4Table fp;
+    Fp4Unpack fp;
     float acc[Batch][4]={};
     for(int half=0;half<2;half++){
         float2 src[Batch]={};
@@ -1995,7 +1995,7 @@ extern "C" int nc_down_counter(unsigned long long* value,int enabled) {
 }
 template<int Stride,bool Compact,bool Trace=false>
 __global__ void sparse_down(const unsigned char* bank,const int* ids,const float* x,float* y) {
-    Fp4Table fp4;
+    Fp4Unpack fp4;
     unsigned index=blockIdx.y;
     int t=index/10,slot=index%10;
     unsigned lane=threadIdx.x%32, col=threadIdx.x/32;
@@ -2371,7 +2371,7 @@ template<class Row> __global__ void group_routes(nc::Scratch* s,Row* rows,int co
 // Keep lane pairing, FMA order and warp reduction identical to project().
 template<bool Compact,class Row>
 __global__ void grouped_input(const unsigned char* bank,nc::Scratch* s,Row* rows,int count) {
-    Fp4Table fp4;
+    Fp4Unpack fp4;
     const unsigned* table=s->idx_rank+count;
     if(blockIdx.y>=*table)return;
     unsigned desc=table[1+blockIdx.y], len=1+((desc>>9)&15);

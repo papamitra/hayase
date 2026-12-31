@@ -134,15 +134,17 @@ struct Fp4Perm {
     }
 };
 #else
-// The low byte of every E2M1 magnitude in binary16 is zero.
-// Look up both high bytes, interleave zeros and restore the signs.
+// sm_121a converts the packed byte directly, including signed zero.
 struct Fp4Perm {
     __device__ __forceinline__ float2 decode(unsigned pair) const {
-        unsigned hi=__byte_perm(0x3e3c3800u,0x46444240u,pair&0x77u);
-        unsigned bits=__byte_perm(hi,0,0x1404u)|((pair&8u)<<12)|((pair&128u)<<24);
-        return __half22float2(__halves2half2(__ushort_as_half(bits),__ushort_as_half(bits>>16)));
+        return fp4_pair(pair);
     }
 };
+#endif
+#ifdef __HIP__
+using Fp4Unpack = Fp4Table;
+#else
+using Fp4Unpack = Fp4Perm;
 #endif
 // Exercise each packed byte in every lane, including both signs of zero.
 __global__ void check_fp4_table(unsigned* result) {
@@ -179,7 +181,7 @@ __global__ void project(const unsigned char* bank, const int* ids, const float* 
     const unsigned char* matrix = expert_matrix<Runtime>(bank,ids[slot],Compact?CompactBytes:RawBytes);
     const unsigned char* scale = matrix + Rows*(Cols/2) + row*(Cols/(Compact?64:32));
     if constexpr (Cols == 4096) x += slot*Cols;
-    Fp4Table table;
+    Fp4Unpack table;
     float sum = 0;
     // Issue the next weight and scale loads before decoding the current
     // group. Keep the working set small enough to retain SM occupancy.
