@@ -94,8 +94,10 @@ fn main() {
             println!("cargo:rerun-if-changed=cuda/muse_draft.cuh");
             println!("cargo:rerun-if-changed=cuda/muse_vision.cuh");
         }
+        let nc_blas = source == "nemochonk" && env::var_os("CARGO_FEATURE_NC_CUBLASLT").is_some();
         if source == "nemochonk" {
             println!("cargo:rerun-if-changed=cuda/nc_decode.cuh");
+            println!("cargo:rerun-if-changed=cuda/nc_blas.cuh");
         }
         assert!(
             Command::new(cuda.join("bin/nvcc"))
@@ -109,6 +111,7 @@ fn main() {
                     "--lib",
                     &format!("cuda/{source}.cu"),
                 ])
+                .args(nc_blas.then_some("-DNC_BLAS"))
                 .args(env::var_os("CARGO_FEATURE_NC_SERVER").map(|_| "-DNC_SERVER"))
                 .arg("-o")
                 .arg(out.join(format!("lib{archive}.a")))
@@ -122,6 +125,9 @@ fn main() {
             cuda.join("lib64").display()
         );
         println!("cargo:rustc-link-lib=static={archive}");
+        if nc_blas {
+            println!("cargo:rustc-link-lib=cublasLt");
+        }
         if source == "muse" {
             println!("cargo:rustc-link-lib=cublas");
         }

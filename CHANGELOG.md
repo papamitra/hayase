@@ -6,6 +6,7 @@
 
 - On GB10, Mistral 5 Nano now uses native GPU instructions to unpack MXFP4 weights. Existing model files work unchanged.
 - Mistral 5 Nano on GB10 starts responding sooner when a prompt ends with a large partial batch. Grouping these tokens can change rounding and the generated text. During generation, the GPU also processes two columns of sparse expert weights per warp.
+- On GB10, Mistral 5 Nano can use cuBLASLt for selected BF16 projections during long prompts. The new `nc-cublaslt` build feature is optional.
 
 - On GB10, DeepSeek V4.1 shares more input data across Q5_K attention rows and reuses Q6_K shared expert weights during speculative verification. It also restores infrequently used IQ1_S experts in parallel.
 - On GB10, set `gpu.k_tensor_prefill = true` to use Tensor Cores for attention, indexing, Engram and experts during DeepSeek V4.1 prefill. Engram gates also run on the GPU. The UD-IQ1_S preset enables this by default. FP16 rounding and changes in accumulation order can affect the output.

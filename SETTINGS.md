@@ -19,6 +19,8 @@ GB10 enables two optimizations by default. Both can affect the generated text. T
 | Prefill uses Tensor Cores for some BF16 matrix multiplications. | `export HAYASE_NC_TENSOR_PREFILL=0` |
 | Decode uses lower-bit copies of selected weights. Disabling these copies saves about 2.1 GiB of memory. | `export HAYASE_NC_LOW_BIT_DECODE=0` |
 
+To try cuBLASLt for long prompts, replace `--features nc-server` with `--features nc-cublaslt` in the GB10 launch command. This build requires CUDA 13 with cuBLASLt. Hayase uses it for selected BF16 projections in batches over 2,048 tokens. If Tensor Core prefill is disabled or the required algorithms are unavailable, Hayase uses the original kernels. Rounding can vary with the library version.
+
 ### Chat API on both GPUs
 
 Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.

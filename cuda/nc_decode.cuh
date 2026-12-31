@@ -1,3 +1,6 @@
+#ifdef NC_BLAS
+#include <cublasLt.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 // Single sequence. Up to 2048 keys the sparse indexer selects the entire prefix.
@@ -1474,6 +1477,11 @@ bool tensor_prefill(){
     }();
     return enabled;
 }
+#ifdef NC_BLAS
+#include "nc_blas.cuh"
+#else
+using ProjectionTarget=Scratch*;
+#endif
 // A lane reads four consecutive pairs, one for each 8-row panel of a
 // 32-row tile. Use the same layout for the BF16 weights and rounded inputs.
 template<int K> __device__ int tensor_offset(int row,int k){
@@ -1493,7 +1501,7 @@ __device__ __forceinline__ void mma_bf16(float* o,const unsigned a[2],const unsi
 }
 #endif
 template<int N,int K=3072,bool Centered=false,bool Eleven=false,bool Q4=false,bool Q8=false>
-__global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigned char* offsets=nullptr,bool tc=false){
+__global__ void expand_projection(const unsigned* w,ProjectionTarget pages,const unsigned char* offsets=nullptr,bool tc=false){
     constexpr int rows=page_rows<K>;
     static_assert(N%rows==0 && rows*K/2<=262144);
     int row=blockIdx.x, j=blockIdx.y*(blockDim.x/32)+threadIdx.x/32, lane=threadIdx.x%32;
@@ -1519,6 +1527,14 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
         for(int k=0;k<8;k++)v[k]=uncenter(v[k],off,k);
     }
     if(tc){
+#ifdef NC_BLAS
+        static_assert(rows*K*sizeof(B)<=dense::page);
+        if(pages.linear){
+            auto out=reinterpret_cast<unsigned short*>(pages.linear)+row*K;
+            for(int i=0;i<8;i++)out[j*256+lane+i*32]=__float_as_uint(v[i])>>16;
+            return;
+        }
+#endif
         auto out=reinterpret_cast<unsigned short*>(pages[row/rows].logits);
         #pragma unroll
         for(int i=0;i<8;i++){
@@ -1535,9 +1551,16 @@ __global__ void expand_projection(const unsigned* w,Scratch* pages,const unsigne
     #pragma unroll
     for(int u=0;u<4;u++)out[u*128]=(__float_as_uint(v[2*u])>>16)|(__float_as_uint(v[2*u+1])&0xffff0000u);
 }
-__global__ void stage_input(const float* x,Scratch* pages,bool tc=false){
+__global__ void stage_input(const float* x,ProjectionTarget pages,bool tc=false){
     if(tc){
         int t=blockIdx.x*4,j=blockIdx.y,k=threadIdx.x;
+#ifdef NC_BLAS
+        if(pages.linear){
+            for(int q=0;q<4;q++)
+                pages.linear[(t+q)*gridDim.y*256+j*256+k]=__float2bfloat16(x[(t+q)*(sizeof(Scratch)/4)+j*256+k]);
+            return;
+        }
+#endif
         auto out=reinterpret_cast<B*>(pages[j/4].logits);
         #pragma unroll
         for(int q=0;q<4;q++){
@@ -1694,6 +1717,13 @@ __global__ void mma_vec(const Scratch* w,const Scratch*x,float*y){
 template<int N,int K=3072,bool Sigmoid=false>
 void wide_projection(const Scratch* pages,const Scratch* inputs,float* y){
     if(tensor_prefill()){
+#ifdef NC_BLAS
+        if(auto ctx=dense::current){
+            if(!ctx->run(N,K,pages,inputs,y))ctx->failed=true;
+            else if constexpr(Sigmoid)dense::apply_sigmoid<<<N,256>>>(y,N);
+            return;
+        }
+#endif
         mma_vec<N,K,Sigmoid,64><<<dim3(N/32,1),128>>>(pages,inputs,y);
         return;
     }
@@ -2940,6 +2970,10 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
     const int actual=width;
     width=(width+tile-1)/tile*tile;
     if(width<tile || width>(Split?16384:4096))return cudaErrorInvalidValue;
+#ifdef NC_BLAS
+    static_assert(expert_offset(8192)>=512);
+    dense::Window projections(s,Split);
+#endif
     auto rows=[&](){
         if constexpr(Split)return reinterpret_cast<ExpertRow*>(s+expert_offset(width));
         else return s;
@@ -3068,6 +3102,9 @@ int wide_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
             if(int err=feed<tile>(f,e,window(i),r+i*9216,s))return err;
         }
     }
+#ifdef NC_BLAS
+    if(projections.failed)return cudaErrorUnknown;
+#endif
     return cudaGetLastError();
 }
 extern "C" int nc_prompt_stage(const nc::Mixer* m,const nc::Feed* f,const nc::Edit* e,
