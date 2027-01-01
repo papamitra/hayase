@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- The DeepSeek server no longer rejects queued requests after 30 seconds. A full queue still returns HTTP 429. During streaming, it sends SSE comments as prompt processing advances and after 10 seconds without an event.
 - Added optional per-request metrics for queue time, processing time, KV cache reuse and outcomes. Logging is off by default.
 - DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
 

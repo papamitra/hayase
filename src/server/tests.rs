@@ -386,6 +386,7 @@ async fn responses_history_and_events() {
         job.admit.send(()).unwrap();
         for part in [
             Part::Started,
+            Part::PrefillProgress,
             Part::Text("reasoning_content", "brief".into()),
             Part::Text("content", "テスト".into()),
             Part::Done {
@@ -401,6 +402,7 @@ async fn responses_history_and_events() {
         let response = read(socket).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body.contains(": prefill"), stream);
         let v: Value = if stream {
             let events: Vec<Value> = body
                 .lines()
@@ -520,4 +522,54 @@ async fn named_tool_response() {
     job.admit.send(()).unwrap();
     job.tx.send(Part::Invalid("end")).await.unwrap();
     assert!(read(s).await.starts_with("HTTP/1.1 400"));
+}
+
+#[tokio::test]
+async fn prefill_comments_do_not_change_completion() {
+    let (addr, mut rx) = start().await;
+    for stream in [false, true] {
+        let s = send(addr, "test", stream).await;
+        let job = next(&mut rx).await;
+        job.admit.send(()).unwrap();
+        for part in [
+            Part::Started,
+            Part::PrefillProgress,
+            Part::Text("content", "ok".into()),
+            Part::Done {
+                reason: "stop",
+                calls: vec![],
+                counts: json!({}),
+            },
+        ] {
+            job.tx.send(part).await.unwrap();
+        }
+        let response = read(s).await;
+        assert_eq!(response.contains(": prefill"), stream);
+        assert!(response.contains(r#""content":"ok""#));
+        assert_eq!(response.contains("data: [DONE]"), stream);
+    }
+}
+
+#[tokio::test]
+#[ignore = "wall-clock check of queue and SSE deadlines"]
+async fn long_queue_and_idle_stream() {
+    let (addr, mut rx) = start().await;
+    let s = send(addr, "test", true).await;
+    let job = next(&mut rx).await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    job.admit.send(()).unwrap();
+    job.tx.send(Part::Started).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    job.tx
+        .send(Part::Done {
+            reason: "stop",
+            calls: vec![],
+            counts: json!({}),
+        })
+        .await
+        .unwrap();
+    let response = read(s).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains(": keep-alive"));
+    assert!(response.contains("data: [DONE]"));
 }

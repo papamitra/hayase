@@ -44,6 +44,8 @@ pub enum Event<'a> {
         reused: usize,
     },
     #[serde(skip)]
+    PrefillProgress,
+    #[serde(skip)]
     Progress {
         tokens: usize,
     },

@@ -64,7 +64,7 @@ pub async fn serve(req: Request, next: Next) -> Response {
         for kind in ["response.created","response.in_progress"]{
             let mut v=output.initial(kind);
             output.number(&mut v);
-            yield v;
+            yield Some(v);
         }
         let mut buf=Vec::new();
         let mut failure=Some("Backend stream ended early");
@@ -72,6 +72,10 @@ pub async fn serve(req: Request, next: Next) -> Response {
             for line in frame.split_inclusive(|b|*b==b'\n'){
                 buf.extend_from_slice(line);
                 if !line.ends_with(b"\n"){continue}
+                if buf.trim_ascii()==b": prefill" && input.stream {
+                    // Transport comments do not consume a response sequence number.
+                    yield None;
+                }
                 if let Some(data)=buf.strip_prefix(b"data:"){
                     let data=data.trim_ascii();
                     if data==b"[DONE]"{failure=None;break 'stream}
@@ -79,27 +83,35 @@ pub async fn serve(req: Request, next: Next) -> Response {
                     let batch=match output.chunk(value){Ok(batch)=>batch,Err(message)=>{failure=Some(message);break 'stream}};
                     for mut v in batch{
                         output.number(&mut v);
-                        yield v;
+                        yield Some(v);
                     }
                 }
                 buf.clear();
             }
         }
-        for v in output.finish(failure){yield v;}
+        for v in output.finish(failure){yield Some(v);}
     };
     if input.stream {
         return Sse::new(events.map(|v| {
+            let Some(v) = v else {
+                return Ok(Event::default().comment("prefill"));
+            };
             Ok::<_, Infallible>(
                 Event::default()
                     .event(v["type"].as_str().unwrap())
                     .data(v.to_string()),
             )
         }))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(
+            KeepAlive::default()
+                .interval(std::time::Duration::from_secs(10))
+                .text("keep-alive"),
+        )
         .into_response();
     }
     tokio::pin!(events);
-    while let Some(mut v) = events.next().await {
+    while let Some(event) = events.next().await {
+        let Some(mut v) = event else { continue };
         match v["type"].as_str() {
             Some("response.completed" | "response.incomplete") => {
                 return Json(v["response"].take()).into_response();

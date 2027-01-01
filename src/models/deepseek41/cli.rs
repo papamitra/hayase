@@ -1856,7 +1856,7 @@ pub(in crate::models) fn run_session(
                 if let Some(worker) = session.as_deref_mut() {
                     worker.send(event);
                     return Ok(worker.stop_requested());
-                } else if !matches!(event, Event::Progress { .. }) {
+                } else if !matches!(event, Event::Progress { .. } | Event::PrefillProgress) {
                     serde_json::to_writer(&mut *output, &event)?;
                     writeln!(output)?;
                     output.flush()?;
@@ -2273,6 +2273,9 @@ fn generate(
                 && engine.prefill_interior(chunk, next.unwrap_or(final_chunk).len())?;
             if !interior {
                 engine.prefill_chunk(chunk, false)?;
+            }
+            if let Some(emit) = stream.as_mut() {
+                emit(&mut output, Event::PrefillProgress)?;
             }
             if (!interior || next.is_none())
                 && let Some(cache) = prefix.as_mut()

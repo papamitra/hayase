@@ -316,17 +316,9 @@ async fn chat_inner(
             _ => error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
         };
     }
-    // Bound queue time only. Tokenization, vision, and prefill can take longer.
-    match tokio::time::timeout(std::time::Duration::from_secs(30), waiting).await {
-        Ok(Ok(())) => (),
-        Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
-        Err(_) => {
-            trace.update(|r, t| {
-                r.end = Some(t);
-                r.result = Some("queue_timeout")
-            });
-            return error(StatusCode::TOO_MANY_REQUESTS, "Queue timeout");
-        }
+    // Capacity bounds the queue. A long prefill ahead of us is not an error.
+    if waiting.await.is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable");
     }
     match rx.recv().await {
         Some(Part::Started) => {}
@@ -361,6 +353,7 @@ async fn chat_inner(
             yield Ok::<_, Infallible>(chunk(&mut base, json!({"role":"assistant"}), None));
             loop {
                 match rx.recv().await {
+                    Some(Part::PrefillProgress) => yield Ok(Event::default().comment("prefill")),
                     Some(Part::Text(key, s)) => yield Ok(chunk(&mut base, json!({(key):s}), None)),
                     Some(Part::Done {reason, mut calls, counts}) => {
                         if !calls.is_empty() {
@@ -390,13 +383,18 @@ async fn chat_inner(
             }
         };
         return Sse::new(events)
-            .keep_alive(KeepAlive::default())
+            .keep_alive(
+                KeepAlive::default()
+                    .interval(std::time::Duration::from_secs(10))
+                    .text("keep-alive"),
+            )
             .into_response();
     }
     let mut text = String::new();
     let mut reasoning = String::new();
     while let Some(part) = rx.recv().await {
         match part {
+            Part::PrefillProgress => continue,
             Part::Text("content", s) => text.push_str(&s),
             Part::Text(_, s) => reasoning.push_str(&s),
             Part::Done {
