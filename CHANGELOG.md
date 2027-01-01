@@ -10,6 +10,7 @@
 - Added optional per-request metrics for queue time, processing time, KV cache reuse and outcomes. Logging is off by default.
 - DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
 - Mistral 5 Nano now accepts inline PNG, JPEG, WebP and GIF images through Chat Completions and the Responses API using the encoder bundled with the official checkpoint. GB10 reserves about 471 MiB more memory to fit 16 images at the encoder’s maximum resolution.
+- Mistral 5 Nano reuses image embeddings and cached prompt state across turns when the same images are sent again. Replacing or reordering images limits reuse to checkpoints before the first changed image.
 
 ## 0.5.11 (2027-01-01)
 

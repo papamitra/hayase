@@ -110,16 +110,17 @@ impl Checkpoints {
         progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
+        let keys = session.cache_ids(ids);
         let live = if history.len() == session.pos as usize
             && history.len() < ids.len()
-            && ids.starts_with(history)
+            && keys.starts_with(history)
         {
             history.len()
         } else {
             0
         };
-        self.switch(session, ids, boundary, live)?;
-        let start = self.rewind(ids, live);
+        self.switch(session, &keys, boundary, live)?;
+        let start = self.rewind(&keys, live);
         if start == 0 {
             session.reset_chat()?;
         } else if start > live {
@@ -142,7 +143,7 @@ impl Checkpoints {
                 end = end.min(boundary);
             }
             session.prompt_until(&ids[pos..end], false, &cancelled)?;
-            self.save(session, &ids[..end])?;
+            self.save(session, &keys[..end])?;
             progress.prefill();
             pos = end;
         }

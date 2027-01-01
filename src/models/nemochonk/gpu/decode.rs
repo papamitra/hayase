@@ -1093,6 +1093,8 @@ struct Session {
     model: Model,
     #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
     vision_shards: Vec<Shard>,
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
+    projected: vision::Projected,
     image_rows: Vec<u32>,
     scratch: Buffer,
     streams: Buffer,
@@ -1274,6 +1276,8 @@ impl Session {
             model,
             #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
             vision_shards: l.shards,
+            #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
+            projected: Default::default(),
             image_rows: Vec::new(),
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,

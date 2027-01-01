@@ -13,8 +13,8 @@ required-features = ["server-bin"]
 [features]
 server-bin = ["dep:futures-util", "dep:axum", "dep:tokio", "dep:async-stream", "serde_json/preserve_order"]
 nc-cublaslt = ["nc-server"]
-nc-server = ["dep:image", "image/webp", "image/gif", "model-nemochonk", "server-bin", "cuda"]
-nc-hip-server = ["dep:image", "image/webp", "image/gif", "model-nemochonk", "server-bin", "dep:libc"]
+nc-server = ["dep:ring", "dep:image", "image/webp", "image/gif", "model-nemochonk", "server-bin", "cuda"]
+nc-hip-server = ["dep:ring", "dep:image", "image/webp", "image/gif", "model-nemochonk", "server-bin", "dep:libc"]
 muse-server = ["model-muse", "cuda", "server-bin", "dep:serde", "dep:minijinja", "dep:minijinja-contrib", "dep:rand", "dep:base64", "dep:image"]
 deepseek-recipe = ["model-deepseek41", "server", "dep:deepseek-recipe", "dep:deepseek-recipe-encoding"]
 server = ["server-bin", "dep:serde", "dep:serde_json", "dep:minijinja", "dep:minijinja-contrib", "dep:base64", "dep:tempfile", "dep:jsonschema"]
@@ -28,6 +28,7 @@ model-nemochonk = ["dep:serde_json", "dep:serde", "dep:base64", "dep:fancy-regex
 model-muse = ["dep:serde_json", "dep:zip"]
 
 [dependencies]
+ring = { version = "0.17", optional = true }
 jsonschema = { version = "0.58", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 zip = { version = "4", default-features = false, optional = true }

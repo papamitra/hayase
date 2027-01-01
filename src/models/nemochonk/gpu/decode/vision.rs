@@ -13,6 +13,7 @@ pub(super) struct Image {
     width: usize,
     height: usize,
     patches: Vec<f32>,
+    digest: [u8; 32],
 }
 fn grid(w: usize, h: usize) -> (usize, usize) {
     let ratio = (w.max(h) as f64 / 1540.).max(1.);
@@ -52,6 +53,10 @@ impl Image {
         let data = STANDARD
             .decode(payload)
             .map_err(|_| "invalid image base64")?;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        hash.update(mime.as_bytes());
+        hash.update(&data);
+        let digest = hash.finish().as_ref().try_into().unwrap();
         let (w, h) = ImageReader::with_format(Cursor::new(&data), kind)
             .into_dimensions()
             .map_err(|_| "invalid image data")?;
@@ -97,6 +102,7 @@ impl Image {
             width,
             height,
             patches,
+            digest,
         })
     }
     pub(super) fn len(&self) -> usize {
@@ -152,7 +158,63 @@ fn load(shards: &[Shard], bank: &mut Vec<u8>, stage: usize) -> Result<()> {
     }
     Ok(())
 }
+// Only the matching leading images still occupy their original GPU rows.
+// Never recycle a tag: older snapshots may outlive the projected rows.
+#[derive(Default)]
+pub(super) struct Projected {
+    slots: Vec<([u8; 32], u32)>,
+    serial: u32,
+    starts: Vec<usize>,
+}
+
+impl Projected {
+    fn retain_common(&mut self, images: &[Image]) -> usize {
+        let keep = self
+            .slots
+            .iter()
+            .zip(images)
+            .take_while(|(slot, image)| slot.0 == image.digest)
+            .count();
+        // Invalidate before writing, including on errors or cancellation.
+        self.slots.truncate(keep);
+        keep
+    }
+
+    fn append(&mut self, image: &Image) -> Result<()> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .filter(|&v| v < 1 << 31)
+            .ok_or("image cache tag space exhausted")?;
+        self.slots.push((image.digest, self.serial | (1 << 31)));
+        Ok(())
+    }
+}
+
 impl Session {
+    // Only snapshot keys see these tags. Keep vocabulary IDs in the model,
+    // sampler, and tool retry path. Tag the first patch even if a checkpoint
+    // falls partway through an image.
+    pub(super) fn cache_ids<'a>(&self, ids: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        if self.image_rows.is_empty() {
+            return std::borrow::Cow::Borrowed(ids);
+        }
+        let mut keys = ids.to_vec();
+        self.tag_images(&mut keys);
+        std::borrow::Cow::Owned(keys)
+    }
+
+    pub(super) fn tag_images(&self, ids: &mut [u32]) {
+        if self.image_rows.is_empty() {
+            return;
+        }
+        for (&pos, &(_, tag)) in self.projected.starts.iter().zip(&self.projected.slots) {
+            if let Some(id) = ids.get_mut(pos) {
+                *id = tag;
+            }
+        }
+    }
+
     pub(super) fn encode_images(
         &mut self,
         images: &[Image],
@@ -166,9 +228,14 @@ impl Session {
         if rows > IMAGE_ROWS || ids.iter().filter(|&&id| id == 10).count() != rows {
             return Err("invalid image rows".into());
         }
-        let mut bank = Vec::with_capacity(BANK);
-        let mut offset = 0;
-        for image in images {
+        let keep = self.projected.retain_common(images);
+        let mut bank = if keep < images.len() {
+            Vec::with_capacity(BANK)
+        } else {
+            Vec::new()
+        };
+        let mut offset = images[..keep].iter().map(Image::len).sum::<usize>();
+        for image in &images[keep..] {
             project(
                 &self.vision_shards,
                 &self.scratch,
@@ -177,7 +244,16 @@ impl Session {
                 &mut bank,
                 &cancelled,
             )?;
+            self.projected.append(image)?;
             offset += image.len();
+        }
+        let mut positions = ids.iter().enumerate().filter(|(_, id)| **id == 10);
+        self.projected.starts.clear();
+        for image in images {
+            self.projected.starts.push(positions.next().unwrap().0);
+            if image.len() > 1 {
+                positions.nth(image.len() - 2);
+            }
         }
         let mut next = 262144;
         self.image_rows = ids
@@ -246,6 +322,41 @@ mod tests {
     }
 
     #[test]
+    fn changed_image_invalidates_projection_suffix() -> Result<()> {
+        let solid = |red| -> Result<Image> {
+            let mut data = Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(28, 56, image::Rgb([red, 0, 0]))
+                .write_to(&mut data, ImageFormat::Png)?;
+            Image::decode(
+                &format!(
+                    "data:image/png;base64,{}",
+                    STANDARD.encode(data.into_inner())
+                ),
+                2,
+            )
+        };
+        let mut cache = Projected::default();
+        let mut images = [solid(255)?, solid(0)?];
+        for img in &images {
+            cache.append(img)?;
+        }
+        let original = cache.slots.clone();
+        images[0] = solid(255)?;
+        assert_eq!(cache.retain_common(&images), 2);
+        images[1] = solid(127)?;
+        assert_eq!(cache.retain_common(&images), 1);
+        // A cancelled projection must not leave a usable tag for the old suffix.
+        images[1] = solid(0)?;
+        assert_eq!(cache.retain_common(&images), 1);
+        cache.append(&images[1])?;
+        assert_eq!(cache.slots[0], original[0]);
+        assert_ne!(cache.slots[1].1, original[1].1);
+        images.swap(0, 1);
+        assert_eq!(cache.retain_common(&images), 0);
+        Ok(())
+    }
+
+    #[test]
     fn inline_images() -> Result<()> {
         assert_eq!(grid(3080, 1540), (55, 28));
         assert_eq!(grid(1, 8192), (1, 55));
@@ -302,6 +413,7 @@ mod tests {
         let root = std::path::PathBuf::from(std::env::var_os("NC_MODEL").unwrap());
         let loader = Loader::open(&root)?;
         let image = Image {
+            digest: [0; 32],
             width: 3,
             height: 2,
             patches: (0..24 * 588)

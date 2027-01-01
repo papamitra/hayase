@@ -748,6 +748,7 @@ dependencies = [
  "minijinja-contrib",
  "rand",
  "rayon",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

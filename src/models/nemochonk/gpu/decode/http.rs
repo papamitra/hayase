@@ -570,6 +570,7 @@ impl Prefix {
         &mut self,
         session: &mut Session,
         ids: &[u32],
+        keys: &[u32],
         mut start: usize,
         document: usize,
         progress: &Progress,
@@ -581,7 +582,7 @@ impl Prefix {
                 end = end.min(document);
             }
             session.prompt_until(&ids[start..end], false, cancelled)?;
-            self.save(&ids[..end])?;
+            self.save(&keys[..end])?;
             progress.prefill();
             if end == document && end % INTERVAL != 0 {
                 self.document = end;
@@ -638,9 +639,10 @@ impl Checkpoints {
         progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
+        let keys = session.cache_ids(ids);
         // Leave at least one token for computing the next distribution.
         let matches = |prefix: &[u32]| {
-            !prefix.is_empty() && prefix.len() < ids.len() && ids.starts_with(prefix)
+            !prefix.is_empty() && prefix.len() < ids.len() && keys.starts_with(prefix)
         };
         let live = if history.len() == session.pos as usize && matches(history) {
             history.len()
@@ -651,9 +653,9 @@ impl Checkpoints {
             .recent
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.matched(ids), i))
+            .map(|(i, p)| (p.matched(&keys), i))
             .max();
-        let system = self.system.as_ref().map_or(0, |p| p.matched(ids));
+        let system = self.system.as_ref().map_or(0, |p| p.matched(&keys));
         let (saved, index) = recent.unwrap_or_default();
         let cache = live.max(system).max(saved);
         if cache == 0 {
@@ -671,7 +673,7 @@ impl Checkpoints {
         if let Some(slot) = &mut self.system {
             let end = boundary.min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], start, 0, progress, &cancelled)?;
+                slot.extend(session, &ids[..end], &keys, start, 0, progress, &cancelled)?;
                 start = end;
             }
         }
@@ -683,6 +685,7 @@ impl Checkpoints {
                 slot.extend(
                     session,
                     &ids[..end],
+                    &keys,
                     start,
                     self.document,
                     progress,
@@ -719,29 +722,24 @@ impl Session {
         let input = job.ids.len();
         let (accepted, proposed) = (self.accepted, self.proposed);
         let prepare = Instant::now();
-        let cache = if job.images.is_empty() {
-            prefix.document = document_boundary(t, &job.ids, job.boundary, history);
-            prefix.prepare(
-                self,
-                &job.ids,
-                job.boundary,
-                history,
-                &job.permit.progress,
-                || job.tx.is_closed(),
-            )?
+        prefix.document = if job.images.is_empty() {
+            document_boundary(t, &job.ids, job.boundary, history)
         } else {
-            // Equal-sized images have identical token IDs. Never reuse their KV
-            // by ID. HIP snapshots also depend on the live KV lineage.
-            #[cfg(feature = "nc-hip-server")]
-            {
-                *prefix = Checkpoints::new(self);
-            }
-            self.reset_chat()?;
             self.encode_images(&job.images, &job.ids, || job.tx.is_closed())?;
-            job.permit.progress.prefill();
-            self.prompt_until(&job.ids, true, || job.tx.is_closed())?;
-            0
+            // A different question after the same images can resume here.
+            job.ids
+                .iter()
+                .rposition(|&id| id == 13)
+                .map_or(0, |i| i + 1)
         };
+        let cache = prefix.prepare(
+            self,
+            &job.ids,
+            job.boundary,
+            history,
+            &job.permit.progress,
+            || job.tx.is_closed(),
+        )?;
         let prefill = prepare.elapsed().as_secs_f64();
         history.clear();
         history.extend_from_slice(&job.ids);
@@ -802,19 +800,14 @@ impl Session {
                 }
                 history.extend_from_slice(&opening);
                 api.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                if job.images.is_empty() {
-                    prefix.prepare(
-                        self,
-                        history,
-                        job.boundary,
-                        &[],
-                        &job.permit.progress,
-                        || job.tx.is_closed(),
-                    )?;
-                } else {
-                    self.reset_chat()?;
-                    self.prompt_until(history, true, || job.tx.is_closed())?;
-                }
+                prefix.prepare(
+                    self,
+                    history,
+                    job.boundary,
+                    &[],
+                    &job.permit.progress,
+                    || job.tx.is_closed(),
+                )?;
                 if !greedy {
                     sampler.start(job.settings, history)?;
                 }
@@ -846,6 +839,7 @@ impl Session {
             }
         }
         history.truncate(self.pos as usize);
+        self.tag_images(history);
         let finished = Instant::now();
         let first = first.unwrap_or(finished);
         let finish = if n == job.limit {
@@ -950,10 +944,7 @@ pub(super) fn serve(
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
             history.clear();
         }
-        if !job.images.is_empty() {
-            history.clear();
-            session.image_rows.clear();
-        }
+        session.image_rows.clear();
     }
     Ok(())
 }
