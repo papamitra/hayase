@@ -21,6 +21,8 @@ unsafe extern "C" {
         epsilon: f32,
         host: *const f32,
         n: u32,
+        pair: crate::packed_gpu::AqlPair,
+        weights: *const c_void,
     ) -> i32;
 }
 
@@ -158,9 +160,21 @@ impl IndexKeys {
         if count == 0 {
             return Ok(true);
         }
-        gpu.launch_index_projection(model, names[2], (512, 128, count), out, k)?;
+        let mut weights = std::ptr::null();
+        if count <= 4 && gpu.pairs.is_some() {
+            // compress_window has already checked that all projections are BF16.
+            let info = model.tensor(names[2])?;
+            let bytes = crate::packed_gpu::matrix_bytes(info, 512, 128)?;
+            let address = gpu.weight_address(model, names[2], 0, bytes, info.row_bytes, false)?;
+            if address.cast::<u16>().is_aligned() {
+                weights = address;
+            }
+        }
+        if weights.is_null() {
+            gpu.launch_index_projection(model, names[2], (512, 128, count), out, k)?;
+        }
         let bank = self.keys.at(first * 128 * if self.half { 2 } else { 4 });
-        gpu.launch("normalize and rotate compressed keys", |_| unsafe {
+        gpu.launch("finish compressed keys", |gpu| unsafe {
             ds_gpu_finish_window(
                 out,
                 k,
@@ -170,6 +184,8 @@ impl IndexKeys {
                 epsilon,
                 phases.as_ptr().cast(),
                 count as u32,
+                gpu.aql_pair(),
+                weights,
             )
         })?;
         gpu.launch("store compressed window", |_| unsafe {
@@ -314,6 +330,106 @@ impl PackedMatvec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires HIP"]
+    fn aql_short_projections_match_ordered_launches() -> io::Result<()> {
+        use crate::packed_gpu::{
+            check, ds_gpu_batched_bf16_matvec, ds_gpu_f32_matvec_batch, ds_gpu_route_pair,
+            ds_gpu_router_topk_batch,
+        };
+
+        let mut gpu = PackedMatvec::new(4, 2 * 5120, 4096)?;
+        gpu.enable_aql_pairs()?;
+        let input = gpu.input.address;
+        let output = gpu.output.address;
+        let choices = gpu.output.at(2 * 384 * 4);
+        let weights = Buffer::new(384 * 5120 * 4)?;
+        let bias = Buffer::new(384 * 4)?;
+        let data: Vec<f32> = (0..384 * 5120)
+            .map(|i| ((i * 89 % 223) as f32 - 111.) * 0.003)
+            .collect();
+        let bf: Vec<u16> = data.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+        gpu.upload_activation(input, &data[..2 * 5120])?;
+        gpu.upload_activation(bias.address, &data[..384])?;
+        for bf16 in [false, true] {
+            if bf16 {
+                gpu.upload_values(weights.address, &bf)?;
+            } else {
+                gpu.upload_activation(weights.address, &data)?;
+            }
+            let mut run = |paired| -> io::Result<Vec<u32>> {
+                gpu.upload_activation(output, &[0.; 792])?;
+                if paired {
+                    check("chained router", unsafe {
+                        ds_gpu_route_pair(
+                            gpu.aql_pair(),
+                            weights.address,
+                            input,
+                            output,
+                            bias.address,
+                            choices,
+                            bf16,
+                        )
+                    })?;
+                } else {
+                    check("ordered projection", unsafe {
+                        if bf16 {
+                            ds_gpu_batched_bf16_matvec(weights.address, input, output, 384, 5120, 2)
+                        } else {
+                            ds_gpu_f32_matvec_batch(weights.address, input, output, 5120, 384, 2)
+                        }
+                    })?;
+                    check("ordered router", unsafe {
+                        ds_gpu_router_topk_batch(output, bias.address, choices, 384, 6, 2)
+                    })?;
+                }
+                let mut result = vec![0u32; 792];
+                gpu.download_bytes(output, result.as_mut_ptr().cast(), 792 * 4)?;
+                Ok(result)
+            };
+            assert_eq!(run(false)?, run(true)?);
+        }
+
+        // Switch geometry while retaining the same per-position counters.
+        let phases: Vec<f32> = [0.6, 0.8].repeat(128);
+        for n in [4u32, 1, 3, 2] {
+            let mut run = |paired: bool| -> io::Result<Vec<u32>> {
+                gpu.upload_activation(input, &data[..2048])?;
+                gpu.upload_activation(output, &[0.; 1024])?;
+                if !paired {
+                    check("ordered key projection", unsafe {
+                        ds_gpu_batched_bf16_matvec(weights.address, input, output, 128, 512, n)
+                    })?;
+                }
+                check("finish keys", unsafe {
+                    ds_gpu_finish_window(
+                        input,
+                        output,
+                        gpu.output.at(512 * 4),
+                        false,
+                        bias.address,
+                        1e-6,
+                        phases.as_ptr(),
+                        n,
+                        gpu.aql_pair(),
+                        if paired {
+                            weights.address
+                        } else {
+                            std::ptr::null()
+                        },
+                    )
+                })?;
+                let mut bits = vec![0u32; 3072];
+                gpu.download_bytes(output, bits.as_mut_ptr().cast(), 1024 * 4)?;
+                gpu.download_bytes(input, bits[1024..].as_mut_ptr().cast(), 2048 * 4)?;
+                Ok(bits)
+            };
+            assert_eq!(run(false)?, run(true)?);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires HIP"]
     fn index_compression_rollback() -> io::Result<()> {

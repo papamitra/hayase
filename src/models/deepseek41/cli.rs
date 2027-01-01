@@ -1457,6 +1457,13 @@ pub(in crate::models) fn run_session(
     if chained_attention_input {
         engine = engine.with_chained_attention_input()?;
     }
+    #[cfg(feature = "hip")]
+    if crate::models::config::use_aql_pairs(
+        Path::new(&path),
+        std::env::var("HAYASE_AQL_PAIRS").ok().as_deref(),
+    ) {
+        engine.gpu.enable_aql_pairs()?;
+    }
     if tiled_attention {
         engine.gpu.enable_tiled_attention();
     }

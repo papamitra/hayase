@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- On R9700, DeepSeek V4.1 Flash 1214 UD-IQ2_XXS now launches selected attention, router and indexer kernels early to reduce gaps between GPU operations. Set `HAYASE_AQL_PAIRS=0` before startup to restore the previous launch order.
 - DeepSeek, Mistral 5 Nano and Muse-Glimmer now share a FIFO queue with one active request and two waiting places. Accepted requests no longer expire after 30 or 60 seconds. A full queue returns HTTP 429 with `Retry-After: 2`. The `/health` endpoint reports the waiting count in `queued`.
 - All three servers send SSE comments on prefill progress and after 10 seconds without a streaming event. Non-streaming response bodies are unchanged.
 - Added optional per-request metrics for queue time, processing time, KV cache reuse and outcomes. Logging is off by default.

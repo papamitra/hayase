@@ -34,6 +34,7 @@ unsafe extern "C" {
         count: u32,
         root_width: f32,
         matrix_scores: bool,
+        #[cfg(feature = "hip")] pair: crate::packed_gpu::AqlPair,
     ) -> i32;
 
     #[cfg(feature = "cuda")]
@@ -642,6 +643,8 @@ impl PackedMatvec {
                 steps.len() as u32,
                 (WIDTH as f32).sqrt(),
                 gpu.wmma_scores || (cfg!(feature = "cuda") && gpu.k_tensor_prefill),
+                #[cfg(feature = "hip")]
+                gpu.aql_pair(),
             )
         })?;
         if let Some(profile) = &mut self.profile {
@@ -1240,6 +1243,8 @@ mod tests {
         }
         let mut expected = vec![0u32; B * n];
         gpu.download_bytes(gpu.output.address, expected.as_mut_ptr().cast(), B * n * 4)?;
+        #[cfg(feature = "hip")]
+        gpu.enable_aql_pairs()?;
         for count in [2, 5, B / 2, B] {
             gpu.upload_activation(gpu.output.address, &query)?;
             check("score query windows", unsafe {
@@ -1256,6 +1261,8 @@ mod tests {
                     count as u32,
                     root,
                     matrix_scores,
+                    #[cfg(feature = "hip")]
+                    gpu.aql_pair(),
                 )
             })?;
             let mut got = vec![0u32; count * n];

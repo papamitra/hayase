@@ -9,6 +9,12 @@ pub(super) const UD_IQ1_S_SHARD: &str = "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001
 const UD_IQ2_XXS_SHARD: &str = "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf";
 
 #[cfg(feature = "hip")]
+pub(super) fn use_aql_pairs(path: &Path, setting: Option<&str>) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some(UD_IQ2_XXS_SHARD)
+        && matches!(setting, None | Some("1"))
+}
+
+#[cfg(feature = "hip")]
 pub(super) fn use_index_windows(path: &Path, setting: Option<&str>) -> bool {
     match setting {
         Some(value) => value == "1",
@@ -1726,6 +1732,16 @@ mod tests {
             printed(&["--config", "auto", "--model", other, "--print-config"]),
             printed(&["--config", normal, "--model", other, "--print-config"])
         );
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn aql_pairs_only_for_ud_iq2_xxs() {
+        let first = Path::new(UD_IQ2_XXS_SHARD);
+        assert!(use_aql_pairs(first, None));
+        assert!(!use_aql_pairs(first, Some("0")));
+        assert!(!use_aql_pairs(Path::new(UD_IQ1_S_SHARD), None));
+        assert!(!use_aql_pairs(Path::new("other.gguf"), Some("1")));
     }
 
     #[cfg(feature = "hip")]

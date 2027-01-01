@@ -5,6 +5,7 @@
 #if defined(__HIP__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "aql-pair.h"
 #define RUNTIME(name) hip##name
 #define GPU_OUT_OF_MEMORY hipErrorOutOfMemory
 #else
@@ -872,9 +873,38 @@ struct QueryWindow {
     unsigned start, rows, compressed;
 };
 
+#if defined(__HIP__)
+template<unsigned H>
+__global__ void publish_scores(float* partials, const float* query, const __half2* raw,
+    const __half2* extra, unsigned heads, float scale, TileQueries batch, unsigned* done) {
+    unsigned i = blockIdx.z;
+    const auto& p = batch.row[i];
+    if (blockIdx.y * KeysPerTile >= p.total) return;
+    score_tile<H, true, AttentionThreads, false>(
+        partials + i * gridDim.y * heads * PartialStride,
+        query + i * heads * AttentionWidth, raw + p.start * AttentionPairs,
+        extra, heads, p.rows, p.total, p.forward, scale, p.slots);
+    // Every wave writes partials. Publish only after the whole block is done.
+    __threadfence();
+    __syncthreads();
+    publish_row(done, i);
+}
+__global__ void consume_scores(float* output, const float* partials, const float* sinks,
+                              unsigned heads, unsigned stride, TileResults batch, PairTarget target) {
+    const unsigned i = blockIdx.y;
+    await_row(target, i);
+    merge_tiles(output + i * heads * AttentionWidth, partials + i * stride * heads * PartialStride,
+                sinks, heads, batch.tiles[i], batch.inverse[i]);
+}
+#endif
+
 extern "C" int ds_gpu_attention_queries(float* output, const float* queries, const void* values,
     const void* extra, const float* sinks, float* scratch, size_t bytes, unsigned heads,
-    const QueryWindow* windows, unsigned count, float root_width, bool matrix_scores) {
+    const QueryWindow* windows, unsigned count, float root_width, bool matrix_scores
+#if defined(__HIP__)
+    , AqlPair pair
+#endif
+    ) {
     constexpr unsigned waves = AttentionThreads / Q8Width;
 #if defined(__HIP__)
     constexpr unsigned alignment = 2 * waves;
@@ -915,6 +945,18 @@ extern "C" int ds_gpu_attention_queries(float* output, const float* queries, con
     // A complete batch can store weights in place of partial value vectors.
     bool full = heads == 64 && (count == 8 || count == QueryBatch) && tiles == 640 / KeysPerTile;
     for (unsigned i = 0; i < count; ++i) full &= batch.row[i].total == 640;
+    if (pair.device && heads == 64 && count <= 6 && !full) {
+        const unsigned blocks = heads / (waves * (active_tiles >= 64 ? 4 : 2));
+        const dim3 grid(blocks, tiles, count);
+        if (active_tiles >= 64)
+            publish_scores<4><<<grid, AttentionThreads>>>(scratch, queries, raw, compressed,
+                heads, 1.0f / root_width, batch, pair.device);
+        else
+            publish_scores<2><<<grid, AttentionThreads>>>(scratch, queries, raw, compressed,
+                heads, 1.0f / root_width, batch, pair.device);
+        return launch_consumer(pair, count, blocks, results.tiles, consume_scores,
+            dim3(heads, count), AttentionThreads, output, scratch, sinks, heads, tiles, results);
+    }
     if (full) {
         static const bool share = [] {
             const char* flag = std::getenv("HAYASE_SHARE_KV");
@@ -2175,10 +2217,12 @@ extern "C" int ds_gpu_greedy_pick(const float* logits, const float* bias, LogitR
 #if defined(__HIP__)
 // Adapt Plasm's k_moe_router.asm score/id elimination to a single Wave32.
 // Every lane holds 12 strided candidates for the 384-expert DeepSeek router.
-template<bool Prompt>
+template<bool Prompt, bool Chain = false>
 __global__ void wave_router(const float* logits, const float* bias, RouterChoice* choices,
                             unsigned* counts = nullptr, float* ties = nullptr,
-                            PrefillExpertUse* shared = nullptr) {
+                            PrefillExpertUse* shared = nullptr, unsigned step = 1,
+                            PairTarget target = {}) {
+    if constexpr (Chain) await_row(target, blockIdx.x / step);
     constexpr unsigned count = 384, top = 6;
     const unsigned lane = threadIdx.x;
     logits += size_t(blockIdx.x) * count;
@@ -2318,6 +2362,36 @@ extern "C" int ds_gpu_prompt_routes(const float* logits, const float* bias,
                                                ties, shared);
     return RUNTIME(GetLastError)();
 }
+
+#if defined(__HIP__)
+__global__ void publish_bf16(const uint8_t* w, const float* x, float* y, unsigned columns, unsigned* done) {
+    const unsigned r = blockIdx.x, t = blockIdx.y;
+    matvec_row<30,1,2,true>(w + r * columns * 2, x + t * columns,
+                            y + t * gridDim.x + r, columns, false);
+    publish_row(done, t);
+}
+__global__ void publish_f32(const uint8_t* weights, const float* input, float* output,
+                            unsigned columns, unsigned tokens, unsigned* done) {
+    unsigned first = blockIdx.y * 2, second = first + unsigned(first + 1 < tokens);
+    unsigned r = blockIdx.x;
+    matvec_pair_row<0,1,4>(weights + r * columns * 4, input + first * columns,
+        input + second * columns, output + first * gridDim.x + r,
+        output + second * gridDim.x + r, columns, first != second);
+    publish_row(done, blockIdx.y);
+}
+
+extern "C" int ds_gpu_route_pair(AqlPair pair, const uint8_t* weights, const float* input,
+    float* logits, const float* bias, RouterChoice* choices, bool bf16) {
+    if (!pair.device) return hipErrorInvalidValue;
+    if (bf16)
+        publish_bf16<<<dim3(384, 2), Threads>>>(weights, input, logits, 5120, pair.device);
+    else
+        publish_f32<<<384, Threads>>>(weights, input, logits, 5120, 2, pair.device);
+    return launch_consumer(pair, bf16 ? 2 : 1, 384, nullptr, wave_router<false, true>,
+        dim3(2), 32, logits, bias, choices, (unsigned*)nullptr, (float*)nullptr,
+        (PrefillExpertUse*)nullptr, bf16 ? 1u : 2u);
+}
+#endif
 
 extern "C" int ds_gpu_router_topk_batch(const float* logits, const float* bias,
                                         RouterChoice* choices,

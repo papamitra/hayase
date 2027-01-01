@@ -255,6 +255,16 @@ unsafe extern "C" {
         count: u32,
         top: u32,
     ) -> i32;
+    #[cfg(feature = "hip")]
+    fn ds_gpu_route_pair(
+        pair: AqlPair,
+        weights: *const c_void,
+        input: *const c_void,
+        logits: *mut c_void,
+        bias: *const c_void,
+        choices: *mut c_void,
+        bf16: bool,
+    ) -> i32;
     fn ds_gpu_router_topk_batch(
         logits: *const c_void,
         bias: *const c_void,
@@ -506,7 +516,23 @@ pub struct Expert<'a> {
     pub scale: f32,
 }
 
+#[cfg(feature = "hip")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AqlPair {
+    device: *mut c_void,
+    host: *mut u32,
+}
+
+#[cfg(feature = "hip")]
+struct PairCounters {
+    device: Buffer,
+    host: std::cell::Cell<[u32; 6]>,
+}
+
 pub struct PackedMatvec {
+    #[cfg(feature = "hip")]
+    pairs: Option<PairCounters>,
     #[cfg(feature = "hip")]
     gemm: Option<prefill::gemm::Tuning>,
     pub(crate) gemm_calls: usize,
@@ -583,6 +609,8 @@ impl PackedMatvec {
         let input_bytes = float_bytes(input_columns)?;
         let output_bytes = float_bytes(output_values)?;
         Ok(Self {
+            #[cfg(feature = "hip")]
+            pairs: None,
             iq_tier: None,
             predictions: 0,
             read_wait_ns: None,
@@ -852,6 +880,34 @@ impl PackedMatvec {
         self.resident
             .as_ref()
             .map_or(0, ResidentWeights::rounded_bf16_count)
+    }
+
+    #[cfg(feature = "hip")]
+    pub(crate) fn enable_aql_pairs(&mut self) -> io::Result<()> {
+        let initial = [0u32; 6];
+        let device = Buffer::new(size_of_val(&initial))?;
+        self.upload_values(device.address, &initial)?;
+        self.pairs = Some(PairCounters {
+            device,
+            host: std::cell::Cell::new(initial),
+        });
+        Ok(())
+    }
+
+    // Counters belong to this engine. HIP consumes the host snapshot during
+    // launch and only accesses the device buffer asynchronously.
+    #[cfg(feature = "hip")]
+    fn aql_pair(&self) -> AqlPair {
+        match &self.pairs {
+            Some(pair) => AqlPair {
+                device: pair.device.address,
+                host: pair.host.as_ptr().cast(),
+            },
+            None => AqlPair {
+                device: std::ptr::null_mut(),
+                host: std::ptr::null_mut(),
+            },
+        }
     }
 
     pub(crate) fn reserve_router(&mut self, biases: &[f32], top: usize) -> io::Result<()> {
@@ -2233,36 +2289,57 @@ impl PackedMatvec {
         let selected = router.choices.address;
         let bytes = matrix_bytes(info, width, EXPERTS)?;
         let weights = self.weight_address(model, tensor, 0, bytes, info.row_bytes, false)?;
-        self.launch("project router window", |gpu| unsafe {
-            if bf16 {
-                return ds_gpu_batched_bf16_matvec(
+        #[cfg(feature = "hip")]
+        let paired = self.pairs.is_some()
+            && (tokens, width, EXPERTS, TOP) == (2, 5120, 384, 6)
+            && (!bf16 || weights.cast::<u16>().is_aligned());
+        #[cfg(not(feature = "hip"))]
+        let paired = false;
+        if paired {
+            #[cfg(feature = "hip")]
+            self.launch("project and select router pair", |gpu| unsafe {
+                ds_gpu_route_pair(
+                    gpu.aql_pair(),
                     weights,
                     input,
                     gpu.output.address,
-                    EXPERTS as u32,
+                    bias,
+                    selected,
+                    bf16,
+                )
+            })?;
+        } else {
+            self.launch("project router window", |gpu| unsafe {
+                if bf16 {
+                    return ds_gpu_batched_bf16_matvec(
+                        weights,
+                        input,
+                        gpu.output.address,
+                        EXPERTS as u32,
+                        width as u32,
+                        tokens as u32,
+                    );
+                }
+                ds_gpu_f32_matvec_batch(
+                    weights,
+                    input,
+                    gpu.output.address,
                     width as u32,
+                    EXPERTS as u32,
                     tokens as u32,
-                );
-            }
-            ds_gpu_f32_matvec_batch(
-                weights,
-                input,
-                gpu.output.address,
-                width as u32,
-                EXPERTS as u32,
-                tokens as u32,
-            )
-        })?;
-        self.launch("select router experts across window", |gpu| unsafe {
-            ds_gpu_router_topk_batch(
-                gpu.output.address,
-                bias,
-                selected,
-                EXPERTS as u32,
-                TOP as u32,
-                tokens as u32,
-            )
-        })?;
+                )
+            })?;
+            self.launch("select router experts across window", |gpu| unsafe {
+                ds_gpu_router_topk_batch(
+                    gpu.output.address,
+                    bias,
+                    selected,
+                    EXPERTS as u32,
+                    TOP as u32,
+                    tokens as u32,
+                )
+            })?;
+        }
         self.download_bytes(selected, choices.as_mut_ptr().cast(), choice_bytes)?;
         let mut fallbacks = 0;
         for (row, (choices, logits)) in choices.iter().zip(logits).enumerate() {

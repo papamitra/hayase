@@ -5,6 +5,7 @@ fn main() {
     for file in [
         "gpu/build.sh",
         "gpu/backend.cu",
+        "gpu/aql-pair.h",
         "gpu/sampling.h",
         "gpu/wmma.h",
         "gpu/score.h",

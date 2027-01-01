@@ -149,9 +149,11 @@ __global__ void compress_window(float* out, float* journal, const float* v, cons
     }
 }
 
+template<bool Chain>
 __global__ void finish_window(float* values, float* keys, void* bank, bool half_keys,
-                              const float* norm, float epsilon, ShortIndexPhases phases) {
+                              const float* norm, float epsilon, ShortIndexPhases phases, PairTarget target = {}) {
 #pragma clang fp contract(off)
+    if constexpr (Chain) await_row(target, blockIdx.x);
     const unsigned i = blockIdx.x, t = threadIdx.x;
     __shared__ float tmp[128], squares[128], scale;
     const float key = keys[i * 128 + t];
@@ -182,10 +184,16 @@ extern "C" int ds_gpu_compress_window(float* out, float* journal, const float* v
     return hipGetLastError();
 }
 extern "C" int ds_gpu_finish_window(float* values, float* keys, void* bank, bool half_keys,
-    const float* norm, float epsilon, const float* host, unsigned n) {
+    const float* norm, float epsilon, const float* host, unsigned n, AqlPair pair, const uint8_t* weights) {
     if (!n || n > 6) return hipErrorInvalidValue;
     ShortIndexPhases phases{};
     std::memcpy(phases.data, host, n * sizeof(RotaryPairs));
-    finish_window<<<n,128>>>(values,keys,bank,half_keys,norm,epsilon,phases);
+    if (weights) {
+        if (!pair.device || n > 4) return hipErrorInvalidValue;
+        publish_bf16<<<dim3(128, n), Threads>>>(weights, values, keys, 512, pair.device);
+        return launch_consumer(pair, n, 128, nullptr, finish_window<true>, dim3(n), 128,
+            values, keys, bank, half_keys, norm, epsilon, phases);
+    }
+    finish_window<false><<<n,128>>>(values,keys,bank,half_keys,norm,epsilon,phases);
     return hipGetLastError();
 }
