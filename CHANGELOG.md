@@ -4,7 +4,8 @@
 
 ## Unreleased
 
-- The DeepSeek server no longer rejects queued requests after 30 seconds. A full queue still returns HTTP 429. During streaming, it sends SSE comments as prompt processing advances and after 10 seconds without an event.
+- DeepSeek, Mistral 5 Nano and Muse-Glimmer now share a FIFO queue with one active request and two waiting places. Accepted requests no longer expire after 30 or 60 seconds. A full queue returns HTTP 429 with `Retry-After: 2`. The `/health` endpoint reports the waiting count in `queued`.
+- All three servers send SSE comments on prefill progress and after 10 seconds without a streaming event. Non-streaming response bodies are unchanged.
 - Added optional per-request metrics for queue time, processing time, KV cache reuse and outcomes. Logging is off by default.
 - DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
 

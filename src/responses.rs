@@ -8,10 +8,7 @@ use axum::{
     extract::Request,
     http::{StatusCode, header},
     middleware::Next,
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response, sse::Event},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -92,7 +89,7 @@ pub async fn serve(req: Request, next: Next) -> Response {
         for v in output.finish(failure){yield Some(v);}
     };
     if input.stream {
-        return Sse::new(events.map(|v| {
+        return crate::server_http::keep_alive(events.map(|v| {
             let Some(v) = v else {
                 return Ok(Event::default().comment("prefill"));
             };
@@ -101,13 +98,7 @@ pub async fn serve(req: Request, next: Next) -> Response {
                     .event(v["type"].as_str().unwrap())
                     .data(v.to_string()),
             )
-        }))
-        .keep_alive(
-            KeepAlive::default()
-                .interval(std::time::Duration::from_secs(10))
-                .text("keep-alive"),
-        )
-        .into_response();
+        }));
     }
     tokio::pin!(events);
     while let Some(event) = events.next().await {

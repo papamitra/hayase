@@ -16,7 +16,7 @@ async fn start_with_alias(alias: Option<&str>) -> (SocketAddr, mpsc::Receiver<Jo
     let router = router(Api {
         jobs,
         context: 262144,
-        activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
+        queue: RequestQueue::new(),
         model: "test".into(),
         model_alias: alias.map(Into::into),
         auth: "Bearer test".into(),
@@ -62,7 +62,6 @@ async fn auth_and_responses() {
     for stream in [false, true] {
         let s = send(addr, "test", stream).await;
         let job = next(&mut rx).await;
-        job.admit.send(()).unwrap();
         for part in [
             Part::Started,
             Part::Text("reasoning_content", "thinking".into()),
@@ -97,7 +96,6 @@ async fn disconnect_before_and_after_headers() {
         let mut s = send(addr, "test", stream).await;
         let job = next(&mut rx).await;
         if started {
-            job.admit.send(()).unwrap();
             job.tx.send(Part::Started).await.unwrap();
         }
         if stream {
@@ -115,10 +113,19 @@ async fn disconnect_before_and_after_headers() {
 async fn queue_is_bounded() {
     let (addr, mut rx) = start().await;
     let a = send(addr, "test", false).await;
+    let active = next(&mut rx).await;
     let b = send(addr, "test", false).await;
+    let c = send(addr, "test", false).await;
     timeout(Duration::from_secs(3), async {
-        while rx.len() != 2 {
-            tokio::task::yield_now().await
+        loop {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            if read(socket).await.contains(r#""queued":2"#) {
+                break;
+            }
         }
     })
     .await
@@ -128,13 +135,10 @@ async fn queue_is_bounded() {
             .await
             .starts_with("HTTP/1.1 429")
     );
-    drop((a, b));
-    for _ in 0..2 {
-        let job = next(&mut rx).await;
-        timeout(Duration::from_secs(3), job.tx.closed())
-            .await
-            .unwrap();
-    }
+    drop((a, b, c));
+    timeout(Duration::from_secs(3), active.tx.closed())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -148,7 +152,10 @@ async fn health_tracks_worker_even_after_disconnect() {
             .unwrap();
         let response = read(socket).await;
         let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body, json!({"status":"ok","context":262144,"busy":busy}));
+        assert_eq!(
+            body,
+            json!({"status":"ok","context":262144,"busy":busy,"queued":0})
+        );
     };
     check(false).await;
     let request = send(addr, "test", false).await;
@@ -235,7 +242,6 @@ async fn model_alias_is_opt_in_and_responses_identify_the_active_model() {
     }
     let request = send_model(addr, "test", false, "old").await;
     let job = next(&mut rx).await;
-    job.admit.send(()).unwrap();
     job.tx.send(Part::Started).await.unwrap();
     job.tx
         .send(Part::Done {
@@ -383,10 +389,9 @@ async fn responses_history_and_events() {
         );
         assert_eq!(job.data["messages"][4]["tool_call_id"], "c1");
         assert_eq!(job.data["reasoning_effort"], "low");
-        job.admit.send(()).unwrap();
+        job.permit.progress.prefill();
         for part in [
             Part::Started,
-            Part::PrefillProgress,
             Part::Text("reasoning_content", "brief".into()),
             Part::Text("content", "テスト".into()),
             Part::Done {
@@ -463,7 +468,6 @@ async fn responses_stateless_and_incomplete() {
         )
         .await;
         let job = next(&mut jobs).await;
-        job.admit.send(()).unwrap();
         job.tx.send(Part::Started).await.unwrap();
         if !failed {
             job.tx
@@ -500,13 +504,12 @@ async fn count_and_context_errors() {
     let job = next(&mut jobs).await;
     assert!(job.count_only);
     assert_eq!(job.data["response_format"]["json_schema"]["name"], "x");
-    job.admit.send(()).unwrap();
     job.tx.send(Part::InputTokens(37)).await.unwrap();
     assert!(read(s).await.contains(r#""input_tokens":37"#));
+    drop(job);
     let s = responses_request(addr, "test", req).await;
     let job = next(&mut jobs).await;
     assert!(!job.count_only);
-    job.admit.send(()).unwrap();
     job.tx.send(Part::Length(262145)).await.unwrap();
     let response = read(s).await;
     assert!(response.contains("context_length_exceeded") && response.contains("262145"));
@@ -519,7 +522,6 @@ async fn named_tool_response() {
     let job = next(&mut jobs).await;
     assert_eq!(job.data["tool_choice"]["function"]["name"], "f");
     assert_eq!(job.data["parallel_tool_calls"], false);
-    job.admit.send(()).unwrap();
     job.tx.send(Part::Invalid("end")).await.unwrap();
     assert!(read(s).await.starts_with("HTTP/1.1 400"));
 }
@@ -530,10 +532,9 @@ async fn prefill_comments_do_not_change_completion() {
     for stream in [false, true] {
         let s = send(addr, "test", stream).await;
         let job = next(&mut rx).await;
-        job.admit.send(()).unwrap();
+        job.permit.progress.prefill();
         for part in [
             Part::Started,
-            Part::PrefillProgress,
             Part::Text("content", "ok".into()),
             Part::Done {
                 reason: "stop",
@@ -554,10 +555,12 @@ async fn prefill_comments_do_not_change_completion() {
 #[ignore = "wall-clock check of queue and SSE deadlines"]
 async fn long_queue_and_idle_stream() {
     let (addr, mut rx) = start().await;
+    let first = send(addr, "test", false).await;
+    let active = next(&mut rx).await;
     let s = send(addr, "test", true).await;
-    let job = next(&mut rx).await;
     tokio::time::sleep(Duration::from_secs(31)).await;
-    job.admit.send(()).unwrap();
+    drop((first, active));
+    let job = next(&mut rx).await;
     job.tx.send(Part::Started).await.unwrap();
     tokio::time::sleep(Duration::from_secs(12)).await;
     job.tx

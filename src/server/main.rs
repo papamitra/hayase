@@ -1,5 +1,8 @@
 //! Single-worker OpenAI-compatible server. No HTTP request bodies are logged.
-use hayase::service;
+use hayase::{
+    server_http::{self, RequestQueue},
+    service,
+};
 mod format;
 mod metrics;
 mod stop;
@@ -10,15 +13,11 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::StatusCode,
     middleware::{self, Next},
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
 use std::{
-    convert::Infallible,
     env,
     sync::{
         Arc,
@@ -37,7 +36,7 @@ struct Api {
     model_alias: Option<Arc<str>>,
     auth: Arc<str>,
     context: usize,
-    activity: Arc<tokio::sync::Semaphore>,
+    queue: RequestQueue,
 }
 
 pub(super) fn start() -> Result<(), Error> {
@@ -122,7 +121,7 @@ async fn run() -> Result<(), Error> {
         .map(|s| s.to_str().ok_or("invalid HAYASE_ALLOWED_IPS"))
         .transpose()?;
     let listener = service::Ingress::bind(&bind, allow).await?;
-    let (jobs, rx) = mpsc::channel(CAPACITY - 1);
+    let (jobs, rx) = mpsc::channel(1);
     let (ready, started) = oneshot::channel();
     let mut worker = Worker::new(rx, ready, chat);
     let (exit, mut stopped) = oneshot::channel();
@@ -140,7 +139,7 @@ async fn run() -> Result<(), Error> {
     let app = router(Api {
         jobs,
         context,
-        activity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
+        queue: RequestQueue::new(),
         model: model.into(),
         model_alias: env::var("HAYASE_MODEL_ALIAS")
             .ok()
@@ -158,13 +157,7 @@ async fn run() -> Result<(), Error> {
 }
 
 fn router(state: Api) -> Router {
-    Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
-        .route(
-            "/v1/responses",
-            post(chat).route_layer(axum::middleware::from_fn(hayase::responses::serve)),
-        )
+    server_http::routes(get(models), post(chat))
         .route(
             "/v1/responses/input_tokens",
             post(chat).route_layer(axum::middleware::from_fn(hayase::responses::serve)),
@@ -175,11 +168,9 @@ fn router(state: Api) -> Router {
         .layer(DefaultBodyLimit::max(24 << 20))
         .with_state(state)
 }
-const CAPACITY: usize = 3;
+
 async fn health(State(api): State<Api>) -> Json<Value> {
-    Json(
-        json!({"status":"ok","busy":api.activity.available_permits()<CAPACITY,"context":api.context}),
-    )
+    api.queue.health(json!({"context":api.context}))
 }
 fn constraint_error(code: &str) -> Value {
     json!({"error":{
@@ -203,18 +194,7 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 async fn auth(State(api): State<Api>, req: Request, next: Next) -> Response {
-    let token = req
-        .headers()
-        .get("authorization")
-        .map(|h| h.as_bytes())
-        .unwrap_or_default();
-    if token.len() != api.auth.len()
-        || token
-            .iter()
-            .zip(api.auth.bytes())
-            .fold(0u8, |d, (a, b)| d | (a ^ b))
-            != 0
-    {
+    if !server_http::authorized(req.headers(), &api.auth) {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     next.run(req).await
@@ -292,34 +272,28 @@ async fn chat_inner(
     let base = json!({"id":format!("chatcmpl-{created}-{id}"),"created":created,"model":&*api.model,"object":if stream{"chat.completion.chunk"}else{"chat.completion"}});
     let guard = Cancel(Arc::default());
     let (tx, mut rx) = mpsc::channel(32);
-    let Ok(permit) = api.activity.clone().try_acquire_owned() else {
-        trace.outcome("queue_full");
-        return error(StatusCode::TOO_MANY_REQUESTS, "Queue full");
-    };
-    let (admit, waiting) = oneshot::channel();
-    let job = Job {
-        trace: trace.clone(),
-        count_only: uri.path() == "/v1/responses/input_tokens",
-        admit,
-        permit,
-        id,
-        data,
-        limit,
-        tx,
-        cancel: guard.0.clone(),
-    };
-    if let Err(e) = api.jobs.try_send(job) {
-        return match e {
-            mpsc::error::TrySendError::Full(_) => {
-                error(StatusCode::TOO_MANY_REQUESTS, "Queue full")
+    let progress = match api
+        .queue
+        .submit(&api.jobs, |permit| Job {
+            trace: trace.clone(),
+            count_only: uri.path() == "/v1/responses/input_tokens",
+            permit,
+            id,
+            data,
+            limit,
+            tx,
+            cancel: guard.0.clone(),
+        })
+        .await
+    {
+        Ok(p) => p,
+        Err(response) => {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                trace.outcome("queue_full");
             }
-            _ => error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
-        };
-    }
-    // Capacity bounds the queue. A long prefill ahead of us is not an error.
-    if waiting.await.is_err() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable");
-    }
+            return response;
+        }
+    };
     match rx.recv().await {
         Some(Part::Started) => {}
         Some(Part::InputTokens(tokens)) => {
@@ -348,53 +322,47 @@ async fn chat_inner(
             let mut base = base;
             let chunk = |base: &mut Value, delta: Value, finish: Option<&str>| {
                 base["choices"] = json!([{"index":0, "delta":delta, "finish_reason":finish}]);
-                Event::default().data(base.to_string())
+                base.clone()
             };
-            yield Ok::<_, Infallible>(chunk(&mut base, json!({"role":"assistant"}), None));
+            yield chunk(&mut base, json!({"role":"assistant"}), None);
             loop {
                 match rx.recv().await {
-                    Some(Part::PrefillProgress) => yield Ok(Event::default().comment("prefill")),
-                    Some(Part::Text(key, s)) => yield Ok(chunk(&mut base, json!({(key):s}), None)),
+                    Some(Part::Text(key, s)) => yield chunk(&mut base, json!({(key):s}), None),
                     Some(Part::Done {reason, mut calls, counts}) => {
                         if !calls.is_empty() {
                             for (i, call) in calls.iter_mut().enumerate() {
                                 call["index"] = json!(i);
                             }
-                            yield Ok(chunk(&mut base, json!({"tool_calls":calls}), None));
+                            yield chunk(&mut base, json!({"tool_calls":calls}), None);
                         }
-                        yield Ok(chunk(&mut base, json!({}), Some(reason)));
+                        yield chunk(&mut base, json!({}), Some(reason));
                         if usage {
                             base["choices"] = json!([]);
                             base["usage"] = counts;
-                            yield Ok(Event::default().data(base.to_string()));
+                            yield base.clone();
                         }
-                        trace.outcome("done");yield Ok(Event::default().data("[DONE]"));
+                        trace.outcome("done");
                         break;
                     }
                     Some(Part::Failed(code)) => {
-                        trace.outcome("constraint");yield Ok(Event::default().data(constraint_error(code).to_string()));
+                        trace.outcome("constraint");
+                        yield constraint_error(code);
                         break;
                     }
                     _ => {
-                        trace.outcome("interrupted");yield Ok(Event::default().data(r#"{"error":{"message":"Inference interrupted","type":"server_error"}}"#));
+                        trace.outcome("interrupted");
+                        yield json!({"error":{"message":"Inference interrupted","type":"server_error"}});
                         break;
                     }
                 }
             }
         };
-        return Sse::new(events)
-            .keep_alive(
-                KeepAlive::default()
-                    .interval(std::time::Duration::from_secs(10))
-                    .text("keep-alive"),
-            )
-            .into_response();
+        return server_http::sse(events, progress);
     }
     let mut text = String::new();
     let mut reasoning = String::new();
     while let Some(part) = rx.recv().await {
         match part {
-            Part::PrefillProgress => continue,
             Part::Text("content", s) => text.push_str(&s),
             Part::Text(_, s) => reasoning.push_str(&s),
             Part::Done {

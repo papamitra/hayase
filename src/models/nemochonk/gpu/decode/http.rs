@@ -6,28 +6,22 @@ use host_prefix::Checkpoints;
 mod metrics;
 mod sampling;
 use super::*;
-use crate::models::request_queue::RequestQueue;
+use crate::server_http::{self, Permit, Progress, RequestQueue};
 use axum::{
-    Json, Router,
+    Json,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use sampling::Sampler;
 use serde_json::{Value, json};
-use std::time::Instant;
-use std::{
-    convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use std::time::Instant;
+use tokio::sync::mpsc;
 
 const MODEL: &str = "hayase-nemochonk-nano-95b-a7b";
 
@@ -51,7 +45,7 @@ struct Job {
     tools: bool,
     number: u64,
     tx: mpsc::Sender<Value>,
-    _permit: OwnedSemaphorePermit,
+    permit: Permit,
 }
 fn content(v: &Value) -> Result<String> {
     match v {
@@ -171,9 +165,7 @@ fn document_boundary(t: &Tekken, ids: &[u32], boundary: usize, history: &[u32]) 
     }
 }
 fn authorized(api: &Api, headers: &HeaderMap) -> bool {
-    headers
-        .get("authorization")
-        .is_some_and(|h| h.as_bytes() == api.key.as_bytes())
+    server_http::authorized(headers, &api.key)
 }
 fn error(status: StatusCode, message: &str) -> Response {
     (
@@ -183,9 +175,8 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 async fn health(State(api): State<Arc<Api>>) -> Json<Value> {
-    Json(
-        json!({"status":"ok","model":MODEL,"busy":api.queue.busy(),"queued":api.queue.queued(),"uncensor":api.edited,"context":SERVER_CONTEXT}),
-    )
+    api.queue
+        .health(json!({"model":MODEL,"uncensor":api.edited,"context":SERVER_CONTEXT}))
 }
 async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Response {
     if !authorized(&api, &headers) {
@@ -224,10 +215,6 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         return error(StatusCode::BAD_REQUEST, "No output space");
     }
     let queued = Instant::now();
-    let permit = match api.queue.acquire().await {
-        Ok(permit) => permit,
-        Err(response) => return response,
-    };
     let (tx, mut rx) = mpsc::channel(128);
     let number = api.serial.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-nc-{number}");
@@ -235,49 +222,50 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let job = Job {
-        started,
-        queue_seconds: queued.elapsed().as_secs_f64(),
-        names: req["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
-            .collect(),
-        settings,
-        ids,
-        boundary,
-        limit,
-        tools,
-        number,
-        tx,
-        _permit: permit,
+    let progress = match api
+        .queue
+        .submit(&api.worker, |permit| Job {
+            started,
+            queue_seconds: queued.elapsed().as_secs_f64(),
+            names: req["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
+                .collect(),
+            settings,
+            ids,
+            boundary,
+            limit,
+            tools,
+            number,
+            tx,
+            permit,
+        })
+        .await
+    {
+        Ok(progress) => progress,
+        Err(response) => return response,
     };
-    if api.worker.send(job).await.is_err() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     if req["stream"] == true {
         let stream = async_stream::stream! {
             let chunk=|delta:Value,finish:Value|json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-            yield Ok::<_,Infallible>(Event::default().data(chunk(json!({"role":"assistant"}),Value::Null).to_string()));
-            while let Some(v)=rx.recv().await{
-                if v.get("error").is_some(){
-                    yield Ok(Event::default().data(v.to_string()));
+            yield chunk(json!({"role":"assistant"}),Value::Null);
+            while let Some(v)=rx.recv().await {
+                if v.get("error").is_some() {
+                    yield v;
                     return;
                 }
-                if v.get("usage").is_some(){
-                    yield Ok(Event::default().data(chunk(json!({}),v["finish"].clone()).to_string()));
-                    yield Ok(Event::default().data(json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":[],"usage":v["usage"]}).to_string()));
-                    yield Ok(Event::default().data("[DONE]"));
+                if v.get("usage").is_some() {
+                    yield chunk(json!({}),v["finish"].clone());
+                    yield json!({"id":id,"created":created,"model":MODEL,"object":"chat.completion.chunk","choices":[],"usage":v["usage"]});
                     return;
                 }
-                yield Ok(Event::default().data(chunk(v,Value::Null).to_string()));
+                yield chunk(v,Value::Null);
             }
-            yield Ok(Event::default().data(r#"{"error":{"message":"NC inference failed"}}"#));
+            yield json!({"error":{"message":"NC inference failed"}});
         };
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return server_http::sse(stream, progress);
     }
     let mut message = json!({"role":"assistant","content":""});
     let mut text = String::new();
@@ -516,6 +504,7 @@ impl Prefix {
         ids: &[u32],
         mut start: usize,
         document: usize,
+        progress: &Progress,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         while start < ids.len() {
@@ -525,6 +514,7 @@ impl Prefix {
             }
             session.prompt_until(&ids[start..end], false, cancelled)?;
             self.save(&ids[..end])?;
+            progress.prefill();
             if end == document && end % INTERVAL != 0 {
                 self.document = end;
                 self.copy(false, end, end)?;
@@ -577,6 +567,7 @@ impl Checkpoints {
         ids: &[u32],
         boundary: usize,
         history: &[u32],
+        progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
         // Leave at least one token for computing the next distribution.
@@ -612,7 +603,7 @@ impl Checkpoints {
         if let Some(slot) = &mut self.system {
             let end = boundary.min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], start, 0, &cancelled)?;
+                slot.extend(session, &ids[..end], start, 0, progress, &cancelled)?;
                 start = end;
             }
         }
@@ -621,7 +612,14 @@ impl Checkpoints {
         if let Some(slot) = self.recent.get_mut(index) {
             let end = (ids.len() - 1).min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], start, self.document, &cancelled)?;
+                slot.extend(
+                    session,
+                    &ids[..end],
+                    start,
+                    self.document,
+                    progress,
+                    &cancelled,
+                )?;
                 start = end;
             }
             self.recent[index..].rotate_left(1);
@@ -654,7 +652,14 @@ impl Session {
         let (accepted, proposed) = (self.accepted, self.proposed);
         let prepare = Instant::now();
         prefix.document = document_boundary(t, &job.ids, job.boundary, history);
-        let cache = prefix.prepare(self, &job.ids, job.boundary, history, || job.tx.is_closed())?;
+        let cache = prefix.prepare(
+            self,
+            &job.ids,
+            job.boundary,
+            history,
+            &job.permit.progress,
+            || job.tx.is_closed(),
+        )?;
         let prefill = prepare.elapsed().as_secs_f64();
         history.clear();
         history.extend_from_slice(&job.ids);
@@ -715,7 +720,14 @@ impl Session {
                 }
                 history.extend_from_slice(&opening);
                 api.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                prefix.prepare(self, history, job.boundary, &[], || job.tx.is_closed())?;
+                prefix.prepare(
+                    self,
+                    history,
+                    job.boundary,
+                    &[],
+                    &job.permit.progress,
+                    || job.tx.is_closed(),
+                )?;
                 if !greedy {
                     sampler.start(job.settings, history)?;
                 }
@@ -827,15 +839,9 @@ pub(super) fn serve(
         serial: AtomicU64::new(1),
         edited: edits.is_some(),
     });
-    let app = Router::new()
+    let app = server_http::routes(get(models), post(chat))
         .route("/health", get(health))
         .route("/metrics", get(metrics::get_metrics))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
-        .route(
-            "/v1/responses",
-            post(chat).route_layer(axum::middleware::from_fn(crate::responses::serve)),
-        )
         .with_state(api.clone());
     runtime.spawn(async move {
         if axum::serve(listener, app).await.is_err() {
@@ -907,7 +913,14 @@ mod tests {
         let mut run = |c: &mut Checkpoints, ids: &[u32], expected| -> Result<_> {
             c.document = document_boundary(&t, ids, boundary, &[]);
             let now = Instant::now();
-            let hit = c.prepare(&mut session, ids, boundary, &[], || false)?;
+            let hit = c.prepare(
+                &mut session,
+                ids,
+                boundary,
+                &[],
+                &Progress::default(),
+                || false,
+            )?;
             let mut logits = vec![0f32; 262144];
             ok(unsafe { nc_copy_logits(session.scratch.0, logits.as_mut_ptr()) })?;
             eprintln!(
@@ -924,7 +937,17 @@ mod tests {
         drop(cache);
         let mut cache = Checkpoints::new(&session);
         cache.document = doc;
-        assert_eq!(cache.prepare(&mut session, &b, boundary, &[], || false)?, 0);
+        assert_eq!(
+            cache.prepare(
+                &mut session,
+                &b,
+                boundary,
+                &[],
+                &Progress::default(),
+                || false
+            )?,
+            0
+        );
         let mut cold = vec![0f32; 262144];
         ok(unsafe { nc_copy_logits(session.scratch.0, cold.as_mut_ptr()) })?;
         assert!(warm == cold);
@@ -939,7 +962,10 @@ mod tests {
             edited: false,
         };
         let (tx, mut rx) = mpsc::channel(256);
-        let permit = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?;
+        let permit = tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(api.queue.acquire())
+            .unwrap();
         let job = Job {
             started: Instant::now(),
             queue_seconds: 0.,
@@ -951,7 +977,7 @@ mod tests {
             tools: true,
             number: 1,
             tx,
-            _permit: permit,
+            permit,
         };
         let mut sampler = Sampler::new()?;
         session.respond(&api, &job, &mut Vec::new(), &mut cache, &mut sampler)?;
@@ -1029,6 +1055,15 @@ mod tests {
         drop(second);
         assert_eq!(api.queue.queued(), 1);
         assert!(jobs.try_recv().is_err());
+        running.permit.progress.prefill();
+        running
+            .tx
+            .send(json!({"finish":"stop","usage":{}}))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(first.into_body(), 4096).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains(": prefill") && body.contains("data: [DONE]"));
         drop(running);
         assert_eq!(third.await.status(), StatusCode::OK);
         assert_eq!(jobs.recv().await.unwrap().limit, 3);
@@ -1071,7 +1106,14 @@ mod tests {
                 engine.prompt_until(&ids[..ids.len() - 1], false, || false)?;
                 engine.step(ids.last().copied(), true)?;
             } else if let Some(hit) = expected {
-                let n = checkpoints.prepare(&mut engine, ids, boundary, &[], || false)?;
+                let n = checkpoints.prepare(
+                    &mut engine,
+                    ids,
+                    boundary,
+                    &[],
+                    &Progress::default(),
+                    || false,
+                )?;
                 assert_eq!(n, hit);
             } else {
                 engine.reset_chat()?;

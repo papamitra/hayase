@@ -107,6 +107,7 @@ impl Checkpoints {
         ids: &[u32],
         boundary: usize,
         history: &[u32],
+        progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
         let live = if history.len() == session.pos as usize
@@ -142,6 +143,7 @@ impl Checkpoints {
             }
             session.prompt_until(&ids[pos..end], false, &cancelled)?;
             self.save(session, &ids[..end])?;
+            progress.prefill();
             pos = end;
         }
         if cancelled() {
@@ -205,7 +207,7 @@ mod tests {
         engine.graphs = Some([None, None]);
         let mut cache = Checkpoints::new(&engine);
         let mut run = |cache: &mut Checkpoints, ids: &[u32], expected| -> Result<_> {
-            let hit = cache.prepare(&mut engine, ids, 256, &[], || false)?;
+            let hit = cache.prepare(&mut engine, ids, 256, &[], &Progress::default(), || false)?;
             assert_eq!(hit, expected);
             let mut logits = vec![0f32; 262144];
             ok(unsafe { nc_copy_logits(engine.scratch.0, logits.as_mut_ptr()) })?;

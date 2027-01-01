@@ -1,18 +1,18 @@
 //! One resident GPU session, accessed only by its owning thread.
 use super::{LIMIT, Prefix, Result, Session, Tokenizer, V, chat, encode};
-use crate::models::request_queue::RequestQueue;
+use crate::server_http::{self, Permit, Progress, RequestQueue};
 use axum::{
-    Json, Router,
+    Json,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response, Sse, sse::Event},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{ffi::OsStr, path::Path, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 
 const MODEL: &str = "Muse-Glimmer-1.5-30B-NVFP4";
 const Q8_MODEL: &str = "Muse-Glimmer-1.5-30B-Q8_0";
@@ -56,7 +56,7 @@ struct StreamOptions {
     include_usage: bool,
 }
 type Http<T> = std::result::Result<T, StatusCode>;
-struct Job(Request, mpsc::Sender<Http<Value>>, OwnedSemaphorePermit);
+struct Job(Request, mpsc::Sender<Http<Value>>, Permit);
 #[derive(Clone)]
 struct Api {
     model_id: &'static str,
@@ -68,9 +68,7 @@ struct Api {
 }
 impl Api {
     fn auth(&self, h: &HeaderMap) -> std::result::Result<(), StatusCode> {
-        if h.get("authorization")
-            .is_some_and(|v| v.as_bytes() == self.bearer.as_bytes())
-        {
+        if server_http::authorized(h, &self.bearer) {
             Ok(())
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -78,9 +76,7 @@ impl Api {
     }
 }
 async fn health(State(api): State<Api>) -> Json<Value> {
-    Json(
-        json!({"status":"ok","uncensor":api.edited,"busy":api.queue.busy(),"queued":api.queue.queued()}),
-    )
+    api.queue.health(json!({"uncensor":api.edited}))
 }
 async fn models(State(api): State<Api>, headers: HeaderMap) -> Http<Json<Value>> {
     api.auth(&headers)?;
@@ -124,30 +120,25 @@ async fn dispatch(api: Api, headers: HeaderMap, req: Request, chat: bool) -> Htt
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let guard = match api.queue.acquire().await {
-        Ok(guard) => guard,
+    let (tx, mut rx) = mpsc::channel(32);
+    let progress = match api.queue.submit(&api.tx, |guard| Job(req, tx, guard)).await {
+        Ok(progress) => progress,
         Err(response) => return Ok(response),
     };
-    let (tx, mut rx) = mpsc::channel(32);
-    api.tx
-        .send(Job(req, tx, guard))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let first = rx.recv().await.ok_or(StatusCode::SERVICE_UNAVAILABLE)??;
     if !stream {
         return Ok(Json(first).into_response());
     }
     let events = async_stream::stream! {
-        yield Ok::<_,std::convert::Infallible>(Event::default().data(first.to_string()));
-        while let Some(chunk)=rx.recv().await{
-            match chunk{
-                Ok(v)=>yield Ok(Event::default().data(v.to_string())),
-                Err(_)=>{yield Ok(Event::default().data(r#"{"error":{"message":"inference failed"}}"#));return;}
+        yield first;
+        while let Some(chunk)=rx.recv().await {
+            match chunk {
+                Ok(v)=>yield v,
+                Err(_)=>{yield json!({"error":{"message":"inference failed"}});return;}
             }
         }
-        yield Ok(Event::default().data("[DONE]"));
     };
-    Ok(Sse::new(events).into_response())
+    Ok(server_http::sse(events, progress))
 }
 
 fn sample(logits: &[f32], req: &Request, rng: &mut StdRng) -> Result<u32> {
@@ -197,6 +188,7 @@ fn infer(
     vision: Option<&super::vision::Vision>,
     mut req: Request,
     max_output: usize,
+    progress: &Progress,
     tx: &mpsc::Sender<Http<Value>>,
 ) -> Http<()> {
     let chat = req.messages.is_some();
@@ -268,8 +260,8 @@ fn infer(
         }
         envelope(c)
     };
-    if stream && chat {
-        tx.blocking_send(Ok(chunk("role", "assistant", None)))
+    if stream {
+        tx.blocking_send(Ok(chunk("role", if chat { "assistant" } else { "" }, None)))
             .map_err(|_| StatusCode::GONE)?;
     }
     let mut decoder = t.decode_stream(!chat);
@@ -282,6 +274,7 @@ fn infer(
         .map(StdRng::seed_from_u64)
         .unwrap_or_else(StdRng::from_os_rng);
     let mut logits = if greedy { vec![] } else { vec![0.; V] };
+    let mut prefill = true;
     let result = super::generate_with(
         model,
         &ids,
@@ -293,11 +286,17 @@ fn infer(
             if tx.is_closed() {
                 return Err("disconnected".into());
             }
-            if greedy {
-                return m.next(input);
+            let token = if greedy {
+                m.next(input)?
+            } else {
+                m.run(input, None, Some(&mut logits))?;
+                sample(&logits, &req, &mut rng)?
+            };
+            if prefill {
+                progress.prefill();
+                prefill = false;
             }
-            m.run(input, None, Some(&mut logits))?;
-            sample(&logits, &req, &mut rng)
+            Ok(token)
         },
         |token| {
             if tx.is_closed() {
@@ -447,15 +446,9 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
         queue: RequestQueue::new(),
         tx,
     };
-    let app = Router::new()
+    let app = server_http::routes(get(models), post(conversation))
         .route("/health", get(health))
-        .route("/v1/models", get(models))
         .route("/v1/completions", post(complete))
-        .route("/v1/chat/completions", post(conversation))
-        .route(
-            "/v1/responses",
-            post(conversation).route_layer(axum::middleware::from_fn(crate::responses::serve)),
-        )
         .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(api);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -465,7 +458,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:8092"))?;
     let server = runtime.spawn(async move { axum::serve(listener, app).await });
     let mut prefix = Prefix::default();
-    while let Some(Job(req, reply, _guard)) = rx.blocking_recv() {
+    while let Some(Job(req, reply, guard)) = rx.blocking_recv() {
         if !reply.is_closed() {
             if let Err(status) = infer(
                 &mut model,
@@ -475,6 +468,7 @@ pub fn serve(dir: &OsStr, edit_path: Option<&OsStr>) -> Result<()> {
                 vision.as_ref(),
                 req,
                 max_output,
+                &guard.progress,
                 &reply,
             ) {
                 let _ = reply.blocking_send(Err(status));
@@ -552,7 +546,8 @@ fn chat_store_dispatch() {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", "Bearer test".parse().unwrap());
             tokio::spawn(async move {
-                let Job(req, reply, _) = rx.recv().await.unwrap();
+                let Job(req, reply, permit) = rx.recv().await.unwrap();
+                permit.progress.prefill();
                 assert_eq!(req.store, Some(false));
                 reply.send(Ok(json!({"choices":[]}))).await.unwrap();
             });
@@ -573,7 +568,13 @@ fn chat_store_dispatch() {
                 if store || freq != 0. || presence != 0. || n != 1 {
                     assert_eq!(result.unwrap_err(), StatusCode::BAD_REQUEST);
                 } else {
-                    assert_eq!(result.unwrap().status(), StatusCode::OK);
+                    let response = result.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    let s = std::str::from_utf8(&bytes).unwrap();
+                    assert!(s.contains(": prefill") && s.contains("data: [DONE]"));
                 }
             }
         });

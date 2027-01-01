@@ -9,8 +9,7 @@ use tokio::runtime::Handle;
 pub(super) struct Job {
     pub trace: metrics::Trace,
     pub count_only: bool,
-    pub admit: oneshot::Sender<()>,
-    pub permit: tokio::sync::OwnedSemaphorePermit,
+    pub permit: server_http::Permit,
     pub id: u64,
     pub data: Value,
     pub limit: usize,
@@ -19,7 +18,6 @@ pub(super) struct Job {
 }
 pub(super) enum Part {
     Started,
-    PrefillProgress,
     InputTokens(usize),
     Length(usize),
     Failed(&'static str),
@@ -34,12 +32,11 @@ pub(super) enum Part {
 
 struct Active {
     trace: metrics::Trace,
-    streaming: bool,
     stops: stop::Stops,
     parallel: bool,
     required: bool,
     format: Option<format::Structured>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: server_http::Permit,
     id: u64,
     parser: Box<dyn OutputParser>,
     tx: mpsc::Sender<Part>,
@@ -106,7 +103,6 @@ impl Session for Worker {
         while let Some(Job {
             trace,
             count_only,
-            admit,
             permit,
             id,
             data,
@@ -115,7 +111,7 @@ impl Session for Worker {
             cancel,
         }) = self.jobs.blocking_recv()
         {
-            if tx.is_closed() || cancel.load(Ordering::Acquire) || admit.send(()).is_err() {
+            if tx.is_closed() || cancel.load(Ordering::Acquire) {
                 continue;
             }
             trace.update(|r, t| r.admitted = Some(t));
@@ -141,7 +137,6 @@ impl Session for Worker {
                 }
             };
             let required = data["tool_choice"] == "required" || data["tool_choice"].is_object();
-            let streaming = data["stream"] == true;
             let parallel = data["parallel_tool_calls"] != false;
             let result = self.runtime.block_on(async {
                 tokio::select! {
@@ -163,11 +158,10 @@ impl Session for Worker {
             self.active = Some(Active {
                 trace,
                 stops,
-                streaming,
                 parallel,
                 required,
                 format,
-                _permit: permit,
+                permit,
                 id,
                 parser: prompt.parser,
                 tx,
@@ -244,12 +238,7 @@ impl Session for Worker {
                 send(Part::Started);
             }
             Event::Delta { delta } => a.parser.push(delta, &mut text),
-            Event::PrefillProgress => {
-                // Heartbeats are expendable. Never stall the GPU for a slow reader.
-                if a.streaming {
-                    let _ = a.tx.try_send(Part::PrefillProgress);
-                }
-            }
+            Event::PrefillProgress => a.permit.progress.prefill(),
             Event::Progress { .. } | Event::Cancelled { .. } => {}
             Event::Finish {
                 finish_reason,
