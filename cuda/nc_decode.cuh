@@ -990,7 +990,7 @@ __device__ void unpack8(const unsigned* w,int tile,int lane,float* values){
     }
 }
 template<int Streams>
-__global__ void embed(const B* table,const unsigned* token,float* streams,unsigned q8=0) {
+__global__ void embed(const B* table,const unsigned* token,float* streams,unsigned q8=0,const float* images=nullptr) {
     token+=blockIdx.y;
     // The target writes three contiguous residual streams per token.
     // MTP instead writes into the x field of each token's scratch page.
@@ -999,7 +999,11 @@ __global__ void embed(const B* table,const unsigned* token,float* streams,unsign
     const unsigned* w=reinterpret_cast<const unsigned*>(table);
     int tile=blockIdx.x,l=threadIdx.x;
     float values[8];
-    if(q8)unpack8<262144,3072>(w,*token*12+tile,l,values);
+    // Private image row IDs exist only in the staged prompt. Repeat the
+    // same projected feature across the three wide residual streams.
+    if(images && *token>=262144){
+        for(int k=0;k<8;k++)values[k]=images[(*token-262144)*3072+tile*256+k*32+l];
+    }else if(q8)unpack8<262144,3072>(w,*token*12+tile,l,values);
     else unpack_tile(w,w+262144*3072/8*3,*token*12+tile,l,values);
     for(int j=0;j<Streams;j++) for(int k=0;k<8;k++)
         streams[j*3072+tile*256+k*32+l]=values[k];
@@ -1435,8 +1439,8 @@ extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,
 }
 extern "C" size_t nc_temp_bytes() { return sizeof(nc::Scratch); }
 extern "C" size_t nc_history_bytes() { return sizeof(nc::History); }
-extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams,unsigned width,unsigned q8) {
-    nc::embed<3><<<dim3(12,width),32>>>(table,token,streams,q8);
+extern "C" int nc_start(const nc::B* table, const unsigned* token,float* streams,unsigned width,unsigned q8,const float* images) {
+    nc::embed<3><<<dim3(12,width),32>>>(table,token,streams,q8,images);
     return cudaGetLastError();
 }
 namespace nc {
@@ -3260,7 +3264,8 @@ constexpr unsigned DraftRows=Context+Groups+Prefix;
 static_assert(DraftRows%1024==0 && DraftRows<=262144);
 extern "C" unsigned nc_draft_rows() { return DraftRows; }
 __global__ void recent(unsigned* list,unsigned pos,const unsigned* id) {
-    list[(pos+threadIdx.x)%Context]=id[threadIdx.x];
+    unsigned token=id[threadIdx.x];
+    list[(pos+threadIdx.x)%Context]=token>=262144?10:token;
 }
 __global__ void shortlist(unsigned* list,const float* logits,unsigned pos) {
     unsigned t=blockIdx.x*256+threadIdx.x;
@@ -3360,15 +3365,17 @@ __global__ void map_token(unsigned* ids,unsigned i,const unsigned* list) {
     // Preserve the proposal when verification overwrites ids[0..depth].
     ids[i]=ids[3+i]=list[ids[i]];
 }
-void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s) {
+void mtp_input(const Mtp* m,const B* embed,const unsigned* id,const float* h,Scratch* s,const float* images=nullptr) {
     // On the second draft h aliases x, the normalized output of the first.
     // Consume it before the embedding overwrites x.
     plain_norm<<<1,256>>>(h,m->norm_h,s->ffn+3072);
     nc::embed<1><<<12,32>>>(embed,id,s->x
 #ifdef __HIP__
         ,m->mixer.embed8
+#else
+        ,0
 #endif
-    );
+        ,images);
     plain_norm<<<1,256>>>(s->x,m->norm_e,s->ffn);
     mv<3072,6144>(m->linear,s->ffn,m->draft);
 }
@@ -3381,7 +3388,7 @@ template<int N> void verify_logits(const B* head,const unsigned* screen,Scratch*
 // target state and read the MTP projection weights once per prompt tile.
 extern "C" int nc_mtp_prompt32(const nc::Mtp* m,const nc::B* embed,const unsigned* ids,
                                nc::Scratch* s,unsigned pos,const nc::B* read,
-                               const nc::B* norm,const float* streams) {
+                               const nc::B* norm,const float* streams,const float* images) {
     using namespace nc;
     if(!pos || pos>262144-32) return cudaErrorInvalidValue;
     read_streams<<<32,256>>>(streams,read,norm,s->skip);
@@ -3389,8 +3396,10 @@ extern "C" int nc_mtp_prompt32(const nc::Mtp* m,const nc::B* embed,const unsigne
     nc::embed<1><<<dim3(12,32),32>>>(embed,ids,s->x
 #ifdef __HIP__
         ,m->mixer.embed8
+#else
+        ,0
 #endif
-    );
+        ,images);
     plain_norm<<<32,256>>>(s->x,m->norm_e,s->ffn);
     plain_norm<<<32,256>>>(s->skip,m->norm_h,s->ffn+3072,m->last);
     batch_mv<32,3072,6144>(m->linear,s->ffn,s->update);
@@ -3403,11 +3412,11 @@ extern "C" int nc_mtp_prompt32(const nc::Mtp* m,const nc::B* embed,const unsigne
     return cudaGetLastError();
 }
 extern "C" int nc_mtp_prime(const nc::Mtp* m,const nc::B* embed,const unsigned* id,
-                             nc::Scratch* s,unsigned pos) {
+                             nc::Scratch* s,unsigned pos,const float* images=nullptr) {
     using namespace nc;
     if(pos>=262144-1) return cudaErrorInvalidValue;
     recent<<<1,1>>>(m->list,pos+1,id);
-    mtp_input(m,embed,id,m->last,s);
+    mtp_input(m,embed,id,m->last,s,images);
     plain_norm<<<1,256>>>(m->draft,m->mixer.residual.scale,s->x);
     mv<256,3072>(m->mixer.k,s->x,s->k);
     mv<256,3072>(m->mixer.v,s->x,s->v);

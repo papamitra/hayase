@@ -29,7 +29,9 @@ To try cuBLASLt for long prompts, replace `--features nc-server` with `--feature
 
 ### Chat API on both GPUs
 
-Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one text request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
+Mistral 5 Nano serves `hayase-nemochonk-nano-95b-a7b` at `127.0.0.1:8091/v1`. It handles one request at a time with a combined input and output limit of 262,144 tokens. It can reuse matching system instructions, tool definitions and recent prompts across chats while the server is running.
+
+In the user message’s `content` array, use `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` for Chat Completions or `{"type":"input_image","image_url":"data:image/png;base64,..."}` for Responses. Other supported types are `image/jpeg`, `image/webp` and `image/gif`. Only the first frame is used for animated images. Remote URLs are unsupported. Each request, including chat history, can contain up to 16 images within a 16 MiB body. GB10 supports up to 48,400 image tokens (16 × 3,025). R9700 supports up to 8,192. Prompts containing images bypass prefix caching.
 
 For optional refusal suppression, [download the edit file (about 1 MB)](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors) and add `--uncensor /path/to/abliteration_edit.safetensors` at startup.
 

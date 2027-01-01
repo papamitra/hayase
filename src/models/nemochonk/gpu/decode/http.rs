@@ -39,6 +39,7 @@ struct Job {
     queue_seconds: f64,
     names: Vec<String>,
     ids: Vec<u32>,
+    images: Vec<vision::Image>,
     boundary: usize,
     limit: usize,
     settings: crate::sampling::Sampling,
@@ -55,7 +56,7 @@ fn content(v: &Value) -> Result<String> {
             let mut text = String::new();
             for p in parts {
                 if p["type"] != "text" {
-                    return Err("NC accepts text only".into());
+                    return Err("images require user role".into());
                 }
                 text.push_str(p["text"].as_str().ok_or("missing text")?);
             }
@@ -64,7 +65,15 @@ fn content(v: &Value) -> Result<String> {
         _ => Err("invalid message content".into()),
     }
 }
+#[cfg(test)]
 fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool, usize)> {
+    build_prompt(t, req, &mut Vec::new())
+}
+fn build_prompt(
+    t: &Tekken,
+    req: &Value,
+    images: &mut Vec<vision::Image>,
+) -> Result<(Vec<u32>, bool, usize)> {
     let mut ids = vec![1];
     let effort = match req["reasoning_effort"].as_str() {
         Some("low" | "minimal" | "none") => "low",
@@ -76,8 +85,34 @@ fn prompt(t: &Tekken, req: &Value) -> Result<(Vec<u32>, bool, usize)> {
     let mut boundary = 0;
     let mut first = true;
     for m in req["messages"].as_array().ok_or("missing messages")? {
-        let text = content(&m["content"])?;
-        let body = t.encode(&text)?;
+        let mut body = Vec::new();
+        if m["role"] == "user"
+            && let Some(parts) = m["content"].as_array()
+        {
+            let mut text = String::new();
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("text") => text.push_str(part["text"].as_str().ok_or("missing text")?),
+                    Some("image_url") => {
+                        if images.len() >= MAX_IMAGES {
+                            return Err("too many images".into());
+                        }
+                        body.extend(t.encode(&text)?);
+                        text.clear();
+                        let url = part["image_url"]["url"].as_str().ok_or("missing image")?;
+                        let budget =
+                            IMAGE_ROWS - images.iter().map(vision::Image::len).sum::<usize>();
+                        let image = vision::Image::decode(url, budget)?;
+                        image.tokens(&mut body);
+                        images.push(image);
+                    }
+                    _ => return Err("unsupported user content".into()),
+                }
+            }
+            body.extend(t.encode(&text)?);
+        } else {
+            body = t.encode(&content(&m["content"])?)?;
+        }
         match m["role"].as_str() {
             Some("system" | "developer") => {
                 ids.push(17);
@@ -185,6 +220,28 @@ async fn models(State(api): State<Arc<Api>>, headers: HeaderMap) -> Response {
     Json(json!({"object":"list","data":[{"id":MODEL,"object":"model","owned_by":"hayase"}]}))
         .into_response()
 }
+// Never echo input, URLs, or decoder diagnostics in client errors.
+fn prompt_error(reason: &str) -> &'static str {
+    match reason {
+        "missing image" | "missing image data" | "unsupported image format" => {
+            "Expected an inline base64 PNG, JPEG, WebP or GIF in image_url.url"
+        }
+        "invalid image data" | "invalid image base64" => "Invalid image data or encoding",
+        "invalid image size" => "Image exceeds 8192 pixels per side or 33554432 pixels total",
+        "too many images" => "At most 16 images per request",
+        #[cfg(feature = "nc-hip-server")]
+        "image token budget exceeded" => "Images exceed the 8192 image token limit",
+        #[cfg(not(feature = "nc-hip-server"))]
+        "image token budget exceeded" => "Images exceed the 48400 image token limit",
+        "context overflow" => "NC input must be shorter than 262144 tokens",
+        "images require user role" => "Images are only supported in user messages",
+        "unsupported user content" => "Expected text or image_url user content",
+        "missing user message" => "NC requires a user message",
+        "invalid role" => "Unsupported NC message role",
+        "missing arguments" | "missing tool name" => "Invalid NC tool call name or arguments",
+        _ => "Invalid NC messages",
+    }
+}
 async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
     if !authorized(&api, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -197,14 +254,28 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         Ok(value) => value,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let (ids, tools, boundary) = match prompt(&api.tokenizer, &req) {
+    let queued = Instant::now();
+    let permit = match api.queue.acquire().await {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let queue_seconds = queued.elapsed().as_secs_f64();
+    let worker = api.clone();
+    let Ok((req, parsed, images)) = tokio::task::spawn_blocking(move || {
+        let mut images = Vec::new();
+        let parsed = build_prompt(&worker.tokenizer, &req, &mut images);
+        (req, parsed, images)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "NC input processing failed",
+        );
+    };
+    let (ids, tools, boundary) = match parsed {
         Ok(p) => p,
-        Err(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "Expected text messages with a user turn below 262144 tokens",
-            );
-        }
+        Err(e) => return error(StatusCode::BAD_REQUEST, prompt_error(&e.to_string())),
     };
     let limit = req["max_completion_tokens"]
         .as_u64()
@@ -214,7 +285,6 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
     if limit == 0 {
         return error(StatusCode::BAD_REQUEST, "No output space");
     }
-    let queued = Instant::now();
     let (tx, mut rx) = mpsc::channel(128);
     let number = api.serial.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-nc-{number}");
@@ -222,30 +292,28 @@ async fn chat(State(api): State<Arc<Api>>, headers: HeaderMap, Json(req): Json<V
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let progress = match api
-        .queue
-        .submit(&api.worker, |permit| Job {
-            started,
-            queue_seconds: queued.elapsed().as_secs_f64(),
-            names: req["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
-                .collect(),
-            settings,
-            ids,
-            boundary,
-            limit,
-            tools,
-            number,
-            tx,
-            permit,
-        })
-        .await
-    {
-        Ok(progress) => progress,
-        Err(response) => return response,
+    let progress = permit.progress.clone();
+    let job = Job {
+        started,
+        queue_seconds,
+        names: req["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["function"]["name"].as_str().map(str::to_owned))
+            .collect(),
+        settings,
+        ids,
+        images,
+        boundary,
+        limit,
+        tools,
+        number,
+        tx,
+        permit,
+    };
+    if api.worker.send(job).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if req["stream"] == true {
         let stream = async_stream::stream! {
@@ -651,15 +719,29 @@ impl Session {
         let input = job.ids.len();
         let (accepted, proposed) = (self.accepted, self.proposed);
         let prepare = Instant::now();
-        prefix.document = document_boundary(t, &job.ids, job.boundary, history);
-        let cache = prefix.prepare(
-            self,
-            &job.ids,
-            job.boundary,
-            history,
-            &job.permit.progress,
-            || job.tx.is_closed(),
-        )?;
+        let cache = if job.images.is_empty() {
+            prefix.document = document_boundary(t, &job.ids, job.boundary, history);
+            prefix.prepare(
+                self,
+                &job.ids,
+                job.boundary,
+                history,
+                &job.permit.progress,
+                || job.tx.is_closed(),
+            )?
+        } else {
+            // Equal-sized images have identical token IDs. Never reuse their KV
+            // by ID. HIP snapshots also depend on the live KV lineage.
+            #[cfg(feature = "nc-hip-server")]
+            {
+                *prefix = Checkpoints::new(self);
+            }
+            self.reset_chat()?;
+            self.encode_images(&job.images, &job.ids, || job.tx.is_closed())?;
+            job.permit.progress.prefill();
+            self.prompt_until(&job.ids, true, || job.tx.is_closed())?;
+            0
+        };
         let prefill = prepare.elapsed().as_secs_f64();
         history.clear();
         history.extend_from_slice(&job.ids);
@@ -720,14 +802,19 @@ impl Session {
                 }
                 history.extend_from_slice(&opening);
                 api.metrics.retries.fetch_add(1, Ordering::Relaxed);
-                prefix.prepare(
-                    self,
-                    history,
-                    job.boundary,
-                    &[],
-                    &job.permit.progress,
-                    || job.tx.is_closed(),
-                )?;
+                if job.images.is_empty() {
+                    prefix.prepare(
+                        self,
+                        history,
+                        job.boundary,
+                        &[],
+                        &job.permit.progress,
+                        || job.tx.is_closed(),
+                    )?;
+                } else {
+                    self.reset_chat()?;
+                    self.prompt_until(history, true, || job.tx.is_closed())?;
+                }
                 if !greedy {
                     sampler.start(job.settings, history)?;
                 }
@@ -842,6 +929,7 @@ pub(super) fn serve(
     let app = server_http::routes(get(models), post(chat))
         .route("/health", get(health))
         .route("/metrics", get(metrics::get_metrics))
+        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(api.clone());
     runtime.spawn(async move {
         if axum::serve(listener, app).await.is_err() {
@@ -861,6 +949,10 @@ pub(super) fn serve(
         {
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
             history.clear();
+        }
+        if !job.images.is_empty() {
+            history.clear();
+            session.image_rows.clear();
         }
     }
     Ok(())
@@ -971,6 +1063,7 @@ mod tests {
             queue_seconds: 0.,
             names: vec!["example".into()],
             ids: b,
+            images: Vec::new(),
             boundary,
             limit: 128,
             settings: sampling::parse(&json!({}))?,
@@ -1029,16 +1122,31 @@ mod tests {
         old[600] = 1002;
         assert_eq!(document_boundary(&api.tokenizer, &ids, 1, &old), 600);
         assert_eq!(document_boundary(&api.tokenizer, &ids, 1, &ids), 0);
+        // Exercise dsh-style inline attachments through the shared FIFO.
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut webp = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(56, 28)
+            .write_to(&mut webp, image::ImageFormat::WebP)
+            .unwrap();
+        let url = format!(
+            "data:image/webp;base64,{}",
+            STANDARD.encode(webp.into_inner())
+        );
         let submit = |limit| {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", "Bearer test".parse().unwrap());
             let req = json!({"model":MODEL,"stream":true,"max_tokens":limit,
-                "messages":[{"role":"user","content":"test"}]});
+                "messages":[{"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":url}},
+                    {"type":"text","text":"test"}]}]});
             chat(State(api.clone()), headers, Json(req))
         };
         let first = submit(1).await;
         assert_eq!(first.status(), StatusCode::OK);
         let running = jobs.recv().await.unwrap();
+        assert_eq!(running.images.len(), 1);
+        assert_eq!(running.images[0].len(), 2);
+        assert!(running.ids.windows(3).any(|w| w == [10, 10, 13]));
         let mut second = Box::pin(submit(2));
         let mut third = Box::pin(submit(3));
         for pending in [&mut second, &mut third] {

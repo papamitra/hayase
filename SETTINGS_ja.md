@@ -29,7 +29,9 @@ GB10では、入力処理と生成を高速化するために、次の2つの機
 
 ### 両機種共通のチャットAPI
 
-Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。テキスト専用で、同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
+Mistral 5 Nanoは `127.0.0.1:8091/v1` でモデル `hayase-nemochonk-nano-95b-a7b` を提供する。同時に処理できるリクエストは1件。入力と出力は合計262,144トークンまで。サーバーの稼働中は、別の会話でもシステム指示やツール定義、直近の入力のうち先頭から一致する部分を再利用できる。
+
+ユーザーメッセージの `content` 配列に、Chat Completionsでは `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`、Responsesでは `{"type":"input_image","image_url":"data:image/png;base64,..."}` を入れる。ほかに `image/jpeg`、`image/webp`、`image/gif` を指定できる。アニメーションは最初のフレームだけを使う。外部URLは取得しない。会話履歴を含む1リクエストにつき最大16枚、本文は16 MiBまで。画像の合計はGB10で48,400トークン（3,025トークン×16枚）、R9700で8,192トークンまで。画像を含む場合は入力を毎回計算し直す。
 
 拒否抑制を使う場合は、[編集ファイル（約1 MB）](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/main/abliteration_edit.safetensors)をダウンロードし、起動時に `--uncensor /path/to/abliteration_edit.safetensors` を追加する。
 

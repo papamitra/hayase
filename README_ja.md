@@ -37,6 +37,8 @@ cargo run --locked --release --features hip,deepseek-recipe --bin hayase-server 
 
 [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)の公式重み（BF16/MXFP4）、`params.json`、`tekken.json` を同じディレクトリに置く。
 
+画像入力には公式重みに含まれるエンコーダを使う。追加のダウンロードは不要。
+
 #### R9700
 
 ```sh

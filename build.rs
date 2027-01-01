@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=cuda/nc_vision.cuh");
     for file in [
         "gpu/build.sh",
         "gpu/backend.cu",

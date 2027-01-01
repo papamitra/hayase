@@ -329,6 +329,9 @@ extern "C" int nc_edit(float* x, const float* basis, const float* strength) {
     return cudaGetLastError();
 }
 #include "nc_decode.cuh"
+#ifdef NC_SERVER
+#include "nc_vision.cuh"
+#endif
 
 #ifdef NC_SERVER
 // Use the shared GPU sampler without exporting the packed backend's ABI.

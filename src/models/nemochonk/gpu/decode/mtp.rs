@@ -25,8 +25,9 @@ unsafe extern "C" {
         read: Ptr,
         norm: Ptr,
         streams: Ptr,
+        images: Ptr,
     ) -> i32;
-    fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32) -> i32;
+    fn nc_mtp_prime(m: &Mtp, embed: Ptr, id: Ptr, s: Ptr, pos: u32, images: Ptr) -> i32;
     fn nc_mtp_remember(m: &Mtp, read: Ptr, norm: Ptr, streams: Ptr) -> i32;
     fn nc_mtp_draft(
         m: &Mtp,
@@ -125,6 +126,7 @@ impl Session {
                         self.token.0.byte_add(id * 4),
                         self.scratch.0,
                         pos - 1,
+                        self.model.images,
                     )
                 })?;
             }

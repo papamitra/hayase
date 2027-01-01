@@ -1,6 +1,16 @@
 //! Single-sequence NC text path. The device buffers outlive the immutable launch plan.
 #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
 mod http;
+#[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
+mod vision;
+const MAX_IMAGES: usize = 16;
+// One projected row per merged 28x28 patch. GB10 can reserve the full
+// image budget up front without displacing the HIP expert cache.
+const IMAGE_ROWS: usize = if cfg!(feature = "nc-hip-server") {
+    8192
+} else {
+    MAX_IMAGES * 55 * 55
+};
 mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
 use super::{Buffer, MATRIX, Ptr, Result, Shard, ok};
@@ -124,7 +134,7 @@ unsafe extern "C" {
     #[cfg_attr(feature = "nc-hip-server", link_name = "nc_mem_info")]
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn nc_clear_branch(s: Ptr) -> i32;
-    fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32, embed8: u32) -> i32;
+    fn nc_start(table: Ptr, token: Ptr, streams: Ptr, width: u32, embed8: u32, images: Ptr) -> i32;
     fn nc_shortcut(f: &Feed, s: Ptr, streams: Ptr) -> i32;
     fn nc_encode11(src: Ptr, dst: Ptr, tiles: i32, result: *mut u32) -> i32;
     fn nc_mixer(m: &Mixer, e: &Adjustment, s: Ptr, streams: Ptr, state: Ptr, pos: u32) -> i32;
@@ -159,6 +169,7 @@ struct Model {
     depth: usize,
     mtp: Option<mtp::Mtp>,
     embedding: Ptr,
+    images: Ptr,
     embed8: u32,
     stages: Vec<Stage>,
     read: Ptr,
@@ -1007,6 +1018,17 @@ impl Loader {
             depth: self.depth,
             mtp: self.bind_mtp()?,
             embedding,
+            images: if cfg!(any(feature = "nc-server", feature = "nc-hip-server"))
+                && self.context == SERVER_CONTEXT
+                && self
+                    .shards
+                    .iter()
+                    .any(|s| s.tensors.contains_key("vision_encoder.patch_conv.weight"))
+            {
+                self.alloc(IMAGE_ROWS * 3072 * 4)?
+            } else {
+                null_mut()
+            },
             embed8: u32::from(self.extra.embedding),
             stages,
             read: self.bf("wide_residual_readout.read_logit", &[3])?,
@@ -1069,6 +1091,9 @@ struct Session {
     batch_graphs: [Option<Graph>; mtp::MAX_LOOKUP],
     graphs: Option<[Option<Graph>; 2]>,
     model: Model,
+    #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
+    vision_shards: Vec<Shard>,
+    image_rows: Vec<u32>,
     scratch: Buffer,
     streams: Buffer,
     token: Buffer,
@@ -1247,6 +1272,9 @@ impl Session {
             graphs: None,
             batch_graphs: std::array::from_fn(|_| None),
             model,
+            #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
+            vision_shards: l.shards,
+            image_rows: Vec::new(),
             scratch: Buffer::new(scratch)?,
             streams: Buffer::new(3072 * 3 * 4 * width)?,
             token: Buffer::new(4 * width)?,
@@ -1263,6 +1291,17 @@ impl Session {
             pos: 0,
         })
     }
+    // Keep the real vocabulary IDs in the sampler, history and MTP ring.
+    fn staged_id(&self, i: usize, id: u32) -> u32 {
+        if id == 10 {
+            self.image_rows
+                .get(self.pos as usize + i)
+                .copied()
+                .unwrap_or(id)
+        } else {
+            id
+        }
+    }
     fn prompt_batch(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let width = ids.len();
         let rows = projection_rows(width);
@@ -1276,7 +1315,11 @@ impl Session {
             return Err("invalid NC prompt batch".into());
         }
         let mut bytes = Vec::with_capacity(rows * 4);
-        bytes.extend(ids.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.extend(
+            ids.iter()
+                .enumerate()
+                .flat_map(|(i, &id)| self.staged_id(i, id).to_le_bytes()),
+        );
         bytes.resize(rows * 4, 0);
         self.token.put(0, &bytes)?;
         self.run_batch(width, false, cancelled)
@@ -1330,6 +1373,7 @@ impl Session {
                             self.model.read,
                             self.model.norm,
                             self.streams.0.byte_add(j * 9216 * 4),
+                            self.model.images,
                         )
                     })?;
                     j += 32;
@@ -1351,6 +1395,7 @@ impl Session {
                 self.streams.0,
                 projection_rows(width) as u32,
                 self.model.embed8,
+                self.model.images,
             ))?;
             for stage in &self.model.stages {
                 // A wide tile lasts several seconds. Stop queuing layers on disconnect.
@@ -1428,7 +1473,7 @@ impl Session {
             if id >= 262144 {
                 return Err("invalid token".into());
             }
-            self.token.put(0, &id.to_le_bytes())?;
+            self.token.put(0, &self.staged_id(0, id).to_le_bytes())?;
         }
         self.prime(0)?;
         let index = usize::from(predict);
@@ -1453,7 +1498,14 @@ impl Session {
         // Descriptors live on the host. All tensor addresses point to retained
         // device allocations; the next input ID stays on the same stream.
         unsafe {
-            ok(nc_start(m.embedding, self.token.0, r, 1, m.embed8))?;
+            ok(nc_start(
+                m.embedding,
+                self.token.0,
+                r,
+                1,
+                m.embed8,
+                m.images,
+            ))?;
             for stage in &m.stages {
                 if let Some(f) = &stage.feed
                     && !f.router.is_null()

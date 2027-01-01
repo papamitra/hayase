@@ -37,6 +37,8 @@ cargo run --locked --release --features hip,deepseek-recipe --bin hayase-server 
 
 Place the official [Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) checkpoint shards (BF16/MXFP4), `params.json` and `tekken.json` in the same directory.
 
+Image input uses the encoder in the official checkpoint. No separate download is needed.
+
 #### R9700
 
 ```sh
