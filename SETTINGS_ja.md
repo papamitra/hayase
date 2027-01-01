@@ -2,6 +2,12 @@
 
 [README](README_ja.md)
 
+## サーバーの診断記録
+
+起動前に `HAYASE_REQUEST_METRICS` に書き込み先のファイルパスを指定すると、サーバーはリクエストごとにJSONを1行追記する。親ディレクトリは事前に作成する。入力と出力の本文は記録しない。
+
+`queue_ms` は処理開始までの待ち時間、`prepare_ms` は入力の準備にかかった時間を示す。DeepSeekでは `prefill_ms` は入力処理の開始から最初の生成トークンまで、`decode_ms` はそれ以降の時間を示す。中断時は計測できた範囲のみを記録する。`prompt_tokens` は入力全体のトークン数で、このうちKVキャッシュを再利用した数が `cached_tokens` となる。ストリーミングではHTTP 200を返した後でも中断することがあるため、`result` と `phase` も確認する。
+
 ## Mistral 5 Nanoの設定
 
 サーバーでは既定でGraphと深さ2のMTPを使う。Graphを無効にするには `--no-graph`、MTPを無効にするには `--mtp 0` を指定する。

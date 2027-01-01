@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 pub(super) struct Job {
+    pub trace: metrics::Trace,
     pub count_only: bool,
     pub admit: oneshot::Sender<()>,
     pub permit: tokio::sync::OwnedSemaphorePermit,
@@ -31,6 +32,7 @@ pub(super) enum Part {
 }
 
 struct Active {
+    trace: metrics::Trace,
     stops: stop::Stops,
     parallel: bool,
     required: bool,
@@ -66,7 +68,13 @@ impl Worker {
         }
     }
 }
-fn deliver(runtime: &Handle, tx: &mpsc::Sender<Part>, cancel: &AtomicBool, part: Part) {
+fn deliver(
+    runtime: &Handle,
+    tx: &mpsc::Sender<Part>,
+    cancel: &AtomicBool,
+    trace: &metrics::Trace,
+    part: Part,
+) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -74,10 +82,13 @@ fn deliver(runtime: &Handle, tx: &mpsc::Sender<Part>, cancel: &AtomicBool, part:
         Ok(()) => false,
         Err(mpsc::error::TrySendError::Closed(_)) => true,
         Err(mpsc::error::TrySendError::Full(p)) => runtime.block_on(async {
-            !matches!(
-                tokio::time::timeout(Duration::from_secs(10), tx.send(p)).await,
-                Ok(Ok(()))
-            )
+            match tokio::time::timeout(Duration::from_secs(10), tx.send(p)).await {
+                Ok(v) => v.is_err(),
+                Err(_) => {
+                    trace.outcome("send_timeout");
+                    true
+                }
+            }
         }),
     };
     if failed {
@@ -91,6 +102,7 @@ impl Session for Worker {
     fn receive(&mut self) -> Option<(Request, Arc<AtomicBool>)> {
         self.active = None;
         while let Some(Job {
+            trace,
             count_only,
             admit,
             permit,
@@ -104,6 +116,7 @@ impl Session for Worker {
             if tx.is_closed() || cancel.load(Ordering::Acquire) || admit.send(()).is_err() {
                 continue;
             }
+            trace.update(|r, t| r.admitted = Some(t));
             let stops = match stop::Stops::parse(&data["stop"]) {
                 Ok(s) => s,
                 Err(msg) => {
@@ -145,6 +158,7 @@ impl Session for Worker {
                 continue;
             }
             self.active = Some(Active {
+                trace,
                 stops,
                 parallel,
                 required,
@@ -181,7 +195,26 @@ impl Session for Worker {
             return;
         }
         let a = self.active.as_mut().expect("active inference");
-        let send = |part| deliver(&self.runtime, &a.tx, &a.cancel, part);
+        match &event {
+            Event::Prefill { prefill, reused } => a.trace.update(|r, t| {
+                r.prefill = Some(t);
+                r.prompt = Some(*prefill);
+                r.cached = Some(*reused);
+            }),
+            Event::Progress { tokens } => a.trace.progress(Some(*tokens)),
+            Event::Delta { .. } => a.trace.progress(None),
+            Event::Finish {
+                completion_tokens, ..
+            } => a.trace.update(|r, t| {
+                r.end = Some(t);
+                r.output = Some(*completion_tokens);
+            }),
+            Event::Length { prompt_tokens, .. } => {
+                a.trace.update(|r, _| r.prompt = Some(*prompt_tokens))
+            }
+            _ => {}
+        }
+        let send = |part| deliver(&self.runtime, &a.tx, &a.cancel, &a.trace, part);
         let mut content = |piece: &str| {
             if let Some(f) = a.format.as_mut() {
                 f.text.push_str(piece);
@@ -207,7 +240,7 @@ impl Session for Worker {
                 send(Part::Started);
             }
             Event::Delta { delta } => a.parser.push(delta, &mut text),
-            Event::Cancelled { .. } => {}
+            Event::Progress { .. } | Event::Cancelled { .. } => {}
             Event::Finish {
                 finish_reason,
                 prompt_tokens,

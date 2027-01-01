@@ -1,6 +1,7 @@
 //! Single-worker OpenAI-compatible server. No HTTP request bodies are logged.
 use hayase::service;
 mod format;
+mod metrics;
 mod stop;
 mod worker;
 use axum::serve::Listener;
@@ -237,6 +238,19 @@ async fn chat(
     uri: axum::http::Uri,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let trace = metrics::Trace::new(id, body.as_ref().is_ok_and(|v| v.0["stream"] == true));
+    let response = chat_inner(api, uri, body, id, trace.clone()).await;
+    trace.update(|r, _| r.status = Some(response.status().as_u16()));
+    response
+}
+async fn chat_inner(
+    api: Api,
+    uri: axum::http::Uri,
+    body: Result<Json<Value>, JsonRejection>,
+    id: u64,
+    trace: metrics::Trace,
+) -> Response {
     let data = match body {
         Ok(Json(v)) => v,
         Err(e) => return error(e.status(), "Invalid request body"),
@@ -270,7 +284,7 @@ async fn chat(
     }
     let stream = data["stream"] == true;
     let usage = data["stream_options"]["include_usage"] == true;
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -279,10 +293,12 @@ async fn chat(
     let guard = Cancel(Arc::default());
     let (tx, mut rx) = mpsc::channel(32);
     let Ok(permit) = api.activity.clone().try_acquire_owned() else {
+        trace.outcome("queue_full");
         return error(StatusCode::TOO_MANY_REQUESTS, "Queue full");
     };
     let (admit, waiting) = oneshot::channel();
     let job = Job {
+        trace: trace.clone(),
         count_only: uri.path() == "/v1/responses/input_tokens",
         admit,
         permit,
@@ -304,15 +320,23 @@ async fn chat(
     match tokio::time::timeout(std::time::Duration::from_secs(30), waiting).await {
         Ok(Ok(())) => (),
         Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "Worker unavailable"),
-        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "Queue timeout"),
+        Err(_) => {
+            trace.update(|r, t| {
+                r.end = Some(t);
+                r.result = Some("queue_timeout")
+            });
+            return error(StatusCode::TOO_MANY_REQUESTS, "Queue timeout");
+        }
     }
     match rx.recv().await {
         Some(Part::Started) => {}
         Some(Part::InputTokens(tokens)) => {
+            trace.outcome("count");
             return Json(json!({"object":"response.input_tokens","input_tokens":tokens}))
                 .into_response();
         }
         Some(Part::Length(tokens)) => {
+            trace.outcome("context_length");
             let detail = json!({
                 "message":format!("Input has {tokens} tokens, context limit is {}", api.context),
                 "type":"invalid_request_error",
@@ -351,15 +375,15 @@ async fn chat(
                             base["usage"] = counts;
                             yield Ok(Event::default().data(base.to_string()));
                         }
-                        yield Ok(Event::default().data("[DONE]"));
+                        trace.outcome("done");yield Ok(Event::default().data("[DONE]"));
                         break;
                     }
                     Some(Part::Failed(code)) => {
-                        yield Ok(Event::default().data(constraint_error(code).to_string()));
+                        trace.outcome("constraint");yield Ok(Event::default().data(constraint_error(code).to_string()));
                         break;
                     }
                     _ => {
-                        yield Ok(Event::default().data(r#"{"error":{"message":"Inference interrupted","type":"server_error"}}"#));
+                        trace.outcome("interrupted");yield Ok(Event::default().data(r#"{"error":{"message":"Inference interrupted","type":"server_error"}}"#));
                         break;
                     }
                 }
@@ -390,9 +414,11 @@ async fn chat(
                 let mut result = base;
                 result["choices"] = json!([{"index":0,"message":msg,"finish_reason":reason}]);
                 result["usage"] = counts;
+                trace.outcome("done");
                 return Json(result).into_response();
             }
             Part::Failed(code) => {
+                trace.outcome("constraint");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(constraint_error(code)),

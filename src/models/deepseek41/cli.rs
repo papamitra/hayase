@@ -1856,7 +1856,7 @@ pub(in crate::models) fn run_session(
                 if let Some(worker) = session.as_deref_mut() {
                     worker.send(event);
                     return Ok(worker.stop_requested());
-                } else {
+                } else if !matches!(event, Event::Progress { .. }) {
                     serde_json::to_writer(&mut *output, &event)?;
                     writeln!(output)?;
                     output.flush()?;
@@ -2340,8 +2340,11 @@ fn generate(
     let mut decoder = tokenizer
         .filter(|_| stream.is_some())
         .map(|t| t.decode_stream(true));
+    let mut produced = 0;
     let mut send = |ids: &[u32]| -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(decoder) = &mut decoder {
+            produced += ids.len();
+            stream.as_mut().unwrap()(&mut output, Event::Progress { tokens: produced })?;
             for &id in ids {
                 if let Some(delta) = decoder.step(id)? {
                     if stream.as_mut().unwrap()(&mut output, Event::Delta { delta: &delta })? {

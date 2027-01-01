@@ -2,6 +2,12 @@
 
 [README](README.md)
 
+## Server diagnostics
+
+Set `HAYASE_REQUEST_METRICS` to a writable file path before starting the server. Create the parent directory first. The server appends one JSON line per request without prompt or response text.
+
+`queue_ms` measures queue time and `prepare_ms` measures input preparation. For DeepSeek, `prefill_ms` covers input processing up to the first generated token and `decode_ms` covers subsequent generation. Interrupted requests report partial timings. `cached_tokens` counts tokens reused from the KV cache within `prompt_tokens`. Check `result` and `phase` even after HTTP 200 because a stream can still be interrupted.
+
 ## Mistral 5 Nano settings
 
 The server enables graphs and MTP depth 2 by default. Use `--no-graph` to disable graphs or `--mtp 0` to disable MTP.
