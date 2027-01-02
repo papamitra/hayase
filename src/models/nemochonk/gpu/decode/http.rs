@@ -4,6 +4,8 @@ mod host_prefix;
 #[cfg(feature = "nc-hip-server")]
 use host_prefix::Checkpoints;
 mod metrics;
+mod prefill;
+use prefill::{Prefill, common_prefix, reusable_prefix};
 mod sampling;
 use super::*;
 use crate::server_http::{self, Permit, Progress, RequestQueue};
@@ -189,7 +191,7 @@ fn document_boundary(t: &Tekken, ids: &[u32], boundary: usize, history: &[u32]) 
         }
     }
     // On the second pass learn the actual split even without a newline.
-    let common = history.iter().zip(ids).take_while(|(x, y)| x == y).count();
+    let common = common_prefix(history, ids);
     if common >= boundary + 513
         && (1..=128).contains(&end.saturating_sub(common))
         && ids[boundary + 1..common].iter().all(|&id| id >= 1000)
@@ -494,12 +496,7 @@ impl Prefix {
         })
     }
     fn matched(&self, ids: &[u32]) -> usize {
-        let common = self
-            .ids
-            .iter()
-            .zip(&ids[..ids.len() - 1])
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = reusable_prefix(&self.ids, ids);
         if common == self.ids.len() {
             return common;
         }
@@ -553,7 +550,7 @@ impl Prefix {
         Ok(())
     }
     fn save(&mut self, ids: &[u32]) -> Result<()> {
-        let offset = self.ids.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let offset = common_prefix(&self.ids, ids);
         self.valid[1 + offset / INTERVAL..].fill(false);
         if self.document > offset {
             self.document = 0;
@@ -566,29 +563,11 @@ impl Prefix {
         self.ids.extend_from_slice(ids);
         Ok(())
     }
-    fn extend(
-        &mut self,
-        session: &mut Session,
-        ids: &[u32],
-        keys: &[u32],
-        mut start: usize,
-        document: usize,
-        progress: &Progress,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<()> {
-        while start < ids.len() {
-            let mut end = ids.len().min((1 + start / INTERVAL) * INTERVAL);
-            if start < document {
-                end = end.min(document);
-            }
-            session.prompt_until(&ids[start..end], false, cancelled)?;
-            self.save(&keys[..end])?;
-            progress.prefill();
-            if end == document && end % INTERVAL != 0 {
-                self.document = end;
-                self.copy(false, end, end)?;
-            }
-            start = end;
+    fn save_document(&mut self, keys: &[u32], document: usize) -> Result<()> {
+        self.save(keys)?;
+        if keys.len() == document && document % INTERVAL != 0 {
+            self.document = document;
+            self.copy(false, document, document)?;
         }
         Ok(())
     }
@@ -639,23 +618,15 @@ impl Checkpoints {
         progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
-        let keys = session.cache_ids(ids);
-        // Leave at least one token for computing the next distribution.
-        let matches = |prefix: &[u32]| {
-            !prefix.is_empty() && prefix.len() < ids.len() && keys.starts_with(prefix)
-        };
-        let live = if history.len() == session.pos as usize && matches(history) {
-            history.len()
-        } else {
-            0
-        };
+        let prompt = Prefill::new(session, ids, history, progress, cancelled);
+        let live = prompt.live;
         let recent = self
             .recent
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.matched(&keys), i))
+            .map(|(i, p)| (p.matched(&prompt.keys), i))
             .max();
-        let system = self.system.as_ref().map_or(0, |p| p.matched(&keys));
+        let system = self.system.as_ref().map_or(0, |p| p.matched(&prompt.keys));
         let (saved, index) = recent.unwrap_or_default();
         let cache = live.max(system).max(saved);
         if cache == 0 {
@@ -673,7 +644,8 @@ impl Checkpoints {
         if let Some(slot) = &mut self.system {
             let end = boundary.min(slot.capacity);
             if start < end {
-                slot.extend(session, &ids[..end], &keys, start, 0, progress, &cancelled)?;
+                prompt
+                    .extend::<INTERVAL>(session, start..end, [0, 0], |_, keys| slot.save(keys))?;
                 start = end;
             }
         }
@@ -682,20 +654,14 @@ impl Checkpoints {
         if let Some(slot) = self.recent.get_mut(index) {
             let end = (ids.len() - 1).min(slot.capacity);
             if start < end {
-                slot.extend(
-                    session,
-                    &ids[..end],
-                    &keys,
-                    start,
-                    self.document,
-                    progress,
-                    &cancelled,
-                )?;
+                prompt.extend::<INTERVAL>(session, start..end, [self.document, 0], |_, keys| {
+                    slot.save_document(keys, self.document)
+                })?;
                 start = end;
             }
             self.recent[index..].rotate_left(1);
         }
-        session.prompt_until(&ids[start..], true, cancelled)?;
+        prompt.finish(session, start)?;
         Ok(cache)
     }
 }

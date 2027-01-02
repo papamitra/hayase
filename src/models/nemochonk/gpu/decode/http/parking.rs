@@ -123,12 +123,7 @@ impl Checkpoints {
         if live > 0 || self.parking.limit == 0 {
             return Ok(());
         }
-        let common = self
-            .ids
-            .iter()
-            .zip(&ids[..ids.len() - 1])
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = reusable_prefix(&self.ids, ids);
         let active = self
             .saved
             .iter()

@@ -70,12 +70,7 @@ impl Checkpoints {
 
     fn rewind(&mut self, ids: &[u32], live: usize) -> usize {
         // Always recompute at least one token for the output distribution.
-        let common = self
-            .ids
-            .iter()
-            .zip(&ids[..ids.len() - 1])
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = reusable_prefix(&self.ids, ids);
         self.saved.retain(|s| s.end <= common);
         let start = live.max(self.saved.last().map_or(0, |s| s.end));
         // Invalidate before any KV write, even if prefill is later cancelled.
@@ -110,17 +105,10 @@ impl Checkpoints {
         progress: &Progress,
         cancelled: impl Fn() -> bool,
     ) -> Result<usize> {
-        let keys = session.cache_ids(ids);
-        let live = if history.len() == session.pos as usize
-            && history.len() < ids.len()
-            && keys.starts_with(history)
-        {
-            history.len()
-        } else {
-            0
-        };
-        self.switch(session, &keys, boundary, live)?;
-        let start = self.rewind(&keys, live);
+        let prompt = Prefill::new(session, ids, history, progress, cancelled);
+        let live = prompt.live;
+        self.switch(session, &prompt.keys, boundary, live)?;
+        let start = self.rewind(&prompt.keys, live);
         if start == 0 {
             session.reset_chat()?;
         } else if start > live {
@@ -133,24 +121,13 @@ impl Checkpoints {
         self.saved.retain(|s| {
             s.end % INTERVAL == 0 || s.end == boundary || s.end == self.document || s.end == tail
         });
-        let mut pos = start;
-        while pos < tail {
-            let mut end = tail.min((pos / INTERVAL + 1) * INTERVAL);
-            if pos < self.document {
-                end = end.min(self.document);
-            }
-            if pos < boundary {
-                end = end.min(boundary);
-            }
-            session.prompt_until(&ids[pos..end], false, &cancelled)?;
-            self.save(session, &keys[..end])?;
-            progress.prefill();
-            pos = end;
-        }
-        if cancelled() {
-            return Err("cancelled".into());
-        }
-        session.prompt_until(&ids[pos..], true, cancelled)?;
+        prompt.extend::<INTERVAL>(
+            session,
+            start..tail,
+            [self.document, boundary],
+            |session, keys| self.save(session, keys),
+        )?;
+        prompt.finish(session, tail)?;
         Ok(start)
     }
 }
