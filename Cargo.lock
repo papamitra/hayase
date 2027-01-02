@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "hayase"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "async-stream",
  "axum",

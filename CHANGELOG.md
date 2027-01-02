@@ -4,14 +4,15 @@
 
 ## Unreleased
 
-- On R9700, DeepSeek V4.1 Flash 1214 UD-IQ2_XXS now launches selected attention, router and indexer kernels early to reduce gaps between GPU operations. Set `HAYASE_AQL_PAIRS=0` before startup to restore the previous launch order.
-- DeepSeek, Mistral 5 Nano and Muse-Glimmer now share a FIFO queue with one active request and two waiting places. Accepted requests no longer expire after 30 or 60 seconds. A full queue returns HTTP 429 with `Retry-After: 2`. The `/health` endpoint reports the waiting count in `queued`.
-- All three servers send SSE comments on prefill progress and after 10 seconds without a streaming event. Non-streaming response bodies are unchanged.
-- Added optional per-request metrics for queue time, processing time, KV cache reuse and outcomes. Logging is off by default.
-- DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
-- Mistral 5 Nano now accepts inline PNG, JPEG, WebP and GIF images through Chat Completions and the Responses API using the encoder bundled with the official checkpoint. Image capacity depends on the total number of patches across all turns (48,400 on GB10 and 8,192 on R9700). GB10 reserves about 471 MiB more memory for images.
-- DeepSeek V4.1 and Mistral 5 Nano reuse image embeddings even if images move or appear more than once. DeepSeek keeps up to 64 embeddings within a 256 MiB budget. Nano uses its existing GPU image buffer. Its prompt cache can resume from a checkpoint before the first image that changed.
-- DeepSeek V4.1 now reuses the KV cache for matching text and image embeddings. The 16-image limit is replaced by a total of 32,768 image tokens per request, including history. DeepSeek and Mistral 5 Nano accept HTTP request bodies up to 256 MiB.
+## 0.5.12 (2027-01-02)
+
+- Mistral 5 Nano now accepts inline PNG, JPEG, WebP and GIF images through Chat Completions and the Responses API. The official checkpoint includes the encoder. Image patches across all turns are limited to 48,400 on GB10 and 8,192 on R9700. GB10 reserves about 471 MiB more memory for images.
+- DeepSeek V4.1 and Mistral 5 Nano reuse image embeddings even when images move or repeat. Both models also reuse the KV cache for matching prefixes of conversations with images.
+- Both models now accept HTTP request bodies up to 256 MiB. DeepSeek V4.1 replaces the 16-image limit with a budget of 32,768 image tokens per request, including history.
+- All models now process one request at a time with room for two more in a FIFO queue. The previous 30- or 60-second queue timeout is gone. A full queue returns HTTP 429 with `Retry-After: 2`. The `queued` field in `/health` reports the waiting count.
+- Streaming responses send SSE comments on prefill progress and after 10 seconds without an event to keep connections alive. Optional per-request metrics cover queue time, processing time, KV cache reuse and outcomes. Logging is off by default.
+- DeepSeek V4.1 now treats a final `assistant` message as a completed reply by default. Set `prefix: true` on that message to continue a partial reply.
+- On R9700, DeepSeek V4.1 Flash 1214 UD-IQ2_XXS launches selected GPU operations earlier to reduce idle time. Set `HAYASE_AQL_PAIRS=0` before startup to restore the previous launch order.
 
 ## 0.5.11 (2027-01-01)
 
