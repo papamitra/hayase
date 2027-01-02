@@ -317,7 +317,7 @@ mod tests {
     fn full_image_history_fits_gb10() {
         let (w, h) = grid(1540, 1540);
         assert_eq!(w * h, 3025);
-        assert_eq!(super::super::MAX_IMAGES * w * h, IMAGE_ROWS);
+        assert_eq!(16 * w * h, IMAGE_ROWS);
         assert_eq!(IMAGE_ROWS, 48400);
     }
 

@@ -76,6 +76,9 @@ fn build_prompt(
     req: &Value,
     images: &mut Vec<vision::Image>,
 ) -> Result<(Vec<u32>, bool, usize)> {
+    // The projection buffer is sized in patches, not attachments. Count
+    // across the entire conversation, including images from earlier turns.
+    let mut remaining = IMAGE_ROWS;
     let mut ids = vec![1];
     let effort = match req["reasoning_effort"].as_str() {
         Some("low" | "minimal" | "none") => "low",
@@ -96,15 +99,11 @@ fn build_prompt(
                 match part["type"].as_str() {
                     Some("text") => text.push_str(part["text"].as_str().ok_or("missing text")?),
                     Some("image_url") => {
-                        if images.len() >= MAX_IMAGES {
-                            return Err("too many images".into());
-                        }
                         body.extend(t.encode(&text)?);
                         text.clear();
                         let url = part["image_url"]["url"].as_str().ok_or("missing image")?;
-                        let budget =
-                            IMAGE_ROWS - images.iter().map(vision::Image::len).sum::<usize>();
-                        let image = vision::Image::decode(url, budget)?;
+                        let image = vision::Image::decode(url, remaining)?;
+                        remaining -= image.len();
                         image.tokens(&mut body);
                         images.push(image);
                     }
@@ -230,7 +229,6 @@ fn prompt_error(reason: &str) -> &'static str {
         }
         "invalid image data" | "invalid image base64" => "Invalid image data or encoding",
         "invalid image size" => "Image exceeds 8192 pixels per side or 33554432 pixels total",
-        "too many images" => "At most 16 images per request",
         #[cfg(feature = "nc-hip-server")]
         "image token budget exceeded" => "Images exceed the 8192 image token limit",
         #[cfg(not(feature = "nc-hip-server"))]
@@ -1089,6 +1087,22 @@ mod tests {
             "data:image/webp;base64,{}",
             STANDARD.encode(webp.into_inner())
         );
+        // History plus a new attachment used to fail at the seventeenth
+        // image even when the whole request occupied only a few dozen rows.
+        let part = json!({"type":"image_url","image_url":{"url":url}});
+        let mut images = Vec::new();
+        let (ids, _, _) = build_prompt(
+            &api.tokenizer,
+            &json!({"messages":[
+                {"role":"user","content":vec![part.clone();16]},
+                {"role":"assistant","content":"OK"},
+                {"role":"user","content":[part,{"type":"text","text":"test"}]}
+            ]}),
+            &mut images,
+        )
+        .unwrap();
+        assert_eq!(images.len(), 17);
+        assert_eq!(ids.iter().filter(|&&id| id == 10).count(), 34);
         let submit = |limit| {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", "Bearer test".parse().unwrap());

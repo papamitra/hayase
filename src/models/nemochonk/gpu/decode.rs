@@ -3,13 +3,12 @@
 mod http;
 #[cfg(any(feature = "nc-server", feature = "nc-hip-server"))]
 mod vision;
-const MAX_IMAGES: usize = 16;
 // One projected row per merged 28x28 patch. GB10 can reserve the full
 // image budget up front without displacing the HIP expert cache.
 const IMAGE_ROWS: usize = if cfg!(feature = "nc-hip-server") {
     8192
 } else {
-    MAX_IMAGES * 55 * 55
+    48_400
 };
 mod mtp;
 use super::super::{edit::Edit, tekken::Tekken};
