@@ -887,7 +887,9 @@ pub(super) fn serve(
     let app = server_http::routes(get(models), post(chat))
         .route("/health", get(health))
         .route("/metrics", get(metrics::get_metrics))
-        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            server_http::MAX_REQUEST_BYTES,
+        ))
         .with_state(api.clone());
     runtime.spawn(async move {
         if axum::serve(listener, app).await.is_err() {

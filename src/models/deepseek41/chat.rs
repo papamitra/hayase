@@ -89,10 +89,14 @@ impl ChatAdapter for Adapter {
             let mut prompt = self.template.render_with_mode(data, self.mode)?;
             // Cancellation must discard a child with an outstanding response.
             let mut vision = self.vision.take();
-            let (files, image_files) = prompt
-                .encode_images(&mut vision)
-                .await
-                .map_err(|_| "Invalid image or unavailable vision encoder")?;
+            let (files, image_files) = match prompt.encode_images(&mut vision).await {
+                Ok(result) => result,
+                Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                    self.vision = vision;
+                    return Err("Images exceed the 32768 image token limit");
+                }
+                Err(_) => return Err("Invalid image or unavailable vision encoder"),
+            };
             self.vision = vision;
             Ok(Prepared {
                 sampling: prompt.sampling,
@@ -286,7 +290,7 @@ impl Template {
                     for p in parts {
                         match p["type"].as_str() {
                             Some("text") if p["text"].is_string() => {}
-                            Some("image_url") if images.len() < 16 => images.push(
+                            Some("image_url") => images.push(
                                 p["image_url"]["url"]
                                     .as_str()
                                     .ok_or("invalid image")?

@@ -1961,7 +1961,7 @@ pub(in crate::models) fn run_session(
                         cache.restore(
                             &mut engine,
                             &prompt,
-                            !images.is_empty(),
+                            &images,
                             tokenizer.token_to_id("<｜User｜>"),
                             capacity,
                         )?;

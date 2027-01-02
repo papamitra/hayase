@@ -11,6 +11,7 @@
 - DeepSeek V4.1 now treats a final `assistant` message as completed history by default. This allows a separate reply when sending an empty message in SillyTavern. Set `prefix: true` on the final message to continue a partial answer.
 - Mistral 5 Nano now accepts inline PNG, JPEG, WebP and GIF images through Chat Completions and the Responses API using the encoder bundled with the official checkpoint. Image capacity depends on the total number of patches across all turns (48,400 on GB10 and 8,192 on R9700). GB10 reserves about 471 MiB more memory for images.
 - DeepSeek V4.1 and Mistral 5 Nano reuse image embeddings even if images move or appear more than once. DeepSeek keeps up to 64 embeddings within a 256 MiB budget. Nano uses its existing GPU image buffer. Its prompt cache can resume from a checkpoint before the first image that changed.
+- DeepSeek V4.1 now reuses the KV cache for matching text and image embeddings. The 16-image limit is replaced by a total of 32,768 image tokens per request, including history. DeepSeek and Mistral 5 Nano accept HTTP request bodies up to 256 MiB.
 
 ## 0.5.11 (2027-01-01)
 

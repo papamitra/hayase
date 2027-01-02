@@ -81,6 +81,15 @@ impl Vision {
             .ok_or_else(invalid)
     }
 }
+const MAX_IMAGE_ROWS: usize = 32_768;
+
+fn charge_rows(remaining: &mut usize, rows: usize) -> io::Result<()> {
+    *remaining = remaining
+        .checked_sub(rows)
+        .ok_or(io::ErrorKind::FileTooLarge)?;
+    Ok(())
+}
+
 impl Prompt {
     pub async fn encode_images(
         &mut self,
@@ -89,6 +98,7 @@ impl Prompt {
         if self.images.is_empty() {
             return Ok((None, vec![]));
         }
+        let mut remaining = MAX_IMAGE_ROWS;
         let mut held = Vec::new();
         let mut counts = Vec::new();
         let mut files = vec![];
@@ -133,11 +143,14 @@ impl Prompt {
                     rows,
                 }
             };
+            // Repeated images still occupy a separate span of the context.
             files.push(path_for(&entry.file));
             held.push(Arc::clone(&entry.file));
             counts.push(entry.rows);
             let bytes = 20 + entry.rows * 5120 * 4;
+            let rows = entry.rows;
             vision.as_mut().unwrap().cache.insert(key, entry, bytes);
+            charge_rows(&mut remaining, rows)?;
         }
         self.expand_images(&counts)?;
         Ok((Some(held), files))
@@ -187,6 +200,34 @@ fn unlinked_image_survives_eviction() -> io::Result<()> {
         assert_eq!(std::fs::read(path_for(&held))?, [1, 2, 3]);
     }
     Ok(())
+}
+
+#[test]
+fn image_budget_includes_repetitions() {
+    let mut remaining = MAX_IMAGE_ROWS;
+    for _ in 0..32 {
+        charge_rows(&mut remaining, 1024).unwrap();
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        charge_rows(&mut remaining, 1).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+}
+
+#[cfg(feature = "deepseek-recipe")]
+#[test]
+fn recipe_accepts_more_than_sixteen_images() {
+    use super::{Template, json};
+    let mut parts =
+        vec![json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}); 17];
+    parts.push(json!({"type":"text","text":"colors"}));
+    let mut prompt = Template::Recipe
+        .render(json!({"messages":[{"role":"user","content":parts}]}))
+        .unwrap();
+    assert_eq!(prompt.images.len(), 17);
+    prompt.expand_images(&[2; 17]).unwrap();
+    assert_eq!(prompt.text.matches(IMAGE).count(), 34);
 }
 
 #[cfg(feature = "deepseek-recipe")]

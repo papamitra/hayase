@@ -9,7 +9,32 @@ use std::{
 
 const IMAGE: u32 = 129264;
 
-pub(super) fn load(prompt: &[u32], files: &[PathBuf]) -> io::Result<BTreeMap<usize, Vec<f32>>> {
+pub(super) type Rows = BTreeMap<usize, Vec<f32>>;
+
+// IMAGE is the same placeholder for every patch. A causal checkpoint may
+// include only rows with identical positions and bitwise identical inputs.
+pub(super) fn reusable_until(previous: &Rows, next: &Rows) -> usize {
+    let mut old = previous.iter();
+    let mut new = next.iter();
+    loop {
+        match (old.next(), new.next()) {
+            (Some((&i, a)), Some((&j, b))) => {
+                if i != j
+                    || !a
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(b.iter().map(|v| v.to_bits()))
+                {
+                    return i.min(j);
+                }
+            }
+            (Some((&i, _)), None) | (None, Some((&i, _))) => return i,
+            (None, None) => return usize::MAX,
+        }
+    }
+}
+
+pub(super) fn load(prompt: &[u32], files: &[PathBuf]) -> io::Result<Rows> {
     let mut positions = prompt
         .iter()
         .enumerate()
@@ -63,6 +88,20 @@ fn read_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_prefix_requires_exact_rows_and_positions() {
+        let a = Rows::from([(9, vec![1.]), (258, vec![0.])]);
+        let b = Rows::from([(9, vec![1.]), (258, vec![-0.])]);
+        let swapped = Rows::from([(9, vec![0.]), (258, vec![1.])]);
+        let moved = Rows::from([(9, vec![1.]), (260, vec![0.])]);
+        assert_eq!(reusable_until(&a, &a), usize::MAX);
+        assert_eq!(reusable_until(&a, &b), 258);
+        assert_eq!(reusable_until(&a, &swapped), 9);
+        assert_eq!(reusable_until(&a, &moved), 258);
+        assert_eq!(reusable_until(&a, &Rows::new()), 9);
+        assert_eq!(reusable_until(&Rows::new(), &a), 9);
+    }
+
     #[test]
     fn validates_image_rows_and_maps_by_position() {
         let mut bytes = vec![0u8; 20 + DIM * 4];

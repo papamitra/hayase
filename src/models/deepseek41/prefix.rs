@@ -175,36 +175,36 @@ impl Prefix {
         &mut self,
         engine: &mut DeepSeek41<'_>,
         prompt: &[u32],
-        has_images: bool,
+        images: &super::vision::Rows,
         user_token: Option<u32>,
         capacity: usize,
     ) -> io::Result<()> {
+        let limit = super::vision::reusable_until(&engine.images, images);
+        let history = &engine.history[..engine.history.len().min(limit)];
         self.boundary = 0;
         if let Some(system) = &mut self.system {
-            if !has_images && engine.images.is_empty() && system.matches(&engine.history, prompt) {
+            if system.matches(history, prompt) {
                 self.boundary = system.len;
             } else {
                 system.len = 0;
-                if !has_images {
-                    self.boundary = system_boundary(prompt, user_token);
-                }
+                self.boundary = system_boundary(prompt, user_token);
             }
         }
         // Committed tokens include the previous reply up to the last evaluated
         // position. The KV rings, half-groups and draft features are still live.
-        if !has_images && engine.images.is_empty() && extends_history(&engine.history, prompt) {
+        if engine.history.len() <= limit && extends_history(history, prompt) {
             engine.verification_output_pairs = 0;
             return Ok(());
         }
-        if !has_images && engine.images.is_empty() {
-            let history = &engine.history;
+        if !history.is_empty() {
             let matched = |s: &Snapshot| {
                 let len = s.matched_len(history, prompt);
                 if len > 0
                     && s.lower_only
-                    && !can_resume_lower(len, self.boundary, prompt, capacity, |n| {
-                        engine.rebuilds_upper(n)
-                    })
+                    && (!images.is_empty()
+                        || !can_resume_lower(len, self.boundary, prompt, capacity, |n| {
+                            engine.rebuilds_upper(n)
+                        }))
                 {
                     return 0;
                 }
@@ -297,9 +297,8 @@ impl Prefix {
         } else {
             engine.history.len()
         };
-        if (!should_save(len, self.latest.len, prompt, capacity)
-            && !(len > self.latest.len && len == self.boundary))
-            || !engine.images.is_empty()
+        if !should_save(len, self.latest.len, prompt, capacity)
+            && !(len > self.latest.len && len == self.boundary)
         {
             return Ok(());
         }

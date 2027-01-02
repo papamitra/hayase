@@ -1,4 +1,6 @@
 //! Shared HTTP transport and admission for servers with one inference worker.
+pub const MAX_REQUEST_BYTES: usize = 256 << 20;
+
 use axum::{
     Json, Router,
     http::{HeaderMap, StatusCode},

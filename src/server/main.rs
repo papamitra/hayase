@@ -165,7 +165,7 @@ fn router(state: Api) -> Router {
         .route_layer(axum::Extension(hayase::responses::ExtendedChat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
         .route("/health", get(health))
-        .layer(DefaultBodyLimit::max(24 << 20))
+        .layer(DefaultBodyLimit::max(server_http::MAX_REQUEST_BYTES))
         .with_state(state)
 }
 
