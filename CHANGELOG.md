@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- On GB10, Mistral 5 Nano now shares each sparse attention index key across 16 queries during prefill. Beyond 128K tokens, the GPU also reads adjacent scores together when selecting the top 2,048 positions.
+
 ## 0.5.12 (2027-01-02)
 
 - Mistral 5 Nano now accepts inline PNG, JPEG, WebP and GIF images through Chat Completions and the Responses API. The official checkpoint includes the encoder. Image patches across all turns are limited to 48,400 on GB10 and 8,192 on R9700. GB10 reserves about 471 MiB more memory for images.

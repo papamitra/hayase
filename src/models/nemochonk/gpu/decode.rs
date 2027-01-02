@@ -2387,15 +2387,23 @@ mod tests {
             ) -> i32;
         }
         let random = |i: u32| (i.wrapping_mul(2654435761) as i32) as f32 / 2147483648.;
-        let q: Vec<_> = (0..516 * 4).map(random).collect();
+        let q: Vec<_> = (0..516 * 16).map(random).collect();
         let keys: Vec<_> = (0..262144 * 128)
             .flat_map(|i| random(i + 111).to_le_bytes())
             .collect();
         let device = Buffer::upload(&keys)?;
         let packed = Buffer::new(262144 * KEY_ROW_BYTES)?;
-        let scratch = Buffer::new(unsafe { nc_temp_bytes() * 4 })?;
-        for (rows, fork) in [(1, false), (2, false), (3, false), (3, true), (4, false)] {
-            for n in [2052, 8191, 32772, 131071, 262144] {
+        for (rows, fork) in [
+            (1, false),
+            (2, false),
+            (3, false),
+            (3, true),
+            (4, false),
+            #[cfg(feature = "cuda")]
+            (16, false),
+        ] {
+            let scratch = Buffer::new(unsafe { nc_temp_bytes() * rows as usize })?;
+            for n in [2048 + rows, 8191, 32772, 131071, 262144] {
                 let rank = |grouped| -> Result<_> {
                     ok(unsafe { cudaMemset(scratch.0, 0, scratch.1) })?;
                     ok(unsafe {
@@ -2479,7 +2487,7 @@ mod tests {
         }
         let scratch = Buffer::new(unsafe { nc_temp_bytes() })?;
         for count in [
-            2049u32, 4091, 8192, 9216, 9217, 16384, 32768, 65536, 131072, 262144,
+            2049u32, 4091, 8192, 9216, 9217, 16384, 32768, 65536, 131072, 131073, 196613, 262144,
         ] {
             for mask in [0, 15, u32::MAX] {
                 let keys: Vec<_> = (0..count)

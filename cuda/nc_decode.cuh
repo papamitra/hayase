@@ -455,6 +455,53 @@ template<int Rows,bool Segmented=false> __global__ void index_rank_shared(Scratc
         }
     }
 }
+#ifndef __HIP__
+// Each of four warps scores four queries. Decode each key once into a
+// shared tile, retaining the FP32 accumulation and fold order of index_rank_shared.
+__global__ void index_rank16(Scratch* s,const float* keys,unsigned pos) {
+    unsigned lane=threadIdx.x%32,warp=threadIdx.x/32;
+    unsigned row=blockIdx.x*16+warp*4;
+    s+=row;
+    __shared__ float tile[8][128];
+    float q[4][4][4],weight[4];
+    #pragma unroll
+    for(int r=0;r<4;r++){
+        weight[r]=s[lane%4].idx_w[r];
+        for(int h=0;h<4;h++)
+            for(int i=0;i<4;i++)q[r][h][i]=s[r].idx_q[128*h+32*i+lane];
+    }
+    // Every warp reaches both barriers, even when its own causal range
+    // ends earlier. Clip the final load for non-aligned prompt positions.
+    unsigned count=pos+gridDim.x*16;
+    unsigned size=((count+gridDim.y-1)/gridDim.y+7)&~7u;
+    unsigned end=min((blockIdx.y+1)*size,count);
+    for(unsigned j=blockIdx.y*size;j<end;j+=8){
+        #pragma unroll
+        for(int z=warp;z<8;z+=4){
+            float key[4];
+            unpack_key(keys,min(j+z,count-1),key);
+            for(int i=0;i<4;i++)tile[z][i*32+lane]=key[i];
+        }
+        __syncthreads();
+        #pragma unroll 2
+        for(int z=0;z<8;z++){
+            float dot[16]={};
+            #pragma unroll
+            for(int r=0;r<4;r++)
+                for(int h=0;h<4;h++)
+                    for(int i=0;i<4;i++)dot[4*h+r]+=q[r][h][i]*tile[z][32*i+lane];
+            float d=fold(dot),total=0;
+            #pragma unroll
+            for(int h=0;h<4;h++)total+=weight[h]*fmaxf(0.f,__shfl_sync(NC_MASK,d,8*h+2*(lane%4)));
+            if(lane<4 && j+z<=pos+row+lane){
+                unsigned bits=__float_as_uint(total==0?0.f:total);
+                s[lane].idx_rank[j+z]=bits^(bits>>31?~0u:0x80000000u);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
 // Stable top 2048, score descending with earlier positions winning ties.
 // Emit in sequence order so that dense and sparse reductions have the same ordering.
 // Top 2048 has at most 2047 strictly larger keys. Leave 21 bits for ties.
@@ -472,7 +519,38 @@ __device__ unsigned index_prefix(unsigned value,unsigned* totals) {
     for(unsigned w=0;w<8;w++)if(w<warp)sum+=totals[w];
     return sum-value;
 }
-__global__ void index_select(Scratch* s,unsigned pos) {
+#ifndef __HIP__
+// At long contexts a per-thread span makes neighboring lanes read keys
+// kilobytes apart. Assign a contiguous slice to each warp instead. Count
+// ties in position order, including those crossing a warp boundary.
+__device__ void index_emit_long(Scratch* s,unsigned count,unsigned pivot,unsigned remaining,
+                                unsigned* totals) {
+    unsigned lane=threadIdx.x%32,warp=threadIdx.x/32;
+    unsigned span=((count+255)/256)*32,start=span*warp,end=min(count,start+span);
+    unsigned counts=0;
+    for(unsigned j=start+lane;j<end;j+=32){
+        unsigned k=s->idx_rank[j];
+        counts+=(k==pivot)+((k>pivot)<<21);
+    }
+    for(int d=16;d>0;d/=2)counts+=__shfl_down_sync(NC_MASK,counts,d);
+    if(!lane)totals[warp]=counts;
+    __syncthreads();
+    unsigned before=0;
+    for(unsigned i=0;i<warp;i++)before+=totals[i];
+    unsigned ties=before&0x1fffff,idx=(before>>21)+min(ties,remaining);
+    unsigned lower=(1u<<lane)-1;
+    for(unsigned j=start;j<end;j+=32){
+        unsigned i=j+lane,k=i<end?s->idx_rank[i]:0;
+        unsigned eq=__ballot_sync(NC_MASK,i<end && k==pivot);
+        bool keep=i<end && (k>pivot || (k==pivot && ties+__popc(eq&lower)<remaining));
+        unsigned keepers=__ballot_sync(NC_MASK,keep);
+        if(keep)s->selected[idx+__popc(keepers&lower)]=i;
+        idx+=__popc(keepers);
+        ties+=__popc(eq);
+    }
+}
+#endif
+template<bool Long> __global__ void index_select(Scratch* s,unsigned pos) {
     s+=blockIdx.x;
     unsigned sibling=gridDim.x==3 && blockIdx.x==2 && s->sibling;
     unsigned count=(pos==~0u?s->position:pos+blockIdx.x)+1-sibling;
@@ -500,6 +578,12 @@ __global__ void index_select(Scratch* s,unsigned pos) {
         mask|=255u<<shift;
         __syncthreads();
     }
+#ifndef __HIP__
+    if constexpr(Long){
+        index_emit_long(s,count,pivot,remaining,hist);
+        return;
+    }
+#endif
     // A contiguous group per thread removes the cross-warp barriers
     // between successive 256-key windows. Stage coalesced reads first.
     __shared__ unsigned ordered[9216+288];
@@ -1412,17 +1496,21 @@ template<int N,int K> void mv(const B* w,const float* x,float* y) {
     packed_dense<1,N,K><<<N/4,128>>>(reinterpret_cast<const unsigned*>(w),x,y);
 }
 }
-// Compare the scalar and four-query kernels using the same synthetic inputs.
+// Compare scalar and shared-key scoring on the same synthetic inputs.
 extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queries,
                               unsigned count,bool grouped,unsigned rows,bool fork,float* packed) {
-    if(count<2052 || count>262144)return cudaErrorInvalidValue;
-    for(int r=0;r<4;r++) {
+    if(count<=2048 || count>262144 || rows>count-2048)return cudaErrorInvalidValue;
+    if(!rows || (rows>4 && rows!=16) || (fork && rows!=3))return cudaErrorInvalidValue;
+    for(unsigned r=0;r<rows;r++) {
         if(auto e=cudaMemcpy(s[r].idx_q,queries+r*516,512*4,cudaMemcpyHostToDevice))return e;
         if(auto e=cudaMemcpy(s[r].idx_w,queries+r*516+512,4*4,cudaMemcpyHostToDevice))return e;
     }
     if(fork)if(auto e=cudaMemset(&s[2].sibling,1,4))return e;
     if(grouped){nc::test_pack<<<(count+7)/8,256>>>(keys,packed,count);keys=packed;}
     if(!grouped)nc::index_rank<<<dim3(128,rows),256>>>(s,keys,count-rows);
+#ifndef __HIP__
+    else if(rows==16)nc::index_rank16<<<dim3(1,256),128>>>(s,keys,count-rows);
+#endif
     else if(rows==1)nc::index_rank_shared<1><<<128,256>>>(s,keys,count-1);
     else if(rows==2)nc::index_rank_shared<2><<<512,256>>>(s,keys,count-2);
     else if(rows==3)nc::index_rank_shared<3><<<512,256>>>(s,keys,count-3);
@@ -1433,7 +1521,11 @@ extern "C" int nc_check_rank(nc::Scratch* s,const float* keys,const float* queri
 extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,unsigned* result) {
     if(count<=2048 || count>262144)return cudaErrorInvalidValue;
     if(auto e=cudaMemcpy(s->idx_rank,keys,count*4,cudaMemcpyHostToDevice))return e;
-    nc::index_select<<<1,256>>>(s,count-1);
+#ifndef __HIP__
+    if(count>131072)nc::index_select<true><<<1,256>>>(s,count-1);
+    else
+#endif
+    nc::index_select<false><<<1,256>>>(s,count-1);
     if(auto e=cudaGetLastError())return e;
     return cudaMemcpy(result,s->selected,2048*4,cudaMemcpyDeviceToHost);
 }
@@ -1805,12 +1897,21 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
     batch_mv<Batch,4,3072>(m->iw,s->x,s->idx_w);
     if constexpr(Batch==2 || Batch==3)
         index_rank_shared<Batch><<<512,256>>>(s,m->keys,pos);
+#ifndef __HIP__
+    else if(Batch==256 && pos!=~0u)
+        index_rank16<<<dim3(16,256),128>>>(s,m->keys,pos);
+#endif
     else if(Batch>=32 && pos!=~0u && pos>=65536)
         index_rank_shared<4,true><<<dim3(Batch/4,64),256>>>(s,m->keys,pos);
     else if(Batch>=32 && pos!=~0u)
         index_rank_shared<4><<<dim3(16,Batch/4),256>>>(s,m->keys,pos);
     else index_rank_shared<1><<<dim3(128,Batch),256>>>(s,m->keys,pos);
-    index_select<<<Batch,256>>>(s,pos);
+#ifndef __HIP__
+    if(Batch==256 && pos!=~0u && pos>=131072)
+        index_select<true><<<Batch,256>>>(s,pos);
+    else
+#endif
+    index_select<false><<<Batch,256>>>(s,pos);
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
