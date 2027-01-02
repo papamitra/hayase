@@ -549,8 +549,60 @@ __device__ void index_emit_long(Scratch* s,unsigned count,unsigned pivot,unsigne
         ties+=__popc(eq);
     }
 }
+// Full prefill tiles only. Rank keys already encode FP32 order. Count the
+// high 11 bits, then refine only the bucket containing position 2048.
+// Keep the original order for emission, including ties across warps.
+__global__ void index_select_compact(Scratch* s,unsigned pos) {
+    s+=blockIdx.x;
+    unsigned t=threadIdx.x,count=pos+blockIdx.x+1;
+    __shared__ unsigned hist[2048],keys[4096],totals[8];
+    __shared__ unsigned pivot,remaining,size,used;
+    for(unsigned j=t;j<2048;j+=256)hist[j]=0;
+    if(!t)used=0;
+    __syncthreads();
+    for(unsigned j=t;j<count;j+=256)atomicAdd(hist+(s->idx_rank[j]>>21),1u);
+    __syncthreads();
+    unsigned n=0;
+    for(unsigned i=0;i<8;i++)n+=hist[2047-8*t-i];
+    unsigned before=index_prefix(n,totals);
+    if(before<2048 && before+n>=2048){
+        unsigned k=2047-8*t;
+        while(before+hist[k]<2048){before+=hist[k];--k;}
+        pivot=k<<21;
+        size=hist[k];
+        remaining=2048-before;
+    }
+    __syncthreads();
+    // Dense ties may exceed shared storage. In that case keep scanning
+    // the original ranks with the same prefix filter, without truncation.
+    bool compact=size<=4096;
+    if(compact){
+        for(unsigned j=t;j<count;j+=256){
+            unsigned k=s->idx_rank[j];
+            if((k>>21)==(pivot>>21))keys[atomicAdd(&used,1u)]=k;
+        }
+    }
+    __syncthreads();
+    for(int shift=14;shift>=0;shift-=7){
+        if(t<128)hist[t]=0;
+        __syncthreads();
+        for(unsigned j=t;j<(compact?size:count);j+=256){
+            unsigned k=compact?keys[j]:s->idx_rank[j];
+            if((k>>(shift+7))==(pivot>>(shift+7)))atomicAdd(hist+((k>>shift)&127),1u);
+        }
+        __syncthreads();
+        unsigned bin=t<128?hist[127-t]:0,left=remaining;
+        unsigned higher=index_prefix(bin,totals);
+        if(higher<left && left<=higher+bin){
+            pivot|=(127-t)<<shift;
+            remaining=left-higher;
+        }
+        __syncthreads();
+    }
+    index_emit_long(s,count,pivot,remaining,hist);
+}
 #endif
-template<bool Long> __global__ void index_select(Scratch* s,unsigned pos) {
+__global__ void index_select(Scratch* s,unsigned pos) {
     s+=blockIdx.x;
     unsigned sibling=gridDim.x==3 && blockIdx.x==2 && s->sibling;
     unsigned count=(pos==~0u?s->position:pos+blockIdx.x)+1-sibling;
@@ -578,12 +630,6 @@ template<bool Long> __global__ void index_select(Scratch* s,unsigned pos) {
         mask|=255u<<shift;
         __syncthreads();
     }
-#ifndef __HIP__
-    if constexpr(Long){
-        index_emit_long(s,count,pivot,remaining,hist);
-        return;
-    }
-#endif
     // A contiguous group per thread removes the cross-warp barriers
     // between successive 256-key windows. Stage coalesced reads first.
     __shared__ unsigned ordered[9216+288];
@@ -1522,10 +1568,10 @@ extern "C" int nc_check_topk(nc::Scratch* s,const unsigned* keys,unsigned count,
     if(count<=2048 || count>262144)return cudaErrorInvalidValue;
     if(auto e=cudaMemcpy(s->idx_rank,keys,count*4,cudaMemcpyHostToDevice))return e;
 #ifndef __HIP__
-    if(count>131072)nc::index_select<true><<<1,256>>>(s,count-1);
+    if(count>32768)nc::index_select_compact<<<1,256>>>(s,count-1);
     else
 #endif
-    nc::index_select<false><<<1,256>>>(s,count-1);
+    nc::index_select<<<1,256>>>(s,count-1);
     if(auto e=cudaGetLastError())return e;
     return cudaMemcpy(result,s->selected,2048*4,cudaMemcpyDeviceToHost);
 }
@@ -1907,11 +1953,11 @@ template<int Batch> void index_attention(const Mixer* m,Scratch* s,unsigned pos)
         index_rank_shared<4><<<dim3(16,Batch/4),256>>>(s,m->keys,pos);
     else index_rank_shared<1><<<dim3(128,Batch),256>>>(s,m->keys,pos);
 #ifndef __HIP__
-    if(Batch==256 && pos!=~0u && pos>=131072)
-        index_select<true><<<Batch,256>>>(s,pos);
+    if(Batch==256 && pos!=~0u && pos>=32768)
+        index_select_compact<<<Batch,256>>>(s,pos);
     else
 #endif
-    index_select<false><<<Batch,256>>>(s,pos);
+    index_select<<<Batch,256>>>(s,pos);
 }
 }
 template<int Batch> int mixer(const nc::Mixer* m, const nc::Edit* edit, nc::Scratch* s,
