@@ -15,7 +15,7 @@ pub struct Prepared {
     pub text: String,
     pub special_ranges: Option<Vec<Range<usize>>>,
     pub image_files: Vec<PathBuf>,
-    pub files: Option<tempfile::TempDir>,
+    pub files: Option<Vec<std::sync::Arc<std::fs::File>>>,
     pub parser: Box<dyn OutputParser>,
 }
 

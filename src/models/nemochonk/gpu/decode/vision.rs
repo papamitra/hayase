@@ -1,8 +1,10 @@
 //! Pixtral preprocessing and projection for the official Nano checkpoint.
 //! https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/tokens/tokenizers/image.py
 use super::{IMAGE_ROWS, Ptr, Result, Session, Shard, ok};
+use crate::models::image_cache::{self, Cache, Key, LIMIT};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits};
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 const D: usize = 2048;
@@ -13,7 +15,7 @@ pub(super) struct Image {
     width: usize,
     height: usize,
     patches: Vec<f32>,
-    digest: [u8; 32],
+    digest: Key,
 }
 fn grid(w: usize, h: usize) -> (usize, usize) {
     let ratio = (w.max(h) as f64 / 1540.).max(1.);
@@ -53,10 +55,7 @@ impl Image {
         let data = STANDARD
             .decode(payload)
             .map_err(|_| "invalid image base64")?;
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        hash.update(mime.as_bytes());
-        hash.update(&data);
-        let digest = hash.finish().as_ref().try_into().unwrap();
+        let digest = image_cache::key(mime, &data);
         let (w, h) = ImageReader::with_format(Cursor::new(&data), kind)
             .into_dimensions()
             .map_err(|_| "invalid image data")?;
@@ -158,35 +157,124 @@ fn load(shards: &[Shard], bank: &mut Vec<u8>, stage: usize) -> Result<()> {
     }
     Ok(())
 }
-// Only the matching leading images still occupy their original GPU rows.
-// Never recycle a tag: older snapshots may outlive the projected rows.
-#[derive(Default)]
+// Projected rows stay in the original GPU allocation. Reordering a prompt
+// changes only its row indices. Never reuse a tag while snapshots may exist.
+const ROW_BYTES: usize = 3072 * 4;
+struct Slot {
+    start: usize,
+    len: usize,
+    tag: u32,
+}
 pub(super) struct Projected {
-    slots: Vec<([u8; 32], u32)>,
+    active: HashMap<Key, Slot>,
+    idle: Cache<Slot>,
+    end: usize,
     serial: u32,
-    starts: Vec<usize>,
+    starts: Vec<(usize, u32)>,
+}
+
+impl Default for Projected {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            idle: Cache::new(IMAGE_ROWS),
+            end: 0,
+            serial: 0,
+            starts: Vec::new(),
+        }
+    }
 }
 
 impl Projected {
-    fn retain_common(&mut self, images: &[Image]) -> usize {
-        let keep = self
-            .slots
-            .iter()
-            .zip(images)
-            .take_while(|(slot, image)| slot.0 == image.digest)
-            .count();
-        // Invalidate before writing, including on errors or cancellation.
-        self.slots.truncate(keep);
-        keep
+    fn prepare(
+        &mut self,
+        images: &[Image],
+        mut relocate: impl FnMut(usize, usize, usize) -> Result<()>,
+        mut encode: impl FnMut(&Image, usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut needed = HashSet::new();
+        let mut rows = 0;
+        let mut missing = Vec::new();
+        for image in images {
+            if !needed.insert(image.digest) {
+                continue;
+            }
+            rows += image.len();
+            if !self.active.contains_key(&image.digest) {
+                if let Some(slot) = self.idle.take(&image.digest) {
+                    self.active.insert(image.digest, slot);
+                } else {
+                    missing.push(image);
+                }
+            }
+        }
+        // Pin the entire incoming batch before evicting anything.
+        for (key, slot) in self.active.extract_if(|key, _| !needed.contains(key)) {
+            let len = slot.len;
+            self.idle.insert(key, slot, len);
+        }
+        self.idle
+            .trim(LIMIT.saturating_sub(needed.len()), IMAGE_ROWS - rows);
+        let extra: usize = missing.iter().map(|image| image.len()).sum();
+        if self.end + extra > IMAGE_ROWS {
+            // Compact left only under pressure. Scratch avoids overlapping
+            // device copies. A failed copy must invalidate all row mappings.
+            let mut slots: Vec<_> = self
+                .active
+                .values_mut()
+                .chain(self.idle.values_mut())
+                .collect();
+            slots.sort_unstable_by_key(|s| s.start);
+            self.end = 0;
+            for slot in slots {
+                if slot.start != self.end {
+                    if let Err(error) = relocate(slot.start, self.end, slot.len) {
+                        self.active.clear();
+                        self.idle.trim(0, 0);
+                        self.end = 0;
+                        return Err(error);
+                    }
+                    slot.start = self.end;
+                }
+                self.end += slot.len;
+            }
+        }
+        for image in missing {
+            let serial = self
+                .serial
+                .checked_add(1)
+                .filter(|&v| v < 1 << 31)
+                .ok_or("image cache tag space exhausted")?;
+            encode(image, self.end)?;
+            self.active.insert(
+                image.digest,
+                Slot {
+                    start: self.end,
+                    len: image.len(),
+                    tag: serial | (1 << 31),
+                },
+            );
+            self.serial = serial;
+            self.end += image.len();
+        }
+        Ok(())
     }
 
-    fn append(&mut self, image: &Image) -> Result<()> {
-        self.serial = self
-            .serial
-            .checked_add(1)
-            .filter(|&v| v < 1 << 31)
-            .ok_or("image cache tag space exhausted")?;
-        self.slots.push((image.digest, self.serial | (1 << 31)));
+    fn map_rows(&mut self, images: &[Image], ids: &[u32], rows: &mut Vec<u32>) -> Result<()> {
+        self.starts.clear();
+        rows.clear();
+        rows.extend_from_slice(ids);
+        let mut patches = rows.iter_mut().enumerate().filter(|(_, id)| **id == 10);
+        for image in images {
+            let slot = &self.active[&image.digest];
+            for i in 0..slot.len {
+                let (pos, id) = patches.next().ok_or("missing image patch")?;
+                if i == 0 {
+                    self.starts.push((pos, slot.tag));
+                }
+                *id = 262144 + (slot.start + i) as u32;
+            }
+        }
         Ok(())
     }
 }
@@ -208,7 +296,7 @@ impl Session {
         if self.image_rows.is_empty() {
             return;
         }
-        for (&pos, &(_, tag)) in self.projected.starts.iter().zip(&self.projected.slots) {
+        for &(pos, tag) in &self.projected.starts {
             if let Some(id) = ids.get_mut(pos) {
                 *id = tag;
             }
@@ -228,46 +316,46 @@ impl Session {
         if rows > IMAGE_ROWS || ids.iter().filter(|&&id| id == 10).count() != rows {
             return Err("invalid image rows".into());
         }
-        let keep = self.projected.retain_common(images);
-        let mut bank = if keep < images.len() {
-            Vec::with_capacity(BANK)
-        } else {
-            Vec::new()
-        };
-        let mut offset = images[..keep].iter().map(Image::len).sum::<usize>();
-        for image in &images[keep..] {
-            project(
-                &self.vision_shards,
-                &self.scratch,
-                unsafe { self.model.images.byte_add(offset * 3072 * 4) },
-                image,
-                &mut bank,
-                &cancelled,
-            )?;
-            self.projected.append(image)?;
-            offset += image.len();
-        }
-        let mut positions = ids.iter().enumerate().filter(|(_, id)| **id == 10);
-        self.projected.starts.clear();
-        for image in images {
-            self.projected.starts.push(positions.next().unwrap().0);
-            if image.len() > 1 {
-                positions.nth(image.len() - 2);
-            }
-        }
-        let mut next = 262144;
-        self.image_rows = ids
-            .iter()
-            .map(|&id| {
-                if id == 10 {
-                    next += 1;
-                    next - 1
-                } else {
-                    id
+        let base = self.model.images;
+        let scratch = &self.scratch;
+        let mut bank = Vec::new();
+        self.projected.prepare(
+            images,
+            |from, to, len| {
+                let bytes = len * ROW_BYTES;
+                if bytes > scratch.1 {
+                    return Err("insufficient image copy scratch".into());
                 }
-            })
-            .collect();
-        Ok(())
+                unsafe {
+                    ok(super::super::cudaMemcpy(
+                        scratch.0,
+                        base.byte_add(from * ROW_BYTES),
+                        bytes,
+                        3,
+                    ))?;
+                    ok(super::super::cudaMemcpy(
+                        base.byte_add(to * ROW_BYTES),
+                        scratch.0,
+                        bytes,
+                        3,
+                    ))
+                }
+            },
+            |image, offset| {
+                if bank.capacity() == 0 {
+                    bank.reserve_exact(BANK);
+                }
+                project(
+                    &self.vision_shards,
+                    scratch,
+                    unsafe { base.byte_add(offset * ROW_BYTES) },
+                    image,
+                    &mut bank,
+                    &cancelled,
+                )
+            },
+        )?;
+        self.projected.map_rows(images, ids, &mut self.image_rows)
     }
 }
 fn project(
@@ -322,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_image_invalidates_projection_suffix() -> Result<()> {
+    fn projections_follow_content_across_reordering() -> Result<()> {
         let solid = |red| -> Result<Image> {
             let mut data = Cursor::new(Vec::new());
             image::RgbImage::from_pixel(28, 56, image::Rgb([red, 0, 0]))
@@ -336,23 +424,76 @@ mod tests {
             )
         };
         let mut cache = Projected::default();
-        let mut images = [solid(255)?, solid(0)?];
-        for img in &images {
-            cache.append(img)?;
+        let mut calls = vec![];
+        let mut rows = vec![];
+        for colors in [vec![1, 2], vec![2, 1, 2], vec![3], vec![1, 3]] {
+            let images = colors.into_iter().map(solid).collect::<Result<Vec<_>>>()?;
+            cache.prepare(
+                &images,
+                |_, _, _| unreachable!(),
+                |_, at| {
+                    calls.push(at);
+                    Ok(())
+                },
+            )?;
+            let mut ids = vec![1];
+            for image in &images {
+                image.tokens(&mut ids);
+            }
+            cache.map_rows(&images, &ids, &mut rows)?;
+            if images.len() == 3 {
+                assert_eq!(
+                    rows,
+                    [
+                        1, 262146, 12, 262147, 13, 262144, 12, 262145, 13, 262146, 12, 262147, 13
+                    ]
+                );
+                assert_eq!(cache.starts[0].1, cache.starts[2].1);
+                assert_ne!(cache.starts[0].1, cache.starts[1].1);
+            }
         }
-        let original = cache.slots.clone();
-        images[0] = solid(255)?;
-        assert_eq!(cache.retain_common(&images), 2);
-        images[1] = solid(127)?;
-        assert_eq!(cache.retain_common(&images), 1);
-        // A cancelled projection must not leave a usable tag for the old suffix.
-        images[1] = solid(0)?;
-        assert_eq!(cache.retain_common(&images), 1);
-        cache.append(&images[1])?;
-        assert_eq!(cache.slots[0], original[0]);
-        assert_ne!(cache.slots[1].1, original[1].1);
-        images.swap(0, 1);
-        assert_eq!(cache.retain_common(&images), 0);
+        assert_eq!(calls, [0, 2, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_pressure_and_cancellation() -> Result<()> {
+        let image = |i| Image {
+            width: 55,
+            height: 55,
+            patches: vec![],
+            digest: [i; 32],
+        };
+        let mut c = Projected::default();
+        let n = IMAGE_ROWS / 3025;
+        let first = (0..n as u8).map(image).collect::<Vec<_>>();
+        c.prepare(&first, |_, _, _| unreachable!(), |_, _| Ok(()))?;
+        let mut next: Vec<_> = (1..=n as u8).map(image).collect();
+        let mut copies = 0;
+        assert!(
+            c.prepare(
+                &next,
+                |from, to, len| {
+                    assert_eq!(from, to + len);
+                    copies += 1;
+                    Ok(())
+                },
+                |_, _| Err("cancelled".into())
+            )
+            .is_err()
+        );
+        assert_eq!(copies, n - 1);
+        assert!(!c.active.contains_key(&[n as u8; 32]));
+        next.reverse();
+        c.prepare(
+            &next,
+            |_, _, _| unreachable!(),
+            |_, at| {
+                assert_eq!(at, (n - 1) * 3025);
+                Ok(())
+            },
+        )?;
+        assert!(c.end <= IMAGE_ROWS);
         Ok(())
     }
 

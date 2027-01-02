@@ -1,13 +1,28 @@
 //! Optional local SVE1 image encoder, loaded only for multimodal requests.
 use super::{IMAGE, Prompt};
+use crate::models::image_cache::{self, Cache};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{env, io, path::PathBuf, process::Stdio, time::Duration};
-use tempfile::TempDir;
+use std::{fs::File, os::fd::AsRawFd, sync::Arc};
+
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
 };
+// The encoder writes a private SVE1 file. Keep it open after unlinking
+// the temporary directory. Each request pins its own handles until prefill.
+struct Embedding {
+    file: Arc<File>,
+    rows: usize,
+}
+
+fn path_for(file: &File) -> PathBuf {
+    // The in-process model worker reopens each file with its own cursor.
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
 pub struct Vision {
+    cache: Cache<Embedding>,
     child: Child,
     reader: BufReader<ChildStdout>,
 }
@@ -35,7 +50,11 @@ impl Vision {
         if line.trim() != "READY 5120" {
             return Err(invalid());
         }
-        Ok(Self { child, reader })
+        Ok(Self {
+            cache: Cache::new(256 << 20),
+            child,
+            reader,
+        })
     }
     async fn encode(
         &mut self,
@@ -66,15 +85,14 @@ impl Prompt {
     pub async fn encode_images(
         &mut self,
         vision: &mut Option<Vision>,
-    ) -> io::Result<(Option<TempDir>, Vec<PathBuf>)> {
+    ) -> io::Result<(Option<Vec<Arc<File>>>, Vec<PathBuf>)> {
         if self.images.is_empty() {
             return Ok((None, vec![]));
         }
-        let dir =
-            tempfile::tempdir_in(env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()))?;
+        let mut held = Vec::new();
         let mut counts = Vec::new();
         let mut files = vec![];
-        for (i, url) in self.images.iter().enumerate() {
+        for url in &self.images {
             let (meta, encoded) = url.split_once(',').ok_or_else(invalid)?;
             if !matches!(
                 meta,
@@ -89,21 +107,40 @@ impl Prompt {
             if blob.is_empty() || blob.len() > 10 << 20 {
                 return Err(invalid());
             }
-            let input = dir.path().join(format!("{i}.img"));
-            let out = input.with_extension("sve");
-            std::fs::write(&input, blob)?;
-            let count = tokio::time::timeout(Duration::from_secs(180), async {
-                if vision.is_none() {
-                    *vision = Some(Vision::start().await?);
+            let key = image_cache::key(meta, &blob);
+            let entry = if let Some(hit) = vision.as_mut().and_then(|v| v.cache.take(&key)) {
+                hit
+            } else {
+                let dir = tempfile::tempdir_in(
+                    env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into()),
+                )?;
+                let input = dir.path().join("image.img");
+                let out = dir.path().join("image.sve");
+                std::fs::write(&input, blob)?;
+                let rows = tokio::time::timeout(Duration::from_secs(180), async {
+                    if vision.is_none() {
+                        *vision = Some(Vision::start().await?);
+                    }
+                    vision.as_mut().unwrap().encode(&input, &out).await
+                })
+                .await??;
+                let file = File::open(out)?;
+                if file.metadata()?.len() != (20 + rows * 5120 * 4) as u64 {
+                    return Err(invalid());
                 }
-                vision.as_mut().unwrap().encode(&input, &out).await
-            })
-            .await??;
-            files.push(out);
-            counts.push(count);
+                Embedding {
+                    file: Arc::new(file),
+                    rows,
+                }
+            };
+            files.push(path_for(&entry.file));
+            held.push(Arc::clone(&entry.file));
+            counts.push(entry.rows);
+            let bytes = 20 + entry.rows * 5120 * 4;
+            vision.as_mut().unwrap().cache.insert(key, entry, bytes);
         }
         self.expand_images(&counts)?;
-        Ok((Some(dir), files))
+        Ok((Some(held), files))
     }
 
     pub(super) fn expand_images(&mut self, counts: &[usize]) -> io::Result<()> {
@@ -131,4 +168,61 @@ impl Prompt {
         self.text = text;
         Ok(())
     }
+}
+
+#[test]
+fn unlinked_image_survives_eviction() -> io::Result<()> {
+    let mut cache = Cache::new(128);
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("image.sve");
+    std::fs::write(&path, [1, 2, 3])?;
+    let file = Arc::new(File::open(&path)?);
+    drop(temp);
+    cache.insert([1; 32], Embedding { file, rows: 1 }, 3);
+    let hit = cache.take(&[1; 32]).unwrap();
+    let held = Arc::clone(&hit.file);
+    cache.insert([1; 32], hit, 3);
+    cache.trim(0, 0);
+    for _ in 0..2 {
+        assert_eq!(std::fs::read(path_for(&held))?, [1, 2, 3]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "deepseek-recipe")]
+#[tokio::test]
+#[ignore = "requires HAYASE_VISION_ENCODER, HAYASE_MMPROJ and HAYASE_VISION_MODEL"]
+async fn ds_vision_reorder() -> io::Result<()> {
+    use super::{Template, json};
+    use std::os::unix::fs::MetadataExt;
+    // Synthetic red and blue PNGs of identical size.
+    let a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAASElEQVR4nO3OQQkAMBADsPo3vTm4bykEIiB5yYT+QFRUVFRUVFRUVHRAfyAqKioqKioqKio6oD8QFRUVFRUVFRUVHdAfiIrePiJyNHVX9iCVAAAAAElFTkSuQmCC";
+    let b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAASElEQVR4nO3OQQkAMBADsPo3vTm4bykEIiBJ3oj+QFRUVFRUVFRUVHRAfyAqKioqKioqKio6oD8QFRUVFRUVFRUVHdAfiIpePrl7NHXnh0PzAAAAAElFTkSuQmCC";
+    let mut encoder = None;
+    let mut baseline = Vec::new();
+    for urls in [[a, b], [b, a], [b, b]] {
+        let images = urls.map(|url| json!({"type":"image_url","image_url":{"url":url}}));
+        let mut prompt = Template::Recipe.render(json!({"messages":[{"role":"user","content":[images[0],images[1],{"type":"text","text":"colors"}]}]})).unwrap();
+        let start = std::time::Instant::now();
+        let (held, paths) = prompt.encode_images(&mut encoder).await?;
+        let handles = held.unwrap();
+        let mut ids = Vec::new();
+        for (file, path) in handles.iter().zip(paths) {
+            assert_eq!(file.metadata()?.ino(), path.metadata()?.ino());
+            ids.push(file.metadata()?.ino());
+            let data = std::fs::read(path)?;
+            assert!(data.starts_with(b"SVE1"));
+        }
+        eprintln!(
+            "vision pair {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        if baseline.is_empty() {
+            assert_ne!(ids[0], ids[1]);
+            baseline = ids;
+        } else {
+            assert_eq!(ids, [baseline[1], baseline[usize::from(urls[1] == b)]]);
+        }
+    }
+    Ok(())
 }

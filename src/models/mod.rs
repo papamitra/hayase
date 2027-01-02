@@ -147,3 +147,10 @@ pub fn serve(
         Err("build hayase-server with --features server,cuda or server,hip".into())
     }
 }
+
+#[cfg(any(
+    feature = "nc-server",
+    feature = "nc-hip-server",
+    all(feature = "server", feature = "model-deepseek41")
+))]
+mod image_cache;

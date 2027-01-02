@@ -43,7 +43,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
     cached: usize,
     // Keep embeddings alive until the model has consumed them.
-    files: Option<tempfile::TempDir>,
+    files: Option<Vec<std::sync::Arc<std::fs::File>>>,
 }
 pub(super) struct Worker {
     jobs: mpsc::Receiver<Job>,
